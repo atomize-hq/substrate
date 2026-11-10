@@ -1078,7 +1078,116 @@ def validate_complete_record_chain(head, pending_records=None):
     if reachable != records:
         raise RuntimeError("orphan Codex artifact source record")
 
+def ca_file_support(path, recorded_path):
+    logical_path = path if recorded_path is None else recorded_path
+    ca_path = "/etc/ssl/certs/ca-certificates.crt"
+    if logical_path == ca_path:
+        if not path.endswith(ca_path):
+            raise RuntimeError("logical E3 CA path does not match its installed root")
+        root_path = path[:-len(ca_path)] or "/"
+        directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+
+        def mount_id(descriptor):
+            fdinfo = os.open(f"/proc/self/fdinfo/{descriptor}", os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+            try:
+                payload = os.read(fdinfo, 4097)
+            finally:
+                os.close(fdinfo)
+            if len(payload) == 4097:
+                raise RuntimeError("required E3 CA mount identity is oversized")
+            values = [line[len(b"mnt_id:\t"):] for line in payload.splitlines() if line.startswith(b"mnt_id:\t")]
+            if len(values) != 1 or not values[0].isdigit() or int(values[0]) == 0:
+                raise RuntimeError("required E3 CA mount identity is malformed")
+            return int(values[0])
+
+        def trusted_directory(parent, name, boundary_device=None, boundary_mount_id=None):
+            try:
+                descriptor = os.open(os.fsencode(name), directory_flags, dir_fd=parent)
+            except OSError as error:
+                raise RuntimeError("required E3 CA directory is not trusted") from error
+            info = os.fstat(descriptor)
+            descriptor_mount_id = mount_id(descriptor)
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) & 0o022 or (boundary_device is not None and info.st_dev != boundary_device) or (boundary_mount_id is not None and descriptor_mount_id != boundary_mount_id):
+                os.close(descriptor)
+                raise RuntimeError("required E3 CA directory is not trusted")
+            return descriptor, info, descriptor_mount_id
+
+        def endpoint(parent, name, boundary_device, boundary_mount_id):
+            try:
+                descriptor = os.open(os.fsencode(name), os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=parent)
+            except OSError as error:
+                raise RuntimeError("required E3 CA endpoint is not trusted") from error
+            before = os.fstat(descriptor)
+            if not stat.S_ISREG(before.st_mode) or before.st_dev != boundary_device or mount_id(descriptor) != boundary_mount_id or before.st_uid != 0 or before.st_nlink != 1 or stat.S_IMODE(before.st_mode) & 0o022 or before.st_size < 0 or before.st_size > 64 * 1024 * 1024:
+                os.close(descriptor)
+                raise RuntimeError("required E3 CA endpoint is not trusted")
+            digest = hashlib.sha256()
+            offset = 0
+            while True:
+                data = os.pread(descriptor, 64 * 1024, offset)
+                if not data:
+                    break
+                digest.update(data)
+                offset += len(data)
+            after = os.fstat(descriptor)
+            fields = lambda value: (value.st_dev, value.st_ino, value.st_mode, value.st_uid, value.st_gid, value.st_nlink, value.st_size)
+            if offset != before.st_size or fields(before) != fields(after):
+                os.close(descriptor)
+                raise RuntimeError("required E3 CA endpoint changed while hashing")
+            return descriptor, before, digest.hexdigest()
+
+        def resolve():
+            opened = []
+            try:
+                root_descriptor = os.open(root_path, directory_flags)
+                opened.append(root_descriptor)
+                etc, etc_info, boundary_mount_id = trusted_directory(root_descriptor, "etc")
+                opened.append(etc)
+                boundary_device = etc_info.st_dev
+                ssl, _, _ = trusted_directory(etc, "ssl", boundary_device, boundary_mount_id)
+                opened.append(ssl)
+                certs, _, _ = trusted_directory(ssl, "certs", boundary_device, boundary_mount_id)
+                opened.append(certs)
+                leaf = os.stat(os.fsencode("ca-certificates.crt"), dir_fd=certs, follow_symlinks=False)
+                if stat.S_ISREG(leaf.st_mode):
+                    return endpoint(certs, "ca-certificates.crt", boundary_device, boundary_mount_id)
+                if not stat.S_ISLNK(leaf.st_mode) or leaf.st_uid != 0 or leaf.st_dev != boundary_device:
+                    raise RuntimeError("logical E3 CA leaf is neither the direct file nor exact link")
+                raw_target = os.readlink(os.fsencode("ca-certificates.crt"), dir_fd=certs)
+                if raw_target != b"../../ca-certificates/extracted/tls-ca-bundle.pem":
+                    raise RuntimeError("logical E3 CA link target is not the sole admitted relative target")
+                stack = [etc, ssl, certs]
+                for _ in range(2):
+                    if len(stack) <= 1:
+                        raise RuntimeError("logical E3 CA link escapes the held /etc boundary")
+                    stack.pop()
+                ca_certificates, _, _ = trusted_directory(stack[-1], "ca-certificates", boundary_device, boundary_mount_id)
+                opened.append(ca_certificates)
+                extracted, _, _ = trusted_directory(ca_certificates, "extracted", boundary_device, boundary_mount_id)
+                opened.append(extracted)
+                return endpoint(extracted, "tls-ca-bundle.pem", boundary_device, boundary_mount_id)
+            finally:
+                for descriptor in reversed(opened):
+                    os.close(descriptor)
+
+        first_descriptor, first_info, first_digest = resolve()
+        try:
+            second_descriptor, second_info, second_digest = resolve()
+            try:
+                fields = lambda value: (value.st_dev, value.st_ino, value.st_mode, value.st_uid, value.st_gid, value.st_nlink, value.st_size)
+                if fields(first_info) != fields(second_info) or first_digest != second_digest:
+                    raise RuntimeError("logical E3 CA link or endpoint was substituted")
+            finally:
+                os.close(second_descriptor)
+            return {"absolute_path": ca_path, "device_id": first_info.st_dev, "inode": first_info.st_ino, "mode": stat.S_IMODE(first_info.st_mode), "byte_length": first_info.st_size, "sha256": first_digest}
+        finally:
+            os.close(first_descriptor)
+
+    raise RuntimeError("unexpected logical CA path")
+
 def file_support(path):
+    if path == "/etc/ssl/certs/ca-certificates.crt":
+        return ca_file_support(path, path)
     st = os.stat(path, follow_symlinks=False)
     if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) & 0o022:
         raise RuntimeError(f"runtime support object is not regular: {path}")
@@ -2607,6 +2716,173 @@ assert swapped
         assert!(
             output.status.success(),
             "exact Substrate CA support helper failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn codex_publisher_accepts_only_exact_ca_layout_and_rejects_substitution() {
+        let rendered = render_codex_installer_artifact_source_v1();
+        let helper_start = rendered
+            .find("def ca_file_support(path, recorded_path):")
+            .expect("Codex CA support helper");
+        let helper_end = rendered[helper_start..]
+            .find("\ndef elf_model(path):")
+            .map(|offset| helper_start + offset)
+            .expect("Codex support-file helper boundary");
+        let helper = &rendered[helper_start..helper_end];
+        let program = format!(
+            r#"import hashlib
+import os
+import stat
+
+{helper}
+
+base = os.environ["FIXTURE_ROOT"]
+logical = "/etc/ssl/certs/ca-certificates.crt"
+target = "../../ca-certificates/extracted/tls-ca-bundle.pem"
+
+def directories(root):
+    for relative in ("etc", "etc/ssl", "etc/ssl/certs"):
+        path = os.path.join(root, relative)
+        os.makedirs(path, mode=0o755, exist_ok=True)
+        os.chmod(path, 0o755)
+
+def direct(name, data=b"direct-ca\n"):
+    root = os.path.join(base, name)
+    directories(root)
+    path = os.path.join(root, logical.lstrip("/"))
+    with open(path, "wb") as destination:
+        destination.write(data)
+    os.chmod(path, 0o444)
+    return root, path
+
+def linked(name, link_target=target, data=b"linked-ca\n"):
+    root = os.path.join(base, name)
+    directories(root)
+    endpoint_dir = os.path.join(root, "etc/ca-certificates/extracted")
+    os.makedirs(endpoint_dir, mode=0o755, exist_ok=True)
+    os.chmod(os.path.join(root, "etc/ca-certificates"), 0o755)
+    os.chmod(endpoint_dir, 0o755)
+    endpoint = os.path.join(endpoint_dir, "tls-ca-bundle.pem")
+    with open(endpoint, "wb") as destination:
+        destination.write(data)
+    os.chmod(endpoint, 0o444)
+    path = os.path.join(root, logical.lstrip("/"))
+    os.symlink(link_target, path)
+    return root, path, endpoint
+
+def rejected(operation):
+    try:
+        operation()
+    except RuntimeError:
+        return
+    raise AssertionError("unsafe CA layout was accepted")
+
+direct_root, direct_path = direct("direct")
+direct_value = ca_file_support(direct_path, logical)
+direct_info = os.stat(direct_path, follow_symlinks=True)
+assert direct_value["absolute_path"] == logical
+assert direct_value["sha256"] == hashlib.sha256(b"direct-ca\n").hexdigest()
+assert (direct_value["device_id"], direct_value["inode"]) == (direct_info.st_dev, direct_info.st_ino)
+
+linked_root, linked_path, linked_endpoint = linked("linked")
+linked_value = ca_file_support(linked_path, logical)
+linked_info = os.stat(linked_endpoint, follow_symlinks=False)
+assert os.readlink(linked_path) == target
+assert linked_value["absolute_path"] == logical
+assert (linked_value["device_id"], linked_value["inode"]) == (linked_info.st_dev, linked_info.st_ino)
+assert linked_value["sha256"] == hashlib.sha256(b"linked-ca\n").hexdigest()
+
+_, alternate_path, _ = linked("alternate", "../../ca-certificates/extracted/other.pem")
+rejected(lambda: ca_file_support(alternate_path, logical))
+
+_, further_path, further_endpoint = linked("further")
+os.rename(further_endpoint, further_endpoint + ".real")
+os.symlink("tls-ca-bundle.pem.real", further_endpoint)
+rejected(lambda: ca_file_support(further_path, logical))
+
+_, writable_path = direct("writable")
+os.chmod(os.path.dirname(os.path.dirname(writable_path)), 0o777)
+rejected(lambda: ca_file_support(writable_path, logical))
+
+_, writable_endpoint_path, writable_endpoint = linked("writable-endpoint")
+os.chmod(writable_endpoint, 0o666)
+rejected(lambda: ca_file_support(writable_endpoint_path, logical))
+
+_, hardlinked_path, hardlinked_endpoint = linked("hardlinked")
+os.link(hardlinked_endpoint, hardlinked_endpoint + ".other")
+rejected(lambda: ca_file_support(hardlinked_path, logical))
+
+_, oversized_path, oversized_endpoint = linked("oversized")
+with open(oversized_endpoint, "wb") as oversized:
+    oversized.truncate(64 * 1024 * 1024 + 1)
+os.chmod(oversized_endpoint, 0o444)
+rejected(lambda: ca_file_support(oversized_path, logical))
+
+_, unowned_directory_path, _ = linked("unowned-directory")
+os.chown(os.path.dirname(os.path.dirname(unowned_directory_path)), 1234, 0)
+rejected(lambda: ca_file_support(unowned_directory_path, logical))
+
+_, unowned_path, _ = linked("unowned-link")
+os.lchown(unowned_path, 1234, 0)
+rejected(lambda: ca_file_support(unowned_path, logical))
+
+nonregular_root = os.path.join(base, "nonregular")
+directories(nonregular_root)
+nonregular_path = os.path.join(nonregular_root, logical.lstrip("/"))
+os.mkdir(nonregular_path, 0o755)
+rejected(lambda: ca_file_support(nonregular_path, logical))
+
+_, substitution_path, substitution_endpoint = linked("substitution", data=b"first-ca\n")
+original_pread = os.pread
+original_inode = os.stat(substitution_endpoint, follow_symlinks=False).st_ino
+swapped = False
+def swapping_pread(fd, length, offset):
+    global swapped
+    data = original_pread(fd, length, offset)
+    if not swapped and not data and os.fstat(fd).st_ino == original_inode:
+        os.rename(substitution_endpoint, substitution_endpoint + ".old")
+        with open(substitution_endpoint, "wb") as destination:
+            destination.write(b"second-ca\n")
+        os.chmod(substitution_endpoint, 0o444)
+        swapped = True
+    return data
+os.pread = swapping_pread
+try:
+    rejected(lambda: ca_file_support(substitution_path, logical))
+finally:
+    os.pread = original_pread
+assert swapped
+
+# The production dispatcher selects the special resolver only for the exact CA path.
+original_ca_file_support = ca_file_support
+calls = []
+def spy(path, recorded_path):
+    calls.append((path, recorded_path))
+    return "ca-dispatched"
+ca_file_support = spy
+assert file_support(logical) == "ca-dispatched"
+assert calls == [(logical, logical)]
+ca_file_support = original_ca_file_support
+other = os.path.join(base, "other-symlink")
+os.symlink(linked_endpoint, other)
+rejected(lambda: file_support(other))
+"#
+        );
+        let root = tempfile::tempdir().expect("CA publisher fixture root");
+        let output = Command::new("fakeroot")
+            .arg("--")
+            .arg("python3")
+            .arg("-c")
+            .arg(program)
+            .env("FIXTURE_ROOT", root.path())
+            .output()
+            .expect("exercise exact Codex CA support helper");
+        assert!(
+            output.status.success(),
+            "exact Codex CA support helper failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
     }
