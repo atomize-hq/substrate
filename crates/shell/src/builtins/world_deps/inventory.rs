@@ -322,6 +322,22 @@ PYEXTRACT
   [ "$(stat -c %s "${stage_dir}/${destination}")" = "${executable_length}" ]
   echo "${executable_digest}  ${stage_dir}/${destination}" | sha256sum -c -
   chmod 0755 "${stage_dir}/${destination}"
+  # The world-deps read-only bridge can supply a default ACL to new files.
+  # Normalize only this freshly extracted inode; no other xattr is accepted.
+  python3 - "${stage_dir}/${destination}" <<'PYNORMALIZE'
+import os, stat, sys
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+try:
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o755:
+        raise RuntimeError("unsafe staged Codex executable")
+    if "system.posix_acl_access" in os.listxattr(fd):
+        os.removexattr(fd, "system.posix_acl_access")
+    if os.listxattr(fd) or stat.S_IMODE(os.fstat(fd).st_mode) != 0o755:
+        raise RuntimeError("unsafe staged Codex executable attributes")
+finally:
+    os.close(fd)
+PYNORMALIZE
   sync "${stage_dir}/${destination}"
 }
 stage_verified_member "${archive_name}" "${archive_url}" "${archive_sha256}" "${archive_entry_path}" "${executable_sha256}" "__SUBSTRATE_CODEX_MAIN_ARCHIVE_LENGTH__" "__SUBSTRATE_CODEX_MAIN_EXTRACTED_LENGTH__" "bin/codex"
@@ -341,7 +357,7 @@ def complete():
         path = os.path.join(installed, name)
         if not os.path.lexists(path): return False
         info = os.stat(path, follow_symlinks=False)
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o755 or info.st_uid != os.geteuid(): return False
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o755 or info.st_uid != os.geteuid() or info.st_size != pin["extracted_byte_length"] or os.listxattr(path, follow_symlinks=False): return False
         with open(path, "rb") as source:
             if hashlib.sha256(source.read()).hexdigest() != pin["extracted_executable_sha256"]: return False
     return True

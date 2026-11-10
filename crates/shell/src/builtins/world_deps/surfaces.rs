@@ -1504,6 +1504,100 @@ mod tests {
     #[cfg(unix)]
     use transport_api_types::{InstallBootstrapContextCarrierV1, InstallBootstrapContextV1};
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_codex_staged_acl_normalization_and_pair_reuse() {
+        // Exercise the actual embedded fragments against disposable files only;
+        // no installer, downloaded artifact, or live world is involved.
+        let template = super::super::inventory::codex_runtime_install_script_template_v1();
+        let normalize = template
+            .split("<<'PYNORMALIZE'\n")
+            .nth(1)
+            .unwrap()
+            .split("\nPYNORMALIZE")
+            .next()
+            .unwrap();
+        let pair = template
+            .split("<<'PYPAIR'\n")
+            .nth(1)
+            .unwrap()
+            .split("\nPYPAIR")
+            .next()
+            .unwrap();
+        let fixture = TempDir::new().unwrap();
+        let driver = r#"
+import hashlib, json, os, pathlib, stat, struct, subprocess, sys
+root = pathlib.Path(sys.argv[1]); normalize, pair = sys.argv[2:]
+named_uid = os.geteuid() + 1
+acl = struct.pack('<I', 2) + b''.join(struct.pack('<HHI', tag, perm, ident) for tag, perm, ident in [
+    (1, 7, 0xffffffff), (2, 5, named_uid), (4, 5, 0xffffffff),
+    (16, 5, 0xffffffff), (32, 5, 0xffffffff)])
+os.setxattr(root, 'system.posix_acl_default', acl)
+def make_dir(name):
+    path = root / name; path.mkdir(); return path
+def make_file(directory, name, body):
+    path = directory / name; path.write_bytes(body); path.chmod(0o755); return path
+def run_normalize(path, fail_remove=False):
+    prefix = 'import os\ndef deny(*args): raise PermissionError("injected")\nos.removexattr=deny\n' if fail_remove else ''
+    return subprocess.run([sys.executable, '-c', prefix + normalize, str(path)], capture_output=True)
+def normalize_pair(directory):
+    for name, body in [('codex', b'main'), ('codex-code-mode-host', b'host')]:
+        path = make_file(directory, name, body)
+        assert 'system.posix_acl_access' in os.listxattr(path)
+        result = run_normalize(path)
+        assert result.returncode == 0, result.stderr
+        assert not os.listxattr(path) and stat.S_IMODE(path.stat().st_mode) == 0o755
+def publish(staged, installed):
+    bundle = {key: {'extracted_executable_sha256': hashlib.sha256(body).hexdigest(),
+                    'extracted_byte_length': len(body)}
+              for key, body in [('main', b'main'), ('code_mode_host', b'host')]}
+    result = subprocess.run([sys.executable, '-c', pair, str(staged), str(installed), json.dumps(bundle)], capture_output=True)
+    assert result.returncode == 0, result.stderr
+def inode(path): return path.stat().st_ino
+installed = make_dir('installed')
+for name, body in [('codex', b'main'), ('codex-code-mode-host', b'host')]:
+    make_file(installed, name, body)
+old = [inode(installed / name) for name in ('codex', 'codex-code-mode-host')]
+staged = make_dir('staged'); normalize_pair(staged); publish(staged, installed)
+assert all(inode(installed / name) != previous for name, previous in zip(('codex', 'codex-code-mode-host'), old))
+assert 'system.posix_acl_access' in os.listxattr(staged / 'codex')
+assert not os.listxattr(installed / 'codex') and not os.listxattr(installed / 'codex-code-mode-host')
+clean_inode = inode(installed / 'codex')
+again = make_dir('again'); normalize_pair(again); publish(again, installed)
+assert inode(installed / 'codex') == clean_inode
+os.setxattr(installed / 'codex', 'user.unexpected', b'value')
+replacement = make_dir('replacement'); normalize_pair(replacement); publish(replacement, installed)
+assert inode(installed / 'codex') != clean_inode and not os.listxattr(installed / 'codex')
+linked_inode = inode(installed / 'codex')
+os.link(installed / 'codex', root / 'hardlink')
+replacement = make_dir('replacement2'); normalize_pair(replacement); publish(replacement, installed)
+assert inode(installed / 'codex') != linked_inode
+(installed / 'codex').unlink(); (installed / 'codex').symlink_to(root / 'hardlink')
+replacement = make_dir('replacement3'); normalize_pair(replacement); publish(replacement, installed)
+assert not (installed / 'codex').is_symlink()
+bad = make_dir('bad')
+unknown = make_file(bad, 'unknown', b'unknown'); os.setxattr(unknown, 'user.unexpected', b'value')
+assert run_normalize(unknown).returncode != 0 and os.getxattr(unknown, 'user.unexpected') == b'value'
+failed = make_file(bad, 'failed', b'failed')
+assert run_normalize(failed, True).returncode != 0 and 'system.posix_acl_access' in os.listxattr(failed)
+linked = make_file(bad, 'linked', b'linked'); os.link(linked, bad / 'second-link')
+assert run_normalize(linked).returncode != 0 and 'system.posix_acl_access' in os.listxattr(linked)
+symlink = bad / 'symlink'; symlink.symlink_to(linked)
+assert run_normalize(symlink).returncode != 0
+"#;
+        let output = Command::new("python3")
+            .args(["-c", driver])
+            .arg(fixture.path())
+            .args([normalize, pair])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     #[test]
     fn test_world_script_install_command_carries_one_payload() {
         // Rendering only: do not execute this real installer or inspect a live world.
