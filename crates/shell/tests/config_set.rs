@@ -7,6 +7,7 @@ use common::substrate_shell_driver;
 use serde_json::Value as JsonValue;
 use serde_yaml::Value as YamlValue;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use tempfile::{Builder, TempDir};
 
@@ -19,14 +20,27 @@ struct ConfigSetFixture {
 
 impl ConfigSetFixture {
     fn new() -> Self {
+        let safe_parent = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_absolute())
+            })
+            .expect("secure config fixture requires XDG_RUNTIME_DIR or HOME");
         let temp = Builder::new()
             .prefix("substrate-config-set-")
-            .tempdir_in("/tmp")
-            .expect("failed to allocate integration test temp dir");
+            .tempdir_in(safe_parent)
+            .expect("failed to allocate secure integration test temp dir");
         let home = temp.path().join("home");
         fs::create_dir_all(&home).expect("failed to create HOME fixture");
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700))
+            .expect("failed to secure HOME fixture");
         let substrate_home = temp.path().join("substrate-home");
         fs::create_dir_all(&substrate_home).expect("failed to create SUBSTRATE_HOME fixture");
+        fs::set_permissions(&substrate_home, fs::Permissions::from_mode(0o700))
+            .expect("failed to secure SUBSTRATE_HOME fixture");
         let workspace_root = temp.path().join("workspace");
         fs::create_dir_all(&workspace_root).expect("failed to create workspace root");
         Self {
@@ -45,7 +59,9 @@ impl ConfigSetFixture {
             .env_remove("SUBSTRATE_ANCHOR_MODE")
             .env_remove("SUBSTRATE_ANCHOR_PATH")
             .env_remove("SUBSTRATE_CAGED")
-            .env_remove("SUBSTRATE_POLICY_MODE");
+            .env_remove("SUBSTRATE_POLICY_MODE")
+            .arg("--install-prefix")
+            .arg(&self.substrate_home);
         cmd
     }
 
@@ -148,6 +164,11 @@ fn config_set_requires_workspace() {
         output.status.code(),
         Some(2),
         "missing workspace should exit 2: {output:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("substrate: not in a workspace; run `substrate workspace init`"),
+        "missing workspace diagnostic expected: {output:?}"
     );
 }
 
