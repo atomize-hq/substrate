@@ -667,10 +667,19 @@ pub fn trace_spawned_process_tree(
             let state = tracked
                 .entry(pid)
                 .or_insert_with(|| build_tracked_process(pid, None));
+            // A fork/vfork tracee starts in a kernel-generated SIGSTOP. Reinjecting
+            // it can group-stop the new process and strand its threads. Only the
+            // first stop of a new tracee has this meaning; retain normal signal
+            // handling for subsequent stops.
+            let resume_sig = if !state.options_applied && sig == libc::SIGSTOP && event == 0 {
+                0
+            } else {
+                sig
+            };
 
             if !state.options_applied {
                 if let Err(err) = ptrace_setoptions(pid) {
-                    ptrace_continue(pid, sig);
+                    ptrace_continue(pid, resume_sig);
                     return TracedProcessTreeResult {
                         raw_exit_status: final_root_status.unwrap_or(1 << 8),
                         process_telemetry: if matches!(
@@ -714,7 +723,7 @@ pub fn trace_spawned_process_tree(
                 }
             }
 
-            ptrace_continue(pid, sig);
+            ptrace_continue(pid, resume_sig);
             continue;
         }
 
@@ -1943,6 +1952,140 @@ mod tests {
     use super::*;
     #[cfg(target_os = "linux")]
     use substrate_common::ProcessEventsStatus;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_traced_fork_child_exits_and_delivers_signals() {
+        use std::os::unix::process::CommandExt;
+        use std::time::{Duration, Instant};
+
+        const HELPER_ENV: &str = "SUBSTRATE_PTRACE_FORK_TEST_HELPER";
+        const HELPER_DIR: &str = "SUBSTRATE_PTRACE_FORK_TEST_DIR";
+        if std::env::var_os(HELPER_ENV).as_deref() == Some(std::ffi::OsStr::new("stopping")) {
+            let dir = PathBuf::from(std::env::var_os(HELPER_DIR).unwrap());
+            std::fs::write(dir.join("ready-stop"), b"ready").unwrap();
+            assert_eq!(unsafe { libc::raise(libc::SIGSTOP) }, 0);
+            std::fs::write(dir.join("resumed"), b"resumed").unwrap();
+            return;
+        }
+        if std::env::var_os(HELPER_ENV).as_deref() == Some(std::ffi::OsStr::new("child")) {
+            std::thread::spawn(|| std::thread::sleep(Duration::from_millis(50)))
+                .join()
+                .unwrap();
+            return;
+        }
+        if std::env::var_os(HELPER_ENV).is_some() {
+            for (script, expected, expected_signal) in [
+                ("\"$1\" --exact exec::tests::test_traced_fork_child_exits_and_delivers_signals & wait $!; exit $?", 0, None),
+                ("sh -c 'kill -TERM $$' & wait $!; exit $?", 143, Some(libc::SIGTERM)),
+            ] {
+                let mut command = Command::new("sh");
+                command.args(["-c", script, "fixture"]);
+                command.arg(std::env::current_exe().unwrap());
+                command.env(HELPER_ENV, "child");
+                unsafe {
+                    command.pre_exec(|| {
+                        if libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0) == -1 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+                let child = command.spawn().unwrap();
+                let spec = ProcessCaptureSpec::from_env("test", &HashMap::new(), None);
+                let result = trace_spawned_process_tree(child.id() as libc::pid_t, &spec);
+                assert!(libc::WIFEXITED(result.raw_exit_status));
+                assert_eq!(libc::WEXITSTATUS(result.raw_exit_status), expected);
+                assert_eq!(result.process_telemetry.process_events_status, ProcessEventsStatus::Ok);
+                if let Some(signal) = expected_signal {
+                    assert!(result.process_telemetry.process_events.iter().any(|event| event.signal == Some(signal)));
+                } else {
+                    assert!(result.process_telemetry.process_events.iter().filter(|event| event.exit_code == Some(0)).count() >= 2);
+                }
+            }
+
+            let dir = PathBuf::from(std::env::var_os(HELPER_DIR).unwrap());
+            let mut stopping = Command::new("sh");
+            stopping.args([
+                "-c",
+                "\"$1\" --exact exec::tests::test_traced_fork_child_exits_and_delivers_signals & child=$!; while [ ! -e \"$2/ready-stop\" ]; do sleep .01; done; sleep .2; [ ! -e \"$2/resumed\" ] || exit 77; kill -CONT \"$child\"; wait \"$child\"",
+                "fixture",
+            ]);
+            stopping.arg(std::env::current_exe().unwrap()).arg(&dir);
+            stopping.env(HELPER_ENV, "stopping");
+            unsafe {
+                stopping.pre_exec(|| {
+                    if libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let stopping = stopping.spawn().unwrap();
+            let spec = ProcessCaptureSpec::from_env("test", &HashMap::new(), None);
+            let stopped = trace_spawned_process_tree(stopping.id() as libc::pid_t, &spec);
+            assert!(libc::WIFEXITED(stopped.raw_exit_status));
+            assert_eq!(libc::WEXITSTATUS(stopped.raw_exit_status), 0);
+            assert!(dir.join("resumed").exists());
+
+            return;
+        }
+
+        let fixture = tempfile::tempdir().unwrap();
+        let mut helper = Command::new(std::env::current_exe().unwrap());
+        helper.args([
+            "--exact",
+            "exec::tests::test_traced_fork_child_exits_and_delivers_signals",
+            "--nocapture",
+        ]);
+        helper.env(HELPER_ENV, "1");
+        helper.env(HELPER_DIR, fixture.path());
+        unsafe {
+            helper.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut helper = helper.spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            // WNOWAIT keeps the session leader owned and unreaped until any
+            // necessary group cleanup is complete, preventing PID reuse.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    helper.id(),
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            if rc != 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                panic!("waitid for tracer fixture failed: {error}");
+            }
+            if unsafe { info.si_pid() } != 0 {
+                let success = info.si_code == libc::CLD_EXITED && unsafe { info.si_status() } == 0;
+                if !success {
+                    unsafe { libc::kill(-(helper.id() as libc::pid_t), libc::SIGKILL) };
+                }
+                let status = helper.wait().unwrap();
+                assert!(status.success(), "tracer fixture failed: {status}");
+                break;
+            }
+            if Instant::now() >= deadline {
+                unsafe { libc::kill(-(helper.id() as libc::pid_t), libc::SIGKILL) };
+                let _ = helper.wait();
+                panic!("tracer fixture exceeded deadline");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 
     #[test]
     fn test_safe_diagnostic_real_spawn_preserves_full_chain() {
