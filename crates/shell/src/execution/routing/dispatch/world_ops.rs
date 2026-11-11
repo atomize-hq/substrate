@@ -684,9 +684,13 @@ pub(super) fn execute_world_pty_over_ws(
     span_id: &str,
     parent_cmd_id: Option<&str>,
 ) -> anyhow::Result<PtyWorldOutcome> {
+    use anyhow::Context;
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine;
     use futures::{SinkExt, StreamExt};
+    use std::io::{IsTerminal, Read};
+    use std::os::unix::fs::OpenOptionsExt;
+    use tokio::io::{unix::AsyncFd, AsyncReadExt, Interest};
 
     // Ensure agent is ready
     ensure_world_service_ready()?;
@@ -706,6 +710,19 @@ pub(super) fn execute_world_pty_over_ws(
             .map_err(|e| anyhow::anyhow!("ws handshake: {}", e))?;
         let (sink, mut stream) = ws.split();
         let sink = std::sync::Arc::new(tokio::sync::Mutex::new(sink));
+
+        let mut terminal_stdin = if io::stdin().is_terminal() {
+            // Tokio's blocking stdin reader can keep the runtime alive after a world exit.
+            // Reopen stdin so O_NONBLOCK does not affect the shell's inherited descriptor.
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+                .open("/proc/self/fd/0")
+                .context("open terminal stdin for world PTY")?;
+            Some(AsyncFd::with_interest(file, Interest::READABLE)?)
+        } else {
+            None
+        };
 
         if std::env::var("SUBSTRATE_WS_DEBUG").ok().as_deref() == Some("1") {
             eprintln!("using world-service PTY WS");
@@ -756,11 +773,16 @@ pub(super) fn execute_world_pty_over_ws(
         // Spawn stdin forwarder (raw bytes)
         let sink_in = sink.clone();
         let stdin_task = tokio::spawn(async move {
-            use tokio::io::AsyncReadExt;
             let mut stdin = tokio::io::stdin();
             let mut buf = [0u8; 8192];
             loop {
-                match stdin.read(&mut buf).await {
+                let input = match &mut terminal_stdin {
+                    Some(terminal) => terminal
+                        .async_io_mut(Interest::READABLE, |file| file.read(&mut buf))
+                        .await,
+                    None => stdin.read(&mut buf).await,
+                };
+                match input {
                     Ok(0) => break,
                     Ok(n) => {
                         let b64 = STANDARD.encode(&buf[..n]);
@@ -775,6 +797,7 @@ pub(super) fn execute_world_pty_over_ws(
                             break;
                         }
                     }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
             }
@@ -946,6 +969,7 @@ pub(super) fn execute_world_pty_over_ws(
 
         // Cleanup background tasks
         stdin_task.abort();
+        let _ = stdin_task.await;
         #[cfg(unix)]
         {
             resize_task.abort();
@@ -3176,6 +3200,151 @@ mod tests {
         PolicySnapshotWorldFsFailClosedV3, PolicySnapshotWorldFsV3, PolicySnapshotWorldFsWriteV3,
         ResolvedMemberRuntimeDescriptorV1, WorldFsMode, WorldNetworkRoutingV1,
     };
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_world_pty_exits_with_idle_terminal_stdin() -> anyhow::Result<()> {
+        use futures::{SinkExt, StreamExt};
+        use nix::sys::termios::{tcgetattr, LocalFlags};
+        use std::io::Write;
+        use std::os::{fd::AsRawFd, unix::process::CommandExt};
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio_tungstenite::tungstenite::Message;
+
+        const TEST: &str = "test_world_pty_exits_with_idle_terminal_stdin";
+        const CHILD: &str = "SUBSTRATE_TEST_WORLD_PTY_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert_eq!(
+                std::env::var_os("SUBSTRATE_WORLD_SOCKET"),
+                Some(std::env::current_dir()?.join("world.sock").into_os_string())
+            );
+            let outcome = super::execute_world_pty_over_ws("test-command", "test-span", None)?;
+            assert_eq!(outcome.exit_code, 17);
+            return Ok(());
+        }
+
+        let tmp = tempfile::tempdir()?;
+        let socket = tmp.path().join("world.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket)?;
+        listener.set_nonblocking(true)?;
+        let pty = nix::pty::openpty(None, None)?;
+        let original_termios = tcgetattr(&pty.slave)?;
+        let original_stdin_flags =
+            nix::fcntl::fcntl(pty.slave.as_raw_fd(), nix::fcntl::FcntlArg::F_GETFL)?;
+        let mut master = std::fs::File::from(pty.master);
+        let mut command = Command::new(std::env::current_exe()?);
+        command
+            .args([
+                "--exact",
+                &format!("{}::{TEST}", module_path!().split_once("::").unwrap().1),
+                "--nocapture",
+            ])
+            .env_clear()
+            .env(CHILD, "1")
+            .env("HOME", tmp.path())
+            .env("SUBSTRATE_HOME", tmp.path().join(".substrate"))
+            .env("SUBSTRATE_WORLD_SOCKET", &socket)
+            .env("SUBSTRATE_SOCKET_ACTIVATION_OVERRIDE", "manual")
+            .current_dir(tmp.path())
+            .stdin(Stdio::from(pty.slave.try_clone()?));
+        // Give the child its own controlling terminal for the client's raw mode guard.
+        unsafe {
+            command.pre_exec(|| {
+                nix::unistd::setsid()?;
+                if libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let mut child = command.spawn()?;
+        let exchange = rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let listener = tokio::net::UnixListener::from_std(listener)?;
+                let (mut probe, _) = listener.accept().await?;
+                let mut reader = BufReader::new(&mut probe);
+                let mut line = String::new();
+                reader.read_line(&mut line).await?;
+                anyhow::ensure!(
+                    line.starts_with("GET /v1/capabilities "),
+                    "unexpected readiness request"
+                );
+                while line != "\r\n" {
+                    line.clear();
+                    anyhow::ensure!(
+                        reader.read_line(&mut line).await? > 0,
+                        "incomplete readiness request"
+                    );
+                }
+                probe
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                    .await?;
+                drop(probe);
+
+                let (stream, _) = listener.accept().await?;
+                let mut ws = tokio_tungstenite::accept_async(stream).await?;
+                let start = ws
+                    .next()
+                    .await
+                    .ok_or_else(|| anyhow::anyhow!("missing start frame"))??;
+                let start: serde_json::Value = serde_json::from_str(start.to_text()?)?;
+                anyhow::ensure!(start["type"] == "start", "unexpected start frame");
+                while tcgetattr(&pty.slave)?
+                    .local_flags
+                    .contains(LocalFlags::ICANON)
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                master.write_all(b"x")?;
+                let input = ws
+                    .next()
+                    .await
+                    .ok_or_else(|| anyhow::anyhow!("missing stdin frame"))??;
+                let input: serde_json::Value = serde_json::from_str(input.to_text()?)?;
+                anyhow::ensure!(
+                    input == json!({"type": "stdin", "data_b64": "eA=="}),
+                    "unexpected stdin frame"
+                );
+                // Leave the client waiting for its next byte, with no EOF or Enter.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                ws.send(Message::Text(
+                    json!({"type": "exit", "code": 17}).to_string(),
+                ))
+                .await?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await?
+        });
+        let result = exchange.and_then(|()| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if let Some(status) = child.try_wait()? {
+                    anyhow::ensure!(status.success(), "PTY test child exited with {status}");
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            anyhow::bail!(
+                "PTY client did not exit after the exit frame while terminal stdin was idle"
+            );
+        });
+        if result.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        result?;
+        assert_eq!(tcgetattr(&pty.slave)?, original_termios);
+        assert_eq!(
+            nix::fcntl::fcntl(pty.slave.as_raw_fd(), nix::fcntl::FcntlArg::F_GETFL)?,
+            original_stdin_flags
+        );
+        Ok(())
+    }
 
     fn e3a_projection_carrier() -> transport_api_types::ConfigProjectionActivationCarrierV1 {
         use transport_api_types::{
