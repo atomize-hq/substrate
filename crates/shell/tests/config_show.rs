@@ -7,7 +7,6 @@ use common::substrate_shell_driver;
 use serde_json::Value as JsonValue;
 use serde_yaml::Value as YamlValue;
 use std::fs;
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use tempfile::{Builder, TempDir};
@@ -21,14 +20,27 @@ struct ConfigShowFixture {
 
 impl ConfigShowFixture {
     fn new() -> Self {
+        let safe_parent = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_absolute())
+            })
+            .expect("secure config fixture requires XDG_RUNTIME_DIR or HOME");
         let temp = Builder::new()
             .prefix("substrate-config-show-")
-            .tempdir_in("/tmp")
-            .expect("failed to allocate integration test temp dir");
+            .tempdir_in(safe_parent)
+            .expect("failed to allocate secure integration test temp dir");
         let home = temp.path().join("home");
         fs::create_dir_all(&home).expect("failed to create HOME fixture");
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700))
+            .expect("failed to secure HOME fixture");
         let substrate_home = temp.path().join("substrate-home");
         fs::create_dir_all(&substrate_home).expect("failed to create SUBSTRATE_HOME fixture");
+        fs::set_permissions(&substrate_home, fs::Permissions::from_mode(0o700))
+            .expect("failed to secure SUBSTRATE_HOME fixture");
         let workspace_root = temp.path().join("workspace");
         fs::create_dir_all(&workspace_root).expect("failed to create workspace root");
         Self {
@@ -43,7 +55,9 @@ impl ConfigShowFixture {
         let mut cmd = substrate_shell_driver();
         cmd.env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
-            .env("SUBSTRATE_HOME", &self.substrate_home);
+            .env("SUBSTRATE_HOME", &self.substrate_home)
+            .arg("--install-prefix")
+            .arg(&self.substrate_home);
         cmd
     }
 
@@ -77,6 +91,8 @@ impl ConfigShowFixture {
 
     fn write_global_config(&self, contents: &str) {
         fs::write(self.global_config_path(), contents).expect("failed to write global config");
+        fs::set_permissions(self.global_config_path(), fs::Permissions::from_mode(0o600))
+            .expect("failed to secure global config");
     }
 
     fn write_workspace_config(&self, contents: &str) {
@@ -193,59 +209,14 @@ fn explain_layers(explain: &JsonValue, key: &str) -> Vec<String> {
 #[test]
 fn config_current_show_uses_declared_prefix_under_conflicting_ambient_home() {
     let fixture = ConfigShowFixture::new();
-    let secure_parent = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .filter(|path| !path.as_os_str().is_empty() && path.is_absolute())
-        .unwrap_or_else(|| {
-            let mut passwd = std::mem::MaybeUninit::<libc::passwd>::zeroed();
-            let mut result = std::ptr::null_mut();
-            let configured = unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) };
-            let capacity = if configured > 0 {
-                usize::try_from(configured).unwrap_or(16 * 1024)
-            } else {
-                16 * 1024
-            }
-            .clamp(1024, 1024 * 1024);
-            let mut buffer = vec![0_u8; capacity];
-            let status = unsafe {
-                libc::getpwuid_r(
-                    libc::geteuid(),
-                    passwd.as_mut_ptr(),
-                    buffer.as_mut_ptr().cast(),
-                    buffer.len(),
-                    &mut result,
-                )
-            };
-            assert_eq!(status, 0, "resolve current account home");
-            assert!(!result.is_null(), "current account has no passwd record");
-            let passwd = unsafe { passwd.assume_init() };
-            assert!(
-                !passwd.pw_dir.is_null(),
-                "current account has no home directory"
-            );
-            let account_home = unsafe { std::ffi::CStr::from_ptr(passwd.pw_dir) }.to_bytes();
-            let account_home = PathBuf::from(std::ffi::OsStr::from_bytes(account_home));
-            assert!(
-                account_home.is_absolute(),
-                "current account home must be absolute"
-            );
-            account_home.join(".cache")
-        });
-    assert!(
-        secure_parent.is_absolute(),
-        "secure test parent must be absolute"
-    );
-    fs::create_dir_all(&secure_parent).expect("create secure test parent");
-    let selected_root = Builder::new()
-        .prefix("substrate-config-selected-a-")
-        .tempdir_in(secure_parent)
-        .expect("allocate secure selected A root");
-    let selected_prefix = selected_root.path().join("substrate-home");
+    let selected_prefix = fixture._temp.path().join("selected-substrate-home");
     fs::create_dir_all(&selected_prefix).expect("create selected A prefix");
     fs::set_permissions(&selected_prefix, fs::Permissions::from_mode(0o700))
         .expect("secure selected A prefix");
     let selected_config = selected_prefix.join("config.yaml");
     fs::write(&selected_config, "sync:\n  auto_sync: true\n").expect("write selected A config");
+    fs::set_permissions(&selected_config, fs::Permissions::from_mode(0o600))
+        .expect("secure selected A config");
     let ambient_home = fixture._temp.path().join("ambient-home");
     let ambient_prefix = ambient_home.join(".substrate");
     fs::create_dir_all(&ambient_prefix).expect("create conflicting ambient prefix");
@@ -255,7 +226,7 @@ fn config_current_show_uses_declared_prefix_under_conflicting_ambient_home() {
     )
     .expect("write conflicting ambient config");
 
-    let mut cmd = fixture.command();
+    let mut cmd = substrate_shell_driver();
     let output = cmd
         .current_dir(&fixture.workspace_root)
         .env("HOME", &ambient_home)
@@ -552,7 +523,19 @@ fn config_current_show_reports_world_net_filter_precedence_and_explain_sources()
         vec!["global_patch".to_string()]
     );
 
-    fixture.write_workspace_config("world:\n  net:\n    filter: false\n");
+    let set = fixture
+        .command()
+        .current_dir(&fixture.workspace_root)
+        .arg("config")
+        .arg("workspace")
+        .arg("set")
+        .arg("world.net.filter=false")
+        .output()
+        .expect("failed to run config workspace set");
+    assert!(
+        set.status.success(),
+        "workspace set should succeed: {set:?}"
+    );
     let nested = fixture.workspace_root.join("nested");
     fs::create_dir_all(&nested).expect("create nested cwd");
 
