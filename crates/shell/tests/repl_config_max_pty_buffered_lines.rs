@@ -7,13 +7,14 @@ use serde_json::Value;
 use serial_test::serial;
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
-use support::{binary_path, ensure_substrate_built, temp_dir};
+use support::{binary_path, ensure_substrate_built};
 
 #[cfg(unix)]
 fn set_fd_nonblocking(fd: i32) {
@@ -130,6 +131,8 @@ impl PtyRepl {
         cmd.env("SHELL", "/bin/bash");
         cmd.arg("--async-repl");
         cmd.arg("--shim-skip");
+        cmd.arg("--install-prefix");
+        cmd.arg(substrate_home);
 
         let child = pair.slave.spawn_command(cmd).expect("spawn substrate");
         let writer: Arc<Mutex<Box<dyn Write + Send>>> =
@@ -303,17 +306,35 @@ struct ReplConfigClampRun {
 }
 
 fn run_repl_with_global_config(config_yaml: &str) -> ReplConfigClampRun {
-    let temp = temp_dir("substrate-or1-config-clamp-");
+    let safe_parent = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+        })
+        .expect("secure config fixture requires XDG_RUNTIME_DIR or HOME");
+    let temp = tempfile::Builder::new()
+        .prefix("substrate-or1-config-clamp-")
+        .tempdir_in(safe_parent)
+        .expect("allocate config fixture");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
     fs::create_dir_all(substrate_home.join("shims")).expect("create shims dir");
     fs::create_dir_all(&project).expect("create project dir");
     fs::create_dir_all(&substrate_home).expect("create substrate home");
+    fs::set_permissions(&substrate_home, fs::Permissions::from_mode(0o700))
+        .expect("secure substrate home");
     fs::write(substrate_home.join("trace.jsonl"), "").expect("seed trace");
     write_profile(&project);
     write_policy(&substrate_home);
     fs::write(substrate_home.join("config.yaml"), config_yaml).expect("write config.yaml");
+    for name in ["config.yaml", "policy.yaml"] {
+        fs::set_permissions(substrate_home.join(name), fs::Permissions::from_mode(0o600))
+            .expect("secure product config");
+    }
 
     let trace_path = substrate_home.join("trace.jsonl");
     let mut repl = PtyRepl::spawn(&project, &home, &substrate_home);
