@@ -3,12 +3,13 @@
 mod common;
 
 use assert_cmd::Command;
-use common::{substrate_shell_driver, temp_dir};
+use common::substrate_shell_driver;
 use serde_json::Value as JsonValue;
 use serde_yaml::Value as YamlValue;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use tempfile::TempDir;
+use tempfile::{Builder, TempDir};
 
 struct GlobalConfigFixture {
     _temp: TempDir,
@@ -18,11 +19,27 @@ struct GlobalConfigFixture {
 
 impl GlobalConfigFixture {
     fn new() -> Self {
-        let temp = temp_dir("substrate-config-global-");
+        let safe_parent = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_absolute())
+            })
+            .expect("secure config fixture requires XDG_RUNTIME_DIR or HOME");
+        let temp = Builder::new()
+            .prefix("substrate-config-global-")
+            .tempdir_in(safe_parent)
+            .expect("failed to allocate secure config fixture");
         let home = temp.path().join("home");
         fs::create_dir_all(&home).expect("failed to create HOME fixture");
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700))
+            .expect("failed to secure HOME fixture");
         let substrate_home = temp.path().join("substrate-home");
         fs::create_dir_all(&substrate_home).expect("failed to create SUBSTRATE_HOME fixture");
+        fs::set_permissions(&substrate_home, fs::Permissions::from_mode(0o700))
+            .expect("failed to secure SUBSTRATE_HOME fixture");
         Self {
             _temp: temp,
             home,
@@ -34,7 +51,9 @@ impl GlobalConfigFixture {
         let mut cmd = substrate_shell_driver();
         cmd.env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
-            .env("SUBSTRATE_HOME", &self.substrate_home);
+            .env("SUBSTRATE_HOME", &self.substrate_home)
+            .arg("--install-prefix")
+            .arg(&self.substrate_home);
         cmd
     }
 
@@ -203,6 +222,11 @@ fn config_global_set_rejects_unknown_keys_without_writing() {
         output.status.code(),
         Some(2),
         "unknown key must return exit 2: {output:?}"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("unsupported config key 'nope.key'"),
+        "expected unknown config key diagnostic, got: {stderr}"
     );
     assert!(
         !fixture.config_path().exists(),
