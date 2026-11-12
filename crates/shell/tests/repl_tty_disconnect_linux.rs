@@ -6,13 +6,14 @@ mod support;
 use serial_test::serial;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
-use support::{binary_path, ensure_substrate_built, temp_dir};
+use support::{binary_path, ensure_substrate_built};
 
 fn manager_manifest_path() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/manager_hooks.yaml")
@@ -132,6 +133,8 @@ impl PtyRepl {
 
         let mut cmd = CommandBuilder::new(binary_path());
         cmd.args(["--async-repl", "--no-world"]);
+        cmd.arg("--install-prefix");
+        cmd.arg(substrate_home);
         cmd.cwd(project_dir);
         cmd.env("HOME", home_dir);
         cmd.env("USERPROFILE", home_dir);
@@ -317,7 +320,19 @@ impl PtyRepl {
 #[test]
 #[serial]
 fn repl_pty_master_disconnect_exits_1_on_reedline_path() {
-    let temp = temp_dir("substrate-repl-tty-disconnect-");
+    let safe_parent = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+        })
+        .expect("secure disconnect fixture requires XDG_RUNTIME_DIR or HOME");
+    let temp = tempfile::Builder::new()
+        .prefix("substrate-repl-tty-disconnect-")
+        .tempdir_in(safe_parent)
+        .expect("allocate disconnect fixture");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -325,9 +340,16 @@ fn repl_pty_master_disconnect_exits_1_on_reedline_path() {
     fs::create_dir_all(&home).expect("create home");
     fs::create_dir_all(&project).expect("create project");
     fs::create_dir_all(&substrate_home).expect("create substrate home");
+    fs::set_permissions(&substrate_home, fs::Permissions::from_mode(0o700))
+        .expect("secure substrate home");
     fs::write(home.join(".substrate/trace.jsonl"), "").expect("seed trace");
     write_profile(&project);
     write_policy(&substrate_home);
+    fs::set_permissions(
+        substrate_home.join("policy.yaml"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .expect("secure product policy");
 
     let mut repl = PtyRepl::spawn(&project, &home, &substrate_home);
     repl.wait_for_reedline_probe(Duration::from_secs(3))
