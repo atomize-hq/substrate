@@ -3,15 +3,33 @@
 #[path = "common.rs"]
 mod common;
 
-use common::{substrate_shell_driver, temp_dir};
+use common::substrate_shell_driver;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use tempfile::Builder;
 
 #[test]
 fn invalid_substrate_profile_fails_fast() {
-    let temp = temp_dir("substrate-profile-invalid-");
+    let safe_parent = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+        })
+        .expect("secure profile fixture requires XDG_RUNTIME_DIR or HOME");
+    let temp = Builder::new()
+        .prefix("substrate-profile-invalid-")
+        .tempdir_in(safe_parent)
+        .expect("allocate secure profile fixture");
     let home = temp.path().join("home");
+    let prefix = temp.path().join("substrate-home");
     let project = temp.path().join("project");
     fs::create_dir_all(&home).expect("create home");
+    fs::create_dir_all(&prefix).expect("create install prefix");
+    fs::set_permissions(&prefix, fs::Permissions::from_mode(0o700)).expect("secure install prefix");
     fs::create_dir_all(&project).expect("create project");
 
     let substrate_dir = project.join(".substrate");
@@ -40,6 +58,8 @@ sync:
         .env("HOME", &home)
         .env("USERPROFILE", &home)
         .current_dir(&project)
+        .arg("--install-prefix")
+        .arg(&prefix)
         .arg("-c")
         .arg("true")
         .assert()

@@ -7,7 +7,6 @@ use common::substrate_shell_driver;
 use serde_json::Value as JsonValue;
 use serde_yaml::Value as YamlValue;
 use std::fs;
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use tempfile::{Builder, TempDir};
@@ -21,14 +20,29 @@ struct PolicyFixture {
 
 impl PolicyFixture {
     fn new() -> Self {
+        let safe_parent = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_absolute())
+            })
+            .expect("secure policy fixture requires XDG_RUNTIME_DIR or HOME");
         let temp = Builder::new()
             .prefix("substrate-policy-")
-            .tempdir_in("/tmp")
+            .tempdir_in(safe_parent)
             .expect("failed to allocate integration test temp dir");
         let home = temp.path().join("home");
         fs::create_dir_all(&home).expect("create HOME fixture");
         let substrate_home = temp.path().join("substrate-home");
         fs::create_dir_all(&substrate_home).expect("create SUBSTRATE_HOME fixture");
+        fs::set_permissions(&substrate_home, fs::Permissions::from_mode(0o700))
+            .expect("secure SUBSTRATE_HOME fixture");
+        let global_policy = substrate_home.join("policy.yaml");
+        fs::write(&global_policy, "").expect("seed private global policy");
+        fs::set_permissions(global_policy, fs::Permissions::from_mode(0o600))
+            .expect("secure global policy");
         let workspace_root = temp.path().join("workspace");
         fs::create_dir_all(&workspace_root).expect("create workspace root");
         Self {
@@ -43,7 +57,9 @@ impl PolicyFixture {
         let mut cmd = substrate_shell_driver();
         cmd.env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
-            .env("SUBSTRATE_HOME", &self.substrate_home);
+            .env("SUBSTRATE_HOME", &self.substrate_home)
+            .arg("--install-prefix")
+            .arg(&self.substrate_home);
         cmd
     }
 
@@ -198,52 +214,9 @@ fn require_json_empty_list(value: &JsonValue, label: &str) {
 #[test]
 fn policy_current_show_uses_declared_prefix_under_conflicting_ambient_home() {
     let fixture = PolicyFixture::new();
-    let secure_parent = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .filter(|path| !path.as_os_str().is_empty() && path.is_absolute())
-        .unwrap_or_else(|| {
-            let mut passwd = std::mem::MaybeUninit::<libc::passwd>::zeroed();
-            let mut result = std::ptr::null_mut();
-            let configured = unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) };
-            let capacity = if configured > 0 {
-                usize::try_from(configured).unwrap_or(16 * 1024)
-            } else {
-                16 * 1024
-            }
-            .clamp(1024, 1024 * 1024);
-            let mut buffer = vec![0_u8; capacity];
-            let status = unsafe {
-                libc::getpwuid_r(
-                    libc::geteuid(),
-                    passwd.as_mut_ptr(),
-                    buffer.as_mut_ptr().cast(),
-                    buffer.len(),
-                    &mut result,
-                )
-            };
-            assert_eq!(status, 0, "resolve current account home");
-            assert!(!result.is_null(), "current account has no passwd record");
-            let passwd = unsafe { passwd.assume_init() };
-            assert!(
-                !passwd.pw_dir.is_null(),
-                "current account has no home directory"
-            );
-            let account_home = unsafe { std::ffi::CStr::from_ptr(passwd.pw_dir) }.to_bytes();
-            let account_home = PathBuf::from(std::ffi::OsStr::from_bytes(account_home));
-            assert!(
-                account_home.is_absolute(),
-                "current account home must be absolute"
-            );
-            account_home.join(".cache")
-        });
-    assert!(
-        secure_parent.is_absolute(),
-        "secure test parent must be absolute"
-    );
-    fs::create_dir_all(&secure_parent).expect("create secure test parent");
     let selected_root = Builder::new()
         .prefix("substrate-policy-selected-a-")
-        .tempdir_in(secure_parent)
+        .tempdir_in(fixture._temp.path())
         .expect("allocate secure selected A root");
     let selected_prefix = selected_root.path().join("substrate-home");
     fs::create_dir_all(&selected_prefix).expect("create selected A prefix");
@@ -252,6 +225,8 @@ fn policy_current_show_uses_declared_prefix_under_conflicting_ambient_home() {
     let selected_policy = selected_prefix.join("policy.yaml");
     fs::write(&selected_policy, policy_yaml_with_id("selected-a-policy"))
         .expect("write selected A policy");
+    fs::set_permissions(&selected_policy, fs::Permissions::from_mode(0o600))
+        .expect("secure selected A policy");
     let ambient_home = fixture._temp.path().join("ambient-home");
     let ambient_prefix = ambient_home.join(".substrate");
     fs::create_dir_all(&ambient_prefix).expect("create conflicting ambient prefix");
@@ -261,7 +236,7 @@ fn policy_current_show_uses_declared_prefix_under_conflicting_ambient_home() {
     )
     .expect("write conflicting ambient policy");
 
-    let mut cmd = fixture.command();
+    let mut cmd = substrate_shell_driver();
     let output = cmd
         .current_dir(&fixture.workspace_root)
         .env("HOME", &ambient_home)

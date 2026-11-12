@@ -6,6 +6,7 @@ use assert_cmd::Command;
 use common::substrate_shell_driver;
 use serde_json::Value as JsonValue;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use tempfile::{Builder, TempDir};
 
@@ -19,17 +20,34 @@ struct Pcm2Fixture {
 
 impl Pcm2Fixture {
     fn new(prefix: &str) -> Self {
+        let safe_parent = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_absolute())
+            })
+            .expect("secure routing fixture requires XDG_RUNTIME_DIR or HOME");
         let temp = Builder::new()
             .prefix(prefix)
-            .tempdir_in("/tmp")
+            .tempdir_in(safe_parent)
             .expect("failed to allocate integration test temp dir");
         let home = temp.path().join("home");
         fs::create_dir_all(&home).expect("create HOME");
         let substrate_home = temp.path().join("substrate-home");
         fs::create_dir_all(&substrate_home).expect("create SUBSTRATE_HOME");
+        fs::set_permissions(&substrate_home, fs::Permissions::from_mode(0o700))
+            .expect("secure SUBSTRATE_HOME");
+        for name in ["config.yaml", "policy.yaml"] {
+            let path = substrate_home.join(name);
+            fs::write(&path, "").expect("seed private product config");
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+                .expect("secure product config");
+        }
         let project = temp.path().join("project");
         fs::create_dir_all(&project).expect("create project dir");
-        let trace = temp.path().join("trace.jsonl");
+        let trace = substrate_home.join("trace.jsonl");
         fs::write(&trace, "").expect("seed trace.jsonl");
         Self {
             _temp: temp,
@@ -113,7 +131,9 @@ metadata: {{}}
             .env("USERPROFILE", &self.home)
             .env("SUBSTRATE_HOME", &self.substrate_home)
             .env("SHIM_TRACE_LOG", &self.trace)
-            .env("SHELL", "/bin/bash");
+            .env("SHELL", "/bin/bash")
+            .arg("--install-prefix")
+            .arg(&self.substrate_home);
         cmd
     }
 }
