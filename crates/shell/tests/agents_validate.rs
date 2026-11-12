@@ -5,6 +5,7 @@ mod common;
 use assert_cmd::Command;
 use common::substrate_shell_driver;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use tempfile::{Builder, TempDir};
 
@@ -17,14 +18,27 @@ struct AgentsValidateFixture {
 
 impl AgentsValidateFixture {
     fn new() -> Self {
+        let safe_parent = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_absolute())
+            })
+            .expect("secure agents fixture requires XDG_RUNTIME_DIR or HOME");
         let temp = Builder::new()
             .prefix("substrate-agents-validate-")
-            .tempdir_in("/tmp")
+            .tempdir_in(safe_parent)
             .expect("failed to allocate integration test temp dir");
         let home = temp.path().join("home");
         fs::create_dir_all(&home).expect("failed to create HOME fixture");
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700))
+            .expect("failed to secure HOME fixture");
         let substrate_home = temp.path().join("substrate-home");
         fs::create_dir_all(&substrate_home).expect("failed to create SUBSTRATE_HOME fixture");
+        fs::set_permissions(&substrate_home, fs::Permissions::from_mode(0o700))
+            .expect("failed to secure SUBSTRATE_HOME fixture");
         let workspace_root = temp.path().join("workspace");
         fs::create_dir_all(&workspace_root).expect("failed to create workspace root");
         Self {
@@ -39,7 +53,9 @@ impl AgentsValidateFixture {
         let mut cmd = substrate_shell_driver();
         cmd.env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
-            .env("SUBSTRATE_HOME", &self.substrate_home);
+            .env("SUBSTRATE_HOME", &self.substrate_home)
+            .arg("--install-prefix")
+            .arg(&self.substrate_home);
         cmd
     }
 
@@ -85,53 +101,37 @@ fn valid_cli_agent_file(
     policy_overlay: Option<&str>,
 ) -> String {
     let overlay = policy_overlay.unwrap_or("");
-    let runtime_family = runtime_family
-        .map(|value| format!("    runtime_family: {value}\n"))
-        .unwrap_or_default();
-    if overlay.is_empty() {
-        format!(
-            "version: 1\nid: {agent_id}\nconfig:\n  kind: cli\n  enabled: true\n  protocol: substrate.agent.session\n  execution:\n    scope: world\n  cli:\n    binary: codex\n    mode: persistent\n{runtime_family}  capabilities:\n    session_start: true\n    session_resume: true\n    session_fork: true\n    session_stop: true\n    status_snapshot: true\n    event_stream: true\n"
-        )
-    } else {
-        format!(
-            "version: 1\nid: {agent_id}\nconfig:\n  kind: cli\n  enabled: true\n  protocol: substrate.agent.session\n  execution:\n    scope: world\n  cli:\n    binary: codex\n    mode: persistent\n{runtime_family}  capabilities:\n    session_start: true\n    session_resume: true\n    session_fork: true\n    session_stop: true\n    status_snapshot: true\n    event_stream: true\npolicy_overlay:\n{overlay}"
-        )
-    }
+    let family = runtime_family.unwrap_or("codex");
+    format!(
+        "version: 3\nid: {agent_id}\nconfig:\n  kind: cli\n  enabled: true\n  protocol: substrate.agent.session\n  placements:\n    world:\n      enabled: true\n      cli:\n        binary: codex\n        mode: persistent\n        runtime_family: {family}\n      capabilities:\n        session_start: true\n        session_resume: true\n        session_fork: true\n        session_stop: true\n        status_snapshot: true\n        event_stream: true\n      selection: {{harness: {family}, provider: test, connection_profile: \"global:test\", model: test-model}}\n{}",
+        if overlay.is_empty() {
+            String::new()
+        } else {
+            format!("policy_overlay:\n{overlay}")
+        }
+    )
 }
 
-fn legacy_valid_cli_agent_file(agent_id: &str, policy_overlay: Option<&str>) -> String {
-    let overlay = policy_overlay.unwrap_or("");
-    if overlay.is_empty() {
-        format!(
-            "version: 1\nid: {agent_id}\nconfig:\n  kind: cli\n  enabled: true\n  execution:\n    scope: world\n  cli:\n    binary: codex\n    mode: persistent\n"
-        )
-    } else {
-        format!(
-            "version: 1\nid: {agent_id}\nconfig:\n  kind: cli\n  enabled: true\n  execution:\n    scope: world\n  cli:\n    binary: codex\n    mode: persistent\npolicy_overlay:\n{overlay}"
-        )
-    }
+fn valid_cli_agent_file_v3(agent_id: &str) -> String {
+    valid_cli_agent_file_v3_with_enabled_placements(agent_id, true, false)
 }
 
-fn valid_cli_agent_file_v2(agent_id: &str) -> String {
-    valid_cli_agent_file_v2_with_enabled_placements(agent_id, true, false)
-}
-
-fn valid_cli_agent_file_v2_with_enabled_placements(
+fn valid_cli_agent_file_v3_with_enabled_placements(
     agent_id: &str,
     host_enabled: bool,
     world_enabled: bool,
 ) -> String {
-    valid_cli_agent_file_v2_with_top_level_state(agent_id, true, host_enabled, world_enabled)
+    valid_cli_agent_file_v3_with_top_level_state(agent_id, true, host_enabled, world_enabled)
 }
 
-fn valid_cli_agent_file_v2_with_top_level_state(
+fn valid_cli_agent_file_v3_with_top_level_state(
     agent_id: &str,
     top_level_enabled: bool,
     host_enabled: bool,
     world_enabled: bool,
 ) -> String {
     format!(
-        "version: 2\nid: {agent_id}\nconfig:\n  kind: cli\n  enabled: {top_level_enabled}\n  protocol: substrate.agent.session\n  placements:\n    host:\n      enabled: {host_enabled}\n      cli:\n        binary: codex\n        mode: persistent\n        runtime_family: codex\n      capabilities:\n        session_start: true\n        session_resume: true\n        session_fork: true\n        session_stop: true\n        status_snapshot: true\n        event_stream: true\n        llm: true\n    world:\n      enabled: {world_enabled}\n      cli:\n        binary: codex\n        mode: persistent\n        runtime_family: codex\n      capabilities:\n        session_start: true\n        session_resume: true\n        session_fork: true\n        session_stop: true\n        status_snapshot: true\n        event_stream: true\n        llm: true\n"
+        "version: 3\nid: {agent_id}\nconfig:\n  kind: cli\n  enabled: {top_level_enabled}\n  protocol: substrate.agent.session\n  placements:\n    host:\n      enabled: {host_enabled}\n      cli:\n        binary: codex\n        mode: persistent\n        runtime_family: codex\n      capabilities:\n        session_start: true\n        session_resume: true\n        session_fork: true\n        session_stop: true\n        status_snapshot: true\n        event_stream: true\n        llm: true\n      selection: {{harness: codex, provider: test, connection_profile: \"global:test\", model: test-model}}\n    world:\n      enabled: {world_enabled}\n      cli:\n        binary: codex\n        mode: persistent\n        runtime_family: codex\n      capabilities:\n        session_start: true\n        session_resume: true\n        session_fork: true\n        session_stop: true\n        status_snapshot: true\n        event_stream: true\n        llm: true\n      selection: {{harness: codex, provider: test, connection_profile: \"global:test\", model: test-model}}\n"
     )
 }
 
@@ -180,36 +180,16 @@ fn agents_validate_accepts_supported_cli_runtime_family_values() {
 }
 
 #[test]
-fn agents_validate_accepts_legacy_inventory_without_protocol_and_session_capabilities() {
-    let fixture = AgentsValidateFixture::new();
-    fixture.init_workspace();
-    fixture.write_agent_file("codex.yaml", &legacy_valid_cli_agent_file("codex", None));
-
-    let output = fixture.validate();
-    assert!(
-        output.status.success(),
-        "legacy inventory without protocol/session capabilities should still succeed: {output:?}"
-    );
-}
-
-#[test]
 fn agents_validate_rejects_unknown_keys_with_exit_2() {
     let fixture = AgentsValidateFixture::new();
     fixture.init_workspace();
     fixture.write_agent_file(
         "bad_unknown.yaml",
-        r#"version: 1
-id: bad_unknown
-unknown_key: true
-config:
-  kind: cli
-  enabled: true
-  execution:
-    scope: world
-  cli:
-    binary: codex
-    mode: persistent
-"#,
+        &valid_cli_agent_file("bad_unknown", Some("codex"), None).replacen(
+            "config:\n",
+            "unknown_key: true\nconfig:\n",
+            1,
+        ),
     );
 
     let output = fixture.validate();
@@ -231,25 +211,10 @@ fn agents_validate_rejects_protocol_with_leading_or_trailing_whitespace() {
     fixture.init_workspace();
     fixture.write_agent_file(
         "bad_protocol.yaml",
-        r#"version: 1
-id: bad_protocol
-config:
-  kind: cli
-  enabled: true
-  protocol: " substrate.agent.session "
-  execution:
-    scope: world
-  cli:
-    binary: codex
-    mode: persistent
-  capabilities:
-    session_start: true
-    session_resume: true
-    session_fork: true
-    session_stop: true
-    status_snapshot: true
-    event_stream: true
-"#,
+        &valid_cli_agent_file("bad_protocol", Some("codex"), None).replace(
+            "protocol: substrate.agent.session",
+            "protocol: \" substrate.agent.session \"",
+        ),
     );
 
     let output = fixture.validate();
@@ -272,25 +237,10 @@ fn agents_validate_rejects_invalid_dotted_protocol_with_exit_2() {
     fixture.init_workspace();
     fixture.write_agent_file(
         "bad_protocol.yaml",
-        r#"version: 1
-id: bad_protocol
-config:
-  kind: cli
-  enabled: true
-  protocol: "uaa agent session"
-  execution:
-    scope: world
-  cli:
-    binary: codex
-    mode: persistent
-  capabilities:
-    session_start: true
-    session_resume: true
-    session_fork: true
-    session_stop: true
-    status_snapshot: true
-    event_stream: true
-"#,
+        &valid_cli_agent_file("bad_protocol", Some("codex"), None).replace(
+            "protocol: substrate.agent.session",
+            "protocol: \"uaa agent session\"",
+        ),
     );
 
     let output = fixture.validate();
@@ -308,39 +258,39 @@ config:
 }
 
 #[test]
-fn agents_validate_accepts_version_2_placement_inventory() {
+fn agents_validate_accepts_version_3_placement_inventory() {
     for (host_enabled, world_enabled) in [(true, false), (false, true)] {
         let fixture = AgentsValidateFixture::new();
         fixture.init_workspace();
         let contents = if host_enabled && !world_enabled {
-            valid_cli_agent_file_v2("codex")
+            valid_cli_agent_file_v3("codex")
         } else {
-            valid_cli_agent_file_v2_with_enabled_placements("codex", host_enabled, world_enabled)
+            valid_cli_agent_file_v3_with_enabled_placements("codex", host_enabled, world_enabled)
         };
         fixture.write_agent_file("codex.yaml", &contents);
 
         let output = fixture.validate();
         assert!(
             output.status.success(),
-            "single-placement version 2 inventory should validate: {output:?}"
+            "single-placement version 3 inventory should validate: {output:?}"
         );
     }
 }
 
 #[test]
-fn agents_validate_rejects_version_2_inventory_without_enabled_placements() {
+fn agents_validate_rejects_version_3_inventory_without_enabled_placements() {
     let fixture = AgentsValidateFixture::new();
     fixture.init_workspace();
     fixture.write_agent_file(
         "codex.yaml",
-        &valid_cli_agent_file_v2_with_enabled_placements("codex", false, false),
+        &valid_cli_agent_file_v3_with_enabled_placements("codex", false, false),
     );
 
     let output = fixture.validate();
     assert_eq!(
         output.status.code(),
         Some(2),
-        "version 2 inventory without enabled placements should exit 2: {output:?}"
+        "version 3 inventory without enabled placements should exit 2: {output:?}"
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -351,34 +301,34 @@ fn agents_validate_rejects_version_2_inventory_without_enabled_placements() {
 }
 
 #[test]
-fn agents_validate_accepts_top_level_disabled_version_2_inventory_without_enabled_placements() {
+fn agents_validate_accepts_top_level_disabled_version_3_inventory_without_enabled_placements() {
     let fixture = AgentsValidateFixture::new();
     fixture.init_workspace();
     fixture.write_agent_file(
         "codex.yaml",
-        &valid_cli_agent_file_v2_with_top_level_state("codex", false, false, false),
+        &valid_cli_agent_file_v3_with_top_level_state("codex", false, false, false),
     );
 
     let output = fixture.validate();
     assert!(
         output.status.success(),
-        "top-level disabled version 2 inventory should preserve disabled semantics: {output:?}"
+        "top-level disabled version 3 inventory should preserve disabled semantics: {output:?}"
     );
 }
 
 #[test]
-fn agents_validate_accepts_multi_enabled_version_2_inventory_after_packet_2() {
+fn agents_validate_accepts_multi_enabled_version_3_inventory_after_packet_2() {
     let fixture = AgentsValidateFixture::new();
     fixture.init_workspace();
     fixture.write_agent_file(
         "codex.yaml",
-        &valid_cli_agent_file_v2_with_enabled_placements("codex", true, true),
+        &valid_cli_agent_file_v3_with_enabled_placements("codex", true, true),
     );
 
     let output = fixture.validate();
     assert!(
         output.status.success(),
-        "multi-enabled version 2 inventory should validate after Packet 2: {output:?}"
+        "multi-enabled version 3 inventory should validate after Packet 2: {output:?}"
     );
 }
 
@@ -388,26 +338,8 @@ fn agents_validate_rejects_invalid_cli_runtime_family_with_exit_2() {
     fixture.init_workspace();
     fixture.write_agent_file(
         "bad_runtime_family.yaml",
-        r#"version: 1
-id: bad_runtime_family
-config:
-  kind: cli
-  enabled: true
-  protocol: substrate.agent.session
-  execution:
-    scope: world
-  cli:
-    binary: codex
-    mode: persistent
-    runtime_family: codex_world
-  capabilities:
-    session_start: true
-    session_resume: true
-    session_fork: true
-    session_stop: true
-    status_snapshot: true
-    event_stream: true
-"#,
+        &valid_cli_agent_file("bad_runtime_family", Some("codex"), None)
+            .replace("runtime_family: codex", "runtime_family: codex_world"),
     );
 
     let output = fixture.validate();
@@ -426,26 +358,13 @@ config:
 }
 
 #[test]
-fn agents_validate_rejects_unknown_version_2_placement_with_exit_2() {
+fn agents_validate_rejects_unknown_version_3_placement_with_exit_2() {
     let fixture = AgentsValidateFixture::new();
     fixture.init_workspace();
     fixture.write_agent_file(
         "bad_placement.yaml",
-        r#"version: 2
-id: bad_placement
-config:
-  kind: cli
-  enabled: true
-  protocol: substrate.agent.session
-  placements:
-    moon:
-      enabled: true
-      cli:
-        binary: codex
-        runtime_family: codex
-      capabilities:
-        llm: true
-"#,
+        &valid_cli_agent_file("bad_placement", Some("codex"), None)
+            .replace("    world:\n", "    moon:\n"),
     );
 
     let output = fixture.validate();
@@ -469,17 +388,7 @@ fn agents_validate_rejects_filename_id_mismatch_with_exit_2() {
     fixture.init_workspace();
     fixture.write_agent_file(
         "mismatch.yaml",
-        r#"version: 1
-id: other
-config:
-  kind: cli
-  enabled: true
-  execution:
-    scope: world
-  cli:
-    binary: codex
-    mode: persistent
-"#,
+        &valid_cli_agent_file("other", Some("codex"), None),
     );
 
     let output = fixture.validate();
