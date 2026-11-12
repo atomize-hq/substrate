@@ -159,6 +159,13 @@ pub fn substrate_command_for_home(fixture: &ShellEnvFixture) -> Command {
     cmd
 }
 
+pub fn substrate_command_for_secure_home(fixture: &ShellEnvFixture) -> Command {
+    let mut cmd = substrate_command_for_home(fixture);
+    cmd.arg("--install-prefix")
+        .arg(fixture.home().join(".substrate"));
+    cmd
+}
+
 pub fn path_str(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }

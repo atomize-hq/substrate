@@ -2,9 +2,10 @@
 
 mod support;
 
-use support::{substrate_command_for_home, ShellEnvFixture};
+use support::{substrate_command_for_secure_home, ShellEnvFixture};
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 fn write_file(path: &Path, contents: &str) {
@@ -12,6 +13,10 @@ fn write_file(path: &Path, contents: &str) {
         fs::create_dir_all(parent).expect("create parent dirs");
     }
     fs::write(path, contents).expect("write file");
+    if path.file_name().is_some_and(|name| name == "config.yaml") {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .expect("secure config permissions");
+    }
 }
 
 fn ensure_workspace_root(root: &Path) {
@@ -77,7 +82,7 @@ fn contains_item(items: &[serde_json::Value], kind: &str, name: &str) -> bool {
 
 #[test]
 fn test_current_list_available_includes_builtins_global_and_workspace() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let workspace_root = fixture.home().join("ws");
     fs::create_dir_all(&workspace_root).expect("create ws");
     ensure_workspace_root(&workspace_root);
@@ -106,7 +111,7 @@ fn test_current_list_available_includes_builtins_global_and_workspace() {
         &pacman_package_yaml("ws-pacman", "workspace pacman tool", &["pacman", "zstd"]),
     );
 
-    let output = substrate_command_for_home(&fixture)
+    let output = substrate_command_for_secure_home(&fixture)
         .current_dir(&workspace_root)
         .args(["world", "deps", "current", "list", "available", "--json"])
         .assert()
@@ -129,7 +134,7 @@ fn test_current_list_available_includes_builtins_global_and_workspace() {
 
 #[test]
 fn test_inventory_mode_workspace_only_hides_builtins_and_global() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let workspace_root = fixture.home().join("ws");
     fs::create_dir_all(&workspace_root).expect("create ws");
     ensure_workspace_root(&workspace_root);
@@ -151,7 +156,7 @@ fn test_inventory_mode_workspace_only_hides_builtins_and_global() {
         &package_yaml("ws-tool", "ws tool", "apt", &["ws-tool"]),
     );
 
-    let output = substrate_command_for_home(&fixture)
+    let output = substrate_command_for_secure_home(&fixture)
         .current_dir(&workspace_root)
         .args(["world", "deps", "current", "list", "available", "--json"])
         .assert()
@@ -168,7 +173,7 @@ fn test_inventory_mode_workspace_only_hides_builtins_and_global() {
 
 #[test]
 fn test_builtins_disabled_hides_builtins() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let workspace_root = fixture.home().join("ws");
     fs::create_dir_all(&workspace_root).expect("create ws");
     ensure_workspace_root(&workspace_root);
@@ -184,7 +189,7 @@ fn test_builtins_disabled_hides_builtins() {
         &package_yaml("global-tool", "global tool", "apt", &["global-tool"]),
     );
 
-    let output = substrate_command_for_home(&fixture)
+    let output = substrate_command_for_secure_home(&fixture)
         .current_dir(&workspace_root)
         .args(["world", "deps", "current", "list", "available", "--json"])
         .assert()
@@ -200,7 +205,7 @@ fn test_builtins_disabled_hides_builtins() {
 
 #[test]
 fn test_merge_workspace_overrides_global_definition() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let workspace_root = fixture.home().join("ws");
     fs::create_dir_all(&workspace_root).expect("create ws");
     ensure_workspace_root(&workspace_root);
@@ -217,7 +222,7 @@ fn test_merge_workspace_overrides_global_definition() {
         &package_yaml("dupe", "workspace dupe", "script", &["b"]),
     );
 
-    let out = substrate_command_for_home(&fixture)
+    let out = substrate_command_for_secure_home(&fixture)
         .current_dir(&workspace_root)
         .args(["world", "deps", "current", "show", "dupe", "--json"])
         .assert()
@@ -236,7 +241,7 @@ fn test_merge_workspace_overrides_global_definition() {
 
 #[test]
 fn test_package_bundle_name_collision_is_exit_2() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let workspace_root = fixture.home().join("ws");
     fs::create_dir_all(&workspace_root).expect("create ws");
     ensure_workspace_root(&workspace_root);
@@ -253,7 +258,7 @@ fn test_package_bundle_name_collision_is_exit_2() {
         &bundle_yaml("collide", "ws collide", &["collide"]),
     );
 
-    substrate_command_for_home(&fixture)
+    substrate_command_for_secure_home(&fixture)
         .current_dir(&workspace_root)
         .args(["world", "deps", "current", "list", "available"])
         .assert()
@@ -263,14 +268,14 @@ fn test_package_bundle_name_collision_is_exit_2() {
 
 #[test]
 fn test_invalid_yaml_exits_2_for_global_list_available() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let path = global_deps_dir(&fixture).join("packages/bad.yaml");
     write_file(
         &path,
         "version: 1\nname: bad\nrunnable: true\nentrypoints: [bad\n",
     );
 
-    substrate_command_for_home(&fixture)
+    substrate_command_for_secure_home(&fixture)
         .args(["world", "deps", "global", "list", "available"])
         .assert()
         .code(2)
@@ -279,7 +284,7 @@ fn test_invalid_yaml_exits_2_for_global_list_available() {
 
 #[test]
 fn test_invalid_yaml_exits_2_for_workspace_list_available() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let workspace_root = fixture.home().join("ws");
     fs::create_dir_all(&workspace_root).expect("create ws");
     ensure_workspace_root(&workspace_root);
@@ -290,7 +295,7 @@ fn test_invalid_yaml_exits_2_for_workspace_list_available() {
         "version: 1\nname: bad\nrunnable: true\nentrypoints: [bad\n",
     );
 
-    substrate_command_for_home(&fixture)
+    substrate_command_for_secure_home(&fixture)
         .current_dir(&workspace_root)
         .args(["world", "deps", "workspace", "list", "available"])
         .assert()
@@ -300,12 +305,12 @@ fn test_invalid_yaml_exits_2_for_workspace_list_available() {
 
 #[test]
 fn test_current_show_unknown_item_is_exit_2() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let workspace_root = fixture.home().join("ws");
     fs::create_dir_all(&workspace_root).expect("create ws");
     ensure_workspace_root(&workspace_root);
 
-    substrate_command_for_home(&fixture)
+    substrate_command_for_secure_home(&fixture)
         .current_dir(&workspace_root)
         .args(["world", "deps", "current", "show", "does-not-exist"])
         .assert()
@@ -315,14 +320,14 @@ fn test_current_show_unknown_item_is_exit_2() {
 
 #[test]
 fn test_global_list_available_keeps_pacman_explicit() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let path = global_deps_dir(&fixture).join("packages/global-pacman.yaml");
     write_file(
         &path,
         &pacman_package_yaml("global-pacman", "global pacman tool", &["zstd", "pacman"]),
     );
 
-    let output = substrate_command_for_home(&fixture)
+    let output = substrate_command_for_secure_home(&fixture)
         .args(["world", "deps", "global", "list", "available", "--json"])
         .assert()
         .success()
@@ -340,7 +345,7 @@ fn test_global_list_available_keeps_pacman_explicit() {
 
 #[test]
 fn test_workspace_list_available_keeps_pacman_explicit() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let workspace_root = fixture.home().join("ws");
     fs::create_dir_all(&workspace_root).expect("create ws");
     ensure_workspace_root(&workspace_root);
@@ -351,7 +356,7 @@ fn test_workspace_list_available_keeps_pacman_explicit() {
         &pacman_package_yaml("ws-pacman", "workspace pacman tool", &["pacman", "zstd"]),
     );
 
-    let output = substrate_command_for_home(&fixture)
+    let output = substrate_command_for_secure_home(&fixture)
         .current_dir(&workspace_root)
         .args(["world", "deps", "workspace", "list", "available", "--json"])
         .assert()
@@ -370,7 +375,7 @@ fn test_workspace_list_available_keeps_pacman_explicit() {
 
 #[test]
 fn test_current_show_json_preserves_pacman_order() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let workspace_root = fixture.home().join("ws");
     fs::create_dir_all(&workspace_root).expect("create ws");
     ensure_workspace_root(&workspace_root);
@@ -385,7 +390,7 @@ fn test_current_show_json_preserves_pacman_order() {
         ),
     );
 
-    let output = substrate_command_for_home(&fixture)
+    let output = substrate_command_for_secure_home(&fixture)
         .current_dir(&workspace_root)
         .args([
             "world",
@@ -412,7 +417,7 @@ fn test_current_show_json_preserves_pacman_order() {
 
 #[test]
 fn test_current_show_yaml_preserves_pacman_order() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let workspace_root = fixture.home().join("ws");
     fs::create_dir_all(&workspace_root).expect("create ws");
     ensure_workspace_root(&workspace_root);
@@ -427,7 +432,7 @@ fn test_current_show_yaml_preserves_pacman_order() {
         ),
     );
 
-    let output = substrate_command_for_home(&fixture)
+    let output = substrate_command_for_secure_home(&fixture)
         .current_dir(&workspace_root)
         .args(["world", "deps", "current", "show", "pacman-order-yaml"])
         .assert()

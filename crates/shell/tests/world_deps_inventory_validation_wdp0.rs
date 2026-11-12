@@ -2,7 +2,7 @@
 
 mod support;
 
-use support::{substrate_command_for_home, ShellEnvFixture};
+use support::{substrate_command_for_secure_home, ShellEnvFixture};
 
 use predicates::str::contains;
 use std::fs;
@@ -27,7 +27,7 @@ fn assert_global_list_available_fails(
 ) {
     write_file(path, contents);
 
-    substrate_command_for_home(fixture)
+    substrate_command_for_secure_home(fixture)
         .args(["world", "deps", "global", "list", "available"])
         .assert()
         .code(2)
@@ -37,7 +37,7 @@ fn assert_global_list_available_fails(
 
 #[test]
 fn test_wrapper_name_must_be_listed_in_entrypoints() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let path = global_deps_dir(&fixture).join("packages/badwrap.yaml");
     write_file(
         &path,
@@ -60,7 +60,7 @@ fn test_wrapper_name_must_be_listed_in_entrypoints() {
         ),
     );
 
-    substrate_command_for_home(&fixture)
+    substrate_command_for_secure_home(&fixture)
         .args(["world", "deps", "global", "list", "available"])
         .assert()
         .code(2)
@@ -73,7 +73,7 @@ fn test_wrapper_name_must_be_listed_in_entrypoints() {
 
 #[test]
 fn test_sh_env_exec_requires_env() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let path = global_deps_dir(&fixture).join("packages/noenv.yaml");
     write_file(
         &path,
@@ -94,7 +94,7 @@ fn test_sh_env_exec_requires_env() {
         ),
     );
 
-    substrate_command_for_home(&fixture)
+    substrate_command_for_secure_home(&fixture)
         .args(["world", "deps", "global", "list", "available"])
         .assert()
         .code(2)
@@ -107,7 +107,7 @@ fn test_sh_env_exec_requires_env() {
 
 #[test]
 fn test_pacman_install_requires_non_empty_package_list() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let path = global_deps_dir(&fixture).join("packages/pacman-empty.yaml");
     assert_global_list_available_fails(
         &fixture,
@@ -126,7 +126,7 @@ fn test_pacman_install_requires_non_empty_package_list() {
 
 #[test]
 fn test_pacman_install_rejects_install_apt() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let path = global_deps_dir(&fixture).join("packages/pacman-apt.yaml");
     assert_global_list_available_fails(
         &fixture,
@@ -148,7 +148,7 @@ fn test_pacman_install_rejects_install_apt() {
 
 #[test]
 fn test_pacman_install_rejects_script_path() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let script_path = global_deps_dir(&fixture).join("packages/pacman-script-path.yaml");
     assert_global_list_available_fails(
         &fixture,
@@ -169,7 +169,7 @@ fn test_pacman_install_rejects_script_path() {
 
 #[test]
 fn test_pacman_install_rejects_manual_instructions() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let manual_path = global_deps_dir(&fixture).join("packages/pacman-manual.yaml");
     assert_global_list_available_fails(
         &fixture,
@@ -191,7 +191,7 @@ fn test_pacman_install_rejects_manual_instructions() {
 
 #[test]
 fn test_pacman_install_rejects_runnable_true() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let runnable_path = global_deps_dir(&fixture).join("packages/pacman-runnable.yaml");
     assert_global_list_available_fails(
         &fixture,
@@ -213,7 +213,7 @@ fn test_pacman_install_rejects_runnable_true() {
 
 #[test]
 fn test_pacman_install_rejects_entrypoints() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let entrypoints_path = global_deps_dir(&fixture).join("packages/pacman-entrypoints.yaml");
     assert_global_list_available_fails(
         &fixture,
@@ -235,7 +235,7 @@ fn test_pacman_install_rejects_entrypoints() {
 
 #[test]
 fn test_pacman_install_rejects_wrappers() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let wrappers_path = global_deps_dir(&fixture).join("packages/pacman-wrappers.yaml");
     assert_global_list_available_fails(
         &fixture,
@@ -261,7 +261,7 @@ fn test_pacman_install_rejects_wrappers() {
 
 #[test]
 fn test_pacman_install_rejects_probe() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let probe_path = global_deps_dir(&fixture).join("packages/pacman-probe.yaml");
     assert_global_list_available_fails(
         &fixture,

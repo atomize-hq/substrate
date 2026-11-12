@@ -2,11 +2,12 @@
 
 mod support;
 
-use support::{substrate_command_for_home, ShellEnvFixture};
+use support::{substrate_command_for_secure_home, ShellEnvFixture};
 
 use predicates::prelude::*;
 use serde_yaml::Value as YamlValue;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 fn write_file(path: &Path, contents: &str) {
@@ -14,6 +15,10 @@ fn write_file(path: &Path, contents: &str) {
         fs::create_dir_all(parent).expect("create parent dirs");
     }
     fs::write(path, contents).expect("write file");
+    if path.file_name().is_some_and(|name| name == "config.yaml") {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .expect("secure config permissions");
+    }
 }
 
 fn global_config_path(fixture: &ShellEnvFixture) -> PathBuf {
@@ -109,7 +114,7 @@ fn find_name_pos(haystack: &str, name: &str) -> usize {
 
 #[test]
 fn test_global_add_preserves_comment_header_and_only_updates_global_patch() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(&ws_root).expect("create ws root");
 
@@ -141,7 +146,7 @@ fn test_global_add_preserves_comment_header_and_only_updates_global_patch() {
     let global_before = fs::read_to_string(&global_patch_path).expect("read config.yaml");
     let global_header = extract_leading_comment_header(&global_before);
 
-    substrate_command_for_home(&fixture)
+    substrate_command_for_secure_home(&fixture)
         .current_dir(&ws_root)
         .env("SUBSTRATE_WORLD_SOCKET", ws_root.join("missing.sock"))
         .env("SUBSTRATE_SOCKET_ACTIVATION_OVERRIDE", "manual")
@@ -173,7 +178,7 @@ fn test_global_add_preserves_comment_header_and_only_updates_global_patch() {
 
 #[test]
 fn test_global_add_validates_against_global_inventory_only() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(&ws_root).expect("create ws root");
 
@@ -194,7 +199,7 @@ fn test_global_add_validates_against_global_inventory_only() {
         "world:\n  deps:\n    enabled: []\n",
     );
 
-    substrate_command_for_home(&fixture)
+    substrate_command_for_secure_home(&fixture)
         .current_dir(&ws_root)
         .args(["world", "deps", "global", "add", "w"])
         .assert()
@@ -205,7 +210,7 @@ fn test_global_add_validates_against_global_inventory_only() {
 
 #[test]
 fn test_workspace_add_respects_inventory_mode_workspace_only() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(&ws_root).expect("create ws root");
 
@@ -233,14 +238,14 @@ fn test_workspace_add_respects_inventory_mode_workspace_only() {
     let global_patch_path = global_config_path(&fixture);
     let global_before = fs::read_to_string(&global_patch_path).expect("read config.yaml");
 
-    substrate_command_for_home(&fixture)
+    substrate_command_for_secure_home(&fixture)
         .current_dir(&ws_root)
         .args(["world", "deps", "workspace", "add", "a"])
         .assert()
         .code(2)
         .stderr(predicate::str::contains("a"));
 
-    substrate_command_for_home(&fixture)
+    substrate_command_for_secure_home(&fixture)
         .current_dir(&ws_root)
         .args(["world", "deps", "workspace", "add", "w"])
         .assert()
@@ -269,7 +274,7 @@ fn test_workspace_add_respects_inventory_mode_workspace_only() {
 
 #[test]
 fn test_scoped_list_enabled_is_patch_view_not_effective_merged() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(&ws_root).expect("create ws root");
 
@@ -282,7 +287,7 @@ fn test_scoped_list_enabled_is_patch_view_not_effective_merged() {
         "# ws header\nworld:\n  deps:\n    enabled: [\"w\"]\n",
     );
 
-    substrate_command_for_home(&fixture)
+    substrate_command_for_secure_home(&fixture)
         .current_dir(&ws_root)
         .args(["world", "deps", "global", "list", "enabled"])
         .assert()
@@ -290,7 +295,7 @@ fn test_scoped_list_enabled_is_patch_view_not_effective_merged() {
         .stdout(predicate::str::contains("\n    - a"))
         .stdout(predicate::str::contains("\n    - w").not());
 
-    substrate_command_for_home(&fixture)
+    substrate_command_for_secure_home(&fixture)
         .current_dir(&ws_root)
         .args(["world", "deps", "workspace", "list", "enabled"])
         .assert()
@@ -301,7 +306,7 @@ fn test_scoped_list_enabled_is_patch_view_not_effective_merged() {
 
 #[test]
 fn test_current_list_enabled_merges_scopes_and_does_not_call_world_service() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(&ws_root).expect("create ws root");
 
@@ -324,7 +329,7 @@ fn test_current_list_enabled_merges_scopes_and_does_not_call_world_service() {
         );
     }
 
-    let output = substrate_command_for_home(&fixture)
+    let output = substrate_command_for_secure_home(&fixture)
         .current_dir(&ws_root)
         .env("SUBSTRATE_WORLD_SOCKET", ws_root.join("missing.sock"))
         .env("SUBSTRATE_SOCKET_ACTIVATION_OVERRIDE", "manual")
@@ -360,7 +365,7 @@ fn test_current_list_enabled_merges_scopes_and_does_not_call_world_service() {
 
 #[test]
 fn test_current_list_enabled_exits_2_when_enabled_not_in_inventory() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(&ws_root).expect("create ws root");
 
@@ -370,7 +375,7 @@ fn test_current_list_enabled_exits_2_when_enabled_not_in_inventory() {
     );
     write_file(&workspace_config_path(&ws_root), "{}\n");
 
-    substrate_command_for_home(&fixture)
+    substrate_command_for_secure_home(&fixture)
         .current_dir(&ws_root)
         .env("SUBSTRATE_WORLD_SOCKET", ws_root.join("missing.sock"))
         .env("SUBSTRATE_SOCKET_ACTIVATION_OVERRIDE", "manual")
@@ -383,7 +388,7 @@ fn test_current_list_enabled_exits_2_when_enabled_not_in_inventory() {
 
 #[test]
 fn test_global_and_workspace_reset_remove_enabled_key_and_preserve_comment_headers() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(&ws_root).expect("create ws root");
 
@@ -404,7 +409,7 @@ fn test_global_and_workspace_reset_remove_enabled_key_and_preserve_comment_heade
     let ws_header =
         extract_leading_comment_header(&fs::read_to_string(&ws_patch_path).expect("read ws patch"));
 
-    substrate_command_for_home(&fixture)
+    substrate_command_for_secure_home(&fixture)
         .current_dir(&ws_root)
         .args(["world", "deps", "global", "reset"])
         .assert()
@@ -422,7 +427,7 @@ fn test_global_and_workspace_reset_remove_enabled_key_and_preserve_comment_heade
         "expected global reset to remove world.deps.enabled key, got enabled={enabled:?} raw={global_after:?}"
     );
 
-    substrate_command_for_home(&fixture)
+    substrate_command_for_secure_home(&fixture)
         .current_dir(&ws_root)
         .args(["world", "deps", "workspace", "reset"])
         .assert()
@@ -444,7 +449,7 @@ fn test_global_and_workspace_reset_remove_enabled_key_and_preserve_comment_heade
 #[test]
 fn test_global_remove_does_not_validate_inventory_preserves_header_and_warns_if_still_enabled_via_workspace(
 ) {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(&ws_root).expect("create ws root");
 
@@ -464,7 +469,7 @@ fn test_global_remove_does_not_validate_inventory_preserves_header_and_warns_if_
     );
     let ws_before = fs::read_to_string(&ws_patch_path).expect("read ws patch");
 
-    substrate_command_for_home(&fixture)
+    substrate_command_for_secure_home(&fixture)
         .current_dir(&ws_root)
         .args(["world", "deps", "global", "remove", "unknown"])
         .assert()
@@ -494,7 +499,7 @@ fn test_global_remove_does_not_validate_inventory_preserves_header_and_warns_if_
 
 #[test]
 fn test_workspace_remove_warns_if_still_enabled_via_global() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(&ws_root).expect("create ws root");
 
@@ -511,7 +516,7 @@ fn test_workspace_remove_warns_if_still_enabled_via_global() {
         "world:\n  deps:\n    enabled: [\"a\"]\n",
     );
 
-    substrate_command_for_home(&fixture)
+    substrate_command_for_secure_home(&fixture)
         .current_dir(&ws_root)
         .args(["world", "deps", "workspace", "remove", "a"])
         .assert()
