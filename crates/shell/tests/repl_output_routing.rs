@@ -7,6 +7,7 @@ use serde_json::Value;
 use serial_test::serial;
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use support::ReplWorldAgentStub;
-use support::{binary_path, ensure_substrate_built, temp_dir, PersistentExecStdoutOverride};
+use support::{binary_path, ensure_substrate_built, PersistentExecStdoutOverride};
 use tempfile::TempDir;
 
 const PTY_MARKER: &str = "OR1_PTY_MARKER";
@@ -67,6 +68,8 @@ metadata: {}
 
 fn write_policy(home_substrate: &Path) {
     fs::create_dir_all(home_substrate).expect("create SUBSTRATE_HOME");
+    fs::set_permissions(home_substrate, fs::Permissions::from_mode(0o700))
+        .expect("secure SUBSTRATE_HOME");
     let policy = r#"id: test-global-policy
 name: Test Global Policy
 world_fs:
@@ -89,6 +92,11 @@ limits:
 metadata: {}
 "#;
     fs::write(home_substrate.join("policy.yaml"), policy).expect("write policy.yaml");
+    fs::set_permissions(
+        home_substrate.join("policy.yaml"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .expect("secure policy.yaml");
 }
 
 fn write_workspace_marker(workspace_root: &Path, extra_workspace_yaml: Option<&str>) {
@@ -105,6 +113,22 @@ fn write_workspace_marker(workspace_root: &Path, extra_workspace_yaml: Option<&s
         None => base.to_string(),
     };
     fs::write(dir.join("workspace.yaml"), contents).expect("write workspace.yaml");
+}
+
+fn secure_fixture_dir(prefix: &str) -> TempDir {
+    let safe_parent = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+        })
+        .expect("secure REPL fixture requires XDG_RUNTIME_DIR or HOME");
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in(safe_parent)
+        .expect("allocate secure REPL fixture")
 }
 
 fn short_socket_dir(prefix: &str) -> TempDir {
@@ -182,6 +206,8 @@ impl PtyRepl {
         }
 
         let mut cmd = CommandBuilder::new(binary_path());
+        cmd.arg("--install-prefix");
+        cmd.arg(substrate_home);
         cmd.cwd(project_dir);
         cmd.env("HOME", home_dir);
         cmd.env("USERPROFILE", home_dir);
@@ -375,7 +401,7 @@ fn read_trace(trace_path: &Path) -> Vec<Value> {
 #[test]
 #[serial]
 fn structured_events_are_deferred_until_after_pty_passthrough() {
-    let temp = temp_dir("substrate-or1-output-routing-");
+    let temp = secure_fixture_dir("substrate-or1-output-routing-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -437,7 +463,7 @@ fn structured_events_are_deferred_until_after_pty_passthrough() {
 #[test]
 #[serial]
 fn max_pty_buffered_lines_zero_drops_structured_lines_and_emits_one_warning_record() {
-    let temp = temp_dir("substrate-or1-output-routing-cap0-");
+    let temp = secure_fixture_dir("substrate-or1-output-routing-cap0-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -549,7 +575,7 @@ fn max_pty_buffered_lines_zero_drops_structured_lines_and_emits_one_warning_reco
 #[test]
 #[serial]
 fn ci_stdio_prompt_keeps_structured_event_markers_intact() {
-    let temp = temp_dir("substrate-or1-output-routing-ci-");
+    let temp = secure_fixture_dir("substrate-or1-output-routing-ci-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
