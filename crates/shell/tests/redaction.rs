@@ -3,28 +3,54 @@
 mod support;
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use support::{get_substrate_binary, temp_dir};
+use support::get_substrate_binary;
+
+fn secure_temp_dir(prefix: &str) -> tempfile::TempDir {
+    let safe_parent = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+        })
+        .expect("secure test fixture requires XDG_RUNTIME_DIR or HOME");
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in(safe_parent)
+        .expect("allocate secure test fixture")
+}
 
 fn setup_isolated_home(temp: &tempfile::TempDir) -> PathBuf {
     let home = temp.path().join("home");
     let substrate_home = home.join(".substrate");
     fs::create_dir_all(substrate_home.join("shims")).expect("create shims directory");
+    fs::set_permissions(&substrate_home, fs::Permissions::from_mode(0o700))
+        .expect("secure SUBSTRATE_HOME");
     fs::write(
         substrate_home.join("config.yaml"),
         "world:\n  enabled: true\n  anchor_mode: workspace\n  anchor_path: \"\"\n  caged: true\n\npolicy:\n  mode: observe\n\nsync:\n  auto_sync: false\n  direction: from_world\n  conflict_policy: prefer_host\n  exclude: []\n",
     )
     .expect("write default config");
+    fs::set_permissions(
+        substrate_home.join("config.yaml"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .expect("secure config");
     home
 }
 
 #[test]
 fn test_redaction_header_values() {
-    let temp = temp_dir("substrate-test-");
+    let temp = secure_temp_dir("substrate-test-");
     let home = setup_isolated_home(&temp);
-    let log_file = temp.path().join("trace.jsonl");
+    let log_file = home.join(".substrate/trace.jsonl");
 
     get_substrate_binary()
+        .arg("--install-prefix")
+        .arg(home.join(".substrate"))
         .env("HOME", &home)
         .env("USERPROFILE", &home)
         .env("SUBSTRATE_HOME", home.join(".substrate"))
@@ -49,11 +75,13 @@ fn test_redaction_header_values() {
 
 #[test]
 fn test_redaction_user_pass() {
-    let temp = temp_dir("substrate-test-");
+    let temp = secure_temp_dir("substrate-test-");
     let home = setup_isolated_home(&temp);
-    let log_file = temp.path().join("trace.jsonl");
+    let log_file = home.join(".substrate/trace.jsonl");
 
     get_substrate_binary()
+        .arg("--install-prefix")
+        .arg(home.join(".substrate"))
         .env("HOME", &home)
         .env("USERPROFILE", &home)
         .env("SUBSTRATE_HOME", home.join(".substrate"))
@@ -78,11 +106,13 @@ fn test_redaction_user_pass() {
 
 #[test]
 fn test_raw_mode_no_redaction() {
-    let temp = temp_dir("substrate-test-");
+    let temp = secure_temp_dir("substrate-test-");
     let home = setup_isolated_home(&temp);
-    let log_file = temp.path().join("trace.jsonl");
+    let log_file = home.join(".substrate/trace.jsonl");
 
     get_substrate_binary()
+        .arg("--install-prefix")
+        .arg(home.join(".substrate"))
         .env("HOME", &home)
         .env("USERPROFILE", &home)
         .env("SUBSTRATE_HOME", home.join(".substrate"))

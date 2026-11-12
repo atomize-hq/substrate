@@ -5,32 +5,58 @@ mod support;
 use predicates::prelude::*;
 use serde_json::Value;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use support::{get_substrate_binary, temp_dir};
+use support::get_substrate_binary;
 #[cfg(target_os = "linux")]
 use support::{AgentSocket, SocketResponse};
 #[cfg(target_os = "linux")]
 use tempfile::Builder;
 
+fn secure_temp_dir(prefix: &str) -> tempfile::TempDir {
+    let safe_parent = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+        })
+        .expect("secure test fixture requires XDG_RUNTIME_DIR or HOME");
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in(safe_parent)
+        .expect("allocate secure test fixture")
+}
+
 fn setup_isolated_home(temp: &tempfile::TempDir) -> PathBuf {
     let home = temp.path().join("home");
     let substrate_home = home.join(".substrate");
     fs::create_dir_all(substrate_home.join("shims")).expect("create shims directory");
+    fs::set_permissions(&substrate_home, fs::Permissions::from_mode(0o700))
+        .expect("secure SUBSTRATE_HOME");
     fs::write(
         substrate_home.join("config.yaml"),
         "world:\n  enabled: true\n  anchor_mode: workspace\n  anchor_path: \"\"\n  caged: true\n\npolicy:\n  mode: observe\n\nsync:\n  auto_sync: false\n  direction: from_world\n  conflict_policy: prefer_host\n  exclude: []\n",
     )
     .expect("write default config");
+    fs::set_permissions(
+        substrate_home.join("config.yaml"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .expect("secure config");
     home
 }
 
 #[test]
 fn test_wrap_mode_builtin_command_omits_command_body_in_trace() {
-    let temp = temp_dir("substrate-test-builtin-");
+    let temp = secure_temp_dir("substrate-test-builtin-");
     let home = setup_isolated_home(&temp);
-    let log_file = temp.path().join("trace.jsonl");
+    let log_file = home.join(".substrate/trace.jsonl");
 
     get_substrate_binary()
+        .arg("--install-prefix")
+        .arg(home.join(".substrate"))
         .env("HOME", &home)
         .env("USERPROFILE", &home)
         .env("SUBSTRATE_HOME", home.join(".substrate"))
@@ -87,11 +113,13 @@ fn test_wrap_mode_builtin_command_omits_command_body_in_trace() {
 
 #[test]
 fn test_command_start_finish_json_roundtrip() {
-    let temp = temp_dir("substrate-test-");
+    let temp = secure_temp_dir("substrate-test-");
     let home = setup_isolated_home(&temp);
-    let log_file = temp.path().join("trace.jsonl");
+    let log_file = home.join(".substrate/trace.jsonl");
 
     get_substrate_binary()
+        .arg("--install-prefix")
+        .arg(home.join(".substrate"))
         .env("HOME", &home)
         .env("USERPROFILE", &home)
         .env("SUBSTRATE_HOME", home.join(".substrate"))
@@ -175,13 +203,21 @@ fn test_command_start_finish_json_roundtrip() {
 
 #[test]
 fn test_log_directory_creation() {
-    let temp = temp_dir("substrate-test-");
+    let temp = secure_temp_dir("substrate-test-");
     let home = setup_isolated_home(&temp);
     let nested_log = temp.path().join("subdir").join("logs").join("trace.jsonl");
+    fs::create_dir(temp.path().join("subdir")).expect("create trusted prefix ancestor");
+    fs::set_permissions(
+        temp.path().join("subdir"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .expect("secure prefix ancestor");
 
     assert!(!nested_log.parent().unwrap().exists());
 
     get_substrate_binary()
+        .arg("--install-prefix")
+        .arg(nested_log.parent().unwrap())
         .env("HOME", &home)
         .env("USERPROFILE", &home)
         .env("SUBSTRATE_HOME", home.join(".substrate"))
@@ -199,11 +235,13 @@ fn test_log_directory_creation() {
 
 #[test]
 fn test_pipe_mode_detection() {
-    let temp = temp_dir("substrate-test-");
+    let temp = secure_temp_dir("substrate-test-");
     let home = setup_isolated_home(&temp);
-    let log_file = temp.path().join("trace.jsonl");
+    let log_file = home.join(".substrate/trace.jsonl");
 
     get_substrate_binary()
+        .arg("--install-prefix")
+        .arg(home.join(".substrate"))
         .env("HOME", &home)
         .env("USERPROFILE", &home)
         .env("SUBSTRATE_HOME", home.join(".substrate"))
@@ -219,14 +257,16 @@ fn test_pipe_mode_detection() {
 
 #[test]
 fn test_log_rotation() {
-    let temp = temp_dir("substrate-test-");
+    let temp = secure_temp_dir("substrate-test-");
     let home = setup_isolated_home(&temp);
-    let log_file = temp.path().join("trace.jsonl");
+    let log_file = home.join(".substrate/trace.jsonl");
 
     let large_content = "x".repeat(2 * 1024 * 1024);
     fs::write(&log_file, &large_content).unwrap();
 
     get_substrate_binary()
+        .arg("--install-prefix")
+        .arg(home.join(".substrate"))
         .env("HOME", &home)
         .env("USERPROFILE", &home)
         .env("SUBSTRATE_HOME", home.join(".substrate"))
@@ -255,11 +295,13 @@ fn test_log_rotation() {
 
 #[test]
 fn test_pty_field_in_logs() {
-    let temp = temp_dir("substrate-test-");
+    let temp = secure_temp_dir("substrate-test-");
     let home = setup_isolated_home(&temp);
-    let log_file = temp.path().join("trace.jsonl");
+    let log_file = home.join(".substrate/trace.jsonl");
 
     get_substrate_binary()
+        .arg("--install-prefix")
+        .arg(home.join(".substrate"))
         .env("HOME", &home)
         .env("USERPROFILE", &home)
         .env("SUBSTRATE_HOME", home.join(".substrate"))
@@ -275,11 +317,13 @@ fn test_pty_field_in_logs() {
 
 #[test]
 fn test_process_group_signal_handling() {
-    let temp = temp_dir("substrate-test-");
+    let temp = secure_temp_dir("substrate-test-");
     let home = setup_isolated_home(&temp);
-    let log_file = temp.path().join("trace.jsonl");
+    let log_file = home.join(".substrate/trace.jsonl");
 
     get_substrate_binary()
+        .arg("--install-prefix")
+        .arg(home.join(".substrate"))
         .env("HOME", &home)
         .env("USERPROFILE", &home)
         .env("SUBSTRATE_HOME", home.join(".substrate"))
@@ -296,9 +340,9 @@ fn test_process_group_signal_handling() {
 #[test]
 #[cfg(target_os = "linux")]
 fn command_logs_include_socket_activation_flag() {
-    let temp = temp_dir("substrate-test-");
+    let temp = secure_temp_dir("substrate-test-");
     let home = setup_isolated_home(&temp);
-    let log_file = temp.path().join("trace.jsonl");
+    let log_file = home.join(".substrate/trace.jsonl");
     let socket_temp = Builder::new()
         .prefix("substrate-activation-")
         .tempdir_in("/tmp")
@@ -307,6 +351,8 @@ fn command_logs_include_socket_activation_flag() {
     let _socket = AgentSocket::start(&socket_path, SocketResponse::Capabilities);
 
     get_substrate_binary()
+        .arg("--install-prefix")
+        .arg(home.join(".substrate"))
         .env("HOME", &home)
         .env("USERPROFILE", &home)
         .env("SUBSTRATE_HOME", home.join(".substrate"))
@@ -339,11 +385,13 @@ fn command_logs_include_socket_activation_flag() {
 #[test]
 #[cfg(target_os = "linux")]
 fn command_logs_mark_manual_mode_without_socket_activation() {
-    let temp = temp_dir("substrate-test-");
+    let temp = secure_temp_dir("substrate-test-");
     let home = setup_isolated_home(&temp);
-    let log_file = temp.path().join("trace.jsonl");
+    let log_file = home.join(".substrate/trace.jsonl");
 
     get_substrate_binary()
+        .arg("--install-prefix")
+        .arg(home.join(".substrate"))
         .env("HOME", &home)
         .env("USERPROFILE", &home)
         .env("SUBSTRATE_HOME", home.join(".substrate"))

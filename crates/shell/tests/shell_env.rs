@@ -9,10 +9,85 @@ use support::{
     PAYLOAD_MARKER,
 };
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn compile_account_home_preload(root: &std::path::Path) -> std::path::PathBuf {
+    let source = root.join("account_home_preload.c");
+    let library = root.join("account_home_preload.so");
+    fs::write(
+        &source,
+        r#"#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <pwd.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+typedef int (*getpwuid_r_fn)(uid_t, struct passwd *, char *, size_t, struct passwd **);
+
+#ifdef __APPLE__
+#define TEST_GETPWUID_R substrate_test_getpwuid_r
+#define REAL_GETPWUID_R "getpwuid_r"
+#else
+#define TEST_GETPWUID_R getpwuid_r
+#define REAL_GETPWUID_R "getpwuid_r"
+#endif
+
+int TEST_GETPWUID_R(uid_t uid, struct passwd *pwd, char *buf, size_t len, struct passwd **result) {
+    getpwuid_r_fn real = (getpwuid_r_fn)dlsym(RTLD_NEXT, REAL_GETPWUID_R);
+    if (!real) return ENOSYS;
+    const char *home = getenv("SUBSTRATE_TEST_ACCOUNT_HOME");
+    if (uid != geteuid() || !home) return real(uid, pwd, buf, len, result);
+    size_t home_len = strlen(home) + 1;
+    if (home_len >= len) { *result = NULL; return ERANGE; }
+    size_t original_len = len - home_len;
+    int status = real(uid, pwd, buf, original_len, result);
+    if (status || !*result) return status;
+    memcpy(buf + original_len, home, home_len);
+    pwd->pw_dir = buf + original_len;
+    return 0;
+}
+
+#ifdef __APPLE__
+__attribute__((used, section("__DATA,__interpose")))
+static const struct { const void *replacement; const void *original; } account_home_interpose = {
+    (const void *)substrate_test_getpwuid_r, (const void *)getpwuid_r
+};
+#endif
+"#,
+    )
+    .expect("write account home preload source");
+    let mut compiler = std::process::Command::new("/usr/bin/cc");
+    #[cfg(target_os = "linux")]
+    compiler.args(["-shared", "-fPIC", "-O2"]);
+    #[cfg(target_os = "macos")]
+    compiler.args(["-dynamiclib", "-fPIC", "-O2"]);
+    compiler.arg(&source).arg("-o").arg(&library);
+    #[cfg(target_os = "linux")]
+    compiler.arg("-ldl");
+    let output = compiler.output().expect("compile account home preload");
+    assert!(
+        output.status.success(),
+        "account home preload compilation failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    library
+}
+
+// The disposable account-home fixture supports Linux and macOS.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn shell_env_injects_manager_snippets() {
-    let fixture = ShellEnvFixture::new();
-    let manifest = fixture.write_manifest(
+    let fixture = ShellEnvFixture::new_secure();
+    let account_home = {
+        let path = fixture.home().join("account-home");
+        fs::create_dir(&path).expect("create disposable account home");
+        path
+    };
+    let manifest = fixture.home().join(".substrate/manager_hooks.yaml");
+    fs::write(
+        &manifest,
         r#"version: 2
 managers:
   - name: DemoManager
@@ -28,10 +103,12 @@ managers:
       shell: |
         export VOLTA_MARKER="volta_loaded"
 "#,
-    );
+    )
+    .unwrap();
+    fs::set_permissions(&manifest, fs::Permissions::from_mode(0o600)).unwrap();
     let host_bash_env = fixture.home().join("host_bash_env.sh");
     fs::write(&host_bash_env, "export HOST_BE_VALUE=\"host_env\"\n").unwrap();
-    let legacy_bashenv = fixture.home().join(".substrate_bashenv");
+    let legacy_bashenv = account_home.join(".substrate_bashenv");
     fs::write(&legacy_bashenv, "export LEGACY_MARKER=\"legacy_env\"\n").unwrap();
     let host_path = fixture.home().join("host-bin");
     fs::create_dir_all(&host_path).unwrap();
@@ -63,7 +140,20 @@ managers:
          \"${{SUBSTRATE_MANAGER_ENV:-none}}\" \"${{SUBSTRATE_ORIGINAL_BASH_ENV:-none}}\"",
         marker = PAYLOAD_MARKER
     );
-    let output = substrate_command_for_home(&fixture)
+    let mut command = substrate_command_for_home(&fixture);
+    {
+        let preload = compile_account_home_preload(fixture.home());
+        #[cfg(target_os = "linux")]
+        let loader_env = "LD_PRELOAD";
+        #[cfg(target_os = "macos")]
+        let loader_env = "DYLD_INSERT_LIBRARIES";
+        command
+            .env(loader_env, preload)
+            .env("SUBSTRATE_TEST_ACCOUNT_HOME", &account_home);
+    }
+    let output = command
+        .arg("--install-prefix")
+        .arg(fixture.home().join(".substrate"))
         .env("PATH", &host_path_str)
         .env("BASH_ENV", &host_bash_env)
         // Ensure we don't accidentally route the command through a host-installed world-service
@@ -110,7 +200,14 @@ managers:
     assert_eq!(lines[2], "legacy_env");
     assert_eq!(lines[3], "host_env");
     assert_eq!(lines[4], "envsh_loaded");
-    assert_eq!(lines[5], fixture.preexec_path().display().to_string());
+    assert_eq!(
+        lines[5],
+        fixture
+            .home()
+            .join(".substrate/.substrate_preexec")
+            .display()
+            .to_string()
+    );
     assert_eq!(
         lines[6], "none",
         "legacy SUBSTRATE_MANAGER_ENV should be removed inside runtime shell env"
@@ -159,7 +256,7 @@ managers:
 
 #[test]
 fn shell_env_wrap_mode_does_not_set_preexec_flag() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let host_bash_env = fixture.home().join("host_wrap_env.sh");
     fs::write(&host_bash_env, "export HOST_WRAP=1\n").unwrap();
 
@@ -169,6 +266,8 @@ fn shell_env_wrap_mode_does_not_set_preexec_flag() {
         marker = PAYLOAD_MARKER
     );
     let output = substrate_command_for_home(&fixture)
+        .arg("--install-prefix")
+        .arg(fixture.home().join(".substrate"))
         .env("BASH_ENV", &host_bash_env)
         .env(
             "SUBSTRATE_WORLD_SOCKET",
@@ -194,13 +293,20 @@ fn shell_env_wrap_mode_does_not_set_preexec_flag() {
         "unexpected payload: {}",
         String::from_utf8_lossy(&output.stdout)
     );
-    assert_eq!(lines[0], fixture.preexec_path().display().to_string());
+    assert_eq!(
+        lines[0],
+        fixture
+            .home()
+            .join(".substrate/.substrate_preexec")
+            .display()
+            .to_string()
+    );
     assert_eq!(lines[1], "none");
 }
 
 #[test]
 fn shell_env_script_mode_sets_preexec_flag_for_bash() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let script_path = fixture.home().join("script-mode-preexec.sh");
     fs::write(
         &script_path,
@@ -212,6 +318,8 @@ fn shell_env_script_mode_sets_preexec_flag_for_bash() {
     .unwrap();
 
     let output = substrate_command_for_home(&fixture)
+        .arg("--install-prefix")
+        .arg(fixture.home().join(".substrate"))
         .env(
             "SUBSTRATE_WORLD_SOCKET",
             fixture.home().join("missing-world.sock"),
@@ -237,12 +345,19 @@ fn shell_env_script_mode_sets_preexec_flag_for_bash() {
         String::from_utf8_lossy(&output.stdout)
     );
     assert_eq!(lines[0], "1");
-    assert_eq!(lines[1], fixture.preexec_path().display().to_string());
+    assert_eq!(
+        lines[1],
+        fixture
+            .home()
+            .join(".substrate/.substrate_preexec")
+            .display()
+            .to_string()
+    );
 }
 
 #[test]
 fn shell_env_no_world_skips_manager_env() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let host_path = fixture.home().join("host-only");
     fs::create_dir_all(&host_path).unwrap();
     let host_path_str = path_str(&host_path);
@@ -256,6 +371,8 @@ fn shell_env_no_world_skips_manager_env() {
         marker = PAYLOAD_MARKER
     );
     let output = substrate_command_for_home(&fixture)
+        .arg("--install-prefix")
+        .arg(fixture.home().join(".substrate"))
         .env("PATH", &host_path_str)
         .env("BASH_ENV", &host_bash_env)
         .arg("--no-world")
@@ -287,13 +404,15 @@ fn shell_env_no_world_skips_manager_env() {
 
 #[test]
 fn shell_env_applies_overlay_manifest() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let script = format!(
         "source \"{manager_env}\"; printf '%s\\n' \"{marker}\" \"$OVERLAY_VALUE\"",
         marker = PAYLOAD_MARKER,
         manager_env = fixture.manager_env_path().display()
     );
     let output = substrate_command_for_home(&fixture)
+        .arg("--install-prefix")
+        .arg(fixture.home().join(".substrate"))
         .env_remove("SUBSTRATE_WORLD")
         .env_remove("SUBSTRATE_WORLD_ENABLED")
         .env(

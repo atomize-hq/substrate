@@ -73,6 +73,30 @@ pub struct ShellEnvFixture {
 }
 
 impl ShellEnvFixture {
+    pub fn new_secure() -> Self {
+        use std::os::unix::fs::PermissionsExt;
+
+        let safe_parent = env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| {
+                env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_absolute())
+            })
+            .expect("secure shell environment fixture requires XDG_RUNTIME_DIR or HOME");
+        let temp = Builder::new()
+            .prefix("substrate-test-")
+            .tempdir_in(safe_parent)
+            .expect("failed to allocate secure integration test temp dir");
+        let home = temp.path().join("home");
+        let substrate_home = home.join(".substrate");
+        fs::create_dir_all(substrate_home.join("shims")).expect("create shims directory");
+        fs::set_permissions(&substrate_home, fs::Permissions::from_mode(0o700))
+            .expect("secure SUBSTRATE_HOME");
+        Self { _temp: temp, home }
+    }
+
     pub fn new() -> Self {
         let temp = Builder::new()
             .prefix("substrate-test-")
