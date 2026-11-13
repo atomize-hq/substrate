@@ -1991,6 +1991,10 @@ mod tests {
                         Ok(())
                     });
                 }
+                #[expect(
+                    clippy::zombie_processes,
+                    reason = "trace_spawned_process_tree owns the waitpid calls"
+                )]
                 let child = command.spawn().unwrap();
                 let spec = ProcessCaptureSpec::from_env("test", &HashMap::new(), None);
                 let result = trace_spawned_process_tree(child.id() as libc::pid_t, &spec);
@@ -2021,6 +2025,10 @@ mod tests {
                     Ok(())
                 });
             }
+            #[expect(
+                clippy::zombie_processes,
+                reason = "trace_spawned_process_tree owns the waitpid calls"
+            )]
             let stopping = stopping.spawn().unwrap();
             let spec = ProcessCaptureSpec::from_env("test", &HashMap::new(), None);
             let stopped = trace_spawned_process_tree(stopping.id() as libc::pid_t, &spec);
@@ -2050,7 +2058,7 @@ mod tests {
         }
         let mut helper = helper.spawn().unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
+        let observed_exit = loop {
             // WNOWAIT keeps the session leader owned and unreaped until any
             // necessary group cleanup is complete, preventing PID reuse.
             let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -2064,27 +2072,29 @@ mod tests {
             };
             if rc != 0 {
                 let error = std::io::Error::last_os_error();
-                if error.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
+                if error.raw_os_error() == Some(libc::ECHILD) {
+                    // The helper's PID may have been released, so signaling its group is unsafe.
+                    panic!("waitid for tracer fixture failed: {error}");
                 }
-                panic!("waitid for tracer fixture failed: {error}");
-            }
-            if unsafe { info.si_pid() } != 0 {
-                let success = info.si_code == libc::CLD_EXITED && unsafe { info.si_status() } == 0;
-                if !success {
-                    unsafe { libc::kill(-(helper.id() as libc::pid_t), libc::SIGKILL) };
+                if error.kind() != std::io::ErrorKind::Interrupted {
+                    break Err(format!("waitid for tracer fixture failed: {error}"));
                 }
-                let status = helper.wait().unwrap();
-                assert!(status.success(), "tracer fixture failed: {status}");
-                break;
+            } else if unsafe { info.si_pid() } != 0 {
+                break Ok(info.si_code == libc::CLD_EXITED && unsafe { info.si_status() } == 0);
             }
             if Instant::now() >= deadline {
-                unsafe { libc::kill(-(helper.id() as libc::pid_t), libc::SIGKILL) };
-                let _ = helper.wait();
-                panic!("tracer fixture exceeded deadline");
+                break Err("tracer fixture exceeded deadline".to_owned());
             }
             std::thread::sleep(Duration::from_millis(10));
+        };
+        if !matches!(observed_exit, Ok(true)) {
+            unsafe { libc::kill(-(helper.id() as libc::pid_t), libc::SIGKILL) };
         }
+        let status = helper.wait().expect("reap tracer fixture");
+        if let Err(message) = observed_exit {
+            panic!("{message}");
+        }
+        assert!(status.success(), "tracer fixture failed: {status}");
     }
 
     #[test]
