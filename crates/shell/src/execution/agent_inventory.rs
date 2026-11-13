@@ -1087,6 +1087,7 @@ fn default_true() -> bool {
     true
 }
 
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn discover_agent_files(cwd: &Path) -> Result<Vec<PathBuf>> {
     let mut roots = vec![substrate_paths::substrate_home()?.join("agents")];
     if let Some(workspace_root) = workspace::find_workspace_root(cwd) {
@@ -1229,6 +1230,7 @@ pub(crate) fn resolve_gateway_backend_inventory_entry_for_bootstrap_home(
     Ok(entry.clone())
 }
 
+#[cfg(any(test, not(target_os = "linux")))]
 pub(crate) fn validate_agent_file(path: &Path, base_policy: &Policy) -> Result<AgentFileV3> {
     let world_root = inventory_workspace_root_from_path(path);
     let accepted_root = world_root.as_deref().unwrap_or_else(|| {
@@ -1248,6 +1250,137 @@ pub(crate) fn validate_agent_file(path: &Path, base_policy: &Policy) -> Result<A
         accepted_root,
     )? {
         ParsedAgentInventoryFile::V3(file, _) => Ok(file),
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(
+    dead_code,
+    reason = "ordinary bootstrap validation remains available to existing callers"
+)]
+pub(crate) fn validate_agent_files_for_bootstrap_home(
+    cwd: &Path,
+    base_policy: &Policy,
+    world_root: &Path,
+    bootstrap: &crate::execution::agent_runtime::OpenedBootstrapHomeV1<'_>,
+) -> Result<()> {
+    let identity = bootstrap
+        .identity()
+        .map_err(|error| config_model::user_error(error.to_string()))?;
+    let accepted = Path::new(&identity.physical_path);
+    let directory = accepted.join("agents");
+    if inventory_directory_present(&directory)? {
+        for path in collect_agent_files_in_root(&directory)? {
+            parse_and_validate_agent_file(
+                &path,
+                base_policy,
+                Some(world_root),
+                "global",
+                accepted,
+            )?;
+        }
+    }
+    if let Some(workspace) = workspace::find_workspace_root(cwd) {
+        let directory = workspace.join(".substrate/agents");
+        if inventory_directory_present(&directory)? {
+            for path in collect_agent_files_in_root(&directory)? {
+                parse_and_validate_agent_file(
+                    &path,
+                    base_policy,
+                    Some(world_root),
+                    "workspace",
+                    &workspace,
+                )?;
+            }
+        }
+    }
+    bootstrap
+        .revalidate()
+        .map_err(|error| config_model::user_error(error.to_string()))?;
+    Ok(())
+}
+
+/// The exact inventory files used by the prospective CLI check.
+#[cfg(target_os = "linux")]
+#[derive(PartialEq, Eq)]
+pub(crate) struct ValidateInventorySources {
+    files: Vec<(
+        PathBuf,
+        String,
+        &'static str,
+        PathBuf,
+        (u64, u64, i64, i64, i64, i64),
+    )>,
+    directories: Vec<(PathBuf, Option<(u64, u64, i64, i64, i64, i64)>)>,
+}
+
+#[cfg(target_os = "linux")]
+fn validate_inventory_metadata(metadata: &fs::Metadata) -> (u64, u64, i64, i64, i64, i64) {
+    use std::os::unix::fs::MetadataExt;
+    (
+        metadata.dev(),
+        metadata.ino(),
+        metadata.mtime(),
+        metadata.mtime_nsec(),
+        metadata.ctime(),
+        metadata.ctime_nsec(),
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn capture_validate_inventory_sources(
+    home: &Path,
+    workspace: Option<&Path>,
+) -> Result<ValidateInventorySources> {
+    let mut files = Vec::new();
+    let mut directories = Vec::new();
+    for (root, directory, scope) in std::iter::once((home, home.join("agents"), "global"))
+        .chain(workspace.map(|root| (root, root.join(".substrate/agents"), "workspace")))
+    {
+        if inventory_directory_present(&directory)? {
+            directories.push((
+                directory.clone(),
+                Some(validate_inventory_metadata(&fs::symlink_metadata(
+                    &directory,
+                )?)),
+            ));
+            for path in collect_agent_files_in_root(&directory)? {
+                let raw = read_inventory_source(&path, root)?;
+                let metadata = validate_inventory_metadata(&fs::symlink_metadata(&path)?);
+                files.push((path, raw, scope, root.to_path_buf(), metadata));
+            }
+        } else {
+            directories.push((directory, None));
+        }
+    }
+    Ok(ValidateInventorySources { files, directories })
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn validate_captured_inventory_sources(
+    sources: &ValidateInventorySources,
+    policy: &Policy,
+    world_root: &Path,
+) -> Result<()> {
+    for (path, raw, scope, root, _) in &sources.files {
+        parse_and_validate_agent_file_raw(path, raw, policy, Some(world_root), scope, root, None)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn inventory_directory_present(directory: &Path) -> Result<bool> {
+    match fs::symlink_metadata(directory) {
+        Ok(metadata) if metadata.is_dir() => Ok(true),
+        Ok(_) => Err(config_model::user_error(format!(
+            "invalid agent inventory directory {}: expected a directory",
+            directory.display()
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(config_model::user_error(format!(
+            "failed to inspect agent inventory directory {}: {error}",
+            directory.display()
+        ))),
     }
 }
 
@@ -1597,6 +1730,7 @@ fn collect_agent_files_in_root(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(entries)
 }
 
+#[cfg(not(target_os = "linux"))]
 fn collect_agent_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     out.extend(collect_agent_files_in_root(dir)?);
     Ok(())
@@ -2089,6 +2223,7 @@ fn validate_world_fs_overlay(
         })
 }
 
+#[cfg(any(test, not(target_os = "linux")))]
 fn inventory_workspace_root_from_path(path: &Path) -> Option<PathBuf> {
     path.parent()
         .filter(|parent| parent.file_name().is_some_and(|name| name == "agents"))

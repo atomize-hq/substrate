@@ -1,6 +1,8 @@
 //! Resolve world root configuration from CLI, env, and ADR-0003 config files.
 
-use crate::execution::config_model::{resolve_effective_config, user_error, CliConfigOverrides};
+use crate::execution::config_model::{
+    resolve_effective_config, user_error, CliConfigOverrides, WorldConfig,
+};
 use crate::execution::workspace;
 use anyhow::{Context, Result};
 use std::env;
@@ -45,12 +47,19 @@ pub(crate) fn resolve_world_root(
     };
     let cfg = resolve_effective_config(launch_dir, &cli)?;
 
-    let mode = cfg.world.anchor_mode;
-    let caged = cfg.world.caged;
+    resolve_world_root_from_config(&cfg.world, launch_dir)
+}
+
+pub(crate) fn resolve_world_root_from_config(
+    world: &WorldConfig,
+    launch_dir: &Path,
+) -> Result<WorldRootSettings> {
+    let mode = world.anchor_mode;
+    let caged = world.caged;
 
     let path = match mode {
         WorldRootMode::FollowCwd => launch_dir.to_path_buf(),
-        WorldRootMode::Custom => resolve_custom_anchor_path(&cfg.world.anchor_path, launch_dir)?,
+        WorldRootMode::Custom => resolve_custom_anchor_path(&world.anchor_path, launch_dir)?,
         WorldRootMode::Project => {
             workspace::find_workspace_root(launch_dir).unwrap_or_else(|| launch_dir.to_path_buf())
         }

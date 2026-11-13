@@ -1,6 +1,12 @@
+#[cfg(target_os = "linux")]
 use crate::execution::agent_inventory::{
-    discover_agent_files, load_agent_inventory_snapshot_v3, load_effective_agent_inventory,
-    validate_agent_file, AgentInventoryEntryV1, AgentInventorySnapshotV3,
+    capture_validate_inventory_sources, validate_captured_inventory_sources,
+};
+#[cfg(not(target_os = "linux"))]
+use crate::execution::agent_inventory::{discover_agent_files, validate_agent_file};
+use crate::execution::agent_inventory::{
+    load_agent_inventory_snapshot_v3, load_effective_agent_inventory, AgentInventoryEntryV1,
+    AgentInventorySnapshotV3,
 };
 use crate::execution::agent_runtime::auto_attach::SessionAutoAttachClaim;
 #[cfg(all(unix, not(target_os = "linux")))]
@@ -303,9 +309,18 @@ fn handle_agent_toolbox_command(cmd: &AgentToolboxCmd, cli: &Cli) -> i32 {
     }
 }
 
-pub(crate) fn handle_agents_command(cmd: &AgentsCmd, _cli: &Cli) -> i32 {
+pub(crate) fn handle_agents_command(
+    cmd: &AgentsCmd,
+    _cli: &Cli,
+    #[cfg(target_os = "linux")] install_context: &InstallBootstrapContextCarrierV1,
+) -> i32 {
     let result = match &cmd.action {
-        AgentsAction::Validate => run_validate(),
+        AgentsAction::Validate => run_validate(
+            #[cfg(target_os = "linux")]
+            _cli,
+            #[cfg(target_os = "linux")]
+            install_context,
+        ),
         AgentsAction::Catalog(_) => Err(anyhow::anyhow!(
             "catalog requires the accepted-home early dispatcher"
         )),
@@ -324,6 +339,7 @@ pub(crate) fn handle_agents_command(cmd: &AgentsCmd, _cli: &Cli) -> i32 {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 fn run_validate() -> Result<()> {
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let (base_policy, _) = substrate_broker::resolve_effective_policy_with_explain(&cwd, false)
@@ -335,6 +351,302 @@ fn run_validate() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[derive(PartialEq, Eq)]
+struct ValidateInputSnapshot {
+    discovery: Vec<(
+        PathBuf,
+        Option<(u64, u64, u32, i64, i64, i64, i64)>,
+        Option<(u64, u64, u32, i64, i64, i64, i64)>,
+    )>,
+    workspace: Option<PathBuf>,
+    global_config: Option<Vec<u8>>,
+    global_policy: Option<Vec<u8>>,
+    workspace_config: Option<Vec<u8>>,
+    workspace_policy: Option<Vec<u8>>,
+}
+
+#[cfg(target_os = "linux")]
+fn validate_observe_metadata(
+    path: &Path,
+    follow: bool,
+) -> Result<Option<(u64, u64, u32, i64, i64, i64, i64)>> {
+    use std::os::unix::fs::MetadataExt;
+    let result = if follow {
+        fs::metadata(path)
+    } else {
+        fs::symlink_metadata(path)
+    };
+    match result {
+        Ok(m) => {
+            // Directory membership is observed through the specific entries below;
+            // unrelated sibling writes must not invalidate discovery.
+            let times = if m.is_dir() {
+                (0, 0, 0, 0)
+            } else {
+                (m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec())
+            };
+            Ok(Some((
+                m.dev(),
+                m.ino(),
+                m.mode(),
+                times.0,
+                times.1,
+                times.2,
+                times.3,
+            )))
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e).with_context(|| format!("failed to observe {}", path.display())),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn capture_validate_inputs(
+    cwd: &Path,
+    home: &crate::execution::agent_runtime::OpenedBootstrapHomeV1<'_>,
+) -> Result<ValidateInputSnapshot> {
+    let mut discovery = Vec::new();
+    let mut workspace = None;
+    for ancestor in cwd.ancestors() {
+        let substrate = ancestor.join(".substrate");
+        let marker = substrate.join("workspace.yaml");
+        let disabled = substrate.join("workspace.disabled");
+        for path in [
+            ancestor,
+            substrate.as_path(),
+            marker.as_path(),
+            disabled.as_path(),
+        ] {
+            discovery.push((
+                path.to_path_buf(),
+                validate_observe_metadata(path, false)?,
+                validate_observe_metadata(path, true)?,
+            ));
+        }
+        let marker_is_file = discovery[discovery.len() - 2]
+            .2
+            .as_ref()
+            .is_some_and(|m| m.2 & libc::S_IFMT == libc::S_IFREG);
+        let disabled_exists = discovery
+            .last()
+            .and_then(|entry| entry.2.as_ref())
+            .is_some();
+        if marker_is_file && !disabled_exists {
+            workspace = Some(ancestor.to_path_buf());
+            break;
+        }
+    }
+    let global_config = home
+        .read_config_yaml()
+        .map_err(|e| config_model::user_error(e.to_string()))?;
+    let global_policy = home
+        .read_policy_yaml()
+        .map_err(|e| config_model::user_error(e.to_string()))?;
+    let home_path = PathBuf::from(
+        &home
+            .identity()
+            .map_err(|e| config_model::user_error(e.to_string()))?
+            .physical_path,
+    );
+    for path in [home_path.join("config.yaml"), home_path.join("policy.yaml")] {
+        discovery.push((
+            path.clone(),
+            validate_observe_metadata(&path, false)?,
+            validate_observe_metadata(&path, true)?,
+        ));
+    }
+    let (workspace_config, workspace_policy) = if let Some(root) = &workspace {
+        let legacy = root.join(".substrate/settings.yaml");
+        if validate_observe_metadata(&legacy, true)?.is_some() {
+            return Err(config_model::user_error(format!("substrate: unsupported legacy workspace config detected:\n  - {}\nConfig is now read from:\n  - {}\nNext steps:\n  - Delete the legacy file and use `substrate config workspace set ...`\n", legacy.display(), root.join(".substrate/workspace.yaml").display())));
+        }
+        discovery.push((
+            legacy.clone(),
+            validate_observe_metadata(&legacy, false)?,
+            None,
+        ));
+        let config = fs::read(root.join(".substrate/workspace.yaml"))?;
+        let policy_path = root.join(".substrate/policy.yaml");
+        let policy = match fs::read(&policy_path) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(e).with_context(|| format!("failed to read {}", policy_path.display()))
+            }
+        };
+        discovery.push((
+            policy_path.clone(),
+            validate_observe_metadata(&policy_path, false)?,
+            validate_observe_metadata(&policy_path, true)?,
+        ));
+        (Some(config), policy)
+    } else {
+        (None, None)
+    };
+    Ok(ValidateInputSnapshot {
+        discovery,
+        workspace,
+        global_config,
+        global_policy,
+        workspace_config,
+        workspace_policy,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn run_validate(cli: &Cli, install_context: &InstallBootstrapContextCarrierV1) -> Result<()> {
+    use crate::execution::agent_runtime::host_session_authority::schema::{
+        CanonicalDirectoryV1, DirectoryPhysicalIdentityV1,
+    };
+    use crate::execution::agent_runtime::host_session_authority::trusted_fs::TrustedWorkspaceRoot;
+    use std::os::unix::fs::MetadataExt;
+
+    let validate = || -> Result<Result<()>> {
+        crate::execution::install_bootstrap::bind_unix_install_bootstrap_context(install_context)?;
+        let root =
+            TrustedAuthorityRoot::open(Path::new(&install_context.context.selected_host_prefix))?;
+        let authority = HostSessionAuthority::from_trusted_root(root)?;
+        let home = authority.bootstrap_home();
+        let cwd = env::current_dir()?.canonicalize()?;
+        let metadata = fs::metadata(&cwd)?;
+        let cwd_identity = CanonicalDirectoryV1 {
+            physical_path: cwd
+                .to_str()
+                .context("launch directory requires UTF-8")?
+                .into(),
+            physical_identity: DirectoryPhysicalIdentityV1::Linux {
+                device_id: metadata.dev(),
+                inode: metadata.ino(),
+            },
+        };
+        let held_cwd = TrustedWorkspaceRoot::open_exact(&cwd_identity)?;
+        let overrides = CliConfigOverrides {
+            anchor_mode: cli.anchor_mode.map(Into::into),
+            anchor_path: cli
+                .anchor_path
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
+            caged: if cli.caged {
+                Some(true)
+            } else if cli.uncaged {
+                Some(false)
+            } else {
+                None
+            },
+            world_enabled: None,
+        };
+        let overrides = config_model::CapturedConfigOverridesV1::capture(&overrides)?;
+        let inputs = capture_validate_inputs(&cwd, &home)?;
+        let home_path = PathBuf::from(&home.identity()?.physical_path);
+        let inventory_sources =
+            match capture_validate_inventory_sources(&home_path, inputs.workspace.as_deref()) {
+                Ok(sources) => sources,
+                Err(error) => return Ok(Err(error)),
+            };
+        let policy_path = home_path.join("policy.yaml");
+        let workspace_policy_path = inputs
+            .workspace
+            .as_ref()
+            .map(|root| root.join(".substrate/policy.yaml"));
+        let (policy, _) = crate::execution::policy_model::resolve_effective_policy_from_sources_v1(
+            &policy_path,
+            inputs.global_policy.as_deref(),
+            workspace_policy_path
+                .as_deref()
+                .zip(inputs.workspace_policy.as_deref()),
+        )
+        .map_err(|e| config_model::user_error(e.to_string()))?;
+        let workspace_config_path = inputs
+            .workspace
+            .as_ref()
+            .map(|root| root.join(".substrate/workspace.yaml"));
+        let config = config_model::resolve_validate_config_from_sources(
+            &home_path.join("config.yaml"),
+            inputs.global_config.as_deref(),
+            workspace_config_path
+                .as_deref()
+                .zip(inputs.workspace_config.as_deref()),
+            &overrides,
+            &policy,
+        )?;
+        let resolve_world_root = || -> Result<PathBuf> {
+            let root = if config.world.anchor_mode == substrate_common::WorldRootMode::Project {
+                inputs.workspace.as_ref().unwrap_or(&cwd).clone()
+            } else {
+                crate::execution::settings::resolve_world_root_from_config(&config.world, &cwd)?
+                    .anchor_root(&cwd)
+            };
+            Ok(root.canonicalize()?)
+        };
+        let world_root = resolve_world_root()?;
+        let world_metadata = fs::metadata(&world_root)?;
+        let world_identity = CanonicalDirectoryV1 {
+            physical_path: world_root
+                .to_str()
+                .context("World root requires UTF-8")?
+                .into(),
+            physical_identity: DirectoryPhysicalIdentityV1::Linux {
+                device_id: world_metadata.dev(),
+                inode: world_metadata.ino(),
+            },
+        };
+        let held_world = TrustedWorkspaceRoot::open_exact(&world_identity)?;
+        let inventory =
+            validate_captured_inventory_sources(&inventory_sources, &policy, &world_root);
+        if env::current_dir()?.canonicalize()? != cwd
+            || capture_validate_inputs(&cwd, &home)? != inputs
+            || capture_validate_inventory_sources(&home_path, inputs.workspace.as_deref())?
+                != inventory_sources
+            || resolve_world_root()? != world_root
+        {
+            return Err(config_model::user_error(
+                "agents validate inputs changed during validation",
+            ));
+        }
+        held_world.revalidate()?;
+        held_cwd.revalidate()?;
+        home.revalidate()?;
+        crate::execution::install_bootstrap::bind_unix_install_bootstrap_context(install_context)?;
+        Ok(inventory)
+    };
+    let inventory = match validate() {
+        Ok(inventory) => inventory,
+        Err(error) if config_model::is_user_error(&error) => {
+            return Err(config_model::user_error(format!(
+                "agents validate context unavailable or invalid: {error:#}"
+            )));
+        }
+        Err(error) => return Err(error.context("agents validate context unavailable or invalid")),
+    };
+    inventory.map_err(|error| {
+        if !config_model::is_user_error(&error) {
+            return error;
+        }
+        let message = format!("{error:#}");
+        // The inventory validator retains the broker's field as the first token
+        // after this wrapper. Only qualify an actual overlay field; parent-policy
+        // fields and errors without a field remain unchanged.
+        const BROKER_CAUSE: &str = "policy_overlay.world_fs broadens beyond the effective base policy or cannot be proven: ";
+        let field = message.split_once(BROKER_CAUSE).and_then(|(_, cause)| {
+            let field = cause.split_whitespace().next()?.trim_end_matches(':');
+            (field.starts_with("world_fs.")
+                && !field.contains(".parent.")
+                && field.bytes().all(|byte| byte.is_ascii_lowercase() || byte == b'_' || byte == b'.'))
+            .then_some(field)
+        });
+        let qualified = field.map(|field| format!(" (policy_overlay.{field})")).unwrap_or_default();
+        config_model::user_error(format!("{message}{qualified}"))
+    })
 }
 
 fn run_list(args: &AgentViewArgs, cli: &Cli) -> Result<()> {

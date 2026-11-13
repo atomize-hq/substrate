@@ -139,22 +139,50 @@ fn valid_cli_agent_file_v3_with_top_level_state(
 fn agents_validate_accepts_valid_inventory_and_restrictive_world_fs_overlay() {
     let fixture = AgentsValidateFixture::new();
     fixture.init_workspace();
+    let world_root = fixture._temp.path().join("world-root");
+    fs::create_dir(&world_root).expect("create custom World root");
+    let allowed = world_root.join("allowed");
+    fs::create_dir(&allowed).expect("create allowed directory");
     fixture.write_global_policy_patch(
         r#"
 world_fs:
   host_visible: false
+  read:
+    allow_list: ["."]
 "#,
     );
+    fs::set_permissions(
+        fixture.substrate_home.join("policy.yaml"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .expect("secure policy fixture");
     fixture.write_agent_file(
         "codex.yaml",
         &valid_cli_agent_file(
             "codex",
             Some("codex"),
-            Some("  world_fs:\n    read:\n      allow_list:\n        - \".\"\n"),
+            Some("  world_fs:\n    read:\n      allow_list:\n        - \"allowed\"\n"),
         ),
     );
+    for root in [
+        &fixture.workspace_root,
+        &fixture.substrate_home,
+        &fixture.substrate_home.join("agents"),
+    ] {
+        std::os::unix::fs::symlink(fixture._temp.path(), root.join("allowed"))
+            .expect("create test-owned escape symlink");
+    }
 
-    let output = fixture.validate();
+    let output = fixture
+        .command()
+        .current_dir(&fixture.workspace_root)
+        .arg("--anchor-mode")
+        .arg("custom")
+        .arg("--anchor-path")
+        .arg(&world_root)
+        .args(["agents", "validate"])
+        .output()
+        .expect("run agents validate");
     assert!(
         output.status.success(),
         "valid inventory and restrictive world_fs overlay should succeed: {output:?}"
@@ -409,22 +437,42 @@ fn agents_validate_rejects_filename_id_mismatch_with_exit_2() {
 fn agents_validate_rejects_world_fs_broadening_with_exit_2() {
     let fixture = AgentsValidateFixture::new();
     fixture.init_workspace();
+    let world_root = fixture._temp.path().join("world-root");
+    fs::create_dir(&world_root).expect("create custom World root");
+    fs::create_dir(world_root.join("allowed")).expect("create base allowed directory");
+    fs::create_dir(world_root.join("sibling")).expect("create broader sibling directory");
     fixture.write_global_policy_patch(
         r#"
 world_fs:
   host_visible: false
+  read:
+    allow_list: ["allowed"]
 "#,
     );
+    fs::set_permissions(
+        fixture.substrate_home.join("policy.yaml"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .expect("secure policy fixture");
     fixture.write_agent_file(
         "broaden.yaml",
         &valid_cli_agent_file(
             "broaden",
             Some("codex"),
-            Some("  world_fs:\n    read:\n      allow_list:\n        - \"/tmp\"\n"),
+            Some("  world_fs:\n    read:\n      allow_list:\n        - \"sibling\"\n"),
         ),
     );
 
-    let output = fixture.validate();
+    let output = fixture
+        .command()
+        .current_dir(&fixture.workspace_root)
+        .arg("--anchor-mode")
+        .arg("custom")
+        .arg("--anchor-path")
+        .arg(&world_root)
+        .args(["agents", "validate"])
+        .output()
+        .expect("run agents validate");
     assert_eq!(
         output.status.code(),
         Some(2),

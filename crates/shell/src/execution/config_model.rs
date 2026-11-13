@@ -1892,6 +1892,47 @@ pub(crate) fn resolve_effective_config_from_sources_v1(
     ))
 }
 
+/// Compose the ordinary validator's captured inputs, including no Workspace.
+#[cfg(target_os = "linux")]
+pub(crate) fn resolve_validate_config_from_sources(
+    global_path: &Path,
+    global_bytes: Option<&[u8]>,
+    workspace_source: Option<(&Path, &[u8])>,
+    overrides: &CapturedConfigOverridesV1,
+    policy: &substrate_broker::Policy,
+) -> Result<SubstrateConfig> {
+    let parse = |path: &Path, bytes: &[u8], scope| -> Result<SubstrateConfigPatch> {
+        let raw = std::str::from_utf8(bytes)
+            .map_err(|_| user_error(format!("invalid UTF-8 in {}", path.display())))?;
+        parse_captured_config_patch(path, raw, scope)
+    };
+    let global = global_bytes
+        .map(|b| parse(global_path, b, AgentSelectionSourceScopeV1::Global))
+        .transpose()?
+        .unwrap_or_else(captured_absent_config_patch);
+    let workspace = workspace_source
+        .map(|(path, bytes)| {
+            Ok::<_, anyhow::Error>((
+                parse(path, bytes, AgentSelectionSourceScopeV1::Workspace)?,
+                path,
+            ))
+        })
+        .transpose()?;
+    let (config, _) = resolve_effective_from_layers(
+        &global,
+        global_path,
+        workspace.as_ref().map(|(patch, path)| (patch, *path)),
+        &overrides.environment,
+        &overrides.cli,
+        false,
+        true,
+    )?;
+    if config.llm.gateway.mode == LlmGatewayMode::HostOnly {
+        validate_config_against_policy(&config, policy)?;
+    }
+    Ok(config)
+}
+
 pub(crate) fn resolve_effective_config(
     cwd: &Path,
     cli: &CliConfigOverrides,

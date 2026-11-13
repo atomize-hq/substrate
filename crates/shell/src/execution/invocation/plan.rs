@@ -600,7 +600,12 @@ impl ShellConfig {
                     std::process::exit(code);
                 }
                 SubCommands::Agents(agents_cmd) => {
-                    let code = handle_agents_command(agents_cmd, &cli);
+                    let code = handle_agents_command(
+                        agents_cmd,
+                        &cli,
+                        #[cfg(target_os = "linux")]
+                        install_context,
+                    );
                     std::process::exit(code);
                 }
                 SubCommands::Shim(shim_cmd) => {
