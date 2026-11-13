@@ -22924,11 +22924,38 @@ mod tests {
             install_test_world_scoped_codex_runtime(&temp, &fake_member);
 
         _authority_env.install_home(&substrate_home);
-        write_runtime_inventory_with_world_member(
-            &substrate_home,
-            &fake_orchestrator,
-            &fake_member,
-        );
+        fs::write(
+            substrate_home.join("config.yaml"),
+            "agents:\n  enabled: true\n  hub:\n    orchestrator_agent_id: claude_code-host\n",
+        )
+        .expect("write config");
+        let agents_dir = substrate_home.join("agents");
+        fs::create_dir_all(&agents_dir).expect("agents dir");
+        // V3 adds the placement suffix when realizing each backend identity.
+        for (id, placement, family, binary, selection) in [
+            (
+                "claude_code",
+                "host",
+                "claude_code",
+                fake_orchestrator.display().to_string(),
+                "{harness: claude_code, provider: anthropic, connection_profile: 'workspace:team', model: workspace-model}",
+            ),
+            (
+                "codex",
+                "world",
+                "codex",
+                crate::execution::agent_runtime::validator::CODEX_WORLD_GUEST_ENTRYPOINT.to_string(),
+                "{harness: codex, provider: openai, connection_profile: 'built_in:codex-subscription', model: codex}",
+            ),
+        ] {
+            fs::write(
+                agents_dir.join(format!("{id}.yaml")),
+                format!(
+                    "version: 3\nid: {id}\nconfig:\n  kind: cli\n  enabled: true\n  protocol: {PURE_AGENT_PROTOCOL}\n  placements:\n    {placement}:\n      enabled: true\n      cli:\n        runtime_family: {family}\n        binary: {binary}\n        mode: persistent\n      capabilities:\n        session_start: true\n        session_resume: true\n        session_fork: true\n        session_stop: true\n        status_snapshot: true\n        event_stream: true\n        llm: true\n        mcp_client: false\n      selection: {selection}\n      runtime_projection:\n        mcp_servers: []\n        features: []\n"
+                ),
+            )
+            .expect("write V3 agent file");
+        }
         fs::write(
             substrate_home.join("policy.yaml"),
             "agents:\n  allowed_backends:\n    - cli:claude_code-host\n    - cli:codex-world\n  world_dispatch:\n    enabled: true\n    allowed_backends:\n      - \"cli:codex-world\"\n    allowed_actions:\n      - \"spawn_world_worker\"\n      - \"cancel_world_work\"\n    allowed_modes:\n      - \"retained\"\n    same_session_only: true\n    same_world_binding_only: true\n    allow_capability_narrowing: false\n    max_live_retained_workers: 8\n    max_concurrent_ephemeral: 8\n",
@@ -22945,8 +22972,8 @@ mod tests {
         for trusted_file in [
             substrate_home.join("config.yaml"),
             substrate_home.join("policy.yaml"),
-            substrate_home.join("agents/claude_code-host.yaml"),
-            substrate_home.join("agents/codex-world.yaml"),
+            substrate_home.join("agents/claude_code.yaml"),
+            substrate_home.join("agents/codex.yaml"),
         ] {
             fs::set_permissions(trusted_file, fs::Permissions::from_mode(0o600))
                 .expect("set private authority file mode");
