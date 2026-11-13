@@ -10,6 +10,7 @@ use serde_json::json;
 use serde_json::Value as JsonValue;
 use std::fs;
 use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -27,6 +28,9 @@ use socket::{AgentSocket, SocketResponse};
 const SOCKET_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const REGRESSION_FLOOR_BACKEND_ID: &str = "cli:codex-host";
 const FIRST_ADDITIONAL_BACKEND_ID: &str = "api:openai";
+const WORLD_POLICY_BACKEND_ID: &str = "api:openai-world";
+const WORLD_POLICY_API_ENV: &str = "SUBSTRATE_TEST_GATEWAY_API_KEY";
+const WORLD_POLICY_API_KEY: &str = "synthetic-policy-test-key";
 
 #[test]
 fn world_gateway_missing_context_rejects_before_gateway_selection() {
@@ -155,11 +159,26 @@ struct GatewayAuthFixture {
 
 impl GatewayAuthFixture {
     fn new() -> Self {
-        let temp = common::temp_dir("substrate-world-gateway-auth-");
+        let safe_parent = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_absolute())
+            })
+            .expect("secure gateway fixture requires XDG_RUNTIME_DIR or HOME");
+        let temp = tempfile::Builder::new()
+            .prefix("substrate-world-gateway-auth-")
+            .tempdir_in(safe_parent)
+            .expect("create private gateway fixture");
         let home = temp.path().join("home");
         fs::create_dir_all(&home).expect("create HOME fixture");
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).expect("secure HOME fixture");
         let substrate_home = temp.path().join("substrate-home");
         fs::create_dir_all(&substrate_home).expect("create SUBSTRATE_HOME fixture");
+        fs::set_permissions(&substrate_home, fs::Permissions::from_mode(0o700))
+            .expect("secure SUBSTRATE_HOME fixture");
         let workspace_root = temp.path().join("workspace");
         fs::create_dir_all(&workspace_root).expect("create workspace root");
         Self {
@@ -171,6 +190,58 @@ impl GatewayAuthFixture {
     }
 
     fn command(&self) -> assert_cmd::Command {
+        self.command_without_install_prefix()
+    }
+
+    fn authenticated_command(&self) -> assert_cmd::Command {
+        // Keep workspace discovery inside this private fixture: an ancestor
+        // workspace can otherwise override its config, policy, or inventory.
+        let control = self.workspace_root.join(".substrate");
+        fs::create_dir(&control).expect("create private workspace control directory");
+        fs::set_permissions(&control, fs::Permissions::from_mode(0o700))
+            .expect("secure private workspace control directory");
+        let marker = control.join("workspace.yaml");
+        fs::write(&marker, "{}\n").expect("write private workspace marker");
+        fs::set_permissions(marker, fs::Permissions::from_mode(0o600))
+            .expect("secure private workspace marker");
+        let mut cmd = self.command_without_install_prefix();
+        cmd.arg("--install-prefix").arg(&self.substrate_home);
+        cmd
+    }
+
+    fn world_api_policy_status_command(&self) -> assert_cmd::Command {
+        self.write_global_config(&gateway_config_with_default_backend(
+            WORLD_POLICY_BACKEND_ID,
+        ));
+        self.write_global_agent_inventory(
+            "openai.yaml",
+            &format!(
+                r#"version: 3
+id: openai
+config:
+  enabled: true
+  kind: api
+  placements:
+    world:
+      enabled: true
+      api:
+        base_url: https://gateway-test.invalid/v1
+        auth: {{env: [{WORLD_POLICY_API_ENV}]}}
+      capabilities: {{llm: true}}
+"#
+            ),
+        );
+        let mut cmd = self.authenticated_command();
+        // Status evaluates the backend and tuple before checking world routing.
+        // Keep transport disabled even if a policy check lets the request through.
+        cmd.env_clear()
+            .env("HOME", &self.home)
+            .env("TMPDIR", &self.home)
+            .args(["--no-world", "world", "gateway", "status"]);
+        cmd
+    }
+
+    fn command_without_install_prefix(&self) -> assert_cmd::Command {
         let mut cmd = substrate_shell_driver();
         cmd.current_dir(&self.workspace_root)
             .env("HOME", &self.home)
@@ -185,11 +256,15 @@ impl GatewayAuthFixture {
     }
 
     fn write_global_config(&self, contents: &str) {
-        fs::write(self.substrate_home.join("config.yaml"), contents).expect("write config.yaml");
+        let path = self.substrate_home.join("config.yaml");
+        fs::write(&path, contents).expect("write config.yaml");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("secure config.yaml");
     }
 
     fn write_global_policy(&self, contents: &str) {
-        fs::write(self.substrate_home.join("policy.yaml"), contents).expect("write policy.yaml");
+        let path = self.substrate_home.join("policy.yaml");
+        fs::write(&path, contents).expect("write policy.yaml");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("secure policy.yaml");
     }
 
     fn write_codex_auth_state(&self, contents: &str) {
@@ -201,7 +276,12 @@ impl GatewayAuthFixture {
     fn write_global_agent_inventory(&self, name: &str, contents: &str) {
         let agents_dir = self.substrate_home.join("agents");
         fs::create_dir_all(&agents_dir).expect("create global agent inventory dir");
-        fs::write(agents_dir.join(name), contents).expect("write agent inventory file");
+        fs::set_permissions(&agents_dir, fs::Permissions::from_mode(0o700))
+            .expect("secure agent inventory dir");
+        let path = agents_dir.join(name);
+        fs::write(&path, contents).expect("write agent inventory file");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .expect("secure agent inventory file");
     }
 }
 
@@ -1598,29 +1678,24 @@ fn world_gateway_inventory_filename_id_mismatch_uses_exit_code_2() {
 #[test]
 fn world_gateway_allowlist_denial_uses_exit_code_5() {
     let fixture = GatewayAuthFixture::new();
-    fixture.write_global_config(gateway_config_with_generic_backend());
-    fixture.write_global_agent_inventory("openai.yaml", gateway_inventory_for_openai());
     fixture.write_global_policy(gateway_policy_with_codex_host_credentials());
 
-    let mut cmd = fixture.command();
-    cmd.env_remove("SUBSTRATE_OVERRIDE_WORLD")
-        .env("SUBSTRATE_WORLD_ENABLED", "1")
-        .env("SUBSTRATE_WORLD", "enabled")
-        .args(["world", "gateway", "status"])
+    fixture
+        .world_api_policy_status_command()
+        .env(WORLD_POLICY_API_ENV, WORLD_POLICY_API_KEY)
         .assert()
         .code(5)
         .stderr(predicate::str::contains(
             "substrate world gateway status: policy or safety failure",
+        ))
+        .stderr(predicate::str::contains(
+            "api:openai-world is not allowlisted by effective policy llm.allowed_backends",
         ));
 }
 
 #[test]
 fn world_gateway_backend_allowlist_denial_happens_before_tuple_narrowing() {
-    let temp = short_socket_tempdir("sub-gw-order-backend-");
-    let missing_socket_path = temp.path().join("missing.sock");
     let fixture = GatewayAuthFixture::new();
-    fixture.write_global_config(gateway_config_with_generic_backend());
-    fixture.write_global_agent_inventory("openai.yaml", gateway_inventory_for_openai());
     fixture.write_global_policy(&gateway_policy_with_openai_runtime_constraints(
         &["cli:codex-host"],
         &[],
@@ -1630,16 +1705,13 @@ fn world_gateway_backend_allowlist_denial_happens_before_tuple_narrowing() {
         &["anthropic_api_key"],
     ));
 
-    let mut cmd = fixture.command();
-    cmd.env_remove("SUBSTRATE_OVERRIDE_WORLD")
-        .env("SUBSTRATE_WORLD_ENABLED", "1")
-        .env("SUBSTRATE_WORLD", "enabled")
-        .env("SUBSTRATE_WORLD_SOCKET", &missing_socket_path)
-        .args(["world", "gateway", "status"])
+    fixture
+        .world_api_policy_status_command()
+        .env(WORLD_POLICY_API_ENV, WORLD_POLICY_API_KEY)
         .assert()
         .code(5)
         .stderr(predicate::str::contains(
-            "api:openai is not allowlisted by effective policy llm.allowed_backends",
+            "api:openai-world is not allowlisted by effective policy llm.allowed_backends",
         ))
         .stderr(predicate::str::contains("llm.constraints.routers").not())
         .stderr(predicate::str::contains("llm.constraints.protocols").not())
@@ -1650,13 +1722,9 @@ fn world_gateway_backend_allowlist_denial_happens_before_tuple_narrowing() {
 
 #[test]
 fn world_gateway_tuple_narrowing_denies_router_before_deeper_axes() {
-    let temp = short_socket_tempdir("sub-gw-order-router-");
-    let missing_socket_path = temp.path().join("missing.sock");
     let fixture = GatewayAuthFixture::new();
-    fixture.write_global_config(gateway_config_with_generic_backend());
-    fixture.write_global_agent_inventory("openai.yaml", gateway_inventory_for_openai());
     fixture.write_global_policy(&gateway_policy_with_openai_runtime_constraints(
-        &["api:openai"],
+        &[WORLD_POLICY_BACKEND_ID],
         &[],
         &["direct_provider_path"],
         &["anthropic.messages"],
@@ -1664,12 +1732,9 @@ fn world_gateway_tuple_narrowing_denies_router_before_deeper_axes() {
         &["anthropic_api_key"],
     ));
 
-    let mut cmd = fixture.command();
-    cmd.env_remove("SUBSTRATE_OVERRIDE_WORLD")
-        .env("SUBSTRATE_WORLD_ENABLED", "1")
-        .env("SUBSTRATE_WORLD", "enabled")
-        .env("SUBSTRATE_WORLD_SOCKET", &missing_socket_path)
-        .args(["world", "gateway", "status"])
+    fixture
+        .world_api_policy_status_command()
+        .env(WORLD_POLICY_API_ENV, WORLD_POLICY_API_KEY)
         .assert()
         .code(5)
         .stderr(predicate::str::contains(
@@ -1686,13 +1751,9 @@ fn world_gateway_tuple_narrowing_denies_router_before_deeper_axes() {
 
 #[test]
 fn world_gateway_tuple_narrowing_denies_protocol_before_provider_and_auth() {
-    let temp = short_socket_tempdir("sub-gw-order-protocol-");
-    let missing_socket_path = temp.path().join("missing.sock");
     let fixture = GatewayAuthFixture::new();
-    fixture.write_global_config(gateway_config_with_generic_backend());
-    fixture.write_global_agent_inventory("openai.yaml", gateway_inventory_for_openai());
     fixture.write_global_policy(&gateway_policy_with_openai_runtime_constraints(
-        &["api:openai"],
+        &[WORLD_POLICY_BACKEND_ID],
         &[],
         &["substrate_gateway"],
         &["anthropic.messages"],
@@ -1700,12 +1761,9 @@ fn world_gateway_tuple_narrowing_denies_protocol_before_provider_and_auth() {
         &["anthropic_api_key"],
     ));
 
-    let mut cmd = fixture.command();
-    cmd.env_remove("SUBSTRATE_OVERRIDE_WORLD")
-        .env("SUBSTRATE_WORLD_ENABLED", "1")
-        .env("SUBSTRATE_WORLD", "enabled")
-        .env("SUBSTRATE_WORLD_SOCKET", &missing_socket_path)
-        .args(["world", "gateway", "status"])
+    fixture
+        .world_api_policy_status_command()
+        .env(WORLD_POLICY_API_ENV, WORLD_POLICY_API_KEY)
         .assert()
         .code(5)
         .stderr(predicate::str::contains(
@@ -1721,13 +1779,9 @@ fn world_gateway_tuple_narrowing_denies_protocol_before_provider_and_auth() {
 
 #[test]
 fn world_gateway_tuple_narrowing_denies_provider_before_auth() {
-    let temp = short_socket_tempdir("sub-gw-order-provider-");
-    let missing_socket_path = temp.path().join("missing.sock");
     let fixture = GatewayAuthFixture::new();
-    fixture.write_global_config(gateway_config_with_generic_backend());
-    fixture.write_global_agent_inventory("openai.yaml", gateway_inventory_for_openai());
     fixture.write_global_policy(&gateway_policy_with_openai_runtime_constraints(
-        &["api:openai"],
+        &[WORLD_POLICY_BACKEND_ID],
         &[],
         &["substrate_gateway"],
         &["openai.responses"],
@@ -1735,12 +1789,9 @@ fn world_gateway_tuple_narrowing_denies_provider_before_auth() {
         &["anthropic_api_key"],
     ));
 
-    let mut cmd = fixture.command();
-    cmd.env_remove("SUBSTRATE_OVERRIDE_WORLD")
-        .env("SUBSTRATE_WORLD_ENABLED", "1")
-        .env("SUBSTRATE_WORLD", "enabled")
-        .env("SUBSTRATE_WORLD_SOCKET", &missing_socket_path)
-        .args(["world", "gateway", "status"])
+    fixture
+        .world_api_policy_status_command()
+        .env(WORLD_POLICY_API_ENV, WORLD_POLICY_API_KEY)
         .assert()
         .code(5)
         .stderr(predicate::str::contains(
@@ -1755,13 +1806,9 @@ fn world_gateway_tuple_narrowing_denies_provider_before_auth() {
 
 #[test]
 fn world_gateway_tuple_narrowing_denies_unresolved_auth_authority() {
-    let temp = short_socket_tempdir("sub-gw-order-auth-");
-    let missing_socket_path = temp.path().join("missing.sock");
     let fixture = GatewayAuthFixture::new();
-    fixture.write_global_config(gateway_config_with_generic_backend());
-    fixture.write_global_agent_inventory("openai.yaml", gateway_inventory_for_openai());
     fixture.write_global_policy(&gateway_policy_with_openai_runtime_constraints(
-        &["api:openai"],
+        &[WORLD_POLICY_BACKEND_ID],
         &[],
         &["substrate_gateway"],
         &["openai.responses"],
@@ -1769,12 +1816,8 @@ fn world_gateway_tuple_narrowing_denies_unresolved_auth_authority() {
         &["openai_api_key"],
     ));
 
-    let mut cmd = fixture.command();
-    cmd.env_remove("SUBSTRATE_OVERRIDE_WORLD")
-        .env("SUBSTRATE_WORLD_ENABLED", "1")
-        .env("SUBSTRATE_WORLD", "enabled")
-        .env("SUBSTRATE_WORLD_SOCKET", &missing_socket_path)
-        .args(["world", "gateway", "status"])
+    fixture
+        .world_api_policy_status_command()
         .assert()
         .code(5)
         .stderr(predicate::str::contains(
