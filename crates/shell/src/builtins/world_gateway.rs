@@ -139,6 +139,30 @@ fn run_typed_action_with_status_args(
     launch_cwd: &Path,
     #[cfg(unix)] install_context: &InstallBootstrapContextCarrierV1,
 ) -> anyhow::Result<i32> {
+    run_typed_status_with_dispatch(
+        command,
+        args,
+        no_world,
+        world,
+        launch_cwd,
+        #[cfg(unix)]
+        install_context,
+        call_gateway_action,
+    )
+}
+
+fn run_typed_status_with_dispatch(
+    command: &str,
+    args: &WorldGatewayStatusArgs,
+    no_world: bool,
+    world: bool,
+    launch_cwd: &Path,
+    #[cfg(unix)] install_context: &InstallBootstrapContextCarrierV1,
+    dispatch: impl FnOnce(
+        GatewayAction,
+        &GatewayLifecycleRequestContext,
+    ) -> anyhow::Result<GatewayLifecycleResponseV1>,
+) -> anyhow::Result<i32> {
     let request_context = match build_gateway_request_context(
         no_world,
         world,
@@ -152,7 +176,7 @@ fn run_typed_action_with_status_args(
     let response = if world_routing_disabled(&request_context) {
         synthesized_unavailable_response(&request_context)
     } else {
-        match call_gateway_action(GatewayAction::Status, &request_context) {
+        match dispatch(GatewayAction::Status, &request_context) {
             Ok(response) => response,
             Err(err) if error_is_component_unavailable(&err) => {
                 synthesized_unavailable_response(&request_context)
@@ -264,9 +288,7 @@ fn call_gateway_action(
         let client = build_gateway_client()?;
 
         let response = match action {
-            GatewayAction::Status => client
-                .gateway_status(request_context.request.clone())
-                .await_result(),
+            GatewayAction::Status => call_gateway_status(&client, request_context),
             GatewayAction::Sync => client
                 .gateway_sync(request_context.request.clone())
                 .await_result(),
@@ -277,6 +299,16 @@ fn call_gateway_action(
 
         augment_gateway_response(response, request_context)
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn call_gateway_status(
+    client: &AgentClient,
+    request_context: &GatewayLifecycleRequestContext,
+) -> anyhow::Result<GatewayLifecycleResponseV1> {
+    client
+        .gateway_status(request_context.request.clone())
+        .await_result()
 }
 
 #[cfg(target_os = "macos")]
@@ -2504,6 +2536,204 @@ config:
                 }
             },
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn world_gateway_missing_socket_is_classified_as_absent_state() {
+        use super::*;
+        use crate::execution::install_bootstrap::construct_unix_install_bootstrap_context;
+        use std::io::{ErrorKind, Write};
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        const COMMAND: &str = "substrate world gateway status";
+        const CHILD_ROLE: &str = "__substrate_gateway_missing_socket_child__";
+        const COMPLETED: &str = "gateway status observed one Unix connect ENOENT";
+        const SYNTHETIC_KEY: &str = "synthetic-world-gateway-missing-socket-key";
+
+        let test_binary = std::env::current_exe().expect("resolve shell library test binary");
+        if std::env::args_os().any(|arg| arg == CHILD_ROLE) {
+            let home = PathBuf::from(std::env::var_os("HOME").expect("private fixture HOME"));
+            let fixture = home.parent().expect("private fixture root");
+            let workspace = fixture.join("workspace");
+            assert_eq!(
+                std::env::current_dir().expect("private workspace cwd"),
+                workspace,
+                "child must run in the exact fixture workspace",
+            );
+            let prefix = fixture.join("install");
+            let carrier = construct_unix_install_bootstrap_context(
+                Some(&prefix),
+                test_binary.as_os_str(),
+                &test_binary,
+                None,
+                &workspace,
+            )
+            .expect("construct authenticated install context from fixture prefix");
+
+            // The child runs in the owner-private workspace. A single relative
+            // component keeps the Unix address short even under a deep HOME.
+            let socket = Path::new("missing.sock");
+            assert_eq!(
+                fs::symlink_metadata(socket)
+                    .expect_err("socket leaf must be absent")
+                    .kind(),
+                ErrorKind::NotFound,
+            );
+            let client = AgentClient::unix_socket(socket).expect("build private Unix client");
+            let mut status_calls = 0;
+            let code = run_typed_status_with_dispatch(
+                COMMAND,
+                &WorldGatewayStatusArgs { json: false },
+                false,
+                true,
+                &workspace,
+                &carrier,
+                |action, context| {
+                    assert!(matches!(action, GatewayAction::Status));
+                    status_calls += 1;
+                    let auth = context
+                        .request
+                        .integrated_auth
+                        .as_ref()
+                        .expect("selected API auth");
+                    assert_eq!(auth.backend_id, "api:openai-world");
+                    assert!(auth.cli_codex.is_none());
+                    let env = &auth.api_env.as_ref().expect("API environment auth").env;
+                    assert_eq!(env.len(), 1);
+                    assert!(env
+                        .get(OPENAI_API_KEY_ENV)
+                        .is_some_and(|value| value == SYNTHETIC_KEY));
+
+                    let error = call_gateway_status(&client, context)
+                        .expect_err("typed gateway status must fail to connect");
+                    assert!(
+                        error.chain().any(|cause| {
+                            cause
+                                .downcast_ref::<std::io::Error>()
+                                .is_some_and(|io_error| {
+                                    io_error.kind() == ErrorKind::NotFound
+                                        && io_error.raw_os_error() == Some(libc::ENOENT)
+                                })
+                        }),
+                        "expected ENOENT from the Unix status connector: {error:#}"
+                    );
+                    Err(error)
+                },
+            )
+            .expect("render gateway status");
+            assert_eq!(
+                status_calls, 1,
+                "authenticated World status must dispatch once"
+            );
+            let mut stdout = std::io::stdout().lock();
+            writeln!(stdout, "{COMPLETED}").expect("publish completed transport check");
+            stdout.flush().expect("flush transport check");
+            std::process::exit(code);
+        }
+
+        let safe_parent = {
+            let _env = crate::execution::world_env_guard();
+            ["XDG_RUNTIME_DIR", "HOME"]
+                .into_iter()
+                .filter_map(std::env::var_os)
+                .map(PathBuf::from)
+                .find(|path| path.is_absolute())
+                .expect("gateway fixture requires an absolute XDG_RUNTIME_DIR or HOME")
+        };
+        let fixture = tempfile::Builder::new()
+            .prefix("gateway-status-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(safe_parent)
+            .expect("create private gateway fixture under a trusted parent");
+        let _trusted_fixture = TrustedAuthorityRoot::open(fixture.path())
+            .expect("validate the exact fixture path before writing configuration");
+        let home = fixture.path().join("home");
+        let workspace = fixture.path().join("workspace");
+        let install = fixture.path().join("install");
+        let control = workspace.join(".substrate");
+        let agents = install.join("agents");
+        for path in [&home, &workspace, &install, &control, &agents] {
+            fs::create_dir(path).expect("create gateway fixture directory");
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+                .expect("secure gateway fixture directory");
+        }
+        for (path, contents) in [
+            (control.join("workspace.yaml"), "{}\n"),
+            (
+                install.join("config.yaml"),
+                r#"llm:
+  enabled: true
+  gateway: {enabled: true, mode: in_world}
+  routing: {default_backend: 'api:openai-world'}
+"#,
+            ),
+            (
+                install.join("policy.yaml"),
+                r#"id: gateway-policy
+llm:
+  allowed_backends: [api:openai-world]
+  secrets:
+    env_allowed: [OPENAI_API_KEY]
+net_allowed: []
+"#,
+            ),
+            (
+                agents.join("openai.yaml"),
+                r#"version: 3
+id: openai
+config:
+  enabled: true
+  kind: api
+  placements:
+    world:
+      enabled: true
+      api:
+        base_url: https://api.openai.com/v1
+        auth: {env: [OPENAI_API_KEY]}
+      capabilities: {llm: true}
+"#,
+            ),
+        ] {
+            fs::write(&path, contents).expect("write gateway fixture file");
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+                .expect("secure gateway fixture file");
+        }
+
+        let test_name = concat!(
+            module_path!(),
+            "::world_gateway_missing_socket_is_classified_as_absent_state"
+        );
+        let test_name = test_name
+            .strip_prefix(concat!(env!("CARGO_CRATE_NAME"), "::"))
+            .expect("crate-qualified test name");
+        let output = assert_cmd::Command::new(test_binary)
+            .env_clear()
+            .env("HOME", home)
+            .env(OPENAI_API_KEY_ENV, SYNTHETIC_KEY)
+            .current_dir(workspace)
+            .args([test_name, "--exact", "--nocapture", "--skip", CHILD_ROLE])
+            .timeout(Duration::from_secs(20))
+            .output()
+            .expect("capture library test child output");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stdout.contains(SYNTHETIC_KEY) && !stderr.contains(SYNTHETIC_KEY),
+            "gateway status exposed its synthetic key"
+        );
+        assert_eq!(stderr, concat!(
+            "substrate world gateway status: unavailable (required gateway/world component unavailable)\n",
+            "originating client: human\n",
+            "routing authority: substrate_gateway\n",
+            "fulfillment provider: openai\n",
+            "auth authority: openai_api_key\n",
+            "protocol: openai.responses\n",
+            "deployment posture: in_world\n",
+        ));
+        assert_eq!(output.status.code(), Some(4));
+        assert_eq!(stdout.lines().filter(|line| *line == COMPLETED).count(), 1);
     }
 
     #[test]

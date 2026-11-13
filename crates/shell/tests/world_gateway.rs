@@ -1398,6 +1398,7 @@ fn world_gateway_disabled_state_skips_typed_runtime_bootstrap() {
     );
 }
 
+#[cfg(not(target_os = "linux"))]
 #[test]
 fn world_gateway_missing_socket_is_classified_as_absent_state() {
     let temp = short_socket_tempdir("sub-gwm-");
