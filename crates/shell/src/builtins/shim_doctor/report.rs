@@ -1319,6 +1319,8 @@ fn run_json_subcommand(
 mod tests {
     use super::*;
     #[cfg(unix)]
+    use crate::execution::config_model::WorldDepsBuiltinsMode;
+    #[cfg(unix)]
     use crate::execution::install_bootstrap::current_unix_principal_and_home;
     #[cfg(unix)]
     use serial_test::serial;
@@ -1348,14 +1350,25 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn prepare_route_d_prefix(root: &Path, name: &str, packages: &[&str]) -> PathBuf {
+    fn prepare_route_d_prefix(
+        root: &Path,
+        name: &str,
+        builtins: WorldDepsBuiltinsMode,
+        packages: &[&str],
+    ) -> PathBuf {
         let prefix = root.join(name);
         fs::create_dir(&prefix).expect("create Route D report prefix");
         fs::set_permissions(&prefix, fs::Permissions::from_mode(0o700))
             .expect("secure Route D report prefix");
+        let builtins = match builtins {
+            WorldDepsBuiltinsMode::Enabled => "enabled",
+            WorldDepsBuiltinsMode::Disabled => "disabled",
+        };
         fs::write(
             prefix.join("config.yaml"),
-            "world:\n  enabled: true\n  deps:\n    builtins: disabled\n    inventory_mode: merged\n    enabled: []\n",
+            format!(
+                "world:\n  enabled: true\n  deps:\n    builtins: {builtins}\n    inventory_mode: merged\n    enabled: []\n"
+            ),
         )
         .expect("write Route D report config");
         fs::set_permissions(
@@ -1409,9 +1422,18 @@ mod tests {
             .prefix("substrate-route-d-report-")
             .tempdir_in(account_home)
             .expect("secure Route D report fixture");
-        let selected_a = prepare_route_d_prefix(temp.path(), "selected-a", &["selected-only"]);
-        let ambient_b =
-            prepare_route_d_prefix(temp.path(), "ambient-b", &["ambient-one", "ambient-two"]);
+        let selected_a = prepare_route_d_prefix(
+            temp.path(),
+            "selected-a",
+            WorldDepsBuiltinsMode::Enabled,
+            &["selected-only"],
+        );
+        let ambient_b = prepare_route_d_prefix(
+            temp.path(),
+            "ambient-b",
+            WorldDepsBuiltinsMode::Disabled,
+            &["ambient-one", "ambient-two"],
+        );
         let ambient_health = ambient_b.join("health");
         fs::create_dir(&ambient_health).expect("create conflicting ambient health fixtures");
         fs::write(
@@ -1442,10 +1464,10 @@ mod tests {
         let snapshot = section.report.expect("typed Route D report snapshot");
 
         assert_eq!(section.source.as_deref(), Some("command"));
-        // Shipped definitions remain visible alongside the selected custom package.
-        assert_eq!(snapshot.inventory_packages, 4);
+        // The four shipped packages remain visible alongside the selected custom package.
+        assert_eq!(snapshot.inventory_packages, 5);
         assert_eq!(snapshot.inventory_bundles, 1);
-        assert_eq!(snapshot.builtins, "disabled");
+        assert_eq!(snapshot.builtins, "enabled");
     }
 
     #[cfg(target_os = "linux")]
@@ -1458,7 +1480,12 @@ mod tests {
             .prefix("substrate-f5-world-deps-")
             .tempdir_in(account_home)
             .expect("secure F5 dependency fixture");
-        let selected_a = prepare_route_d_prefix(temp.path(), "selected-a", &[]);
+        let selected_a = prepare_route_d_prefix(
+            temp.path(),
+            "selected-a",
+            WorldDepsBuiltinsMode::Enabled,
+            &[],
+        );
         let health = selected_a.join("health");
         fs::create_dir(&health).expect("create selected health fixture directory");
         let carrier = route_d_carrier(&selected_a);
@@ -1495,9 +1522,10 @@ mod tests {
             carrier.host_context_commitment
         );
         assert_eq!(
-            report.inventory_packages, 3,
+            report.inventory_packages, 4,
             "fixture inventory claims must not become production truth"
         );
+        assert_eq!(report.builtins, "enabled");
         assert_eq!(
             report.applied_error.as_deref(),
             Some("passive runtime health evidence unavailable")
@@ -1614,7 +1642,12 @@ mod tests {
             .prefix("substrate-f5-world-deps-unavailable-")
             .tempdir_in(account_home)
             .expect("secure F5 unavailable fixture");
-        let selected_a = prepare_route_d_prefix(temp.path(), "selected-a", &[]);
+        let selected_a = prepare_route_d_prefix(
+            temp.path(),
+            "selected-a",
+            WorldDepsBuiltinsMode::Disabled,
+            &[],
+        );
         let health = selected_a.join("health");
         fs::create_dir(&health).expect("create selected health fixture directory");
         let carrier = route_d_carrier(&selected_a);
