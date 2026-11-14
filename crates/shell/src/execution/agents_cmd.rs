@@ -354,12 +354,15 @@ fn run_validate() -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+type ValidateObservedMetadata = (u64, u64, u32, i64, i64, i64, i64);
+
+#[cfg(target_os = "linux")]
 #[derive(PartialEq, Eq)]
 struct ValidateInputSnapshot {
     discovery: Vec<(
         PathBuf,
-        Option<(u64, u64, u32, i64, i64, i64, i64)>,
-        Option<(u64, u64, u32, i64, i64, i64, i64)>,
+        Option<ValidateObservedMetadata>,
+        Option<ValidateObservedMetadata>,
     )>,
     workspace: Option<PathBuf>,
     global_config: Option<Vec<u8>>,
@@ -372,7 +375,7 @@ struct ValidateInputSnapshot {
 fn validate_observe_metadata(
     path: &Path,
     follow: bool,
-) -> Result<Option<(u64, u64, u32, i64, i64, i64, i64)>> {
+) -> Result<Option<ValidateObservedMetadata>> {
     use std::os::unix::fs::MetadataExt;
     let result = if follow {
         fs::metadata(path)

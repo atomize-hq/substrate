@@ -1300,6 +1300,9 @@ pub(crate) fn validate_agent_files_for_bootstrap_home(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+type ValidateInventoryMetadata = (u64, u64, i64, i64, i64, i64);
+
 /// The exact inventory files used by the prospective CLI check.
 #[cfg(target_os = "linux")]
 #[derive(PartialEq, Eq)]
@@ -1309,13 +1312,13 @@ pub(crate) struct ValidateInventorySources {
         String,
         &'static str,
         PathBuf,
-        (u64, u64, i64, i64, i64, i64),
+        ValidateInventoryMetadata,
     )>,
-    directories: Vec<(PathBuf, Option<(u64, u64, i64, i64, i64, i64)>)>,
+    directories: Vec<(PathBuf, Option<ValidateInventoryMetadata>)>,
 }
 
 #[cfg(target_os = "linux")]
-fn validate_inventory_metadata(metadata: &fs::Metadata) -> (u64, u64, i64, i64, i64, i64) {
+fn validate_inventory_metadata(metadata: &fs::Metadata) -> ValidateInventoryMetadata {
     use std::os::unix::fs::MetadataExt;
     (
         metadata.dev(),
