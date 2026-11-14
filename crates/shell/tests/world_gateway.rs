@@ -1414,26 +1414,42 @@ fn world_gateway_status_human_output_omits_missing_optional_fields_without_place
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 #[test]
 fn world_gateway_disabled_state_skips_typed_runtime_bootstrap() {
     let (_temp, socket, socket_path) = gateway_socket_fixture();
     let fixture = GatewayAuthFixture::new();
-    fixture.write_global_config(gateway_config_with_codex_backend());
+    fixture.write_global_config("world:\n  enabled: false\nllm:\n  enabled: true\n  gateway: {enabled: true, mode: in_world}\n  routing: {default_backend: 'cli:codex-host'}\n");
     fixture.write_global_agent_inventory("codex.yaml", gateway_inventory_for_codex());
-    fixture.write_global_policy(gateway_policy_with_codex_host_credentials());
-    fixture.write_codex_auth_state(
-        r#"{
-  "account_id": "acct_disabled_state",
-  "access_token": "token-disabled-state"
-}"#,
+    fixture.write_global_policy(
+        r#"id: gateway-policy
+llm:
+  allowed_backends: [cli:codex-host]
+  secrets:
+    env_allowed: [SUBSTRATE_LLM_BACKEND_AUTH_CLI_CODEX_ACCESS_TOKEN, SUBSTRATE_LLM_BACKEND_AUTH_CLI_CODEX_ACCOUNT_ID]
+agents:
+  host_credentials:
+    read:
+      allowed_backends: []
+net_allowed: []
+"#,
     );
 
-    let mut cmd = fixture.command();
+    let mut cmd = fixture.authenticated_command();
     let assert = cmd
-        .env("SUBSTRATE_WORLD_ENABLED", "0")
-        .env("SUBSTRATE_WORLD", "disabled")
+        .env_clear()
+        .env("HOME", &fixture.home)
+        .env("TMPDIR", &fixture.home)
+        .env(
+            "SUBSTRATE_LLM_BACKEND_AUTH_CLI_CODEX_ACCESS_TOKEN",
+            "synthetic-disabled-token",
+        )
+        .env(
+            "SUBSTRATE_LLM_BACKEND_AUTH_CLI_CODEX_ACCOUNT_ID",
+            "synthetic-disabled-account",
+        )
         .env("SUBSTRATE_WORLD_SOCKET", &socket_path)
-        .args(["world", "gateway", "status", "--json"])
+        .args(["--no-world", "world", "gateway", "status", "--json"])
         .assert()
         .code(4)
         .stderr(predicate::str::is_empty());
@@ -1463,7 +1479,7 @@ fn world_gateway_disabled_state_skips_typed_runtime_bootstrap() {
     assert_eq!(
         socket.connection_count(),
         0,
-        "disabled state must not bootstrap the typed runtime",
+        "disabled state must not connect the legacy fixture listener",
     );
 }
 

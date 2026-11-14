@@ -2538,6 +2538,168 @@ config:
         );
     }
 
+    // Linux counterpart of the integration case: the fixed Linux socket cannot
+    // observe dispatch through SUBSTRATE_WORLD_SOCKET, so use the dispatch hook.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn world_gateway_disabled_state_skips_typed_runtime_bootstrap() {
+        use super::*;
+        use crate::execution::install_bootstrap::construct_unix_install_bootstrap_context;
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        const COMMAND: &str = "substrate world gateway status";
+        const CHILD_ROLE: &str = "__substrate_gateway_disabled_child__";
+        const COMPLETED: &str = "gateway status completed dispatch check";
+        const SYNTHETIC_TOKEN: &str = "synthetic-disabled-gateway-token";
+        const SYNTHETIC_ACCOUNT: &str = "synthetic-disabled-gateway-account";
+
+        let test_binary = std::env::current_exe().expect("resolve shell library test binary");
+        if std::env::args_os().any(|arg| arg == CHILD_ROLE) {
+            let home = PathBuf::from(std::env::var_os("HOME").expect("private fixture HOME"));
+            let fixture = home.parent().expect("private fixture root");
+            let workspace = fixture.join("workspace");
+            assert_eq!(
+                std::env::current_dir().expect("private workspace cwd"),
+                workspace
+            );
+            let carrier = construct_unix_install_bootstrap_context(
+                Some(&fixture.join("install")),
+                test_binary.as_os_str(),
+                &test_binary,
+                None,
+                &workspace,
+            )
+            .expect("construct authenticated install context from fixture prefix");
+            let mut dispatches = 0;
+            let code = run_typed_status_with_dispatch(
+                COMMAND,
+                &WorldGatewayStatusArgs { json: true },
+                false,
+                false,
+                &workspace,
+                &carrier,
+                |_, context| {
+                    dispatches += 1;
+                    Ok(synthesized_unavailable_response(context))
+                },
+            )
+            .expect("render gateway status");
+            assert_eq!(
+                dispatches, 0,
+                "disabled World must not dispatch gateway status"
+            );
+            let mut stdout = std::io::stdout().lock();
+            writeln!(stdout, "{COMPLETED}").expect("publish completed dispatch check");
+            stdout.flush().expect("flush dispatch check");
+            std::process::exit(code);
+        }
+
+        let safe_parent = {
+            let _env = crate::execution::world_env_guard();
+            ["XDG_RUNTIME_DIR", "HOME"]
+                .into_iter()
+                .filter_map(std::env::var_os)
+                .map(PathBuf::from)
+                .find(|path| path.is_absolute())
+                .expect("gateway fixture requires an absolute XDG_RUNTIME_DIR or HOME")
+        };
+        let fixture = tempfile::Builder::new()
+            .prefix("gateway-disabled-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(safe_parent)
+            .expect("create private gateway fixture under a trusted parent");
+        let _trusted_fixture = TrustedAuthorityRoot::open(fixture.path())
+            .expect("validate the exact fixture path before writing configuration");
+        let home = fixture.path().join("home");
+        let workspace = fixture.path().join("workspace");
+        let install = fixture.path().join("install");
+        let control = workspace.join(".substrate");
+        let agents = install.join("agents");
+        for path in [&home, &workspace, &install, &control, &agents] {
+            fs::create_dir(path).expect("create gateway fixture directory");
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+                .expect("secure gateway fixture directory");
+        }
+        for (path, contents) in [
+            (control.join("workspace.yaml"), "{}\n"),
+            (
+                install.join("config.yaml"),
+                "world:\n  enabled: false\nllm:\n  enabled: true\n  gateway: {enabled: true, mode: in_world}\n  routing: {default_backend: 'cli:codex-host'}\n",
+            ),
+            (
+                install.join("policy.yaml"),
+                "id: gateway-policy\nllm:\n  allowed_backends: [cli:codex-host]\n  secrets:\n    env_allowed: [SUBSTRATE_LLM_BACKEND_AUTH_CLI_CODEX_ACCESS_TOKEN, SUBSTRATE_LLM_BACKEND_AUTH_CLI_CODEX_ACCOUNT_ID]\nagents:\n  host_credentials:\n    read:\n      allowed_backends: []\nnet_allowed: []\n",
+            ),
+            (
+                agents.join("codex.yaml"),
+                "version: 3\nid: codex\nconfig:\n  enabled: true\n  kind: cli\n  placements:\n    host:\n      enabled: true\n      selection: {harness: codex, provider: openai, connection_profile: 'built_in:codex-subscription', model: codex-mini-latest}\n      cli: {runtime_family: codex, binary: codex, mode: persistent}\n      capabilities: {llm: true}\n",
+            ),
+        ] {
+            fs::write(&path, contents).expect("write gateway fixture file");
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+                .expect("secure gateway fixture file");
+        }
+        let test_name = concat!(
+            module_path!(),
+            "::world_gateway_disabled_state_skips_typed_runtime_bootstrap"
+        );
+        let test_name = test_name
+            .strip_prefix(concat!(env!("CARGO_CRATE_NAME"), "::"))
+            .expect("crate-qualified test name");
+        {
+            let mut command = assert_cmd::Command::new(&test_binary);
+            command
+                .env_clear()
+                .env("HOME", &home)
+                .env(CODEX_ACCESS_TOKEN_ENV, SYNTHETIC_TOKEN)
+                .env(CODEX_ACCOUNT_ID_ENV, SYNTHETIC_ACCOUNT)
+                .current_dir(&workspace)
+                .args([test_name, "--exact", "--nocapture", "--skip", CHILD_ROLE])
+                .timeout(Duration::from_secs(20));
+            let output = command.output().expect("capture library test child output");
+            let stdout = String::from_utf8(output.stdout).expect("gateway status stdout utf8");
+            let stderr = String::from_utf8(output.stderr).expect("gateway status stderr utf8");
+            assert_eq!(
+                output.status.code(),
+                Some(4),
+                "stdout: {stdout}; stderr: {stderr}"
+            );
+            assert!(stderr.is_empty(), "stderr must be empty: {stderr}");
+            assert!(!stdout.contains(SYNTHETIC_TOKEN) && !stdout.contains(SYNTHETIC_ACCOUNT));
+            let prefix = "\nrunning 1 test\n";
+            let payload = stdout
+                .strip_prefix(prefix)
+                .and_then(|out| out.strip_suffix(&format!("\n{COMPLETED}\n")))
+                .unwrap_or_else(|| panic!("unexpected test output envelope: {stdout:?}"));
+            let parsed: serde_json::Value =
+                serde_json::from_str(payload).expect("parse gateway status json");
+            assert_eq!(
+                parsed.pointer("/status"),
+                Some(&serde_json::json!("unavailable"))
+            );
+            assert_eq!(parsed.pointer("/client_wiring"), None);
+            assert_eq!(
+                parsed.pointer("/identity_tuple/router"),
+                Some(&serde_json::json!("substrate_gateway"))
+            );
+            assert_eq!(
+                parsed.pointer("/identity_tuple/provider"),
+                Some(&serde_json::json!("openai"))
+            );
+            assert_eq!(
+                parsed.pointer("/identity_tuple/auth_authority"),
+                Some(&serde_json::json!("codex_subscription"))
+            );
+            assert_eq!(
+                parsed.pointer("/placement_posture/execution"),
+                Some(&serde_json::json!("in_world"))
+            );
+            println!("disabled child exit=4, stderr empty, stdout follows:\n{stdout}");
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn world_gateway_missing_socket_is_classified_as_absent_state() {
