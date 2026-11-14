@@ -1076,6 +1076,7 @@ fn world_gateway_absent_state_is_explicit_for_status_sync_and_restart() {
     );
 }
 
+#[cfg(not(target_os = "linux"))]
 #[test]
 fn world_gateway_status_json_uses_typed_runtime_contract() {
     let (_temp, _socket, socket_path) = gateway_socket_fixture();
@@ -1105,6 +1106,7 @@ fn world_gateway_status_json_uses_typed_runtime_contract() {
         .stderr(predicate::str::is_empty());
 }
 
+#[cfg(not(target_os = "linux"))]
 #[test]
 fn world_gateway_status_json_publishes_tuple_and_posture_as_top_level_siblings() {
     let (_temp, _socket, socket_path) = gateway_socket_fixture_with_status(json!({
@@ -1167,6 +1169,7 @@ fn world_gateway_status_json_publishes_tuple_and_posture_as_top_level_siblings()
     );
 }
 
+#[cfg(not(target_os = "linux"))]
 #[test]
 fn world_gateway_status_allow_path_omits_deny_only_policy_detail_fields() {
     let (_temp, _socket, socket_path) = gateway_socket_fixture_with_status(json!({

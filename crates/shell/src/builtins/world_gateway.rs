@@ -2741,7 +2741,7 @@ config:
                     assert!(matches!(action, GatewayAction::Status));
                     assert!(!world_routing_disabled(context));
                     calls += 1;
-                    if case == "shape" {
+                    if matches!(case, "shape" | "typed" | "siblings" | "allow") {
                         assert!(context.request.integrated_auth.is_none());
                     } else {
                         let auth = context.request.integrated_auth.as_ref().expect("synthetic API auth");
@@ -2755,11 +2755,14 @@ config:
                         return Err(error);
                     }
                     let listener = UnixListener::bind(socket).expect("bind runtime fixture");
-                    let runtime_response = if case == "shape" {
-                        r#"{"status":"unavailable"}"#
-                    } else {
-                        r#"{"status":"unavailable","identity_tuple":{"client":"codex","router":"substrate_gateway","protocol":"openai.responses"},"placement_posture":{"execution":"in_world"}}"#
+                    let runtime_response = match case {
+                        "shape" => r#"{"status":"unavailable"}"#,
+                        "typed" => r#"{"status":"available","client_wiring":{"openai_base_url":"http://gateway.test/openai","anthropic_base_url":"http://gateway.test/anthropic"}}"#,
+                        "siblings" | "allow" => r#"{"status":"available","client_wiring":{"openai_base_url":"http://gateway.test/openai","anthropic_base_url":"http://gateway.test/anthropic"},"identity_tuple":{"client":"codex","router":"substrate_gateway","provider":"openai","auth_authority":"codex_subscription","protocol":"openai.responses"},"placement_posture":{"execution":"in_world"}}"#,
+                        "metadata" => r#"{"status":"unavailable","identity_tuple":{"client":"codex","router":"substrate_gateway","protocol":"openai.responses"},"placement_posture":{"execution":"in_world"}}"#,
+                        _ => unreachable!(),
                     };
+                    let available = matches!(case, "typed" | "siblings" | "allow");
                     let server = std::thread::spawn(move || {
                         let (mut stream, _) = listener.accept().expect("accept typed status");
                         stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -2779,13 +2782,20 @@ config:
                                 if bytes.len() >= end + 4 + length {
                                     let request: serde_json::Value = serde_json::from_slice(&bytes[end + 4..end + 4 + length]).expect("typed request JSON");
                                     assert_eq!(request.pointer("/identity_tuple/provider"), Some(&serde_json::json!("openai")));
+                                    if available {
+                                        assert_eq!(request.pointer("/identity_tuple/client"), Some(&serde_json::json!("human")));
+                                        assert_eq!(request.pointer("/identity_tuple/router"), Some(&serde_json::json!("substrate_gateway")));
+                                        assert_eq!(request.pointer("/identity_tuple/protocol"), Some(&serde_json::json!("openai.responses")));
+                                        assert_eq!(request.pointer("/placement_posture/execution"), Some(&serde_json::json!("in_world")));
+                                        assert!(request.pointer("/integrated_auth").is_none_or(serde_json::Value::is_null));
+                                    }
                                     break;
                                 }
                             }
                         }
                         write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", runtime_response.len(), runtime_response).unwrap();
                     });
-                    let response = call_gateway_status(&client, context).expect("real typed unavailable response");
+                    let response = call_gateway_status(&client, context).expect("typed runtime response");
                     server.join().expect("runtime fixture served one request");
                     augment_gateway_response(response, context)
                 },
@@ -2841,6 +2851,9 @@ config:
                 "refused" => "connection_refused_is_classified_as_transient_runtime_failure",
                 "shape" => "status_json_preserves_unavailable_shape_from_runtime",
                 "metadata" => "status_json_keeps_tuple_metadata_when_runtime_is_unavailable",
+                "typed" => "status_json_uses_typed_runtime_contract",
+                "siblings" => "status_json_publishes_tuple_and_posture_as_top_level_siblings",
+                "allow" => "status_allow_path_omits_deny_only_policy_detail_fields",
                 _ => unreachable!(),
             }
         );
@@ -2851,7 +2864,7 @@ config:
             .current_dir(workspace)
             .args([&test_name, "--exact", "--nocapture", "--skip", CHILD])
             .timeout(Duration::from_secs(20));
-        if case != "shape" {
+        if matches!(case, "refused" | "metadata") {
             command.env(OPENAI_API_KEY_ENV, KEY);
         }
         let output = command.output().expect("capture gateway status child");
@@ -2868,7 +2881,12 @@ config:
             assert!(stdout.contains("observed private Unix ECONNREFUSED"));
             assert!(stderr.contains("substrate world gateway status: transient runtime failure"));
         } else {
-            assert_eq!(output.status.code(), Some(4), "{stderr}");
+            let available = matches!(case, "typed" | "siblings" | "allow");
+            assert_eq!(
+                output.status.code(),
+                Some(if available { 0 } else { 4 }),
+                "{stderr}"
+            );
             assert!(stderr.is_empty(), "{stderr}");
             let payload = stdout
                 .strip_prefix("\nrunning 1 test\n")
@@ -2876,17 +2894,95 @@ config:
                 .unwrap_or_else(|| panic!("unexpected test output envelope: {stdout:?}"));
             let parsed: serde_json::Value =
                 serde_json::from_str(payload).expect("parse complete gateway status json");
-            let expected = if case == "shape" {
-                serde_json::json!({"status":"unavailable", "identity_tuple":{"client":"human","router":"substrate_gateway","protocol":"openai.responses","provider":"openai"}, "placement_posture":{"execution":"in_world"}})
+            if available {
+                if case == "typed" {
+                    for expected in [
+                        r#""status":"available""#,
+                        r#""client_wiring":{"openai_base_url":"http://gateway.test/openai","anthropic_base_url":"http://gateway.test/anthropic"}"#,
+                        r#""identity_tuple":{"client":"human","router":"substrate_gateway","protocol":"openai.responses","provider":"openai"}"#,
+                        r#""placement_posture":{"execution":"in_world"}"#,
+                    ] {
+                        assert!(payload.contains(expected), "missing {expected}: {payload}");
+                    }
+                } else {
+                    assert_eq!(
+                        parsed.pointer("/client_wiring"),
+                        Some(&serde_json::json!({
+                            "openai_base_url": "http://gateway.test/openai",
+                            "anthropic_base_url": "http://gateway.test/anthropic"
+                        }))
+                    );
+                    assert_eq!(
+                        parsed.pointer("/identity_tuple"),
+                        Some(&serde_json::json!({
+                            "client": "codex", "router": "substrate_gateway", "provider": "openai",
+                            "auth_authority": "codex_subscription", "protocol": "openai.responses"
+                        }))
+                    );
+                    assert_eq!(
+                        parsed.pointer("/status"),
+                        Some(&serde_json::json!("available"))
+                    );
+                    assert_eq!(
+                        parsed.pointer("/identity_tuple/router"),
+                        Some(&serde_json::json!("substrate_gateway"))
+                    );
+                    assert_eq!(
+                        parsed.pointer("/placement_posture/execution"),
+                        Some(&serde_json::json!("in_world"))
+                    );
+                    if case == "siblings" {
+                        assert_eq!(
+                            parsed.pointer("/identity_tuple/client"),
+                            Some(&serde_json::json!("codex"))
+                        );
+                        assert!(
+                            parsed.pointer("/client_wiring/identity_tuple").is_none(),
+                            "identity tuple must stay top-level: {parsed}"
+                        );
+                        assert!(
+                            parsed.pointer("/client_wiring/placement_posture").is_none(),
+                            "placement posture must stay top-level: {parsed}"
+                        );
+                    } else {
+                        for deny_only_pointer in
+                            ["/tuple_policy", "/denied_by", "/detail", "/policy_decision"]
+                        {
+                            assert!(parsed.pointer(deny_only_pointer).is_none(), "allow-path status output must omit deny-only field `{deny_only_pointer}`: {parsed}");
+                        }
+                    }
+                }
             } else {
-                serde_json::json!({"status":"unavailable", "identity_tuple":{"client":"codex","router":"substrate_gateway","protocol":"openai.responses"}, "placement_posture":{"execution":"in_world"}})
-            };
-            assert_eq!(parsed, expected);
+                let expected = if case == "shape" {
+                    serde_json::json!({"status":"unavailable", "identity_tuple":{"client":"human","router":"substrate_gateway","protocol":"openai.responses","provider":"openai"}, "placement_posture":{"execution":"in_world"}})
+                } else {
+                    serde_json::json!({"status":"unavailable", "identity_tuple":{"client":"codex","router":"substrate_gateway","protocol":"openai.responses"}, "placement_posture":{"execution":"in_world"}})
+                };
+                assert_eq!(parsed, expected);
+            }
         }
         println!(
             "case={case}, child exit={:?}, stdout:\n{stdout}stderr:\n{stderr}",
             output.status.code()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn world_gateway_status_json_uses_typed_runtime_contract() {
+        private_gateway_status_case("typed");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn world_gateway_status_json_publishes_tuple_and_posture_as_top_level_siblings() {
+        private_gateway_status_case("siblings");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn world_gateway_status_allow_path_omits_deny_only_policy_detail_fields() {
+        private_gateway_status_case("allow");
     }
 
     #[cfg(target_os = "linux")]
