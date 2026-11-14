@@ -996,6 +996,7 @@ fn gateway_socket_fixture_with_status(
     (temp, socket, socket_path)
 }
 
+#[cfg(not(target_os = "linux"))]
 fn gateway_unavailable_socket_fixture() -> (TempDir, AgentSocket, std::path::PathBuf) {
     let temp = short_socket_tempdir("sub-gwu-");
     let socket_path = temp.path().join("agent.sock");
@@ -1017,6 +1018,7 @@ fn gateway_unavailable_socket_fixture() -> (TempDir, AgentSocket, std::path::Pat
     (temp, socket, socket_path)
 }
 
+#[cfg(not(target_os = "linux"))]
 fn stale_gateway_socket_path() -> (TempDir, std::path::PathBuf) {
     let temp = short_socket_tempdir("sub-gws-");
     let socket_path = temp.path().join("agent.sock");
@@ -1221,6 +1223,7 @@ fn world_gateway_status_allow_path_omits_deny_only_policy_detail_fields() {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 #[test]
 fn world_gateway_status_json_preserves_unavailable_shape_from_runtime() {
     let (_temp, _socket, socket_path) = gateway_unavailable_socket_fixture();
@@ -1247,6 +1250,7 @@ fn world_gateway_status_json_preserves_unavailable_shape_from_runtime() {
         .stderr(predicate::str::is_empty());
 }
 
+#[cfg(not(target_os = "linux"))]
 #[test]
 fn world_gateway_status_json_keeps_tuple_metadata_when_runtime_is_unavailable() {
     let (_temp, _socket, socket_path) = gateway_socket_fixture_with_status(json!({
@@ -1506,6 +1510,7 @@ fn world_gateway_missing_socket_is_classified_as_absent_state() {
         ));
 }
 
+#[cfg(not(target_os = "linux"))]
 #[test]
 fn world_gateway_connection_refused_is_classified_as_transient_runtime_failure() {
     let (_temp, socket_path) = stale_gateway_socket_path();

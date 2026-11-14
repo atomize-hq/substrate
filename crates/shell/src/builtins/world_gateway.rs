@@ -2700,6 +2700,213 @@ config:
         }
     }
 
+    // Linux uses the authenticated context with a private typed transport; the
+    // production endpoint selection remains fixed to /run/substrate.sock.
+    #[cfg(target_os = "linux")]
+    fn private_gateway_status_case(case: &str) {
+        use super::*;
+        use crate::execution::install_bootstrap::construct_unix_install_bootstrap_context;
+        use std::io::{ErrorKind, Read, Write};
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+        use std::time::Duration;
+
+        const COMMAND: &str = "substrate world gateway status";
+        const CHILD: &str = "__private_gateway_status_child__";
+        const COMPLETE: &str = "private gateway status dispatch completed";
+        const KEY: &str = "synthetic-private-gateway-status-key";
+        let binary = std::env::current_exe().expect("resolve shell library test binary");
+        if std::env::args_os().any(|arg| arg == CHILD) {
+            let home = PathBuf::from(std::env::var_os("HOME").expect("private fixture HOME"));
+            let root = home.parent().expect("private fixture root");
+            let workspace = root.join("workspace");
+            assert_eq!(std::env::current_dir().unwrap(), workspace);
+            let carrier = construct_unix_install_bootstrap_context(
+                Some(&root.join("install")),
+                binary.as_os_str(),
+                &binary,
+                None,
+                &workspace,
+            )
+            .expect("construct authenticated fixture install context");
+            let socket = Path::new("status.sock");
+            if case == "refused" {
+                drop(UnixListener::bind(socket).expect("bind stale private socket"));
+            }
+            let client = AgentClient::unix_socket(socket).expect("private typed Unix client");
+            let mut calls = 0;
+            let code = run_typed_status_with_dispatch(
+                COMMAND, &WorldGatewayStatusArgs { json: case != "refused" }, false, true,
+                &workspace, &carrier, |action, context| {
+                    assert!(matches!(action, GatewayAction::Status));
+                    assert!(!world_routing_disabled(context));
+                    calls += 1;
+                    if case == "shape" {
+                        assert!(context.request.integrated_auth.is_none());
+                    } else {
+                        let auth = context.request.integrated_auth.as_ref().expect("synthetic API auth");
+                        assert_eq!(auth.backend_id, "api:openai-world");
+                        assert_eq!(auth.api_env.as_ref().unwrap().env.get(OPENAI_API_KEY_ENV).map(String::as_str), Some(KEY));
+                    }
+                    if case == "refused" {
+                        let error = call_gateway_status(&client, context).expect_err("stale socket must refuse connection");
+                        assert!(error.chain().any(|cause| cause.downcast_ref::<std::io::Error>().is_some_and(|err| err.kind() == ErrorKind::ConnectionRefused && err.raw_os_error() == Some(libc::ECONNREFUSED))), "expected ECONNREFUSED: {error:#}");
+                        println!("observed private Unix ECONNREFUSED");
+                        return Err(error);
+                    }
+                    let listener = UnixListener::bind(socket).expect("bind runtime fixture");
+                    let runtime_response = if case == "shape" {
+                        r#"{"status":"unavailable"}"#
+                    } else {
+                        r#"{"status":"unavailable","identity_tuple":{"client":"codex","router":"substrate_gateway","protocol":"openai.responses"},"placement_posture":{"execution":"in_world"}}"#
+                    };
+                    let server = std::thread::spawn(move || {
+                        let (mut stream, _) = listener.accept().expect("accept typed status");
+                        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                        let mut bytes = Vec::new();
+                        let mut buf = [0u8; 4096];
+                        loop {
+                            let n = stream.read(&mut buf).expect("read typed HTTP request");
+                            assert!(n > 0, "incomplete HTTP request");
+                            bytes.extend_from_slice(&buf[..n]);
+                            if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let header = std::str::from_utf8(&bytes[..end]).unwrap();
+                                assert!(header.starts_with("POST /v1/gateway/status "));
+                                let length: usize = header.lines().find_map(|line| {
+                                    let (name, value) = line.split_once(':')?;
+                                    name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse().unwrap())
+                                }).expect("content length");
+                                if bytes.len() >= end + 4 + length {
+                                    let request: serde_json::Value = serde_json::from_slice(&bytes[end + 4..end + 4 + length]).expect("typed request JSON");
+                                    assert_eq!(request.pointer("/identity_tuple/provider"), Some(&serde_json::json!("openai")));
+                                    break;
+                                }
+                            }
+                        }
+                        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", runtime_response.len(), runtime_response).unwrap();
+                    });
+                    let response = call_gateway_status(&client, context).expect("real typed unavailable response");
+                    server.join().expect("runtime fixture served one request");
+                    augment_gateway_response(response, context)
+                },
+            ).expect("render gateway status");
+            assert_eq!(
+                calls, 1,
+                "authenticated enabled World dispatches exactly once"
+            );
+            writeln!(std::io::stdout(), "{COMPLETE}").unwrap();
+            std::io::stdout().flush().unwrap();
+            std::process::exit(code);
+        }
+        let safe_parent = {
+            let _env = crate::execution::world_env_guard();
+            ["XDG_RUNTIME_DIR", "HOME"]
+                .into_iter()
+                .filter_map(std::env::var_os)
+                .map(PathBuf::from)
+                .find(|path| path.is_absolute())
+                .expect("gateway fixture requires an absolute XDG_RUNTIME_DIR or HOME")
+        };
+        let fixture = tempfile::Builder::new()
+            .prefix("gateway-status-three-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(safe_parent)
+            .expect("private fixture");
+        let _trusted =
+            TrustedAuthorityRoot::open(fixture.path()).expect("validate fixture authority");
+        let home = fixture.path().join("home");
+        let workspace = fixture.path().join("workspace");
+        let install = fixture.path().join("install");
+        let control = workspace.join(".substrate");
+        let agents = install.join("agents");
+        for path in [&home, &workspace, &install, &control, &agents] {
+            fs::create_dir(path).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        for (path, contents) in [
+            (control.join("workspace.yaml"), "{}\n"),
+            (install.join("config.yaml"), "world: {enabled: true}\nllm:\n  enabled: true\n  gateway: {enabled: true, mode: in_world}\n  routing: {default_backend: 'api:openai-world'}\n"),
+            (install.join("policy.yaml"), "id: gateway-policy\nllm:\n  allowed_backends: [api:openai-world]\n  secrets:\n    env_allowed: [OPENAI_API_KEY]\nnet_allowed: []\n"),
+            (agents.join("openai.yaml"), "version: 3\nid: openai\nconfig:\n  enabled: true\n  kind: api\n  placements:\n    world:\n      enabled: true\n      api:\n        base_url: https://api.openai.com/v1\n        auth: {env: [OPENAI_API_KEY]}\n      capabilities: {llm: true}\n"),
+        ] {
+            fs::write(&path, contents).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let test_name = format!(
+            "{}::world_gateway_{}",
+            module_path!()
+                .strip_prefix(concat!(env!("CARGO_CRATE_NAME"), "::"))
+                .unwrap(),
+            match case {
+                "refused" => "connection_refused_is_classified_as_transient_runtime_failure",
+                "shape" => "status_json_preserves_unavailable_shape_from_runtime",
+                "metadata" => "status_json_keeps_tuple_metadata_when_runtime_is_unavailable",
+                _ => unreachable!(),
+            }
+        );
+        let mut command = assert_cmd::Command::new(binary);
+        command
+            .env_clear()
+            .env("HOME", home)
+            .current_dir(workspace)
+            .args([&test_name, "--exact", "--nocapture", "--skip", CHILD])
+            .timeout(Duration::from_secs(20));
+        if case != "shape" {
+            command.env(OPENAI_API_KEY_ENV, KEY);
+        }
+        let output = command.output().expect("capture gateway status child");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(!stdout.contains(KEY) && !stderr.contains(KEY));
+        assert_eq!(
+            stdout.lines().filter(|line| *line == COMPLETE).count(),
+            1,
+            "{stdout}\n{stderr}"
+        );
+        if case == "refused" {
+            assert_eq!(output.status.code(), Some(3), "{stderr}");
+            assert!(stdout.contains("observed private Unix ECONNREFUSED"));
+            assert!(stderr.contains("substrate world gateway status: transient runtime failure"));
+        } else {
+            assert_eq!(output.status.code(), Some(4), "{stderr}");
+            assert!(stderr.is_empty(), "{stderr}");
+            let payload = stdout
+                .strip_prefix("\nrunning 1 test\n")
+                .and_then(|out| out.strip_suffix(&format!("\n{COMPLETE}\n")))
+                .unwrap_or_else(|| panic!("unexpected test output envelope: {stdout:?}"));
+            let parsed: serde_json::Value =
+                serde_json::from_str(payload).expect("parse complete gateway status json");
+            let expected = if case == "shape" {
+                serde_json::json!({"status":"unavailable", "identity_tuple":{"client":"human","router":"substrate_gateway","protocol":"openai.responses","provider":"openai"}, "placement_posture":{"execution":"in_world"}})
+            } else {
+                serde_json::json!({"status":"unavailable", "identity_tuple":{"client":"codex","router":"substrate_gateway","protocol":"openai.responses"}, "placement_posture":{"execution":"in_world"}})
+            };
+            assert_eq!(parsed, expected);
+        }
+        println!(
+            "case={case}, child exit={:?}, stdout:\n{stdout}stderr:\n{stderr}",
+            output.status.code()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn world_gateway_connection_refused_is_classified_as_transient_runtime_failure() {
+        private_gateway_status_case("refused");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn world_gateway_status_json_preserves_unavailable_shape_from_runtime() {
+        private_gateway_status_case("shape");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn world_gateway_status_json_keeps_tuple_metadata_when_runtime_is_unavailable() {
+        private_gateway_status_case("metadata");
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn world_gateway_missing_socket_is_classified_as_absent_state() {
