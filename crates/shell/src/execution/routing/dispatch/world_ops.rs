@@ -3692,16 +3692,22 @@ mod tests {
         fs::create_dir(&selected_prefix).expect("create selected prefix");
         fs::set_permissions(&selected_prefix, fs::Permissions::from_mode(0o700))
             .expect("secure selected prefix");
+        let config_path = selected_prefix.join("config.yaml");
         fs::write(
-            selected_prefix.join("config.yaml"),
+            &config_path,
             "world:\n  enabled: true\n  deps:\n    builtins: disabled\n    inventory_mode: merged\n    enabled: []\n",
         )
         .expect("write selected config");
+        fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600))
+            .expect("secure selected config");
+        let policy_path = selected_prefix.join("policy.yaml");
         fs::write(
-            selected_prefix.join("policy.yaml"),
+            &policy_path,
             "id: selected-policy\nnet_allowed: [selected.example]\nworld_fs:\n  host_visible: false\n  write:\n    enabled: false\n  fail_closed:\n    routing: true\n",
         )
         .expect("write selected policy");
+        fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o600))
+            .expect("secure selected policy");
 
         let launch_cwd = temp.path().join("workspace");
         fs::create_dir_all(launch_cwd.join(".substrate")).expect("create workspace metadata");
