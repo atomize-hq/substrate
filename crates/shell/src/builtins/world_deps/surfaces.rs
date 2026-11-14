@@ -476,48 +476,16 @@ fn run_current_install(
     args: &WorldDepsCurrentInstallArgs,
     #[cfg(unix)] context: &AuthenticatedWorldDepsContextV1,
 ) -> Result<()> {
-    #[cfg(unix)]
-    let (cwd, cfg) = (context.launch_cwd(), context.effective_config());
-    #[cfg(not(unix))]
-    let cwd = env::current_dir().unwrap_or_else(|_| ".".into());
-    #[cfg(not(unix))]
-    let cfg = config_model::resolve_effective_config(&cwd, &Default::default())
-        .context("failed to resolve effective config")?;
-    let global_deps_dir =
-        if cfg.world.deps.inventory_mode == config_model::WorldDepsInventoryMode::Merged {
-            #[cfg(unix)]
-            {
-                Some(context.global_deps_dir().to_path_buf())
-            }
-            #[cfg(not(unix))]
-            {
-                Some(substrate_paths::substrate_home()?.join("deps"))
-            }
-        } else {
-            None
-        };
-    let view = resolve_current_inventory_view(cwd, cfg, global_deps_dir.as_deref())?;
-
-    let plan = compute_install_plan_v1(&view, &args.item_names)?;
-    if args.verbose {
-        let mut expanded = expand_items_to_packages_v1(&view, &args.item_names)?;
-        expanded.sort();
-        eprintln!("substrate: note: expanded packages: {}", expanded.join(","));
-    }
-
-    preflight_runtime_system_requirements_v1(
-        &plan.apt,
-        &plan.pacman_packages,
+    let Some((view, plan)) = prepare_live_current_install_plan(
+        CurrentInstallSelection::Named(&args.item_names),
         args.dry_run,
         args.verbose,
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         context,
-    )?;
-
-    if args.dry_run {
-        print_install_plan_v1(&plan);
+    )?
+    else {
         return Ok(());
-    }
+    };
 
     apply_install_plan_v1(
         &view,
@@ -540,6 +508,82 @@ fn run_current_sync(
     args: &WorldDepsCurrentSyncArgs,
     #[cfg(unix)] context: &AuthenticatedWorldDepsContextV1,
 ) -> Result<()> {
+    let Some((view, plan)) = prepare_live_current_install_plan(
+        CurrentInstallSelection::Sync { all: args.all },
+        args.dry_run,
+        args.verbose,
+        #[cfg(unix)]
+        context,
+    )?
+    else {
+        return Ok(());
+    };
+
+    apply_install_plan_v1(
+        &view,
+        &plan,
+        ApplyInstallMode::SyncEnabled,
+        #[cfg(target_os = "linux")]
+        context,
+    )?;
+    println!("World deps synced");
+    println!("substrate: note: applied effective enabled deps list for this directory (sources: workspace, global, defaults as applicable)");
+    println!("substrate: hint: run 'substrate world deps current list applied' to verify");
+    Ok(())
+}
+
+enum CurrentInstallSelection<'a> {
+    Named(&'a [String]),
+    Sync { all: bool },
+}
+
+type RuntimeSystemProbeExchange<'a> =
+    dyn FnMut(&str, &str, &str) -> Result<WorldCommandOutputV1> + 'a;
+
+struct RuntimeSystemProbe<'a> {
+    skip_apt: fn() -> bool,
+    skip_pacman: fn() -> bool,
+    exchange: &'a mut RuntimeSystemProbeExchange<'a>,
+}
+
+fn prepare_live_current_install_plan(
+    selection: CurrentInstallSelection<'_>,
+    dry_run: bool,
+    verbose: bool,
+    #[cfg(unix)] context: &AuthenticatedWorldDepsContextV1,
+) -> Result<Option<(InventoryViewV1, InstallPlanV1)>> {
+    let mut exchange = |command: &str, cwd: &str, profile: &str| {
+        run_world_command_output_for_deps_with_profile(
+            command,
+            Some(cwd),
+            Some(profile),
+            #[cfg(target_os = "linux")]
+            context,
+        )
+    };
+    prepare_current_install_plan(
+        selection,
+        dry_run,
+        verbose,
+        #[cfg(unix)]
+        context,
+        &mut RuntimeSystemProbe {
+            skip_apt: runtime_apt_preflight_disabled_v1,
+            skip_pacman: runtime_pacman_preflight_disabled_v1,
+            exchange: &mut exchange,
+        },
+        &mut |line| println!("{line}"),
+    )
+}
+
+fn prepare_current_install_plan(
+    selection: CurrentInstallSelection<'_>,
+    dry_run: bool,
+    verbose: bool,
+    #[cfg(unix)] context: &AuthenticatedWorldDepsContextV1,
+    probe: &mut RuntimeSystemProbe<'_>,
+    stdout: &mut dyn FnMut(&str),
+) -> Result<Option<(InventoryViewV1, InstallPlanV1)>> {
     #[cfg(unix)]
     let (cwd, cfg) = (context.launch_cwd(), context.effective_config());
     #[cfg(not(unix))]
@@ -562,19 +606,25 @@ fn run_current_sync(
         };
     let view = resolve_current_inventory_view(cwd, cfg, global_deps_dir.as_deref())?;
 
-    let item_names: Vec<String> = if args.all {
-        let mut out: Vec<String> = Vec::new();
-        out.extend(view.packages.keys().cloned());
-        out.extend(view.bundles.keys().cloned());
-        out.sort();
-        out
-    } else {
-        cfg.world.deps.enabled.clone()
+    let all_items;
+    let item_names = match selection {
+        CurrentInstallSelection::Named(items) => items,
+        CurrentInstallSelection::Sync { all: false } => &cfg.world.deps.enabled,
+        CurrentInstallSelection::Sync { all: true } => {
+            let mut items: Vec<String> = view
+                .packages
+                .keys()
+                .chain(view.bundles.keys())
+                .cloned()
+                .collect();
+            items.sort();
+            all_items = items;
+            &all_items
+        }
     };
-
-    let plan = compute_install_plan_v1(&view, &item_names)?;
-    if args.verbose {
-        let mut expanded = expand_items_to_packages_v1(&view, &item_names)?;
+    let plan = compute_install_plan_v1(&view, item_names)?;
+    if verbose {
+        let mut expanded = expand_items_to_packages_v1(&view, item_names)?;
         expanded.sort();
         eprintln!("substrate: note: expanded packages: {}", expanded.join(","));
     }
@@ -582,28 +632,18 @@ fn run_current_sync(
     preflight_runtime_system_requirements_v1(
         &plan.apt,
         &plan.pacman_packages,
-        args.dry_run,
-        args.verbose,
-        #[cfg(target_os = "linux")]
-        context,
+        dry_run,
+        verbose,
+        probe,
+        stdout,
     )?;
 
-    if args.dry_run {
-        print_install_plan_v1(&plan);
-        return Ok(());
+    if dry_run {
+        print_install_plan_v1(&plan, stdout);
+        return Ok(None);
     }
 
-    apply_install_plan_v1(
-        &view,
-        &plan,
-        ApplyInstallMode::SyncEnabled,
-        #[cfg(target_os = "linux")]
-        context,
-    )?;
-    println!("World deps synced");
-    println!("substrate: note: applied effective enabled deps list for this directory (sources: workspace, global, defaults as applicable)");
-    println!("substrate: hint: run 'substrate world deps current list applied' to verify");
-    Ok(())
+    Ok(Some((view, plan)))
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -790,36 +830,38 @@ fn preflight_runtime_system_requirements_v1(
     pacman_requirements: &[String],
     dry_run: bool,
     verbose: bool,
-    #[cfg(target_os = "linux")] context: &AuthenticatedWorldDepsContextV1,
+    probe: &mut RuntimeSystemProbe<'_>,
+    stdout: &mut dyn FnMut(&str),
 ) -> Result<()> {
     if apt_requirements.is_empty() && pacman_requirements.is_empty() {
         return Ok(());
     }
 
     if dry_run {
-        print_normalized_apt_requirements_v1(apt_requirements);
-        print_normalized_pacman_requirements_v1(pacman_requirements);
+        for requirement in apt_requirements {
+            stdout(&render_apt_requirement_v1(requirement));
+        }
+        for requirement in pacman_requirements {
+            stdout(requirement);
+        }
     }
 
-    let apt_statuses = if apt_requirements.is_empty() || runtime_apt_preflight_disabled_v1() {
+    let apt_statuses = if apt_requirements.is_empty() || (probe.skip_apt)() {
         None
     } else {
         Some(probe_world_apt_requirements_v1(
             apt_requirements,
-            #[cfg(target_os = "linux")]
-            context,
+            probe.exchange,
         )?)
     };
-    let pacman_statuses =
-        if pacman_requirements.is_empty() || runtime_pacman_preflight_disabled_v1() {
-            None
-        } else {
-            Some(probe_world_pacman_requirements_v1(
-                pacman_requirements,
-                #[cfg(target_os = "linux")]
-                context,
-            )?)
-        };
+    let pacman_statuses = if pacman_requirements.is_empty() || (probe.skip_pacman)() {
+        None
+    } else {
+        Some(probe_world_pacman_requirements_v1(
+            pacman_requirements,
+            probe.exchange,
+        )?)
+    };
 
     let apt_missing = apt_statuses
         .as_ref()
@@ -869,18 +911,6 @@ fn runtime_pacman_preflight_disabled_v1() -> bool {
     )
 }
 
-fn print_normalized_apt_requirements_v1(requirements: &[AptSpecV1]) {
-    for requirement in requirements {
-        println!("{}", render_apt_requirement_v1(requirement));
-    }
-}
-
-fn print_normalized_pacman_requirements_v1(requirements: &[String]) {
-    for requirement in requirements {
-        println!("{requirement}");
-    }
-}
-
 fn render_apt_requirement_v1(requirement: &AptSpecV1) -> String {
     match &requirement.version {
         Some(version) if !version.trim().is_empty() => format!("{}={version}", requirement.name),
@@ -890,14 +920,12 @@ fn render_apt_requirement_v1(requirement: &AptSpecV1) -> String {
 
 fn probe_world_apt_requirements_v1(
     requirements: &[AptSpecV1],
-    #[cfg(target_os = "linux")] context: &AuthenticatedWorldDepsContextV1,
+    exchange: &mut RuntimeSystemProbeExchange<'_>,
 ) -> Result<Vec<AptRequirementProbeStatusV1>> {
-    let out = run_world_command_output_for_deps_with_profile(
+    let out = exchange(
         &build_world_apt_probe_command_v1(requirements),
-        Some("/tmp"),
-        Some("world-deps-probe"),
-        #[cfg(target_os = "linux")]
-        context,
+        "/tmp",
+        "world-deps-probe",
     )
     .map_err(classify_world_backend_error)?;
 
@@ -999,14 +1027,12 @@ struct PacmanRequirementProbeStatusV1 {
 
 fn probe_world_pacman_requirements_v1(
     requirements: &[String],
-    #[cfg(target_os = "linux")] context: &AuthenticatedWorldDepsContextV1,
+    exchange: &mut RuntimeSystemProbeExchange<'_>,
 ) -> Result<Vec<PacmanRequirementProbeStatusV1>> {
-    let out = run_world_command_output_for_deps_with_profile(
+    let out = exchange(
         &build_world_pacman_probe_command_v1(requirements),
-        Some("/tmp"),
-        Some("world-deps-probe"),
-        #[cfg(target_os = "linux")]
-        context,
+        "/tmp",
+        "world-deps-probe",
     )
     .map_err(classify_world_backend_error)?;
 
@@ -1875,6 +1901,389 @@ exit {exit_code}{ending}"#
             fs::read(ambient_b.join("config.yaml")).expect("read ambient config after"),
             ambient_before
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    mod wdp3 {
+        use super::*;
+        use std::cell::RefCell;
+        use std::collections::BTreeMap;
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+        const APT_PROBE: &str = r#"set +e
+probe_pkg() {
+  pkg_name="$1"
+  expected_version="$2"
+  if ! command -v dpkg-query >/dev/null 2>&1; then
+    printf '__SUBSTRATE_WDAP1__ %s 0 -\n' "$pkg_name"
+    return 0
+  fi
+  output="$(dpkg-query -W -f='${Status} ${Version}\n' "$pkg_name" 2>/dev/null || true)"
+  case "$output" in
+    install\ ok\ installed\ *)
+      installed_version="${output#install ok installed }"
+      if [ -n "$expected_version" ] && [ "$installed_version" != "$expected_version" ]; then
+        printf '__SUBSTRATE_WDAP1__ %s 0 %s\n' "$pkg_name" "$installed_version"
+      else
+        printf '__SUBSTRATE_WDAP1__ %s 1 %s\n' "$pkg_name" "$installed_version"
+      fi
+      ;;
+    *)
+      printf '__SUBSTRATE_WDAP1__ %s 0 -\n' "$pkg_name"
+      ;;
+  esac
+}
+probe_pkg 'nodejs' ''
+probe_pkg 'npm' ''
+exit 0
+"#;
+
+        const PACMAN_PROBE: &str = r#"set +e
+probe_pkg() {
+  pkg_name="$1"
+  if ! command -v pacman >/dev/null 2>&1; then
+    printf '__SUBSTRATE_WDAP1__ %s 0\n' "$pkg_name"
+    return 0
+  fi
+  if pacman -Q "$pkg_name" >/dev/null 2>&1; then
+    printf '__SUBSTRATE_WDAP1__ %s 1\n' "$pkg_name"
+  else
+    printf '__SUBSTRATE_WDAP1__ %s 0\n' "$pkg_name"
+  fi
+}
+probe_pkg 'alpm'
+probe_pkg 'curl'
+exit 0
+"#;
+
+        const APT_PRESENT: &str =
+            "__SUBSTRATE_WDAP1__ nodejs 1 20.0.0-1\n__SUBSTRATE_WDAP1__ npm 1 10.0.0-1\n";
+        const PACMAN_PRESENT: &str = "__SUBSTRATE_WDAP1__ alpm 1\n__SUBSTRATE_WDAP1__ curl 1\n";
+        const INSTALL_REQUIREMENTS: &str = "nodejs\nnpm\nalpm\ncurl\n";
+        const SYNC_REQUIREMENTS: &str = "nodejs\nnpm\n";
+
+        struct Fixture {
+            directory: TempDir,
+            context: AuthenticatedWorldDepsContextV1,
+        }
+
+        impl Fixture {
+            fn new(global_enabled: &str, workspace_enabled: &str) -> Self {
+                let (principal, account_home) =
+                    current_unix_principal_and_home().expect("current Unix principal");
+                let transport_api_types::PlatformPrincipalV1::Unix { account, uid } = principal
+                else {
+                    panic!("expected Unix principal");
+                };
+                let directory = Builder::new()
+                    .prefix("substrate-wdp3-")
+                    .tempdir_in(account_home)
+                    .expect("secure WDP3 fixture");
+                let prefix = directory.path().join("selected-prefix");
+                fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&prefix)
+                    .expect("secure selected prefix");
+                let workspace = directory.path().join("workspace");
+                let scoped_deps = workspace.join(".substrate/deps");
+
+                write_fixture(
+                    &prefix.join("config.yaml"),
+                    &format!(
+                        "world:\n  deps:\n    builtins: disabled\n    inventory_mode: merged\n    enabled: {global_enabled}\n"
+                    ),
+                );
+                write_fixture(
+                    &workspace.join(".substrate/workspace.yaml"),
+                    &format!("world:\n  deps:\n    enabled: {workspace_enabled}\n"),
+                );
+                let deps = prefix.join("deps");
+                for (name, entrypoints, apt, probe) in [
+                    ("node", r#"["node"]"#, "nodejs", "node --version"),
+                    (
+                        "npm",
+                        r#"["npm", "npx"]"#,
+                        "npm",
+                        "npm --version && npx --version",
+                    ),
+                ] {
+                    write_fixture(
+                        &deps.join(format!("packages/{name}.yaml")),
+                        &format!(
+                            "version: 1\nname: {name}\nrunnable: true\nentrypoints: {entrypoints}\ninstall:\n  method: apt\n  apt:\n    - name: {apt}\nprobe:\n  command: \"{probe}\"\n"
+                        ),
+                    );
+                }
+                write_fixture(
+                    &deps.join("bundles/node-runtime.yaml"),
+                    "version: 1\nname: node-runtime\npackages: [node, npm]\n",
+                );
+                write_fixture(
+                    &deps.join("packages/pacman-tool.yaml"),
+                    "version: 1\nname: pacman-tool\nrunnable: false\ninstall:\n  method: pacman\n  pacman: [curl, alpm]\n",
+                );
+                for (inventory, name) in [(&deps, "bun"), (&scoped_deps, "workspace-tool")] {
+                    write_fixture(
+                        &inventory.join(format!("packages/{name}.yaml")),
+                        &format!(
+                            "version: 1\nname: {name}\nrunnable: true\nentrypoints: [{name}]\ninstall:\n  method: script\n  script_path: ../scripts/{name}.sh\nprobe:\n  command: {name} --version\n"
+                        ),
+                    );
+                    write_fixture(
+                        &inventory.join(format!("scripts/{name}.sh")),
+                        "#!/bin/sh\nexit 97\n",
+                    );
+                }
+
+                let install_context = InstallBootstrapContextV1::new_unix(
+                    prefix.to_str().expect("UTF-8 selected prefix"),
+                    &account,
+                    uid,
+                )
+                .expect("valid install context");
+                let carrier = InstallBootstrapContextCarrierV1::from_context(install_context)
+                    .expect("committed install context");
+                let context =
+                    crate::builtins::world_deps::bind_authenticated_world_deps_context_v1(
+                        &carrier,
+                        &workspace,
+                        &config_model::CliConfigOverrides::default(),
+                    )
+                    .expect("bind authenticated WDP3 context");
+                assert_eq!(context.global_deps_dir(), deps);
+                assert_eq!(context.launch_cwd(), workspace);
+
+                Self { directory, context }
+            }
+        }
+
+        fn write_fixture(path: &Path, contents: &str) {
+            fs::create_dir_all(path.parent().expect("fixture file parent"))
+                .expect("create fixture directory");
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .expect("create private fixture file")
+                .write_all(contents.as_bytes())
+                .expect("write fixture file");
+        }
+
+        fn snapshot(path: &Path) -> BTreeMap<PathBuf, (u32, Option<Vec<u8>>)> {
+            let mut entries = BTreeMap::new();
+            for entry in fs::read_dir(path).expect("read fixture directory") {
+                let path = entry.expect("fixture entry").path();
+                let metadata = fs::symlink_metadata(&path).expect("fixture metadata");
+                let contents = if metadata.is_dir() {
+                    entries.extend(snapshot(&path));
+                    None
+                } else {
+                    assert!(metadata.is_file(), "unexpected fixture entry: {path:?}");
+                    Some(fs::read(&path).expect("fixture file contents"))
+                };
+                entries.insert(path, (metadata.permissions().mode(), contents));
+            }
+            entries
+        }
+
+        fn dry_run(
+            fixture: &Fixture,
+            selection: CurrentInstallSelection<'_>,
+            normalized_requirements: &str,
+            exchanges: &[(&str, Result<&str, &str>)],
+        ) -> (Result<Option<(InventoryViewV1, InstallPlanV1)>>, String) {
+            let before = snapshot(fixture.directory.path());
+            let output = RefCell::new(String::new());
+            let mut expected = exchanges.iter();
+            let mut exchange = |command: &str, cwd: &str, profile: &str| {
+                let (expected_command, response) =
+                    expected.next().expect("unexpected runtime probe");
+                assert_eq!(cwd, "/tmp");
+                assert_eq!(profile, "world-deps-probe");
+                assert_eq!(command, *expected_command, "exact read-only package probe");
+                assert_eq!(*output.borrow(), normalized_requirements);
+                response
+                    .map(|stdout| WorldCommandOutputV1 {
+                        exit: 0,
+                        stdout: stdout.to_owned(),
+                        stderr: String::new(),
+                    })
+                    .map_err(|reason| anyhow!("{reason}"))
+            };
+            let result = prepare_current_install_plan(
+                selection,
+                true,
+                false,
+                &fixture.context,
+                &mut RuntimeSystemProbe {
+                    skip_apt: || false,
+                    skip_pacman: || false,
+                    exchange: &mut exchange,
+                },
+                &mut |line| {
+                    let mut output = output.borrow_mut();
+                    output.push_str(line);
+                    output.push('\n');
+                },
+            );
+            assert!(expected.next().is_none(), "expected every runtime probe");
+            assert_eq!(before, snapshot(fixture.directory.path()));
+            (result, output.into_inner())
+        }
+
+        #[test]
+        #[serial]
+        fn test_current_install_dry_run_prints_deterministic_plan_and_orders_apt_before_scripts() {
+            let fixture = Fixture::new("[]", "[]");
+            let items = ["node-runtime", "pacman-tool", "bun"].map(String::from);
+            let installed = [
+                (APT_PROBE, Ok(APT_PRESENT)),
+                (PACMAN_PROBE, Ok(PACMAN_PRESENT)),
+            ];
+            let (first, first_output) = dry_run(
+                &fixture,
+                CurrentInstallSelection::Named(&items),
+                INSTALL_REQUIREMENTS,
+                &installed,
+            );
+            let (second, second_output) = dry_run(
+                &fixture,
+                CurrentInstallSelection::Named(&items),
+                INSTALL_REQUIREMENTS,
+                &installed,
+            );
+            assert!(first.expect("report install dry-run").is_none());
+            assert!(second.expect("report repeated install dry-run").is_none());
+            assert_eq!(first_output, second_output);
+            assert_eq!(
+                first_output,
+                concat!(
+                    "nodejs\nnpm\nalpm\ncurl\n",
+                    "World deps plan (dry-run)\n",
+                    "APT:\n  - nodejs\n  - npm\n",
+                    "PACMAN:\n  - alpm\n  - curl\n",
+                    "SCRIPT:\n  - bun\n",
+                ),
+            );
+
+            let (missing, output) = dry_run(
+                &fixture,
+                CurrentInstallSelection::Named(&items),
+                INSTALL_REQUIREMENTS,
+                &[
+                    (APT_PROBE, Ok(APT_PRESENT)),
+                    (
+                        PACMAN_PROBE,
+                        Ok("__SUBSTRATE_WDAP1__ alpm 1\n__SUBSTRATE_WDAP1__ curl 0\n"),
+                    ),
+                ],
+            );
+            let missing = missing.expect_err("unsatisfied pacman requirement");
+            assert!(missing.is::<WorldDepsUnmetPrerequisiteError>());
+            assert_eq!(world_deps_exit_code(&missing), 4);
+            assert_eq!(
+                missing.to_string(),
+                concat!(
+                    "substrate: system-package world deps are not satisfied in this world.\n",
+                    "substrate: provision system packages during world enable, then retry.\n",
+                    "substrate world enable --provision-deps\n",
+                    "Substrate will not mutate the host OS.\n",
+                    "substrate: unsatisfied pacman requirements: curl",
+                ),
+            );
+            assert_eq!(output, INSTALL_REQUIREMENTS);
+
+            let readiness_error = "world-service readiness: Connection refused";
+            let (unavailable, output) = dry_run(
+                &fixture,
+                CurrentInstallSelection::Named(&items),
+                INSTALL_REQUIREMENTS,
+                &[(APT_PROBE, Err(readiness_error))],
+            );
+            let unavailable = unavailable.expect_err("backend must be ready before planning");
+            assert_eq!(
+                world_backend_unavailable_reason(&unavailable).as_deref(),
+                Some(readiness_error)
+            );
+            assert_eq!(world_deps_exit_code(&unavailable), 3);
+            assert_eq!(output, INSTALL_REQUIREMENTS);
+        }
+
+        #[test]
+        #[serial]
+        fn test_current_sync_dry_run_prints_plan_for_effective_enabled_set() {
+            let fixture = Fixture::new(
+                "[node-runtime, bun, bun]",
+                "[node-runtime, node, workspace-tool]",
+            );
+            assert_eq!(
+                fixture.context.effective_config().world.deps.enabled,
+                ["node-runtime", "bun", "node", "workspace-tool"],
+            );
+            let installed = [(APT_PROBE, Ok(APT_PRESENT))];
+            let (first, first_output) = dry_run(
+                &fixture,
+                CurrentInstallSelection::Sync { all: false },
+                SYNC_REQUIREMENTS,
+                &installed,
+            );
+            let (second, second_output) = dry_run(
+                &fixture,
+                CurrentInstallSelection::Sync { all: false },
+                SYNC_REQUIREMENTS,
+                &installed,
+            );
+            assert!(first.expect("report sync dry-run").is_none());
+            assert!(second.expect("report repeated sync dry-run").is_none());
+            assert_eq!(first_output, second_output);
+            assert_eq!(
+                first_output,
+                concat!(
+                    "nodejs\nnpm\n",
+                    "World deps plan (dry-run)\n",
+                    "APT:\n  - nodejs\n  - npm\n",
+                    "PACMAN: -\n",
+                    "SCRIPT:\n  - bun\n  - workspace-tool\n",
+                ),
+            );
+
+            let (missing, output) = dry_run(
+                &fixture,
+                CurrentInstallSelection::Sync { all: false },
+                SYNC_REQUIREMENTS,
+                &[(APT_PROBE, Ok("__SUBSTRATE_WDAP1__ npm 1 10.0.0-1\n"))],
+            );
+            let missing = missing.expect_err("required APT result omitted");
+            assert!(missing.is::<WorldDepsUnmetPrerequisiteError>());
+            assert_eq!(world_deps_exit_code(&missing), 4);
+            assert_eq!(
+                missing.to_string(),
+                concat!(
+                    "substrate: system-package world deps are not satisfied in this world.\n",
+                    "substrate: provision system packages during world enable, then retry.\n",
+                    "substrate world enable --provision-deps\n",
+                    "Substrate will not mutate the host OS.\n",
+                    "substrate: unsatisfied APT requirements: nodejs",
+                ),
+            );
+            assert_eq!(output, SYNC_REQUIREMENTS);
+
+            let scripts_only = ["bun".to_string()];
+            let (empty, output) = dry_run(
+                &fixture,
+                CurrentInstallSelection::Named(&scripts_only),
+                "",
+                &[],
+            );
+            assert!(empty
+                .expect("report without runtime requirements")
+                .is_none());
+            assert_eq!(
+                output,
+                "World deps plan (dry-run)\nAPT: -\nPACMAN: -\nSCRIPT:\n  - bun\n",
+            );
+        }
     }
 
     #[test]
@@ -3693,8 +4102,8 @@ fn expand_items_to_packages_v1(
     Ok(out)
 }
 
-fn print_install_plan_v1(plan: &InstallPlanV1) {
-    println!("World deps plan (dry-run)");
+fn print_install_plan_v1(plan: &InstallPlanV1, stdout: &mut dyn FnMut(&str)) {
+    stdout("World deps plan (dry-run)");
 
     let apt_items: Vec<String> = plan
         .apt
@@ -3704,34 +4113,34 @@ fn print_install_plan_v1(plan: &InstallPlanV1) {
             None => spec.name.clone(),
         })
         .collect();
-    print_plan_list_v1("APT", &apt_items);
-    print_plan_list_v1("PACMAN", &plan.pacman_packages);
-    print_plan_list_v1("SCRIPT", &plan.script_packages);
+    print_plan_list_v1("APT", &apt_items, stdout);
+    print_plan_list_v1("PACMAN", &plan.pacman_packages, stdout);
+    print_plan_list_v1("SCRIPT", &plan.script_packages, stdout);
 
     if plan.manual_packages.is_empty() {
         return;
     }
-    println!("MANUAL (blocked):");
+    stdout("MANUAL (blocked):");
     for pkg in &plan.manual_packages {
-        println!("  - {}", pkg.name);
+        stdout(&format!("  - {}", pkg.name));
         let instructions = pkg.manual_instructions.trim();
         if instructions.is_empty() {
             continue;
         }
         for line in instructions.lines() {
-            println!("      {line}");
+            stdout(&format!("      {line}"));
         }
     }
 }
 
-fn print_plan_list_v1(label: &str, items: &[String]) {
+fn print_plan_list_v1(label: &str, items: &[String], stdout: &mut dyn FnMut(&str)) {
     if items.is_empty() {
-        println!("{label}: -");
+        stdout(&format!("{label}: -"));
         return;
     }
-    println!("{label}:");
+    stdout(&format!("{label}:"));
     for item in items {
-        println!("  - {item}");
+        stdout(&format!("  - {item}"));
     }
 }
 

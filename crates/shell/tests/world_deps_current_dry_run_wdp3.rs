@@ -2,11 +2,16 @@
 
 mod support;
 
-use support::{substrate_command_for_home, AgentSocket, ShellEnvFixture, SocketResponse};
+#[cfg(target_os = "linux")]
+use support::substrate_command_for_secure_home;
+use support::ShellEnvFixture;
+#[cfg(not(target_os = "linux"))]
+use support::{substrate_command_for_home, AgentSocket, SocketResponse};
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "linux"))]
 use tempfile::Builder;
 
 fn write_file(path: &Path, contents: &str) {
@@ -38,6 +43,7 @@ fn assert_contains_case_insensitive(haystack: &str, needle: &str) {
     );
 }
 
+#[cfg(not(target_os = "linux"))]
 fn assert_before(haystack: &str, a: &str, b: &str) {
     let pos_a = haystack.find(a).unwrap_or_else(|| {
         panic!("expected output to contain {a:?}, output={haystack:?}");
@@ -63,14 +69,17 @@ fn workspace_root(fixture: &ShellEnvFixture) -> PathBuf {
     fixture.home().join("ws")
 }
 
+#[cfg(not(target_os = "linux"))]
 fn workspace_config_path(workspace_root: &Path) -> PathBuf {
     workspace_root.join(".substrate/workspace.yaml")
 }
 
+#[cfg(not(target_os = "linux"))]
 fn fake_world_bin_dir(fixture: &ShellEnvFixture) -> PathBuf {
     fixture.home().join("fake-world-bin")
 }
 
+#[cfg(not(target_os = "linux"))]
 fn install_fake_apt_probe_tools(fixture: &ShellEnvFixture) {
     let bin_dir = fake_world_bin_dir(fixture);
     fs::create_dir_all(&bin_dir).expect("create fake world bin");
@@ -102,6 +111,7 @@ esac
     fs::set_permissions(bin_dir.join("dpkg-query"), perms).expect("chmod");
 }
 
+#[cfg(not(target_os = "linux"))]
 fn install_fake_pacman_probe_tools(fixture: &ShellEnvFixture) {
     let bin_dir = fake_world_bin_dir(fixture);
     fs::create_dir_all(&bin_dir).expect("create fake world bin");
@@ -135,6 +145,7 @@ esac
     fs::set_permissions(bin_dir.join("pacman"), perms).expect("chmod");
 }
 
+#[cfg(not(target_os = "linux"))]
 fn start_world_socket_host_execute(prefix: &str) -> (tempfile::TempDir, PathBuf, AgentSocket) {
     let sock_tmp = Builder::new()
         .prefix(prefix)
@@ -148,6 +159,7 @@ fn start_world_socket_host_execute(prefix: &str) -> (tempfile::TempDir, PathBuf,
     (sock_tmp, socket_path, socket)
 }
 
+#[cfg(not(target_os = "linux"))]
 fn seed_global_inventory(fixture: &ShellEnvFixture) {
     write_file(
         &global_deps_dir(fixture).join("packages/node.yaml"),
@@ -238,6 +250,7 @@ fn write_global_config_builtins_disabled(fixture: &ShellEnvFixture, extra_yaml: 
     );
 }
 
+#[cfg(not(target_os = "linux"))]
 #[test]
 fn test_current_install_dry_run_prints_deterministic_plan_and_orders_apt_before_scripts() {
     let fixture = ShellEnvFixture::new();
@@ -329,6 +342,7 @@ fn test_current_install_dry_run_prints_deterministic_plan_and_orders_apt_before_
     );
 }
 
+#[cfg(not(target_os = "linux"))]
 #[test]
 fn test_current_sync_dry_run_prints_plan_for_effective_enabled_set() {
     let fixture = ShellEnvFixture::new();
@@ -420,10 +434,14 @@ fn test_current_sync_dry_run_prints_plan_for_effective_enabled_set() {
 
 #[test]
 fn test_current_install_dry_run_surfaces_manual_items_as_blocked() {
+    #[cfg(target_os = "linux")]
+    let fixture = ShellEnvFixture::new_secure();
+    #[cfg(not(target_os = "linux"))]
     let fixture = ShellEnvFixture::new();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(&ws_root).expect("create ws root");
 
+    #[cfg(not(target_os = "linux"))]
     seed_global_inventory(&fixture);
     write_file(
         &global_deps_dir(&fixture).join("packages/asdf-node.yaml"),
@@ -442,20 +460,34 @@ probe:
     );
     write_global_config_builtins_disabled(&fixture, "    enabled: []\n");
 
-    let missing_socket = ws_root.join("missing.sock");
-
-    let mut cmd = substrate_command_for_home(&fixture);
-    cmd.current_dir(&ws_root)
-        .env("SUBSTRATE_WORLD_SOCKET", &missing_socket)
-        .env("SUBSTRATE_SOCKET_ACTIVATION_OVERRIDE", "manual")
-        .args([
-            "world",
-            "deps",
-            "current",
-            "install",
-            "asdf-node",
-            "--dry-run",
-        ]);
+    #[cfg(target_os = "linux")]
+    let configs_before = {
+        let workspace_config = ws_root.join(".substrate/workspace.yaml");
+        write_file(&workspace_config, "world:\n  deps:\n    enabled: []\n");
+        [global_config_path(&fixture), workspace_config].map(|path| {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+                .expect("secure authenticated fixture config");
+            let contents = fs::read(&path).expect("read dry-run fixture config");
+            (path, contents)
+        })
+    };
+    #[cfg(target_os = "linux")]
+    let mut cmd = substrate_command_for_secure_home(&fixture);
+    #[cfg(not(target_os = "linux"))]
+    let mut cmd = {
+        let mut cmd = substrate_command_for_home(&fixture);
+        cmd.env("SUBSTRATE_WORLD_SOCKET", ws_root.join("missing.sock"))
+            .env("SUBSTRATE_SOCKET_ACTIVATION_OVERRIDE", "manual");
+        cmd
+    };
+    cmd.current_dir(&ws_root).args([
+        "world",
+        "deps",
+        "current",
+        "install",
+        "asdf-node",
+        "--dry-run",
+    ]);
     let out = cmd.output().expect("run substrate");
     assert!(
         out.status.success(),
@@ -469,4 +501,22 @@ probe:
     assert_contains_case_insensitive(&stdout, "manual");
     assert_contains(&stdout, "MANUAL_TOKEN");
     assert_contains_case_insensitive(&stdout, "blocked");
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        stdout,
+        concat!(
+            "World deps plan (dry-run)\n",
+            "APT: -\nPACMAN: -\nSCRIPT: -\n",
+            "MANUAL (blocked):\n",
+            "  - asdf-node\n",
+            "      MANUAL_TOKEN: install node via asdf inside the world",
+        ),
+    );
+    #[cfg(target_os = "linux")]
+    for (path, before) in configs_before {
+        assert_eq!(
+            fs::read(&path).expect("read dry-run fixture config"),
+            before
+        );
+    }
 }
