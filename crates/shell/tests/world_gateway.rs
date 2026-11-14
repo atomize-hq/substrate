@@ -608,11 +608,12 @@ fn assert_gateway_lifecycle_api_env_auth(request: &RecordedGatewayLifecycleReque
 }
 
 fn gateway_inventory_for_codex() -> &'static str {
-    r#"version: 2
+    r#"version: 3
 id: codex
 config:
   enabled: true
   kind: cli
+  protocol: substrate.agent.session
   placements:
     host:
       enabled: true
@@ -629,6 +630,7 @@ config:
         event_stream: true
         llm: true
         mcp_client: false
+      selection: {harness: codex, provider: test, connection_profile: "global:test", model: test-model}
 "#
 }
 
