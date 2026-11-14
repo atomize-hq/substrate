@@ -256,13 +256,11 @@ fn command_mode_world_consistency_v1_routes_both_c_and_pipe_via_world_socket() {
 fn command_mode_world_consistency_v1_nonpty_request_carries_canonical_net_allowed() {
     ensure_substrate_built();
 
-    let temp = temp_dir("substrate-c5-net-allowed-nonpty-");
-    let home = temp.path().join("home");
-    let project = temp.path().join("project");
+    let fixture = support::ShellEnvFixture::new_secure();
+    let home = fixture.home().to_path_buf();
+    let project = home.join("project");
     let substrate_home = home.join(".substrate");
-    fs::create_dir_all(&home).expect("create home");
     fs::create_dir_all(&project).expect("create project");
-    fs::create_dir_all(&substrate_home).expect("create substrate home");
     fs::write(home.join(".substrate/trace.jsonl"), "").expect("seed trace");
     write_profile(&project);
     write_policy_with_net_allowed(
@@ -286,6 +284,8 @@ fn command_mode_world_consistency_v1_nonpty_request_carries_canonical_net_allowe
     );
 
     let out = substrate_base_command(&project, &home, &substrate_home, &sock)
+        .arg("--install-prefix")
+        .arg(&substrate_home)
         .arg("-c")
         .arg("echo __C5_NET_ALLOWED_NONPTY__")
         .output()
