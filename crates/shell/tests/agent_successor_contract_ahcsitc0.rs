@@ -6075,7 +6075,41 @@ fn agent_doctor_fails_at_runtime_realizability_when_selected_cli_mode_is_per_req
 
 #[test]
 fn production_runtime_snapshot_writes_remain_centralized_in_state_store() {
+    // Match the complete path-only helper so edits inside it put its markers back in scope.
+    const AUTO_ATTACH_PATH_CALCULATION: &str = r#"
+#[cfg(target_os = "linux")]
+fn state_store_authority_home(store: &AgentRuntimeStateStore) -> Result<PathBuf> {
+    let sessions_dir = store.sessions_dir();
+    let home = sessions_dir
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "owner_unreachable: auto-attach StateStore has no bound bootstrap-home ancestor"
+            )
+        })?;
+    if sessions_dir != home.join("run").join("agent-hub").join("sessions") {
+        anyhow::bail!(
+            "owner_unreachable: auto-attach StateStore bootstrap-home binding is malformed"
+        );
+    }
+    Ok(home.to_path_buf())
+}
+"#;
+    const STORE_TESTS_DECLARATION: &str = r#"
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[path = "store_tests.rs"]
+mod tests;
+"#;
+
     let src_root = repo_root().join("crates/shell/src");
+    let auto_attach = src_root.join("execution/agent_runtime/auto_attach.rs");
+    let store_tests =
+        src_root.join("execution/agent_runtime/host_session_authority/store_tests.rs");
+    let store_declares_test_fixture =
+        read_repo_file("crates/shell/src/execution/agent_runtime/host_session_authority/store.rs")
+            .ends_with(STORE_TESTS_DECLARATION);
     let forbidden_markers = [
         "join(\"agent-hub\")",
         "join(\"handles\")",
@@ -6089,8 +6123,12 @@ fn production_runtime_snapshot_writes_remain_centralized_in_state_store() {
     let offenders = collect_rust_files(&src_root)
         .into_iter()
         .filter(|path| path.file_name().and_then(|name| name.to_str()) != Some("state_store.rs"))
+        .filter(|path| !store_declares_test_fixture || *path != store_tests)
         .filter_map(|path| {
-            let source = read_production_shell_source_without_inline_tests(&path);
+            let mut source = read_production_shell_source_without_inline_tests(&path);
+            if path == auto_attach {
+                source = source.replacen(AUTO_ATTACH_PATH_CALCULATION, "\n", 1);
+            }
             let hits = forbidden_markers
                 .iter()
                 .copied()
@@ -6108,7 +6146,8 @@ fn production_runtime_snapshot_writes_remain_centralized_in_state_store() {
 
     assert!(
         offenders.is_empty(),
-        "production callers outside state_store.rs must not reach flat compatibility parent/participant/lease or legacy handle paths directly: {}",
+        "Flat compatibility session, participant, and lease writes belong in state_store.rs. \
+         Legacy handles are read-only compatibility input. Suspicious production path markers\n{}",
         offenders.join(" | ")
     );
 }
