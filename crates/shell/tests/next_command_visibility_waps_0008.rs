@@ -5,9 +5,10 @@ mod support;
 use support::{AgentSocket, ShellEnvFixture, SocketResponse};
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tempfile::{Builder, TempDir};
@@ -21,9 +22,10 @@ struct Waps0008Fixture {
 
 impl Waps0008Fixture {
     fn new() -> Self {
-        let shell = ShellEnvFixture::new();
+        let shell = ShellEnvFixture::new_secure();
         let socket_dir = Builder::new()
             .prefix("substrate-waps-0008-sock-")
+            .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in("/tmp")
             .expect("failed to create socket tempdir");
         let socket_path = socket_dir.path().join("substrate.sock");
@@ -72,13 +74,19 @@ impl Waps0008Fixture {
         fs::write(self.workspace_policy_path(), contents).expect("write workspace policy.yaml");
     }
 
-    fn spawn_pipe_shell(&self, trace_log: &Path) -> std::process::Child {
+    fn spawn_pipe_shell(&self, trace_log: &Path) -> PipeShell {
         support::ensure_substrate_built();
 
+        let stdout = tempfile::tempfile().expect("create stdout capture");
+        let stderr = tempfile::tempfile().expect("create stderr capture");
         let mut cmd = Command::new(support::binary_path());
         cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stdout(Stdio::from(
+                stdout.try_clone().expect("clone stdout capture"),
+            ))
+            .stderr(Stdio::from(
+                stderr.try_clone().expect("clone stderr capture"),
+            ))
             .current_dir(&self.project_dir)
             .env("TMPDIR", support::common::shared_tmpdir())
             .env("HOME", self.shell.home())
@@ -87,6 +95,7 @@ impl Waps0008Fixture {
             .env("SUBSTRATE_HOME", self.substrate_home())
             .env("SHIM_TRACE_LOG", trace_log)
             .env("SUBSTRATE_WORLD_SOCKET", self.socket_path())
+            .env_remove("SUBSTRATE_FORCE_PTY")
             .env_remove("SUBSTRATE_WORLD")
             .env_remove("SUBSTRATE_WORLD_ENABLED")
             .env_remove("SUBSTRATE_WORLD_ID")
@@ -97,13 +106,152 @@ impl Waps0008Fixture {
             .env_remove("SUBSTRATE_SHIM_DEPLOY_DIR")
             .env_remove("SHIM_ORIGINAL_PATH")
             .env_remove("PATH_BEFORE_SUBSTRATE_SHIM")
+            .arg("--install-prefix")
+            .arg(self.substrate_home())
             .arg("--shim-skip");
 
-        cmd.spawn().expect("spawn substrate pipe shell")
+        PipeShell {
+            child: Some(cmd.spawn().expect("spawn substrate pipe shell")),
+            stdout,
+            stderr,
+        }
+    }
+}
+
+// Own the child through every assertion and fixture write, including unwinding. File-backed
+// captures cannot fill a pipe or require a reader thread to join after a descendant inherits it.
+struct PipeShell {
+    child: Option<Child>,
+    stdout: fs::File,
+    stderr: fs::File,
+}
+
+impl PipeShell {
+    fn output(&mut self, status: Option<ExitStatus>) -> String {
+        fn read_capture(file: &mut fs::File) -> String {
+            let mut bytes = Vec::new();
+            match file
+                .seek(SeekFrom::Start(0))
+                .and_then(|_| file.read_to_end(&mut bytes))
+            {
+                Ok(_) => String::from_utf8_lossy(&bytes).into_owned(),
+                Err(error) => format!("<failed to read capture: {error}>"),
+            }
+        }
+        let status = status.map_or_else(|| "unavailable".to_string(), |status| status.to_string());
+        format!(
+            "status={status}, stdout={:?}, stderr={:?}",
+            read_capture(&mut self.stdout),
+            read_capture(&mut self.stderr)
+        )
+    }
+
+    fn stop(&mut self) -> String {
+        let Some(mut child) = self.child.take() else {
+            return "child already reaped".into();
+        };
+        drop(child.stdin.take());
+        let mut errors = Vec::new();
+        match child.try_wait() {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                if let Err(error) = child.kill() {
+                    errors.push(format!("kill: {error}"));
+                }
+            }
+            Err(error) => {
+                errors.push(format!("try_wait: {error}"));
+                if let Err(error) = child.kill() {
+                    errors.push(format!("kill: {error}"));
+                }
+            }
+        }
+        let status = match child.wait() {
+            Ok(status) => Some(status),
+            Err(error) => {
+                errors.push(format!("wait: {error}"));
+                None
+            }
+        };
+        format!("{}; cleanup errors: {errors:?}", self.output(status))
+    }
+
+    fn fail(
+        &mut self,
+        stage: &str,
+        records: &Arc<Mutex<Vec<serde_json::Value>>>,
+        detail: &str,
+    ) -> ! {
+        let count = records.lock().map(|guard| guard.len()).unwrap_or(0);
+        let output = self.stop();
+        panic!("{stage}: {detail}; recorded execute requests: {count}; {output}");
+    }
+
+    fn send(&mut self, command: &str, records: &Arc<Mutex<Vec<serde_json::Value>>>) {
+        let stdin = self
+            .child
+            .as_mut()
+            .expect("child already reaped")
+            .stdin
+            .as_mut()
+            .expect("child stdin");
+        let result = stdin
+            .write_all(format!("{command}\n").as_bytes())
+            .and_then(|_| stdin.flush());
+        if let Err(error) = result {
+            self.fail(command, records, &format!("write/flush failed: {error}"));
+        }
+    }
+
+    fn close(&mut self, records: &Arc<Mutex<Vec<serde_json::Value>>>) {
+        drop(
+            self.child
+                .as_mut()
+                .expect("child already reaped")
+                .stdin
+                .take(),
+        );
+        let start = Instant::now();
+        loop {
+            match self
+                .child
+                .as_mut()
+                .expect("child already reaped")
+                .try_wait()
+            {
+                Ok(Some(status)) => {
+                    self.child
+                        .take()
+                        .expect("child already reaped")
+                        .wait()
+                        .expect("reap substrate");
+                    let output = self.output(Some(status));
+                    assert!(
+                        status.success(),
+                        "substrate pipe shell failed on close: {output}"
+                    );
+                    return;
+                }
+                Ok(None) if start.elapsed() < Duration::from_secs(5) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Ok(None) => self.fail("close", records, "timed out waiting for child exit"),
+                Err(error) => self.fail("close", records, &format!("try_wait failed: {error}")),
+            }
+        }
+    }
+}
+
+impl Drop for PipeShell {
+    fn drop(&mut self) {
+        if self.child.is_some() {
+            eprintln!("substrate child cleanup during unwind: {}", self.stop());
+        }
     }
 }
 
 fn wait_for_records(
+    child: &mut PipeShell,
     records: &Arc<Mutex<Vec<serde_json::Value>>>,
     expected: usize,
     timeout: Duration,
@@ -114,10 +262,31 @@ fn wait_for_records(
         if len >= expected {
             return;
         }
+        match child
+            .child
+            .as_mut()
+            .expect("child already reaped")
+            .try_wait()
+        {
+            Ok(Some(_)) => child.fail(
+                "request wait",
+                records,
+                &format!("child exited before request {expected}"),
+            ),
+            Ok(None) => {}
+            Err(error) => child.fail(
+                "request wait",
+                records,
+                &format!("try_wait failed: {error}"),
+            ),
+        }
         std::thread::sleep(Duration::from_millis(10));
     }
-    let len = records.lock().map(|guard| guard.len()).unwrap_or(0);
-    panic!("timed out waiting for {expected} recorded execute requests; got {len}");
+    child.fail(
+        "request wait",
+        records,
+        &format!("timed out waiting for {expected} recorded execute requests"),
+    );
 }
 
 #[test]
@@ -147,11 +316,8 @@ fn waps_0008_policy_patch_edits_visible_to_next_command() {
 
     let trace_log = fixture.shell.home().join(".substrate/trace.jsonl");
     let mut child = fixture.spawn_pipe_shell(&trace_log);
-    let mut stdin = child.stdin.take().expect("child stdin");
-
-    writeln!(stdin, "echo first").expect("write first command");
-    stdin.flush().expect("flush first command");
-    wait_for_records(&records, 1, Duration::from_secs(5));
+    child.send("echo first", &records);
+    wait_for_records(&mut child, &records, 1, Duration::from_secs(5));
 
     // Flip to read_only + require_world. Change file size to guarantee cache invalidation even if
     // filesystem mtime is coarse.
@@ -159,22 +325,24 @@ fn waps_0008_policy_patch_edits_visible_to_next_command() {
         "world_fs:\n  host_visible: true\n  write:\n    enabled: false\n  fail_closed:\n    routing: true\n\nmetadata:\n  test_marker: waps-0008\n",
     );
 
-    writeln!(stdin, "echo second").expect("write second command");
-    stdin.flush().expect("flush second command");
-    wait_for_records(&records, 2, Duration::from_secs(5));
+    child.send("echo second", &records);
+    wait_for_records(&mut child, &records, 2, Duration::from_secs(5));
 
-    drop(stdin);
-    let output = child.wait_with_output().expect("wait for substrate");
-    assert!(
-        output.status.success(),
-        "expected substrate pipe shell to exit successfully: {output:?}"
-    );
+    child.close(&records);
 
     let records = records.lock().expect("records lock");
     assert_eq!(
         records.len(),
         2,
         "expected exactly two world-service execute requests"
+    );
+    assert_eq!(
+        records[0].get("cmd").and_then(|v| v.as_str()),
+        Some("echo first")
+    );
+    assert_eq!(
+        records[1].get("cmd").and_then(|v| v.as_str()),
+        Some("echo second")
     );
     let write_enabled_1 = records[0]
         .pointer("/policy_snapshot/world_fs/write/enabled")
@@ -218,11 +386,8 @@ fn waps_0008_config_edits_visible_to_next_command() {
 
     let trace_log = fixture.shell.home().join(".substrate/trace.jsonl");
     let mut child = fixture.spawn_pipe_shell(&trace_log);
-    let mut stdin = child.stdin.take().expect("child stdin");
-
-    writeln!(stdin, "echo first").expect("write first command");
-    stdin.flush().expect("flush first command");
-    wait_for_records(&records, 1, Duration::from_secs(5));
+    child.send("echo first", &records);
+    wait_for_records(&mut child, &records, 1, Duration::from_secs(5));
 
     // Edit both config.yaml and workspace.yaml; workspace patch should take precedence.
     fixture.write_global_config_patch(
@@ -230,22 +395,24 @@ fn waps_0008_config_edits_visible_to_next_command() {
     );
     fixture.write_workspace_config_patch("policy:\n  mode: enforce\n\n# waps-0008-workspace\n");
 
-    writeln!(stdin, "echo second").expect("write second command");
-    stdin.flush().expect("flush second command");
-    wait_for_records(&records, 2, Duration::from_secs(5));
+    child.send("echo second", &records);
+    wait_for_records(&mut child, &records, 2, Duration::from_secs(5));
 
-    drop(stdin);
-    let output = child.wait_with_output().expect("wait for substrate");
-    assert!(
-        output.status.success(),
-        "expected substrate pipe shell to exit successfully: {output:?}"
-    );
+    child.close(&records);
 
     let records = records.lock().expect("records lock");
     assert_eq!(
         records.len(),
         2,
         "expected exactly two world-service execute requests"
+    );
+    assert_eq!(
+        records[0].get("cmd").and_then(|v| v.as_str()),
+        Some("echo first")
+    );
+    assert_eq!(
+        records[1].get("cmd").and_then(|v| v.as_str()),
+        Some("echo second")
     );
 
     let mode_1 = records[0]
