@@ -129,13 +129,11 @@ fn short_socket_dir(prefix: &str) -> TempDir {
 fn command_mode_world_consistency_v1_routes_both_c_and_pipe_via_world_socket() {
     ensure_substrate_built();
 
-    let temp = temp_dir("substrate-c5-command-mode-");
-    let home = temp.path().join("home");
-    let project = temp.path().join("project");
+    let fixture = support::ShellEnvFixture::new_secure();
+    let home = fixture.home().to_path_buf();
+    let project = home.join("project");
     let substrate_home = home.join(".substrate");
-    fs::create_dir_all(&home).expect("create home");
     fs::create_dir_all(&project).expect("create project");
-    fs::create_dir_all(&substrate_home).expect("create substrate home");
     fs::write(home.join(".substrate/trace.jsonl"), "").expect("seed trace");
     write_profile(&project);
     write_policy(&substrate_home);
@@ -159,6 +157,8 @@ fn command_mode_world_consistency_v1_routes_both_c_and_pipe_via_world_socket() {
         .env("USERPROFILE", &home)
         .env("SUBSTRATE_HOME", &substrate_home)
         .env("SUBSTRATE_MANAGER_MANIFEST", manager_manifest_path())
+        .arg("--install-prefix")
+        .arg(&substrate_home)
         .env("SUBSTRATE_CAGED", "0")
         .arg("--uncaged")
         .env("SHIM_TRACE_LOG", home.join(".substrate/trace.jsonl"))
@@ -197,6 +197,8 @@ fn command_mode_world_consistency_v1_routes_both_c_and_pipe_via_world_socket() {
         .env("USERPROFILE", &home)
         .env("SUBSTRATE_HOME", &substrate_home)
         .env("SUBSTRATE_MANAGER_MANIFEST", manager_manifest_path())
+        .arg("--install-prefix")
+        .arg(&substrate_home)
         .env("SUBSTRATE_CAGED", "0")
         .arg("--uncaged")
         .env("SHIM_TRACE_LOG", home.join(".substrate/trace.jsonl"))
@@ -237,6 +239,16 @@ fn command_mode_world_consistency_v1_routes_both_c_and_pipe_via_world_socket() {
         "expected both -c and pipe mode to issue world-service execute requests; recorded={}",
         recorded.len()
     );
+    for marker in ["__C5_C_MODE__", "__C5_PIPE_MODE__"] {
+        assert!(
+            recorded.iter().any(|request| request
+                .get("cmd")
+                .and_then(|cmd| cmd.as_str())
+                .is_some_and(|cmd| cmd.contains(marker))),
+            "expected world-service execute request for {marker}; count={}",
+            recorded.len()
+        );
+    }
 }
 
 #[test]
