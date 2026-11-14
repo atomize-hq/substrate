@@ -210,9 +210,14 @@ impl GatewayAuthFixture {
     }
 
     fn world_api_policy_status_command(&self) -> assert_cmd::Command {
+        self.world_api_status_command(&[WORLD_POLICY_API_ENV])
+    }
+
+    fn world_api_status_command(&self, auth_env: &[&str]) -> assert_cmd::Command {
         self.write_global_config(&gateway_config_with_default_backend(
             WORLD_POLICY_BACKEND_ID,
         ));
+        let auth_env = auth_env.join(", ");
         self.write_global_agent_inventory(
             "openai.yaml",
             &format!(
@@ -226,7 +231,7 @@ config:
       enabled: true
       api:
         base_url: https://gateway-test.invalid/v1
-        auth: {{env: [{WORLD_POLICY_API_ENV}]}}
+        auth: {{env: [{auth_env}]}}
       capabilities: {{llm: true}}
 "#
             ),
@@ -655,24 +660,6 @@ config:
     auth:
       env:
         - OPENAI_API_KEY
-  capabilities:
-    llm: true
-    mcp_client: false
-"#
-}
-
-fn gateway_inventory_for_openai_multi_env() -> &'static str {
-    r#"version: 1
-id: openai
-config:
-  enabled: true
-  kind: api
-  api:
-    base_url: https://api.openai.com/v1
-    auth:
-      env:
-        - OPENAI_API_KEY
-        - OPENAI_ORG_ID
   capabilities:
     llm: true
     mcp_client: false
@@ -2145,16 +2132,13 @@ fn world_gateway_lifecycle_requests_emit_api_env_auth_when_allowed() {
 #[test]
 fn world_gateway_openai_env_auth_blocked_by_policy_uses_exit_code_5() {
     let fixture = GatewayAuthFixture::new();
-    fixture.write_global_config(gateway_config_with_generic_backend());
-    fixture.write_global_agent_inventory("openai.yaml", gateway_inventory_for_openai());
-    fixture.write_global_policy(gateway_policy_with_openai_backend());
+    fixture.write_global_policy(
+        &gateway_policy_with_openai_backend().replace("api:openai", WORLD_POLICY_BACKEND_ID),
+    );
 
-    let mut cmd = fixture.command();
-    cmd.env_remove("SUBSTRATE_OVERRIDE_WORLD")
-        .env("SUBSTRATE_WORLD_ENABLED", "1")
-        .env("SUBSTRATE_WORLD", "enabled")
+    fixture
+        .world_api_status_command(&["OPENAI_API_KEY"])
         .env("OPENAI_API_KEY", "sk-openai-proof")
-        .args(["world", "gateway", "status"])
         .assert()
         .code(5)
         .stderr(predicate::str::contains(
@@ -2168,24 +2152,27 @@ fn world_gateway_openai_env_auth_blocked_by_policy_uses_exit_code_5() {
 #[test]
 fn world_gateway_openai_incomplete_env_auth_uses_exit_code_2() {
     let fixture = GatewayAuthFixture::new();
-    fixture.write_global_config(gateway_config_with_generic_backend());
-    fixture.write_global_agent_inventory("openai.yaml", gateway_inventory_for_openai_multi_env());
-    fixture.write_global_policy(gateway_policy_with_openai_env_override());
+    fixture.write_global_policy(
+        &gateway_policy_with_openai_env_override().replace("api:openai", WORLD_POLICY_BACKEND_ID),
+    );
 
-    let mut cmd = fixture.command();
-    cmd.env_remove("SUBSTRATE_OVERRIDE_WORLD")
-        .env("SUBSTRATE_WORLD_ENABLED", "1")
-        .env("SUBSTRATE_WORLD", "enabled")
+    fixture
+        .world_api_status_command(&["OPENAI_API_KEY", "OPENAI_ORG_ID"])
         .env("OPENAI_API_KEY", "sk-openai-proof")
-        .args(["world", "gateway", "status"])
         .assert()
         .code(2)
         .stderr(predicate::str::contains(
-            "integrated API env auth for api:openai is incomplete: missing OPENAI_ORG_ID",
+            "integrated API env auth for api:openai-world is incomplete: missing OPENAI_ORG_ID",
         ))
         .stderr(predicate::str::contains(
             "substrate world gateway status: invalid integration",
-        ));
+        ))
+        .stderr(
+            predicate::str::contains(
+                "installed-product invocation witness or --install-prefix is required",
+            )
+            .not(),
+        );
 }
 
 #[test]
