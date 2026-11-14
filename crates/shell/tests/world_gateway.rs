@@ -2223,22 +2223,35 @@ fn world_gateway_incomplete_env_override_uses_exit_code_2() {
     let fixture = GatewayAuthFixture::new();
     fixture.write_global_config(gateway_config_with_codex_backend());
     fixture.write_global_agent_inventory("codex.yaml", gateway_inventory_for_codex());
-    fixture.write_global_policy(gateway_policy_with_codex_env_override());
+    // Keep the file-read policy gate closed if env auth falls through.
+    fixture.write_global_policy(&format!(
+        "{}\nagents:\n  host_credentials:\n    read:\n      allowed_backends: []\n",
+        gateway_policy_with_codex_env_override(),
+    ));
 
-    let mut cmd = fixture.command();
-    cmd.env_remove("SUBSTRATE_OVERRIDE_WORLD")
-        .env("SUBSTRATE_WORLD_ENABLED", "1")
-        .env("SUBSTRATE_WORLD", "enabled")
+    let mut cmd = fixture.authenticated_command();
+    cmd.env_clear()
+        .env("HOME", &fixture.home)
+        .env("TMPDIR", &fixture.home)
         .env(
             "SUBSTRATE_LLM_BACKEND_AUTH_CLI_CODEX_ACCOUNT_ID",
             "acct_env_explicit",
         )
-        .args(["world", "gateway", "status"])
+        .args(["--no-world", "world", "gateway", "status"])
         .assert()
         .code(2)
         .stderr(predicate::str::contains(
+            "integrated Codex auth handoff is incomplete: SUBSTRATE_LLM_BACKEND_AUTH_CLI_CODEX_ACCOUNT_ID is set without SUBSTRATE_LLM_BACKEND_AUTH_CLI_CODEX_ACCESS_TOKEN",
+        ))
+        .stderr(predicate::str::contains(
             "substrate world gateway status: invalid integration",
-        ));
+        ))
+        .stderr(
+            predicate::str::contains(
+                "installed-product invocation witness or --install-prefix is required",
+            )
+            .not(),
+        );
 }
 
 #[test]
@@ -2246,22 +2259,16 @@ fn world_gateway_env_auth_blocked_by_policy_denies_without_file_fallback() {
     let fixture = GatewayAuthFixture::new();
     fixture.write_global_config(gateway_config_with_codex_backend());
     fixture.write_global_agent_inventory("codex.yaml", gateway_inventory_for_codex());
-    fixture.write_global_policy(gateway_policy_with_codex_host_credentials());
-    fixture.write_codex_auth_state(
-        r#"{
-  "account_id": "acct_file_explicit",
-  "access_token": "token-from-file"
-}"#,
-    );
+    // Keep the file-read policy gate closed if env auth falls through.
+    fixture.write_global_policy(&format!(
+        "{}\nagents:\n  host_credentials:\n    read:\n      allowed_backends: []\n",
+        gateway_policy_missing_host_credentials_gate(),
+    ));
 
-    let temp = short_socket_tempdir("sub-gwa-");
-    let missing_socket_path = temp.path().join("missing.sock");
-
-    let mut cmd = fixture.command();
-    cmd.env_remove("SUBSTRATE_OVERRIDE_WORLD")
-        .env("SUBSTRATE_WORLD_ENABLED", "1")
-        .env("SUBSTRATE_WORLD", "enabled")
-        .env("SUBSTRATE_WORLD_SOCKET", &missing_socket_path)
+    let mut cmd = fixture.authenticated_command();
+    cmd.env_clear()
+        .env("HOME", &fixture.home)
+        .env("TMPDIR", &fixture.home)
         .env(
             "SUBSTRATE_LLM_BACKEND_AUTH_CLI_CODEX_ACCOUNT_ID",
             "acct_env_blocked",
@@ -2270,13 +2277,14 @@ fn world_gateway_env_auth_blocked_by_policy_denies_without_file_fallback() {
             "SUBSTRATE_LLM_BACKEND_AUTH_CLI_CODEX_ACCESS_TOKEN",
             "token-from-env",
         )
-        .args(["world", "gateway", "status"])
+        .args(["--no-world", "world", "gateway", "status"])
         .assert()
         .code(5)
         .stderr(predicate::str::contains(
             "SUBSTRATE_LLM_BACKEND_AUTH_CLI_CODEX_ACCESS_TOKEN is not allowlisted by effective policy llm.secrets.env_allowed",
         ))
         .stderr(predicate::str::contains("failed to read Codex auth state").not())
+        .stderr(predicate::str::contains("failed to read committed Codex auth state").not())
         .stderr(predicate::str::contains(
             "substrate world gateway status: policy or safety failure",
         ));
