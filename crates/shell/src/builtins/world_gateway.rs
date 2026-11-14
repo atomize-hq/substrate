@@ -2736,12 +2736,12 @@ config:
             let client = AgentClient::unix_socket(socket).expect("private typed Unix client");
             let mut calls = 0;
             let code = run_typed_status_with_dispatch(
-                COMMAND, &WorldGatewayStatusArgs { json: case != "refused" }, false, true,
+                COMMAND, &WorldGatewayStatusArgs { json: !matches!(case, "refused" | "human_order" | "human_optional") }, false, true,
                 &workspace, &carrier, |action, context| {
                     assert!(matches!(action, GatewayAction::Status));
                     assert!(!world_routing_disabled(context));
                     calls += 1;
-                    if matches!(case, "shape" | "typed" | "siblings" | "allow") {
+                    if matches!(case, "shape" | "typed" | "siblings" | "allow" | "human_order" | "human_optional") {
                         assert!(context.request.integrated_auth.is_none());
                     } else {
                         let auth = context.request.integrated_auth.as_ref().expect("synthetic API auth");
@@ -2760,9 +2760,11 @@ config:
                         "typed" => r#"{"status":"available","client_wiring":{"openai_base_url":"http://gateway.test/openai","anthropic_base_url":"http://gateway.test/anthropic"}}"#,
                         "siblings" | "allow" => r#"{"status":"available","client_wiring":{"openai_base_url":"http://gateway.test/openai","anthropic_base_url":"http://gateway.test/anthropic"},"identity_tuple":{"client":"codex","router":"substrate_gateway","provider":"openai","auth_authority":"codex_subscription","protocol":"openai.responses"},"placement_posture":{"execution":"in_world"}}"#,
                         "metadata" => r#"{"status":"unavailable","identity_tuple":{"client":"codex","router":"substrate_gateway","protocol":"openai.responses"},"placement_posture":{"execution":"in_world"}}"#,
+                        "human_order" => r#"{"status":"available","client_wiring":{"openai_base_url":"http://gateway.test/openai","anthropic_base_url":"http://gateway.test/anthropic"},"identity_tuple":{"client":"codex","router":"substrate_gateway","provider":"openai","auth_authority":"codex_subscription","protocol":"openai.responses"},"placement_posture":{"execution":"in_world","host_to_world_bridge":true}}"#,
+                        "human_optional" => r#"{"status":"available","client_wiring":{"openai_base_url":"http://gateway.test/openai","anthropic_base_url":"http://gateway.test/anthropic"},"identity_tuple":{"client":"codex","router":"substrate_gateway","protocol":"openai.responses"},"placement_posture":{"execution":"host_only"}}"#,
                         _ => unreachable!(),
                     };
-                    let available = matches!(case, "typed" | "siblings" | "allow");
+                    let available = matches!(case, "typed" | "siblings" | "allow" | "human_order" | "human_optional");
                     let server = std::thread::spawn(move || {
                         let (mut stream, _) = listener.accept().expect("accept typed status");
                         stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -2854,6 +2856,9 @@ config:
                 "typed" => "status_json_uses_typed_runtime_contract",
                 "siblings" => "status_json_publishes_tuple_and_posture_as_top_level_siblings",
                 "allow" => "status_allow_path_omits_deny_only_policy_detail_fields",
+                "human_order" => "status_human_output_uses_contract_label_order",
+                "human_optional" =>
+                    "status_human_output_omits_missing_optional_fields_without_placeholders",
                 _ => unreachable!(),
             }
         );
@@ -2881,7 +2886,10 @@ config:
             assert!(stdout.contains("observed private Unix ECONNREFUSED"));
             assert!(stderr.contains("substrate world gateway status: transient runtime failure"));
         } else {
-            let available = matches!(case, "typed" | "siblings" | "allow");
+            let available = matches!(
+                case,
+                "typed" | "siblings" | "allow" | "human_order" | "human_optional"
+            );
             assert_eq!(
                 output.status.code(),
                 Some(if available { 0 } else { 4 }),
@@ -2892,6 +2900,61 @@ config:
                 .strip_prefix("\nrunning 1 test\n")
                 .and_then(|out| out.strip_suffix(&format!("\n{COMPLETE}\n")))
                 .unwrap_or_else(|| panic!("unexpected test output envelope: {stdout:?}"));
+            if case == "human_order" {
+                let ordered_lines = [
+                    "originating client: codex",
+                    "routing authority: substrate_gateway",
+                    "fulfillment provider: openai",
+                    "auth authority: codex_subscription",
+                    "protocol: openai.responses",
+                    "deployment posture: in_world",
+                    "bridge transport: host_to_world_bridge",
+                ];
+                let mut cursor = 0usize;
+                for line in ordered_lines {
+                    let relative = payload[cursor..].find(line).unwrap_or_else(|| {
+                        panic!("missing ordered status line `{line}` in stdout: {payload}")
+                    });
+                    cursor += relative + line.len();
+                }
+                assert!(
+                    !payload.contains("backend:"),
+                    "human-readable status must not rename routing authority to backend: {payload}"
+                );
+            } else if case == "human_optional" {
+                for expected in [
+                    "originating client: codex",
+                    "routing authority: substrate_gateway",
+                    "protocol: openai.responses",
+                    "deployment posture: host_only",
+                ] {
+                    assert!(
+                        payload.contains(expected),
+                        "missing expected status line `{expected}` in stdout: {payload}"
+                    );
+                }
+                for unexpected in [
+                    "fulfillment provider:",
+                    "auth authority:",
+                    "bridge transport:",
+                    "unknown",
+                    "n/a",
+                    "host gateway",
+                    "backend:",
+                ] {
+                    assert!(
+                        !payload.contains(unexpected),
+                        "stdout must omit placeholder or renamed fields `{unexpected}`: {payload}"
+                    );
+                }
+            }
+            if matches!(case, "human_order" | "human_optional") {
+                println!(
+                    "case={case}, child exit={:?}, stdout:\n{stdout}stderr:\n{stderr}",
+                    output.status.code()
+                );
+                return;
+            }
             let parsed: serde_json::Value =
                 serde_json::from_str(payload).expect("parse complete gateway status json");
             if available {
@@ -2965,6 +3028,18 @@ config:
             "case={case}, child exit={:?}, stdout:\n{stdout}stderr:\n{stderr}",
             output.status.code()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn world_gateway_status_human_output_uses_contract_label_order() {
+        private_gateway_status_case("human_order");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn world_gateway_status_human_output_omits_missing_optional_fields_without_placeholders() {
+        private_gateway_status_case("human_optional");
     }
 
     #[cfg(target_os = "linux")]

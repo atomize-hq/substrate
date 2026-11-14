@@ -1299,6 +1299,7 @@ fn world_gateway_status_json_keeps_tuple_metadata_when_runtime_is_unavailable() 
     );
 }
 
+#[cfg(not(target_os = "linux"))]
 #[test]
 fn world_gateway_status_human_output_uses_contract_label_order() {
     let (_temp, _socket, socket_path) = gateway_socket_fixture_with_status(json!({
@@ -1359,6 +1360,7 @@ fn world_gateway_status_human_output_uses_contract_label_order() {
     );
 }
 
+#[cfg(not(target_os = "linux"))]
 #[test]
 fn world_gateway_status_human_output_omits_missing_optional_fields_without_placeholders() {
     let (_temp, _socket, socket_path) = gateway_socket_fixture_with_status(json!({
