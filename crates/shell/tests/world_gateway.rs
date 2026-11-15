@@ -661,19 +661,22 @@ config:
 }
 
 fn gateway_inventory_with_id_mismatch() -> &'static str {
-    r#"version: 1
+    r#"version: 3
 id: openai-wrong
 config:
   enabled: true
   kind: api
-  api:
-    base_url: https://api.openai.com/v1
-    auth:
-      env:
-        - OPENAI_API_KEY
-  capabilities:
-    llm: true
-    mcp_client: false
+  placements:
+    host:
+      enabled: true
+      api:
+        base_url: https://api.openai.com/v1
+        auth:
+          env:
+            - OPENAI_API_KEY
+      capabilities:
+        llm: true
+        mcp_client: false
 "#
 }
 
@@ -1674,7 +1677,7 @@ fn world_gateway_missing_inventory_uses_exit_code_2_before_socket_dispatch() {
     let fixture = GatewayAuthFixture::new();
     fixture.write_global_config(gateway_config_with_generic_backend());
 
-    let mut cmd = fixture.command();
+    let mut cmd = fixture.authenticated_command();
     cmd.env_remove("SUBSTRATE_OVERRIDE_WORLD")
         .env("SUBSTRATE_WORLD_ENABLED", "1")
         .env("SUBSTRATE_WORLD", "enabled")
@@ -1694,7 +1697,7 @@ fn world_gateway_inventory_filename_id_mismatch_uses_exit_code_2() {
     fixture.write_global_agent_inventory("openai.yaml", gateway_inventory_with_id_mismatch());
     fixture.write_global_policy(gateway_policy_with_openai_backend());
 
-    let mut cmd = fixture.command();
+    let mut cmd = fixture.authenticated_command();
     cmd.env_remove("SUBSTRATE_OVERRIDE_WORLD")
         .env("SUBSTRATE_WORLD_ENABLED", "1")
         .env("SUBSTRATE_WORLD", "enabled")
@@ -2238,7 +2241,7 @@ fn world_gateway_host_credential_policy_denials_use_exit_code_5() {
 }"#,
     );
 
-    let mut cmd = fixture.command();
+    let mut cmd = fixture.authenticated_command();
     cmd.env_remove("SUBSTRATE_OVERRIDE_WORLD")
         .env("SUBSTRATE_WORLD_ENABLED", "1")
         .env("SUBSTRATE_WORLD", "enabled")
@@ -2256,7 +2259,7 @@ fn world_gateway_config_disabled_stays_policy_blocked() {
     fixture.write_global_config(gateway_config_with_gateway_disabled());
     fixture.write_global_policy(gateway_policy_with_codex_host_credentials());
 
-    let mut cmd = fixture.command();
+    let mut cmd = fixture.authenticated_command();
     cmd.env_remove("SUBSTRATE_OVERRIDE_WORLD")
         .env("SUBSTRATE_WORLD_ENABLED", "1")
         .env("SUBSTRATE_WORLD", "enabled")
@@ -2346,7 +2349,7 @@ fn world_gateway_empty_default_backend_uses_exit_code_2() {
     fixture.write_global_config(gateway_config_with_empty_backend());
     fixture.write_global_policy(gateway_policy_with_codex_host_credentials());
 
-    let mut cmd = fixture.command();
+    let mut cmd = fixture.authenticated_command();
     cmd.env_remove("SUBSTRATE_OVERRIDE_WORLD")
         .env("SUBSTRATE_WORLD_ENABLED", "1")
         .env("SUBSTRATE_WORLD", "enabled")
@@ -2401,7 +2404,7 @@ fn world_gateway_status_and_sync_reject_retired_selectors_with_migration_guidanc
             fixture.write_global_policy(gateway_policy_with_codex_host_credentials());
 
             let output = fixture
-                .command()
+                .authenticated_command()
                 .env_remove("SUBSTRATE_OVERRIDE_WORLD")
                 .env("SUBSTRATE_WORLD_ENABLED", "1")
                 .env("SUBSTRATE_WORLD", "enabled")
