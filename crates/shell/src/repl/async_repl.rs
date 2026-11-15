@@ -2093,6 +2093,8 @@ enum RuntimeStartupSignal {
 #[derive(Clone, Debug)]
 enum InitialExecPromptPlan {
     Replace(String),
+    #[cfg(target_os = "linux")]
+    ReplStart(String),
     StartupPrompt {
         prompt: String,
         stream_path: PathBuf,
@@ -4670,6 +4672,24 @@ fn ensure_public_start_transaction(
     let public_scope_value = startup
         .public_scope
         .ok_or_else(|| start_continuity_failure("authenticate", "Start public scope is absent"))?;
+    ensure_start_transaction(
+        authority,
+        resolved,
+        request_key_sha256,
+        prompt_sha256,
+        public_backend_id,
+        public_scope_value,
+    )
+}
+
+fn ensure_start_transaction(
+    authority: &HostSessionAuthority,
+    resolved: &ResolvedCurrentAuthorityV1,
+    request_key_sha256: &str,
+    prompt_sha256: &str,
+    public_backend_id: &str,
+    public_scope_value: AgentExecutionScope,
+) -> std::result::Result<StartTransactionRecordV1, RuntimeBootstrapFailure> {
     let root = authority
         .read_a12b_root()
         .map_err(|error| start_continuity_failure("read", error))?;
@@ -8643,6 +8663,23 @@ async fn start_host_orchestrator_runtime_with_prepared_prompt_and_toolbox_reques
         _ => None,
     };
     #[cfg(target_os = "linux")]
+    let repl_typed_start = matches!(initial_prompt, Some(InitialExecPromptPlan::ReplStart(_)));
+    #[cfg(not(target_os = "linux"))]
+    let repl_typed_start = false;
+    #[cfg(target_os = "linux")]
+    if repl_typed_start
+        && (!durable_start
+            || startup_context.ordinary_selection.is_none()
+            || descriptor.execution_scope != AgentExecutionScope::Host
+            || initial_world_binding.is_some())
+    {
+        return Err(RuntimeBootstrapFailure {
+            exit_code: 1,
+            message: "REPL typed Start requires bound ordinary Host authority".to_string(),
+        });
+    }
+    let authenticated_start = durable_start && (startup_backchannel.is_some() || repl_typed_start);
+    #[cfg(target_os = "linux")]
     let successor_input_accepted = if let Some(successor) = authority_successor.as_ref() {
         let newly_accepted = accept_authority_managed_resume_input(successor)?;
         if !newly_accepted {
@@ -8692,7 +8729,7 @@ async fn start_host_orchestrator_runtime_with_prepared_prompt_and_toolbox_reques
     };
     #[cfg(not(target_os = "linux"))]
     let authority_managed_resume_session_id: Option<String> = None;
-    if let Some(backchannel) = startup_backchannel.as_ref() {
+    if startup_backchannel.is_some() || repl_typed_start {
         let (orchestration_snapshot, manifest_snapshot) = {
             let mut orchestration_guard = startup_context
                 .orchestration_session
@@ -8714,18 +8751,20 @@ async fn start_host_orchestrator_runtime_with_prepared_prompt_and_toolbox_reques
                 message: format!("failed to persist startup prompt acceptance: {err:#}"),
             })?;
         }
-        backchannel.send(PublicPromptEnvelope::Accepted {
-            version: 1,
-            action: if authority_successor_active {
-                PublicPromptAction::Turn
-            } else {
-                PublicPromptAction::Start
-            },
-            orchestration_session_id: orchestration_snapshot.orchestration_session_id.clone(),
-            backend_id: manifest_snapshot.handle.backend_id.clone(),
-            participant_id: Some(manifest_snapshot.handle.participant_id.clone()),
-            scope: "host".to_string(),
-        });
+        if let Some(backchannel) = startup_backchannel.as_ref() {
+            backchannel.send(PublicPromptEnvelope::Accepted {
+                version: 1,
+                action: if authority_successor_active {
+                    PublicPromptAction::Turn
+                } else {
+                    PublicPromptAction::Start
+                },
+                orchestration_session_id: orchestration_snapshot.orchestration_session_id.clone(),
+                backend_id: manifest_snapshot.handle.backend_id.clone(),
+                participant_id: Some(manifest_snapshot.handle.participant_id.clone()),
+                scope: "host".to_string(),
+            });
+        }
     }
     let mut startup_toolbox_transport: Option<InternalToolboxTransport> = None;
     let Some(prompt_fulfillment) = prompt_fulfillment else {
@@ -8790,6 +8829,8 @@ async fn start_host_orchestrator_runtime_with_prepared_prompt_and_toolbox_reques
         let request = agent_api::AgentWrapperRunRequest {
             prompt: match initial_prompt.as_ref() {
                 Some(InitialExecPromptPlan::Replace(prompt)) => prompt.clone(),
+                #[cfg(target_os = "linux")]
+                Some(InitialExecPromptPlan::ReplStart(prompt)) => prompt.clone(),
                 Some(InitialExecPromptPlan::StartupPrompt { prompt, .. }) => prompt.clone(),
                 None => {
                     return Err(RuntimeBootstrapFailure {
@@ -8821,7 +8862,7 @@ async fn start_host_orchestrator_runtime_with_prepared_prompt_and_toolbox_reques
         };
         let native_attempt = prompt_fulfillment.native_attempt();
         let startup_control = async {
-            if durable_start && startup_backchannel.is_some() {
+            if authenticated_start {
                 let RuntimeAuthorityContext::Bound(resolved) = &startup_context.authority else {
                     return Err(RuntimeBootstrapFailure {
                         exit_code: 1,
@@ -8884,7 +8925,7 @@ async fn start_host_orchestrator_runtime_with_prepared_prompt_and_toolbox_reques
                 true
             } else if durable_start {
                 if let RuntimeAuthorityContext::Bound(resolved) = &startup_context.authority {
-                    if startup_backchannel.is_some() {
+                    if authenticated_start {
                         match declare_bound_start_submission_indeterminate_if_unaccepted(resolved) {
                             Ok(indeterminate) => indeterminate,
                             Err(authority_failure) => return Err(authority_failure),
@@ -9010,9 +9051,7 @@ async fn start_host_orchestrator_runtime_with_prepared_prompt_and_toolbox_reques
     let startup_signal_for_events = Arc::clone(&startup_signal);
     let startup_backchannel_for_events = startup_backchannel.clone();
     let start_authority_for_events = match &startup_context.authority {
-        RuntimeAuthorityContext::Bound(resolved)
-            if startup_backchannel.is_some() && !authority_successor_active =>
-        {
+        RuntimeAuthorityContext::Bound(resolved) if authenticated_start => {
             Some(Arc::clone(resolved))
         }
         RuntimeAuthorityContext::Legacy | RuntimeAuthorityContext::Bound(_) => None,
@@ -9083,6 +9122,7 @@ async fn start_host_orchestrator_runtime_with_prepared_prompt_and_toolbox_reques
     };
     let mut events = events;
     let (terminal_events_done, terminal_events_ready) = tokio::sync::oneshot::channel();
+    let repl_start_cancel = cancel.clone();
     let event_task = tokio::spawn(async move {
         #[cfg(target_os = "linux")]
         let mut direct_host_settled_result = None;
@@ -9650,6 +9690,19 @@ async fn start_host_orchestrator_runtime_with_prepared_prompt_and_toolbox_reques
             if latched_start_continuity_error.is_none() && start_continuity_error.is_some() {
                 latched_start_continuity_error = start_continuity_error.clone();
             }
+            if repl_typed_start {
+                if let Some(message) = start_continuity_error.as_ref() {
+                    if let Some(resolved) = start_authority_for_events.as_ref() {
+                        let _ =
+                            declare_bound_start_submission_indeterminate_if_unaccepted(resolved);
+                    }
+                    signal_runtime_startup(
+                        &startup_signal_for_events,
+                        RuntimeStartupSignal::Failed(message.clone()),
+                    );
+                    repl_start_cancel.cancel();
+                }
+            }
             if matches!(
                 wrapper_event.kind,
                 agent_api::AgentWrapperEventKind::TextOutput
@@ -9667,7 +9720,10 @@ async fn start_host_orchestrator_runtime_with_prepared_prompt_and_toolbox_reques
                 let mut manifest_guard = event_manifest
                     .lock()
                     .expect("runtime manifest mutex poisoned");
-                if let Some(session_id) = native_session_id.as_deref() {
+                if let Some(session_id) = native_session_id
+                    .as_deref()
+                    .filter(|_| !repl_typed_start || start_continuity_error.is_none())
+                {
                     if manifest_guard.internal.uaa_session_id.as_deref() != Some(session_id) {
                         manifest_guard.set_uaa_session_id(session_id.to_string());
                     }
@@ -9912,7 +9968,7 @@ async fn start_host_orchestrator_runtime_with_prepared_prompt_and_toolbox_reques
                     publish_events.push(event);
                 }
             }
-            if startup_backchannel_for_events.is_some() {
+            if startup_backchannel_for_events.is_some() || repl_typed_start {
                 startup_backchannel_failure = match orchestration_guard.startup_prompt_state() {
                     Some(StartupPromptStreamState::PendingAcceptance) => {
                         terminalize_startup_prompt_failure(
@@ -10020,9 +10076,7 @@ async fn start_host_orchestrator_runtime_with_prepared_prompt_and_toolbox_reques
     let startup_signal_for_completion = Arc::clone(&startup_signal);
     let startup_backchannel_for_completion = startup_backchannel.clone();
     let start_authority_for_completion = match &startup_context.authority {
-        RuntimeAuthorityContext::Bound(resolved)
-            if startup_backchannel.is_some() && !authority_successor_active =>
-        {
+        RuntimeAuthorityContext::Bound(resolved) if authenticated_start => {
             Some(Arc::clone(resolved))
         }
         RuntimeAuthorityContext::Legacy | RuntimeAuthorityContext::Bound(_) => None,
@@ -10342,7 +10396,7 @@ async fn start_host_orchestrator_runtime_with_prepared_prompt_and_toolbox_reques
                     }
                 }
             }
-            if startup_backchannel_for_completion.is_some() {
+            if startup_backchannel_for_completion.is_some() || repl_typed_start {
                 startup_backchannel_failure = terminalize_startup_prompt_failure(
                     &mut orchestration_guard,
                     &manifest_guard,
@@ -10589,7 +10643,7 @@ async fn start_host_orchestrator_runtime_with_prepared_prompt_and_toolbox_reques
             return Err(bootstrap_failure_with_native_ack(
                 runtime_failure_after_bound_start_barrier(
                     &startup_context,
-                    startup_backchannel.is_some(),
+                    startup_backchannel.is_some() || repl_typed_start,
                     4,
                     message,
                 ),
@@ -10617,7 +10671,7 @@ async fn start_host_orchestrator_runtime_with_prepared_prompt_and_toolbox_reques
             return Err(bootstrap_failure_with_native_ack(
                 runtime_failure_after_bound_start_barrier(
                     &startup_context,
-                    startup_backchannel.is_some(),
+                    startup_backchannel.is_some() || repl_typed_start,
                     1,
                     "failed to establish attached control ownership".to_string(),
                 ),
@@ -10653,7 +10707,7 @@ async fn start_host_orchestrator_runtime_with_prepared_prompt_and_toolbox_reques
             return Err(bootstrap_failure_with_native_ack(
                 runtime_failure_after_bound_start_barrier(
                     &startup_context,
-                    startup_backchannel.is_some(),
+                    startup_backchannel.is_some() || repl_typed_start,
                     4,
                     message,
                 ),
@@ -11494,12 +11548,80 @@ async fn dispatch_targeted_follow_up_turn(
                 )
                 .map_err(|failure| anyhow!("substrate: error: {}", failure.message))?;
                 let prepared_startup_context = prepared.startup_context.clone();
+                #[cfg(target_os = "linux")]
+                let repl_start = if initial_world_binding.is_none()
+                    && prepared_startup_context.ordinary_selection.is_some()
+                {
+                    let RuntimeAuthorityContext::Bound(resolved) =
+                        &prepared_startup_context.authority
+                    else {
+                        return Err(anyhow!(
+                            "substrate: error: ordinary REPL Start lost bound authority"
+                        ));
+                    };
+                    let digest = |domain: &[u8], parts: &[&[u8]]| {
+                        let mut hasher = Sha256::new();
+                        hasher.update(domain);
+                        for part in parts {
+                            hasher.update((part.len() as u64).to_be_bytes());
+                            hasher.update(part);
+                        }
+                        hasher
+                            .finalize()
+                            .iter()
+                            .map(|byte| format!("{byte:02x}"))
+                            .collect::<String>()
+                    };
+                    let prompt_sha256 = digest(
+                        b"substrate.a1.3-p1.public-start-prompt.v1",
+                        &[targeted_turn.prompt.as_bytes()],
+                    );
+                    let request_key = digest(
+                        b"substrate.repl-start-request.v1",
+                        &[
+                            resolved.authority.orchestration_session_id.as_bytes(),
+                            resolved.authority.shell_trace_session_id.as_bytes(),
+                            resolved.caller.participant_id.as_bytes(),
+                            targeted_turn.backend_id.as_bytes(),
+                            prompt_sha256.as_bytes(),
+                        ],
+                    );
+                    let authority = reopen_bound_host_session_authority(resolved)
+                        .map_err(|failure| anyhow!("substrate: error: {}", failure.message))?;
+                    ensure_start_transaction(
+                        &authority,
+                        resolved,
+                        &request_key,
+                        &prompt_sha256,
+                        targeted_turn.backend_id,
+                        AgentExecutionScope::Host,
+                    )
+                    .map_err(|failure| anyhow!("substrate: error: {}", failure.message))?;
+                    {
+                        let participant = &resolved.caller.participant_id;
+                        prepared_startup_context
+                            .orchestration_session
+                            .lock()
+                            .expect("orchestration session mutex poisoned")
+                            .initialize_startup_prompt(participant.clone());
+                    }
+                    true
+                } else {
+                    false
+                };
+                #[cfg(target_os = "linux")]
+                let initial_prompt = if repl_start {
+                    InitialExecPromptPlan::ReplStart(targeted_turn.prompt.to_string())
+                } else {
+                    InitialExecPromptPlan::Replace(targeted_turn.prompt.to_string())
+                };
+                #[cfg(not(target_os = "linux"))]
+                let initial_prompt =
+                    InitialExecPromptPlan::Replace(targeted_turn.prompt.to_string());
                 let runtime = match start_host_orchestrator_runtime_with_prepared_prompt_and_toolbox_request_tx(
                     Some(prepared),
                     initial_world_binding.as_ref(),
-                    Some(InitialExecPromptPlan::Replace(
-                        targeted_turn.prompt.to_string(),
-                    )),
+                    Some(initial_prompt),
                     false,
                     false,
                     false,

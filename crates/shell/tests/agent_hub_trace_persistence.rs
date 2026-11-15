@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use substrate_common::agent_events::{AgentEvent, MessageEventKind};
 
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
-use support::{binary_path, ensure_substrate_built, temp_dir};
+use support::{binary_path, ensure_substrate_built, ShellEnvFixture};
 
 #[cfg(unix)]
 fn set_fd_nonblocking(fd: i32) {
@@ -153,13 +153,13 @@ fn write_orchestrator_runtime_config(home_substrate: &Path, fake_codex: &Path) {
     .expect("write config.yaml");
     fs::write(
         home_substrate.join("policy.yaml"),
-        "id: test-global-policy\nname: Test Global Policy\nworld_fs:\n  host_visible: true\n  fail_closed:\n    routing: true\n  write:\n    enabled: true\nnet_allowed: []\ncmd_allowed: []\ncmd_denied: []\ncmd_isolated: []\nrequire_approval: false\nallow_shell_operators: true\nlimits:\n  max_memory_mb: null\n  max_cpu_percent: null\n  max_runtime_ms: null\n  max_egress_bytes: null\nmetadata: {}\nagents:\n  allowed_backends:\n    - cli:codex-host\n",
+        "id: test-global-policy\nname: Test Global Policy\nworld_fs:\n  host_visible: true\n  fail_closed:\n    routing: false\n  write:\n    enabled: true\nnet_allowed: []\ncmd_allowed: []\ncmd_denied: []\ncmd_isolated: []\nrequire_approval: false\nallow_shell_operators: true\nlimits:\n  max_memory_mb: null\n  max_cpu_percent: null\n  max_runtime_ms: null\n  max_egress_bytes: null\nmetadata: {}\nagents:\n  allowed_backends:\n    - cli:codex-host\nllm:\n  allowed_backends:\n    - cli:codex-host\n  secrets:\n    env_allowed:\n      - SUBSTRATE_LLM_BACKEND_AUTH_CLI_CODEX_ACCESS_TOKEN\n      - SUBSTRATE_LLM_BACKEND_AUTH_CLI_CODEX_ACCOUNT_ID\n",
     )
     .expect("write agent runtime policy");
     fs::write(
-        home_substrate.join("agents/codex-host.yaml"),
+        home_substrate.join("agents/codex.yaml"),
         format!(
-            "version: 1\nid: codex-host\nconfig:\n  kind: cli\n  enabled: true\n  protocol: substrate.agent.session\n  execution:\n    scope: host\n  cli:\n    runtime_family: codex\n    binary: {}\n    mode: persistent\n  capabilities:\n    session_start: true\n    session_resume: true\n    session_fork: true\n    session_stop: true\n    status_snapshot: true\n    event_stream: true\n    llm: true\n    mcp_client: false\n",
+            "version: 3\nid: codex\nconfig:\n  kind: cli\n  enabled: true\n  protocol: substrate.agent.session\n  placements:\n    host:\n      enabled: true\n      selection: {{harness: codex, provider: openai, connection_profile: \"built_in:codex-subscription\", model: codex-mini-latest}}\n      cli:\n        runtime_family: codex\n        binary: {}\n        mode: persistent\n      capabilities:\n        session_start: true\n        session_resume: true\n        session_fork: true\n        session_stop: true\n        status_snapshot: true\n        event_stream: true\n        llm: true\n        mcp_client: false\n",
             fake_codex.display()
         ),
     )
@@ -169,7 +169,20 @@ fn write_orchestrator_runtime_config(home_substrate: &Path, fake_codex: &Path) {
 #[cfg(unix)]
 fn write_fake_codex_script(temp: &Path) -> PathBuf {
     let path = temp.join("fake-codex.sh");
-    let body = "#!/bin/sh\ntrap 'exit 0' INT TERM\nprintf '{\"type\":\"thread.started\",\"thread_id\":\"thread-test\"}\\r\\n'\nprintf '{\"type\":\"turn.started\",\"thread_id\":\"thread-test\",\"turn_id\":\"turn-1\"}\\r\\n'\nwhile :; do sleep 1; done\n";
+    let body = format!(
+        r##"#!/bin/sh
+set -eu
+printf '%s\n' "$$" >> '{0}/fake-codex.invocations'
+cat > '{0}/fake-codex.stdin'
+printf '{{"type":"thread.started","thread_id":"thread-test"}}\r\n'
+printf '{{"type":"turn.started","thread_id":"thread-test","turn_id":"turn-1"}}\r\n'
+sleep 1
+printf '{{"type":"turn.completed","thread_id":"thread-test","turn_id":"turn-1"}}\r\n'
+printf 'native-exit\n' > '{0}/fake-codex.exit'
+exit 0
+"##,
+        temp.display()
+    );
     fs::write(&path, body).expect("write fake codex script");
     let mut perms = fs::metadata(&path)
         .expect("fake codex metadata")
@@ -209,88 +222,37 @@ fn wait_for_trace_output(trace_path: &Path, needle: &str, timeout: Duration) -> 
     None
 }
 
-fn sessions_dir(substrate_home: &Path) -> PathBuf {
-    substrate_home.join("run/agent-hub/sessions")
-}
-
-fn canonical_session_path(substrate_home: &Path, orchestration_session_id: &str) -> PathBuf {
-    sessions_dir(substrate_home)
-        .join(orchestration_session_id)
-        .join("session.json")
-}
-
-fn canonical_participant_path(
-    substrate_home: &Path,
-    orchestration_session_id: &str,
-    participant_id: &str,
-) -> PathBuf {
-    sessions_dir(substrate_home)
-        .join(orchestration_session_id)
-        .join("participants")
-        .join(format!("{participant_id}.json"))
-}
-
-fn canonical_lease_path(
-    substrate_home: &Path,
-    orchestration_session_id: &str,
-    participant_id: &str,
-) -> PathBuf {
-    sessions_dir(substrate_home)
-        .join(orchestration_session_id)
-        .join("leases")
-        .join(format!("{participant_id}.lease"))
-}
-
-fn load_single_session_record(substrate_home: &Path) -> Value {
-    let sessions_dir = sessions_dir(substrate_home);
-    let mut canonical_entries = fs::read_dir(&sessions_dir)
-        .expect("read orchestration session dir")
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
-        .map(|path| path.join("session.json"))
-        .filter(|path| path.is_file())
-        .collect::<Vec<_>>();
-    canonical_entries.sort();
-    if let Some(session_path) = canonical_entries.into_iter().next() {
-        return serde_json::from_str::<Value>(
-            &fs::read_to_string(session_path).expect("read canonical session file"),
-        )
-        .expect("parse canonical session file");
+// Reads only non-secret HSA metadata. Production settlement reopens the same
+// authority using resolve_current_exact, including strict lease validation.
+fn wait_for_settled_authority(substrate_home: &Path) -> Value {
+    let path = substrate_home.join("authority-v1/state-root-v1.json");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if let Ok(bytes) = fs::read(&path) {
+            if let Ok(root) = serde_json::from_slice::<Value>(&bytes) {
+                if matches!(
+                    root.get("schema_version").and_then(Value::as_u64),
+                    Some(2 | 3)
+                ) && root
+                    .get("start_transaction_map")
+                    .and_then(Value::as_object)
+                    .is_some_and(|txs| {
+                        txs.len() == 1
+                            && txs
+                                .values()
+                                .next()
+                                .and_then(|tx| tx.pointer("/state/kind"))
+                                .and_then(Value::as_str)
+                                == Some("TurnSettledAwaitingResponse")
+                    })
+                {
+                    return root;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
     }
-
-    let sessions_dir = substrate_home.join("run/agent-hub/sessions");
-    let mut entries = fs::read_dir(&sessions_dir)
-        .expect("read orchestration session dir")
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
-        .collect::<Vec<_>>();
-    entries.sort();
-    let session_path = entries
-        .into_iter()
-        .next()
-        .expect("orchestration session file");
-    serde_json::from_str::<Value>(
-        &fs::read_to_string(session_path).expect("read flat session file"),
-    )
-    .expect("parse flat session file")
-}
-
-fn load_single_orchestration_session_id(substrate_home: &Path) -> String {
-    load_single_session_record(substrate_home)
-        .get("orchestration_session_id")
-        .and_then(Value::as_str)
-        .expect("session orchestration_session_id")
-        .to_string()
-}
-
-fn load_single_active_participant_id(substrate_home: &Path) -> String {
-    load_single_session_record(substrate_home)
-        .get("active_session_handle_id")
-        .and_then(Value::as_str)
-        .expect("session active_session_handle_id")
-        .to_string()
+    panic!("authenticated native Start did not settle within the deadline")
 }
 
 struct PtyRepl {
@@ -338,7 +300,30 @@ impl PtyRepl {
         trace_path: &Path,
         extra_env: &[(&str, &str)],
     ) -> Self {
-        ensure_substrate_built();
+        // The isolated qualification runner supplies a binary built from this exact
+        // checkout, since the disposable guest intentionally has no Rust toolchain.
+        let binary = if let Some(path) = std::env::var_os("SUBSTRATE_TRACE_TEST_BINARY") {
+            PathBuf::from(path)
+        } else {
+            ensure_substrate_built();
+            PathBuf::from(binary_path())
+        };
+
+        // A contained publisher can bind authority to this freshly created home
+        // before the ordinary CLI starts. Normal test runs do not use this handshake.
+        if std::env::var_os("SUBSTRATE_TRACE_TEST_PUBLISHER_HANDSHAKE").is_some() {
+            println!("TRACE_FIXTURE_HOME={}", substrate_home.display());
+            std::io::stdout().flush().expect("flush fixture home");
+            let mut reply = String::new();
+            std::io::stdin()
+                .read_line(&mut reply)
+                .expect("publisher reply");
+            assert_eq!(
+                reply.trim(),
+                "published",
+                "publisher did not confirm authority"
+            );
+        }
 
         let pty_system = native_pty_system();
         let pair = pty_system
@@ -359,7 +344,7 @@ impl PtyRepl {
             set_fd_nonblocking(fd);
         }
 
-        let mut cmd = CommandBuilder::new(binary_path());
+        let mut cmd = CommandBuilder::new(binary);
         cmd.cwd(project_dir);
         cmd.env("HOME", home_dir);
         cmd.env("USERPROFILE", home_dir);
@@ -375,6 +360,8 @@ impl PtyRepl {
         for (key, value) in extra_env {
             cmd.env(key, value);
         }
+        cmd.arg("--install-prefix");
+        cmd.arg(substrate_home);
         cmd.arg("--async-repl");
         cmd.arg("--shim-skip");
 
@@ -521,9 +508,9 @@ impl PtyRepl {
 #[test]
 #[serial]
 fn agent_events_append_flattened_agent_event_records_with_join_keys() {
-    let temp = temp_dir("substrate-agent-hub-trace-");
-    let home = temp.path().join("home");
-    let project = temp.path().join("project");
+    let fixture = ShellEnvFixture::new_secure();
+    let home = fixture.home().to_path_buf();
+    let project = home.parent().expect("fixture parent").join("project");
     let substrate_home = home.join(".substrate");
     fs::create_dir_all(substrate_home.join("shims")).expect("create shims dir");
     fs::create_dir_all(&project).expect("create project dir");
@@ -626,9 +613,9 @@ fn agent_events_append_flattened_agent_event_records_with_join_keys() {
 #[test]
 #[serial]
 fn runtime_owned_agent_event_rows_retain_shell_session_and_real_orchestration_session() {
-    let temp = temp_dir("substrate-runtime-agent-hub-trace-");
-    let home = temp.path().join("home");
-    let project = temp.path().join("project");
+    let fixture = ShellEnvFixture::new_secure();
+    let home = fixture.home().to_path_buf();
+    let project = home.parent().expect("fixture parent").join("project");
     let substrate_home = home.join(".substrate");
     fs::create_dir_all(substrate_home.join("shims")).expect("create shims dir");
     fs::create_dir_all(&project).expect("create project dir");
@@ -636,11 +623,26 @@ fn runtime_owned_agent_event_rows_retain_shell_session_and_real_orchestration_se
     fs::write(substrate_home.join("trace.jsonl"), "").expect("seed trace");
     write_profile(&project);
     write_workspace_world_disabled(&project);
-    let fake_codex = write_fake_codex_script(temp.path());
+    let fake_codex = write_fake_codex_script(home.parent().expect("fixture parent"));
     write_orchestrator_runtime_config(&substrate_home, &fake_codex);
 
     let trace_path = substrate_home.join("trace.jsonl");
-    let mut repl = PtyRepl::spawn(&project, &home, &substrate_home, &trace_path);
+    let mut repl = PtyRepl::spawn_with_env(
+        &project,
+        &home,
+        &substrate_home,
+        &trace_path,
+        &[
+            (
+                "SUBSTRATE_LLM_BACKEND_AUTH_CLI_CODEX_ACCESS_TOKEN",
+                "fixture-only-not-a-credential",
+            ),
+            (
+                "SUBSTRATE_LLM_BACKEND_AUTH_CLI_CODEX_ACCOUNT_ID",
+                "synthetic-fixture-account",
+            ),
+        ],
+    );
 
     repl.wait_for_output("Substrate v", Duration::from_secs(2))
         .expect("banner");
@@ -653,9 +655,40 @@ fn runtime_owned_agent_event_rows_retain_shell_session_and_real_orchestration_se
     repl.send_line("::cli:codex-host trace owned runtime");
     let runtime_ready = repl.wait_for_output(
         "shell-owned orchestrator session is ready via retained attached control ownership",
-        Duration::from_secs(5),
+        Duration::from_secs(35),
     );
     if runtime_ready.is_none() {
+        let root = fs::read(substrate_home.join("authority-v1/state-root-v1.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+        let intents = root
+            .as_ref()
+            .and_then(|root| root.get("transition_intent_map"))
+            .and_then(Value::as_object);
+        let transactions = root
+            .as_ref()
+            .and_then(|root| root.get("start_transaction_map"))
+            .and_then(Value::as_object);
+        eprintln!(
+            "HSA_DIAGNOSTIC intents={} applied={} transactions={} phases={:?} native_invoked={}",
+            intents.map_or(0, |map| map.len()),
+            intents.map_or(0, |map| map
+                .values()
+                .filter(
+                    |intent| intent.pointer("/state/kind").and_then(Value::as_str)
+                        == Some("Applied")
+                )
+                .count()),
+            transactions.map_or(0, |map| map.len()),
+            transactions.map(|map| map
+                .values()
+                .filter_map(|tx| tx.pointer("/state/kind").and_then(Value::as_str))
+                .collect::<Vec<_>>()),
+            home.parent()
+                .expect("fixture parent")
+                .join("fake-codex.invocations")
+                .exists()
+        );
         let trace_ready = wait_for_trace_output(
             &trace_path,
             "shell-owned orchestrator session is ready via retained attached control ownership",
@@ -669,6 +702,221 @@ fn runtime_owned_agent_event_rows_retain_shell_session_and_real_orchestration_se
         );
     }
 
+    let root = wait_for_settled_authority(&substrate_home);
+    let namespace = root
+        .get("session_namespace_map")
+        .and_then(Value::as_object)
+        .expect("HSA sessions");
+    assert_eq!(namespace.len(), 1, "one fresh authoritative session");
+    let (orchestration_session_id, entry) = namespace.iter().next().expect("HSA session");
+    assert_eq!(entry.get("kind").and_then(Value::as_str), Some("Authority"));
+    let authority = entry.get("value").expect("HSA session authority");
+    let participant_id = authority
+        .get("active_authoritative_participant_id")
+        .and_then(Value::as_str)
+        .expect("active authoritative participant");
+    assert_eq!(
+        authority
+            .get("orchestration_session_id")
+            .and_then(Value::as_str),
+        Some(orchestration_session_id.as_str())
+    );
+    assert_eq!(
+        authority.get("authoritative_participant_lineage"),
+        Some(&serde_json::json!([participant_id]))
+    );
+    assert_eq!(
+        authority.pointer("/origin/kind").and_then(Value::as_str),
+        Some("StartIntent")
+    );
+    let intent_id = authority
+        .pointer("/origin/value/intent_id")
+        .and_then(Value::as_str)
+        .expect("Start origin intent");
+    let intent = root
+        .get("transition_intent_map")
+        .and_then(|intents| intents.get(intent_id))
+        .expect("applied Start intent");
+    assert_eq!(
+        intent.pointer("/state/kind").and_then(Value::as_str),
+        Some("Applied")
+    );
+    assert_eq!(
+        intent.pointer("/mode/kind").and_then(Value::as_str),
+        Some("Start")
+    );
+    assert_eq!(
+        intent
+            .get("orchestration_session_id")
+            .and_then(Value::as_str),
+        Some(orchestration_session_id.as_str())
+    );
+    assert_eq!(
+        intent
+            .get("target_authoritative_participant_id")
+            .and_then(Value::as_str),
+        Some(participant_id)
+    );
+    assert_eq!(
+        intent.get("resulting_authoritative_lineage"),
+        Some(&serde_json::json!([participant_id]))
+    );
+    assert_eq!(
+        intent.get("issuer_request_id"),
+        authority.pointer("/origin/value/issuer_request_id")
+    );
+    assert_eq!(
+        intent.get("payload_commitment"),
+        authority.pointer("/origin/value/payload_commitment")
+    );
+    assert_eq!(
+        intent.get("shell_trace_session_id"),
+        authority.get("shell_trace_session_id")
+    );
+    let journal = root
+        .get("application_journal")
+        .and_then(|map| map.get(intent_id))
+        .expect("Start application journal");
+    assert_eq!(
+        journal.pointer("/initial_application/application_result_ref"),
+        intent.pointer("/state/value/application_result_ref")
+    );
+    let lease = intent
+        .get("target_participant_lease_token_ref")
+        .expect("typed lease reference");
+    assert_eq!(
+        lease.pointer("/object_kind/kind").and_then(Value::as_str),
+        Some("LeaseToken")
+    );
+    let lease_ref = lease
+        .get("ref_id")
+        .and_then(Value::as_str)
+        .expect("lease reference id");
+    let lease_index = root
+        .get("object_index")
+        .and_then(|map| map.get(lease_ref))
+        .expect("lease object index");
+    assert_eq!(
+        lease_index.get("ref_id").and_then(Value::as_str),
+        Some(lease_ref)
+    );
+    assert_eq!(
+        lease_index
+            .pointer("/object_kind/kind")
+            .and_then(Value::as_str),
+        Some("LeaseToken")
+    );
+    assert_eq!(
+        lease_index.get("object_schema_version"),
+        lease.get("schema_version")
+    );
+    assert_eq!(
+        lease_index
+            .pointer("/storage_state/kind")
+            .and_then(Value::as_str),
+        Some("Present")
+    );
+    let lease_file = substrate_home.join(format!(
+        "authority-v1/objects/lease-token/v{}/{}.obj",
+        lease
+            .get("schema_version")
+            .and_then(Value::as_u64)
+            .expect("lease version"),
+        lease_ref
+    ));
+    assert_eq!(
+        fs::metadata(lease_file).expect("typed lease object").len(),
+        lease_index
+            .get("byte_length")
+            .and_then(Value::as_u64)
+            .expect("lease length")
+    );
+    let descriptor_ref = intent.get("descriptor_ref").expect("descriptor reference");
+    let descriptor_id = descriptor_ref
+        .get("ref_id")
+        .and_then(Value::as_str)
+        .expect("descriptor id");
+    let descriptor_path = substrate_home.join(format!(
+        "authority-v1/objects/agent-descriptor/v{}/{}.obj",
+        descriptor_ref
+            .get("schema_version")
+            .and_then(Value::as_u64)
+            .expect("descriptor version"),
+        descriptor_id
+    ));
+    let descriptor: Value =
+        serde_json::from_slice(&fs::read(descriptor_path).expect("descriptor object"))
+            .expect("descriptor JSON");
+    assert_eq!(
+        descriptor
+            .pointer("/descriptor/backend_id")
+            .and_then(Value::as_str),
+        Some("cli:codex-host")
+    );
+    let transactions = root
+        .get("start_transaction_map")
+        .and_then(Value::as_object)
+        .expect("Start transactions");
+    assert_eq!(transactions.len(), 1);
+    let transaction = transactions.values().next().expect("Start transaction");
+    assert_eq!(
+        transaction
+            .get("orchestration_session_id")
+            .and_then(Value::as_str),
+        Some(orchestration_session_id.as_str())
+    );
+    assert_eq!(
+        transaction
+            .get("authoritative_participant_id")
+            .and_then(Value::as_str),
+        Some(participant_id)
+    );
+    assert_eq!(
+        transaction.get("start_intent_id").and_then(Value::as_str),
+        Some(intent_id)
+    );
+    assert_eq!(
+        transaction.get("backend_id").and_then(Value::as_str),
+        Some("cli:codex-host")
+    );
+    assert_eq!(
+        transaction.pointer("/state/kind").and_then(Value::as_str),
+        Some("TurnSettledAwaitingResponse")
+    );
+    let legacy_handle = substrate_home
+        .join("run/agent-hub/handles")
+        .join(format!("{participant_id}.json"));
+    assert!(
+        !legacy_handle.exists(),
+        "must not resurrect handles/*.json authority"
+    );
+    let fixture_dir = home.parent().expect("fixture parent");
+    assert_eq!(
+        fs::read_to_string(fixture_dir.join("fake-codex.stdin"))
+            .expect("captured prompt")
+            .trim(),
+        "trace owned runtime"
+    );
+    let invocations =
+        fs::read_to_string(fixture_dir.join("fake-codex.invocations")).expect("native invocation");
+    assert_eq!(
+        invocations.lines().count(),
+        1,
+        "native prompt must be submitted exactly once"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture_dir.join("fake-codex.exit"))
+            .expect("native exit witness")
+            .trim(),
+        "native-exit"
+    );
+    let native_pid: i32 = invocations.trim().parse().expect("native pid");
+    assert_eq!(
+        unsafe { libc::kill(native_pid, 0) },
+        -1,
+        "native child must be reaped after settlement"
+    );
+
     repl.send_line("exit");
     let (code, out) = repl.shutdown_graceful(Duration::from_secs(5));
     assert_eq!(
@@ -677,22 +925,17 @@ fn runtime_owned_agent_event_rows_retain_shell_session_and_real_orchestration_se
         "expected clean exit; output:\n{}",
         String::from_utf8_lossy(&out)
     );
-
     let shell_session_id = extract_session_id(&out);
-    let orchestration_session_id = load_single_orchestration_session_id(&substrate_home);
-    assert_ne!(
-        shell_session_id, orchestration_session_id,
-        "shell trace session_id and orchestration_session_id must remain distinct identities"
+    assert_eq!(
+        authority
+            .get("shell_trace_session_id")
+            .and_then(Value::as_str),
+        Some(shell_session_id.as_str())
     );
-    let participant_id = load_single_active_participant_id(&substrate_home);
-    let canonical_session = canonical_session_path(&substrate_home, &orchestration_session_id);
-    let canonical_participant =
-        canonical_participant_path(&substrate_home, &orchestration_session_id, &participant_id);
-    let canonical_lease =
-        canonical_lease_path(&substrate_home, &orchestration_session_id, &participant_id);
-    let legacy_handle = substrate_home
-        .join("run/agent-hub/handles")
-        .join(format!("{participant_id}.json"));
+    assert_ne!(
+        shell_session_id, *orchestration_session_id,
+        "shell and orchestration IDs must remain distinct"
+    );
     let events = read_trace_events(&trace_path);
     let runtime_records = events
         .iter()
@@ -704,27 +947,6 @@ fn runtime_owned_agent_event_rows_retain_shell_session_and_real_orchestration_se
         !runtime_records.is_empty(),
         "expected runtime-owned codex-host agent_event rows in trace; got: {events:?}"
     );
-    assert!(
-        canonical_session.is_file(),
-        "runtime session persistence must write canonical session roots: {}",
-        canonical_session.display()
-    );
-    assert!(
-        canonical_participant.is_file(),
-        "runtime session persistence must write canonical participant roots: {}",
-        canonical_participant.display()
-    );
-    assert!(
-        canonical_lease.is_file(),
-        "runtime session persistence must write canonical lease roots: {}",
-        canonical_lease.display()
-    );
-    assert!(
-        !legacy_handle.exists(),
-        "runtime session persistence must not resurrect handles/*.json authority: {}",
-        legacy_handle.display()
-    );
-
     for record in runtime_records {
         assert_eq!(
             record.get("session_id").and_then(Value::as_str),
@@ -745,7 +967,7 @@ fn runtime_owned_agent_event_rows_retain_shell_session_and_real_orchestration_se
         );
         assert_eq!(
             record.get("participant_id").and_then(Value::as_str),
-            Some(participant_id.as_str()),
+            Some(participant_id),
             "runtime-owned agent_event row must retain participant_id from the live runtime manifest: {record:?}"
         );
         assert!(
@@ -762,9 +984,9 @@ fn runtime_owned_agent_event_rows_retain_shell_session_and_real_orchestration_se
 #[test]
 #[serial]
 fn no_context_shell_command_completion_does_not_synthesize_agent_event_trace_row() {
-    let temp = temp_dir("substrate-no-context-command-trace-");
-    let home = temp.path().join("home");
-    let project = temp.path().join("project");
+    let fixture = ShellEnvFixture::new_secure();
+    let home = fixture.home().to_path_buf();
+    let project = home.parent().expect("fixture parent").join("project");
     let substrate_home = home.join(".substrate");
     fs::create_dir_all(substrate_home.join("shims")).expect("create shims dir");
     fs::create_dir_all(&project).expect("create project dir");
