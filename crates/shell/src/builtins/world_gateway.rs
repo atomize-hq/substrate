@@ -2700,6 +2700,58 @@ config:
         }
     }
 
+    // Override only the effective principal's account-home lookup in the fixture child.
+    #[cfg(target_os = "linux")]
+    fn gateway_account_home_preload(root: &std::path::Path) -> std::path::PathBuf {
+        use std::time::Duration;
+        let source = root.join("account_home.c");
+        let library = root.join("account_home.so");
+        std::fs::write(
+            &source,
+            r#"#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <pwd.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+typedef int (*lookup_fn)(uid_t, struct passwd *, char *, size_t, struct passwd **);
+int getpwuid_r(uid_t uid, struct passwd *pwd, char *buf, size_t len, struct passwd **result) {
+    lookup_fn real = (lookup_fn)dlsym(RTLD_NEXT, "getpwuid_r");
+    if (!real) return ENOSYS;
+    const char *home = getenv("SUBSTRATE_TEST_ACCOUNT_HOME");
+    if (uid != geteuid() || !home) return real(uid, pwd, buf, len, result);
+    size_t home_len = strlen(home) + 1;
+    if (home_len >= len) { *result = NULL; return ERANGE; }
+    size_t original_len = len - home_len;
+    int status = real(uid, pwd, buf, original_len, result);
+    if (status || !*result) return status;
+    memcpy(buf + original_len, home, home_len);
+    pwd->pw_dir = buf + original_len;
+    return 0;
+}
+"#,
+        )
+        .expect("write private account-home lookup fixture");
+        let output = assert_cmd::Command::new("/usr/bin/cc")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .args(["-shared", "-fPIC", "-O2"])
+            .arg(&source)
+            .arg("-o")
+            .arg(&library)
+            .arg("-ldl")
+            .timeout(Duration::from_secs(20))
+            .output()
+            .expect("compile account-home fixture");
+        assert!(
+            output.status.success(),
+            "account-home fixture compiler: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        library
+    }
+
     // Linux uses the authenticated context with a private typed transport; the
     // production endpoint selection remains fixed to /run/substrate.sock.
     #[cfg(target_os = "linux")]
@@ -2715,6 +2767,9 @@ config:
         const CHILD: &str = "__private_gateway_status_child__";
         const COMPLETE: &str = "private gateway status dispatch completed";
         const KEY: &str = "synthetic-private-gateway-status-key";
+        const ACCOUNT: &str = "acct_env_explicit";
+        const TOKEN: &str = "token-from-env";
+        let codex_case = matches!(case, "codex_env" | "codex_precedence");
         let binary = std::env::current_exe().expect("resolve shell library test binary");
         if std::env::args_os().any(|arg| arg == CHILD) {
             let home = PathBuf::from(std::env::var_os("HOME").expect("private fixture HOME"));
@@ -2729,6 +2784,27 @@ config:
                 &workspace,
             )
             .expect("construct authenticated fixture install context");
+            if case == "codex_precedence" {
+                let (_, account_home) =
+                    crate::execution::install_bootstrap::current_unix_principal_and_home()
+                        .expect("committed principal home");
+                assert_eq!(account_home, root.join("account-home"));
+                with_env_var(CODEX_ACCOUNT_ID_ENV, None, || {
+                    with_env_var(CODEX_ACCESS_TOKEN_ENV, None, || {
+                        let fallback =
+                            build_gateway_request_context(false, true, &workspace, &carrier)
+                                .expect("authorized file fallback context");
+                        let auth = fallback
+                            .request
+                            .integrated_auth
+                            .expect("file fallback auth");
+                        assert_eq!(auth.backend_id, "cli:codex-host");
+                        let codex = auth.cli_codex.expect("file fallback Codex credential");
+                        assert_eq!(codex.account_id.as_deref(), Some("acct_file_explicit"));
+                        assert_eq!(codex.access_token, "token-from-file");
+                    });
+                });
+            }
             let socket = Path::new("status.sock");
             if case == "refused" {
                 drop(UnixListener::bind(socket).expect("bind stale private socket"));
@@ -2736,12 +2812,18 @@ config:
             let client = AgentClient::unix_socket(socket).expect("private typed Unix client");
             let mut calls = 0;
             let code = run_typed_status_with_dispatch(
-                COMMAND, &WorldGatewayStatusArgs { json: !matches!(case, "refused" | "human_order" | "human_optional") }, false, true,
+                COMMAND, &WorldGatewayStatusArgs { json: !matches!(case, "refused" | "human_order" | "human_optional" | "codex_precedence") }, false, true,
                 &workspace, &carrier, |action, context| {
                     assert!(matches!(action, GatewayAction::Status));
                     assert!(!world_routing_disabled(context));
                     calls += 1;
-                    if matches!(case, "shape" | "typed" | "siblings" | "allow" | "human_order" | "human_optional") {
+                    if codex_case {
+                        let auth = context.request.integrated_auth.as_ref().expect("Codex auth");
+                        assert_eq!(auth.backend_id, "cli:codex-host");
+                        let codex = auth.cli_codex.as_ref().expect("Codex credential");
+                        assert_eq!(codex.account_id.as_deref(), Some(ACCOUNT));
+                        assert_eq!(codex.access_token, TOKEN);
+                    } else if matches!(case, "shape" | "typed" | "siblings" | "allow" | "human_order" | "human_optional") {
                         assert!(context.request.integrated_auth.is_none());
                     } else {
                         let auth = context.request.integrated_auth.as_ref().expect("synthetic API auth");
@@ -2757,14 +2839,14 @@ config:
                     let listener = UnixListener::bind(socket).expect("bind runtime fixture");
                     let runtime_response = match case {
                         "shape" => r#"{"status":"unavailable"}"#,
-                        "typed" => r#"{"status":"available","client_wiring":{"openai_base_url":"http://gateway.test/openai","anthropic_base_url":"http://gateway.test/anthropic"}}"#,
+                        "typed" | "codex_env" | "codex_precedence" => r#"{"status":"available","client_wiring":{"openai_base_url":"http://gateway.test/openai","anthropic_base_url":"http://gateway.test/anthropic"}}"#,
                         "siblings" | "allow" => r#"{"status":"available","client_wiring":{"openai_base_url":"http://gateway.test/openai","anthropic_base_url":"http://gateway.test/anthropic"},"identity_tuple":{"client":"codex","router":"substrate_gateway","provider":"openai","auth_authority":"codex_subscription","protocol":"openai.responses"},"placement_posture":{"execution":"in_world"}}"#,
                         "metadata" => r#"{"status":"unavailable","identity_tuple":{"client":"codex","router":"substrate_gateway","protocol":"openai.responses"},"placement_posture":{"execution":"in_world"}}"#,
                         "human_order" => r#"{"status":"available","client_wiring":{"openai_base_url":"http://gateway.test/openai","anthropic_base_url":"http://gateway.test/anthropic"},"identity_tuple":{"client":"codex","router":"substrate_gateway","provider":"openai","auth_authority":"codex_subscription","protocol":"openai.responses"},"placement_posture":{"execution":"in_world","host_to_world_bridge":true}}"#,
                         "human_optional" => r#"{"status":"available","client_wiring":{"openai_base_url":"http://gateway.test/openai","anthropic_base_url":"http://gateway.test/anthropic"},"identity_tuple":{"client":"codex","router":"substrate_gateway","protocol":"openai.responses"},"placement_posture":{"execution":"host_only"}}"#,
                         _ => unreachable!(),
                     };
-                    let available = matches!(case, "typed" | "siblings" | "allow" | "human_order" | "human_optional");
+                    let available = matches!(case, "typed" | "siblings" | "allow" | "human_order" | "human_optional" | "codex_env" | "codex_precedence");
                     let server = std::thread::spawn(move || {
                         let (mut stream, _) = listener.accept().expect("accept typed status");
                         stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -2782,9 +2864,18 @@ config:
                                     name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse().unwrap())
                                 }).expect("content length");
                                 if bytes.len() >= end + 4 + length {
-                                    let request: serde_json::Value = serde_json::from_slice(&bytes[end + 4..end + 4 + length]).expect("typed request JSON");
+                                    let wire = &bytes[end + 4..end + 4 + length];
+                                    let typed: GatewayLifecycleRequestV1 = serde_json::from_slice(wire).expect("typed lifecycle request");
+                                    if codex_case {
+                                        let auth = typed.integrated_auth.as_ref().expect("wire Codex auth");
+                                        assert_eq!(auth.backend_id, "cli:codex-host");
+                                        let codex = auth.cli_codex.as_ref().expect("wire Codex credential");
+                                        assert_eq!(codex.account_id.as_deref(), Some(ACCOUNT));
+                                        assert_eq!(codex.access_token, TOKEN);
+                                    }
+                                    let request: serde_json::Value = serde_json::from_slice(wire).expect("request JSON");
                                     assert_eq!(request.pointer("/identity_tuple/provider"), Some(&serde_json::json!("openai")));
-                                    if available {
+                                    if available && !codex_case {
                                         assert_eq!(request.pointer("/identity_tuple/client"), Some(&serde_json::json!("human")));
                                         assert_eq!(request.pointer("/identity_tuple/router"), Some(&serde_json::json!("substrate_gateway")));
                                         assert_eq!(request.pointer("/identity_tuple/protocol"), Some(&serde_json::json!("openai.responses")));
@@ -2844,12 +2935,39 @@ config:
             fs::write(&path, contents).unwrap();
             fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
         }
+        let mut account_home_preload = None;
+        if codex_case {
+            fs::write(install.join("config.yaml"), "world: {enabled: true}\nllm:\n  enabled: true\n  gateway: {enabled: true, mode: in_world}\n  routing: {default_backend: 'cli:codex-host'}\n").unwrap();
+            fs::write(install.join("policy.yaml"), "id: gateway-policy\nllm:\n  allowed_backends: [cli:codex-host]\n  secrets:\n    env_allowed: [SUBSTRATE_LLM_BACKEND_AUTH_CLI_CODEX_ACCOUNT_ID, SUBSTRATE_LLM_BACKEND_AUTH_CLI_CODEX_ACCESS_TOKEN]\nagents:\n  host_credentials:\n    read:\n      allowed_backends: [cli:codex-host]\nnet_allowed: []\n").unwrap();
+            fs::write(agents.join("codex.yaml"), "version: 3\nid: codex\nconfig:\n  enabled: true\n  kind: cli\n  protocol: substrate.agent.session\n  placements:\n    host:\n      enabled: true\n      cli: {runtime_family: codex, binary: codex, mode: persistent}\n      capabilities: {session_start: true, session_resume: true, session_fork: true, session_stop: true, status_snapshot: true, event_stream: true, llm: true, mcp_client: false}\n      selection: {harness: codex, provider: test, connection_profile: 'global:test', model: test-model}\n").unwrap();
+            fs::set_permissions(agents.join("codex.yaml"), fs::Permissions::from_mode(0o600))
+                .unwrap();
+            if case == "codex_precedence" {
+                let account_home = fixture.path().join("account-home");
+                fs::create_dir(&account_home).unwrap();
+                fs::set_permissions(&account_home, fs::Permissions::from_mode(0o700)).unwrap();
+                let dir = account_home.join(".codex");
+                fs::create_dir(&dir).unwrap();
+                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+                fs::write(
+                    dir.join("auth.json"),
+                    r#"{"account_id":"acct_file_explicit","access_token":"token-from-file"}"#,
+                )
+                .unwrap();
+                fs::set_permissions(dir.join("auth.json"), fs::Permissions::from_mode(0o600))
+                    .unwrap();
+                account_home_preload =
+                    Some((account_home, gateway_account_home_preload(fixture.path())));
+            }
+        }
         let test_name = format!(
             "{}::world_gateway_{}",
             module_path!()
                 .strip_prefix(concat!(env!("CARGO_CRATE_NAME"), "::"))
                 .unwrap(),
             match case {
+                "codex_env" => "status_builds_integrated_auth_payload_from_allowed_env_override",
+                "codex_precedence" => "status_prefers_allowed_env_auth_over_host_auth_file",
                 "refused" => "connection_refused_is_classified_as_transient_runtime_failure",
                 "shape" => "status_json_preserves_unavailable_shape_from_runtime",
                 "metadata" => "status_json_keeps_tuple_metadata_when_runtime_is_unavailable",
@@ -2872,6 +2990,16 @@ config:
         if matches!(case, "refused" | "metadata") {
             command.env(OPENAI_API_KEY_ENV, KEY);
         }
+        if codex_case {
+            command
+                .env(CODEX_ACCOUNT_ID_ENV, ACCOUNT)
+                .env(CODEX_ACCESS_TOKEN_ENV, TOKEN);
+        }
+        if let Some((account_home, library)) = &account_home_preload {
+            command
+                .env("LD_PRELOAD", library)
+                .env("SUBSTRATE_TEST_ACCOUNT_HOME", account_home);
+        }
         let output = command.output().expect("capture gateway status child");
         let stdout = String::from_utf8(output.stdout).unwrap();
         let stderr = String::from_utf8(output.stderr).unwrap();
@@ -2888,7 +3016,13 @@ config:
         } else {
             let available = matches!(
                 case,
-                "typed" | "siblings" | "allow" | "human_order" | "human_optional"
+                "typed"
+                    | "siblings"
+                    | "allow"
+                    | "human_order"
+                    | "human_optional"
+                    | "codex_env"
+                    | "codex_precedence"
             );
             assert_eq!(
                 output.status.code(),
@@ -2900,6 +3034,13 @@ config:
                 .strip_prefix("\nrunning 1 test\n")
                 .and_then(|out| out.strip_suffix(&format!("\n{COMPLETE}\n")))
                 .unwrap_or_else(|| panic!("unexpected test output envelope: {stdout:?}"));
+            if case == "codex_precedence" {
+                assert!(
+                    payload.contains("substrate world gateway status: available"),
+                    "{payload}"
+                );
+                return;
+            }
             if case == "human_order" {
                 let ordered_lines = [
                     "originating client: codex",
@@ -2958,7 +3099,12 @@ config:
             let parsed: serde_json::Value =
                 serde_json::from_str(payload).expect("parse complete gateway status json");
             if available {
-                if case == "typed" {
+                if case == "codex_env" {
+                    assert_eq!(
+                        parsed.pointer("/status"),
+                        Some(&serde_json::json!("available"))
+                    );
+                } else if case == "typed" {
                     for expected in [
                         r#""status":"available""#,
                         r#""client_wiring":{"openai_base_url":"http://gateway.test/openai","anthropic_base_url":"http://gateway.test/anthropic"}"#,
@@ -3028,6 +3174,18 @@ config:
             "case={case}, child exit={:?}, stdout:\n{stdout}stderr:\n{stderr}",
             output.status.code()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn world_gateway_status_builds_integrated_auth_payload_from_allowed_env_override() {
+        private_gateway_status_case("codex_env");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn world_gateway_status_prefers_allowed_env_auth_over_host_auth_file() {
+        private_gateway_status_case("codex_precedence");
     }
 
     #[cfg(target_os = "linux")]

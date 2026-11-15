@@ -1892,6 +1892,7 @@ fn world_gateway_sync_builds_integrated_auth_payload_from_host_auth_file() {
     );
 }
 
+#[cfg(not(target_os = "linux"))]
 #[test]
 fn world_gateway_status_builds_integrated_auth_payload_from_allowed_env_override() {
     let fixture = GatewayAuthFixture::new();
@@ -1940,6 +1941,7 @@ fn world_gateway_status_builds_integrated_auth_payload_from_allowed_env_override
     );
 }
 
+#[cfg(not(target_os = "linux"))]
 #[test]
 fn world_gateway_status_prefers_allowed_env_auth_over_host_auth_file() {
     let fixture = GatewayAuthFixture::new();
