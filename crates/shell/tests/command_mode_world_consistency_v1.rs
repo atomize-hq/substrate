@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
-use support::{binary_path, ensure_substrate_built, temp_dir, AgentSocket, SocketResponse};
+use support::{binary_path, ensure_substrate_built, AgentSocket, SocketResponse};
 use tempfile::TempDir;
 
 fn manager_manifest_path() -> PathBuf {
@@ -488,13 +488,11 @@ fn command_mode_world_consistency_v1_pipe_mode_does_not_host_canonicalize_cd_pwd
 fn command_mode_world_consistency_v1_colon_host_is_literal_in_c_mode_and_pipe_mode() {
     ensure_substrate_built();
 
-    let temp = temp_dir("substrate-c5-colon-host-");
-    let home = temp.path().join("home");
-    let project = temp.path().join("project");
+    let fixture = support::ShellEnvFixture::new_secure();
+    let home = fixture.home().to_path_buf();
+    let project = home.join("project");
     let substrate_home = home.join(".substrate");
-    fs::create_dir_all(&home).expect("create home");
     fs::create_dir_all(&project).expect("create project");
-    fs::create_dir_all(&substrate_home).expect("create substrate home");
     fs::write(home.join(".substrate/trace.jsonl"), "").expect("seed trace");
     write_profile(&project);
     write_policy(&substrate_home);
@@ -514,10 +512,15 @@ fn command_mode_world_consistency_v1_colon_host_is_literal_in_c_mode_and_pipe_mo
         },
     );
 
+    let c_command = ":host echo __C5_COLON_HOST_C__";
+    let pipe_command = ":host echo __C5_COLON_HOST_PIPE__";
+
     // `:host` must not be recognized in `-c/--command`; it should be treated as literal text.
     let out = substrate_base_command(&project, &home, &substrate_home, &sock)
+        .arg("--install-prefix")
+        .arg(&substrate_home)
         .arg("-c")
-        .arg(":host echo __C5_COLON_HOST_C__")
+        .arg(c_command)
         .output()
         .expect("run substrate -c :host");
     assert!(
@@ -527,8 +530,23 @@ fn command_mode_world_consistency_v1_colon_host_is_literal_in_c_mode_and_pipe_mo
         String::from_utf8_lossy(&out.stderr)
     );
 
+    let c_request_count = {
+        let recorded = records.lock().expect("lock records");
+        let commands: Vec<_> = recorded
+            .iter()
+            .filter_map(|request| request.get("cmd").and_then(|cmd| cmd.as_str()))
+            .collect();
+        assert!(
+            commands.contains(&c_command),
+            "expected -c literal command in a world-service request; commands={commands:?}"
+        );
+        recorded.len()
+    };
+
     // Pipe mode must follow the same `:host` non-recognition rules.
     let mut child = substrate_base_command(&project, &home, &substrate_home, &sock)
+        .arg("--install-prefix")
+        .arg(&substrate_home)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -537,7 +555,7 @@ fn command_mode_world_consistency_v1_colon_host_is_literal_in_c_mode_and_pipe_mo
 
     {
         let mut stdin = child.stdin.take().expect("child stdin");
-        writeln!(stdin, ":host echo __C5_COLON_HOST_PIPE__").expect("write pipe :host");
+        writeln!(stdin, "{pipe_command}").expect("write pipe :host");
         stdin.flush().expect("flush pipe :host");
     }
 
@@ -550,12 +568,12 @@ fn command_mode_world_consistency_v1_colon_host_is_literal_in_c_mode_and_pipe_mo
     );
 
     let recorded = records.lock().expect("lock records");
-    let cmds: Vec<String> = recorded
+    let commands: Vec<_> = recorded[c_request_count..]
         .iter()
-        .filter_map(|value| value.get("cmd")?.as_str().map(|s| s.to_string()))
+        .filter_map(|request| request.get("cmd").and_then(|cmd| cmd.as_str()))
         .collect();
     assert!(
-        cmds.iter().any(|cmd| cmd.contains(":host")),
-        "expected ':host' to be forwarded as literal command text; cmds={cmds:?}"
+        commands.contains(&pipe_command),
+        "expected pipe literal command in a separate world-service request; commands={commands:?}"
     );
 }
