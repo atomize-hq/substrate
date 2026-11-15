@@ -1844,6 +1844,7 @@ fn world_gateway_tuple_narrowing_denies_unresolved_auth_authority() {
         .not());
 }
 
+#[cfg(not(target_os = "linux"))]
 #[test]
 fn world_gateway_sync_builds_integrated_auth_payload_from_host_auth_file() {
     let fixture = GatewayAuthFixture::new();

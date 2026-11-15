@@ -216,6 +216,30 @@ fn run_typed_action(
     launch_cwd: &Path,
     #[cfg(unix)] install_context: &InstallBootstrapContextCarrierV1,
 ) -> anyhow::Result<i32> {
+    run_typed_action_with_dispatch(
+        command,
+        action,
+        no_world,
+        world,
+        launch_cwd,
+        #[cfg(unix)]
+        install_context,
+        call_gateway_action,
+    )
+}
+
+fn run_typed_action_with_dispatch(
+    command: &str,
+    action: GatewayAction,
+    no_world: bool,
+    world: bool,
+    launch_cwd: &Path,
+    #[cfg(unix)] install_context: &InstallBootstrapContextCarrierV1,
+    dispatch: impl FnOnce(
+        GatewayAction,
+        &GatewayLifecycleRequestContext,
+    ) -> anyhow::Result<GatewayLifecycleResponseV1>,
+) -> anyhow::Result<i32> {
     let request_context = match build_gateway_request_context(
         no_world,
         world,
@@ -229,7 +253,7 @@ fn run_typed_action(
     let response = if world_routing_disabled(&request_context) {
         synthesized_unavailable_response(&request_context)
     } else {
-        match call_gateway_action(action, &request_context) {
+        match dispatch(action, &request_context) {
             Ok(response) => response,
             Err(err) if error_is_component_unavailable(&err) => {
                 synthesized_unavailable_response(&request_context)
@@ -2769,7 +2793,13 @@ int getpwuid_r(uid_t uid, struct passwd *pwd, char *buf, size_t len, struct pass
         const KEY: &str = "synthetic-private-gateway-status-key";
         const ACCOUNT: &str = "acct_env_explicit";
         const TOKEN: &str = "token-from-env";
-        let codex_case = matches!(case, "codex_env" | "codex_precedence");
+        let sync_case = case == "codex_sync";
+        let codex_case = matches!(case, "codex_env" | "codex_precedence" | "codex_sync");
+        let (account, token) = if sync_case {
+            ("acct_file_explicit", "token-from-file")
+        } else {
+            (ACCOUNT, TOKEN)
+        };
         let binary = std::env::current_exe().expect("resolve shell library test binary");
         if std::env::args_os().any(|arg| arg == CHILD) {
             let home = PathBuf::from(std::env::var_os("HOME").expect("private fixture HOME"));
@@ -2811,88 +2841,197 @@ int getpwuid_r(uid_t uid, struct passwd *pwd, char *buf, size_t len, struct pass
             }
             let client = AgentClient::unix_socket(socket).expect("private typed Unix client");
             let mut calls = 0;
-            let code = run_typed_status_with_dispatch(
-                COMMAND, &WorldGatewayStatusArgs { json: !matches!(case, "refused" | "human_order" | "human_optional" | "codex_precedence") }, false, true,
-                &workspace, &carrier, |action, context| {
-                    assert!(matches!(action, GatewayAction::Status));
-                    assert!(!world_routing_disabled(context));
-                    calls += 1;
-                    if codex_case {
-                        let auth = context.request.integrated_auth.as_ref().expect("Codex auth");
-                        assert_eq!(auth.backend_id, "cli:codex-host");
-                        let codex = auth.cli_codex.as_ref().expect("Codex credential");
-                        assert_eq!(codex.account_id.as_deref(), Some(ACCOUNT));
-                        assert_eq!(codex.access_token, TOKEN);
-                    } else if matches!(case, "shape" | "typed" | "siblings" | "allow" | "human_order" | "human_optional") {
-                        assert!(context.request.integrated_auth.is_none());
-                    } else {
-                        let auth = context.request.integrated_auth.as_ref().expect("synthetic API auth");
-                        assert_eq!(auth.backend_id, "api:openai-world");
-                        assert_eq!(auth.api_env.as_ref().unwrap().env.get(OPENAI_API_KEY_ENV).map(String::as_str), Some(KEY));
+            let dispatch = |action, context: &GatewayLifecycleRequestContext| {
+                assert!(matches!(
+                    (sync_case, action),
+                    (true, GatewayAction::Sync) | (false, GatewayAction::Status)
+                ));
+                assert!(!world_routing_disabled(context));
+                calls += 1;
+                if codex_case {
+                    let auth = context
+                        .request
+                        .integrated_auth
+                        .as_ref()
+                        .expect("Codex auth");
+                    assert_eq!(auth.backend_id, "cli:codex-host");
+                    let codex = auth.cli_codex.as_ref().expect("Codex credential");
+                    assert_eq!(codex.account_id.as_deref(), Some(account));
+                    assert_eq!(codex.access_token, token);
+                } else if matches!(
+                    case,
+                    "shape" | "typed" | "siblings" | "allow" | "human_order" | "human_optional"
+                ) {
+                    assert!(context.request.integrated_auth.is_none());
+                } else {
+                    let auth = context
+                        .request
+                        .integrated_auth
+                        .as_ref()
+                        .expect("synthetic API auth");
+                    assert_eq!(auth.backend_id, "api:openai-world");
+                    assert_eq!(
+                        auth.api_env
+                            .as_ref()
+                            .unwrap()
+                            .env
+                            .get(OPENAI_API_KEY_ENV)
+                            .map(String::as_str),
+                        Some(KEY)
+                    );
+                }
+                if case == "refused" {
+                    let error = call_gateway_status(&client, context)
+                        .expect_err("stale socket must refuse connection");
+                    assert!(
+                        error.chain().any(|cause| cause
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|err| err.kind() == ErrorKind::ConnectionRefused
+                                && err.raw_os_error() == Some(libc::ECONNREFUSED))),
+                        "expected ECONNREFUSED: {error:#}"
+                    );
+                    println!("observed private Unix ECONNREFUSED");
+                    return Err(error);
+                }
+                let listener = UnixListener::bind(socket).expect("bind runtime fixture");
+                let runtime_response = match case {
+                    "shape" => r#"{"status":"unavailable"}"#,
+                    "typed" | "codex_env" | "codex_precedence" | "codex_sync" => {
+                        r#"{"status":"available","client_wiring":{"openai_base_url":"http://gateway.test/openai","anthropic_base_url":"http://gateway.test/anthropic"}}"#
                     }
-                    if case == "refused" {
-                        let error = call_gateway_status(&client, context).expect_err("stale socket must refuse connection");
-                        assert!(error.chain().any(|cause| cause.downcast_ref::<std::io::Error>().is_some_and(|err| err.kind() == ErrorKind::ConnectionRefused && err.raw_os_error() == Some(libc::ECONNREFUSED))), "expected ECONNREFUSED: {error:#}");
-                        println!("observed private Unix ECONNREFUSED");
-                        return Err(error);
+                    "siblings" | "allow" => {
+                        r#"{"status":"available","client_wiring":{"openai_base_url":"http://gateway.test/openai","anthropic_base_url":"http://gateway.test/anthropic"},"identity_tuple":{"client":"codex","router":"substrate_gateway","provider":"openai","auth_authority":"codex_subscription","protocol":"openai.responses"},"placement_posture":{"execution":"in_world"}}"#
                     }
-                    let listener = UnixListener::bind(socket).expect("bind runtime fixture");
-                    let runtime_response = match case {
-                        "shape" => r#"{"status":"unavailable"}"#,
-                        "typed" | "codex_env" | "codex_precedence" => r#"{"status":"available","client_wiring":{"openai_base_url":"http://gateway.test/openai","anthropic_base_url":"http://gateway.test/anthropic"}}"#,
-                        "siblings" | "allow" => r#"{"status":"available","client_wiring":{"openai_base_url":"http://gateway.test/openai","anthropic_base_url":"http://gateway.test/anthropic"},"identity_tuple":{"client":"codex","router":"substrate_gateway","provider":"openai","auth_authority":"codex_subscription","protocol":"openai.responses"},"placement_posture":{"execution":"in_world"}}"#,
-                        "metadata" => r#"{"status":"unavailable","identity_tuple":{"client":"codex","router":"substrate_gateway","protocol":"openai.responses"},"placement_posture":{"execution":"in_world"}}"#,
-                        "human_order" => r#"{"status":"available","client_wiring":{"openai_base_url":"http://gateway.test/openai","anthropic_base_url":"http://gateway.test/anthropic"},"identity_tuple":{"client":"codex","router":"substrate_gateway","provider":"openai","auth_authority":"codex_subscription","protocol":"openai.responses"},"placement_posture":{"execution":"in_world","host_to_world_bridge":true}}"#,
-                        "human_optional" => r#"{"status":"available","client_wiring":{"openai_base_url":"http://gateway.test/openai","anthropic_base_url":"http://gateway.test/anthropic"},"identity_tuple":{"client":"codex","router":"substrate_gateway","protocol":"openai.responses"},"placement_posture":{"execution":"host_only"}}"#,
-                        _ => unreachable!(),
-                    };
-                    let available = matches!(case, "typed" | "siblings" | "allow" | "human_order" | "human_optional" | "codex_env" | "codex_precedence");
-                    let server = std::thread::spawn(move || {
-                        let (mut stream, _) = listener.accept().expect("accept typed status");
-                        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-                        let mut bytes = Vec::new();
-                        let mut buf = [0u8; 4096];
-                        loop {
-                            let n = stream.read(&mut buf).expect("read typed HTTP request");
-                            assert!(n > 0, "incomplete HTTP request");
-                            bytes.extend_from_slice(&buf[..n]);
-                            if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
-                                let header = std::str::from_utf8(&bytes[..end]).unwrap();
-                                assert!(header.starts_with("POST /v1/gateway/status "));
-                                let length: usize = header.lines().find_map(|line| {
+                    "metadata" => {
+                        r#"{"status":"unavailable","identity_tuple":{"client":"codex","router":"substrate_gateway","protocol":"openai.responses"},"placement_posture":{"execution":"in_world"}}"#
+                    }
+                    "human_order" => {
+                        r#"{"status":"available","client_wiring":{"openai_base_url":"http://gateway.test/openai","anthropic_base_url":"http://gateway.test/anthropic"},"identity_tuple":{"client":"codex","router":"substrate_gateway","provider":"openai","auth_authority":"codex_subscription","protocol":"openai.responses"},"placement_posture":{"execution":"in_world","host_to_world_bridge":true}}"#
+                    }
+                    "human_optional" => {
+                        r#"{"status":"available","client_wiring":{"openai_base_url":"http://gateway.test/openai","anthropic_base_url":"http://gateway.test/anthropic"},"identity_tuple":{"client":"codex","router":"substrate_gateway","protocol":"openai.responses"},"placement_posture":{"execution":"host_only"}}"#
+                    }
+                    _ => unreachable!(),
+                };
+                let available = matches!(
+                    case,
+                    "typed"
+                        | "siblings"
+                        | "allow"
+                        | "human_order"
+                        | "human_optional"
+                        | "codex_env"
+                        | "codex_precedence"
+                );
+                let server = std::thread::spawn(move || {
+                    let (mut stream, _) = listener.accept().expect("accept typed status");
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(10)))
+                        .unwrap();
+                    let mut bytes = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        let n = stream.read(&mut buf).expect("read typed HTTP request");
+                        assert!(n > 0, "incomplete HTTP request");
+                        bytes.extend_from_slice(&buf[..n]);
+                        if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let header = std::str::from_utf8(&bytes[..end]).unwrap();
+                            let expected_path = if sync_case {
+                                "POST /v1/gateway/sync "
+                            } else {
+                                "POST /v1/gateway/status "
+                            };
+                            assert!(header.starts_with(expected_path));
+                            let length: usize = header
+                                .lines()
+                                .find_map(|line| {
                                     let (name, value) = line.split_once(':')?;
-                                    name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse().unwrap())
-                                }).expect("content length");
-                                if bytes.len() >= end + 4 + length {
-                                    let wire = &bytes[end + 4..end + 4 + length];
-                                    let typed: GatewayLifecycleRequestV1 = serde_json::from_slice(wire).expect("typed lifecycle request");
-                                    if codex_case {
-                                        let auth = typed.integrated_auth.as_ref().expect("wire Codex auth");
-                                        assert_eq!(auth.backend_id, "cli:codex-host");
-                                        let codex = auth.cli_codex.as_ref().expect("wire Codex credential");
-                                        assert_eq!(codex.account_id.as_deref(), Some(ACCOUNT));
-                                        assert_eq!(codex.access_token, TOKEN);
-                                    }
-                                    let request: serde_json::Value = serde_json::from_slice(wire).expect("request JSON");
-                                    assert_eq!(request.pointer("/identity_tuple/provider"), Some(&serde_json::json!("openai")));
-                                    if available && !codex_case {
-                                        assert_eq!(request.pointer("/identity_tuple/client"), Some(&serde_json::json!("human")));
-                                        assert_eq!(request.pointer("/identity_tuple/router"), Some(&serde_json::json!("substrate_gateway")));
-                                        assert_eq!(request.pointer("/identity_tuple/protocol"), Some(&serde_json::json!("openai.responses")));
-                                        assert_eq!(request.pointer("/placement_posture/execution"), Some(&serde_json::json!("in_world")));
-                                        assert!(request.pointer("/integrated_auth").is_none_or(serde_json::Value::is_null));
-                                    }
-                                    break;
+                                    name.eq_ignore_ascii_case("content-length")
+                                        .then(|| value.trim().parse().unwrap())
+                                })
+                                .expect("content length");
+                            if bytes.len() >= end + 4 + length {
+                                let wire = &bytes[end + 4..end + 4 + length];
+                                let typed: GatewayLifecycleRequestV1 =
+                                    serde_json::from_slice(wire).expect("typed lifecycle request");
+                                if codex_case {
+                                    let auth =
+                                        typed.integrated_auth.as_ref().expect("wire Codex auth");
+                                    assert_eq!(auth.backend_id, "cli:codex-host");
+                                    let codex =
+                                        auth.cli_codex.as_ref().expect("wire Codex credential");
+                                    assert_eq!(codex.account_id.as_deref(), Some(account));
+                                    assert_eq!(codex.access_token, token);
                                 }
+                                let request: serde_json::Value =
+                                    serde_json::from_slice(wire).expect("request JSON");
+                                assert_eq!(
+                                    request.pointer("/identity_tuple/provider"),
+                                    Some(&serde_json::json!("openai"))
+                                );
+                                if available && !codex_case {
+                                    assert_eq!(
+                                        request.pointer("/identity_tuple/client"),
+                                        Some(&serde_json::json!("human"))
+                                    );
+                                    assert_eq!(
+                                        request.pointer("/identity_tuple/router"),
+                                        Some(&serde_json::json!("substrate_gateway"))
+                                    );
+                                    assert_eq!(
+                                        request.pointer("/identity_tuple/protocol"),
+                                        Some(&serde_json::json!("openai.responses"))
+                                    );
+                                    assert_eq!(
+                                        request.pointer("/placement_posture/execution"),
+                                        Some(&serde_json::json!("in_world"))
+                                    );
+                                    assert!(request
+                                        .pointer("/integrated_auth")
+                                        .is_none_or(serde_json::Value::is_null));
+                                }
+                                break;
                             }
                         }
-                        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", runtime_response.len(), runtime_response).unwrap();
-                    });
-                    let response = call_gateway_status(&client, context).expect("typed runtime response");
-                    server.join().expect("runtime fixture served one request");
-                    augment_gateway_response(response, context)
-                },
-            ).expect("render gateway status");
+                    }
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", runtime_response.len(), runtime_response).unwrap();
+                });
+                let response = if sync_case {
+                    client.gateway_sync(context.request.clone()).await_result()
+                } else {
+                    call_gateway_status(&client, context)
+                }
+                .expect("typed runtime response");
+                server.join().expect("runtime fixture served one request");
+                augment_gateway_response(response, context)
+            };
+            let code = if sync_case {
+                run_typed_action_with_dispatch(
+                    "substrate world gateway sync",
+                    GatewayAction::Sync,
+                    false,
+                    true,
+                    &workspace,
+                    &carrier,
+                    dispatch,
+                )
+            } else {
+                run_typed_status_with_dispatch(
+                    COMMAND,
+                    &WorldGatewayStatusArgs {
+                        json: !matches!(
+                            case,
+                            "refused" | "human_order" | "human_optional" | "codex_precedence"
+                        ),
+                    },
+                    false,
+                    true,
+                    &workspace,
+                    &carrier,
+                    dispatch,
+                )
+            }
+            .expect("render gateway action");
             assert_eq!(
                 calls, 1,
                 "authenticated enabled World dispatches exactly once"
@@ -2942,7 +3081,7 @@ int getpwuid_r(uid_t uid, struct passwd *pwd, char *buf, size_t len, struct pass
             fs::write(agents.join("codex.yaml"), "version: 3\nid: codex\nconfig:\n  enabled: true\n  kind: cli\n  protocol: substrate.agent.session\n  placements:\n    host:\n      enabled: true\n      cli: {runtime_family: codex, binary: codex, mode: persistent}\n      capabilities: {session_start: true, session_resume: true, session_fork: true, session_stop: true, status_snapshot: true, event_stream: true, llm: true, mcp_client: false}\n      selection: {harness: codex, provider: test, connection_profile: 'global:test', model: test-model}\n").unwrap();
             fs::set_permissions(agents.join("codex.yaml"), fs::Permissions::from_mode(0o600))
                 .unwrap();
-            if case == "codex_precedence" {
+            if matches!(case, "codex_precedence" | "codex_sync") {
                 let account_home = fixture.path().join("account-home");
                 fs::create_dir(&account_home).unwrap();
                 fs::set_permissions(&account_home, fs::Permissions::from_mode(0o700)).unwrap();
@@ -2966,6 +3105,7 @@ int getpwuid_r(uid_t uid, struct passwd *pwd, char *buf, size_t len, struct pass
                 .strip_prefix(concat!(env!("CARGO_CRATE_NAME"), "::"))
                 .unwrap(),
             match case {
+                "codex_sync" => "sync_builds_integrated_auth_payload_from_host_auth_file",
                 "codex_env" => "status_builds_integrated_auth_payload_from_allowed_env_override",
                 "codex_precedence" => "status_prefers_allowed_env_auth_over_host_auth_file",
                 "refused" => "connection_refused_is_classified_as_transient_runtime_failure",
@@ -2990,7 +3130,7 @@ int getpwuid_r(uid_t uid, struct passwd *pwd, char *buf, size_t len, struct pass
         if matches!(case, "refused" | "metadata") {
             command.env(OPENAI_API_KEY_ENV, KEY);
         }
-        if codex_case {
+        if codex_case && !sync_case {
             command
                 .env(CODEX_ACCOUNT_ID_ENV, ACCOUNT)
                 .env(CODEX_ACCESS_TOKEN_ENV, TOKEN);
@@ -3023,6 +3163,7 @@ int getpwuid_r(uid_t uid, struct passwd *pwd, char *buf, size_t len, struct pass
                     | "human_optional"
                     | "codex_env"
                     | "codex_precedence"
+                    | "codex_sync"
             );
             assert_eq!(
                 output.status.code(),
@@ -3034,6 +3175,17 @@ int getpwuid_r(uid_t uid, struct passwd *pwd, char *buf, size_t len, struct pass
                 .strip_prefix("\nrunning 1 test\n")
                 .and_then(|out| out.strip_suffix(&format!("\n{COMPLETE}\n")))
                 .unwrap_or_else(|| panic!("unexpected test output envelope: {stdout:?}"));
+            if sync_case {
+                assert!(
+                    payload.contains("substrate world gateway sync: available"),
+                    "{payload}"
+                );
+                println!(
+                    "case={case}, child exit={:?}, stdout:\n{stdout}stderr:\n{stderr}",
+                    output.status.code()
+                );
+                return;
+            }
             if case == "codex_precedence" {
                 assert!(
                     payload.contains("substrate world gateway status: available"),
@@ -3174,6 +3326,12 @@ int getpwuid_r(uid_t uid, struct passwd *pwd, char *buf, size_t len, struct pass
             "case={case}, child exit={:?}, stdout:\n{stdout}stderr:\n{stderr}",
             output.status.code()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn world_gateway_sync_builds_integrated_auth_payload_from_host_auth_file() {
+        private_gateway_status_case("codex_sync");
     }
 
     #[cfg(target_os = "linux")]
