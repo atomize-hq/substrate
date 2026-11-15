@@ -2793,7 +2793,12 @@ int getpwuid_r(uid_t uid, struct passwd *pwd, char *buf, size_t len, struct pass
         const KEY: &str = "synthetic-private-gateway-status-key";
         const ACCOUNT: &str = "acct_env_explicit";
         const TOKEN: &str = "token-from-env";
-        let sync_case = case == "codex_sync";
+        let sync_case = matches!(case, "codex_sync" | "error_invalid");
+        let restart_case = case == "error_transient";
+        let error_case = matches!(
+            case,
+            "error_http" | "error_invalid" | "error_transient" | "error_policy"
+        );
         let codex_case = matches!(case, "codex_env" | "codex_precedence" | "codex_sync");
         let (account, token) = if sync_case {
             ("acct_file_explicit", "token-from-file")
@@ -2844,8 +2849,11 @@ int getpwuid_r(uid_t uid, struct passwd *pwd, char *buf, size_t len, struct pass
             let dispatch = |action, context: &GatewayLifecycleRequestContext| {
                 assert!(matches!(
                     (sync_case, action),
-                    (true, GatewayAction::Sync) | (false, GatewayAction::Status)
+                    (true, GatewayAction::Sync)
+                        | (false, GatewayAction::Status)
+                        | (false, GatewayAction::Restart)
                 ));
+                assert_eq!(matches!(action, GatewayAction::Restart), restart_case);
                 assert!(!world_routing_disabled(context));
                 calls += 1;
                 if codex_case {
@@ -2895,6 +2903,16 @@ int getpwuid_r(uid_t uid, struct passwd *pwd, char *buf, size_t len, struct pass
                 }
                 let listener = UnixListener::bind(socket).expect("bind runtime fixture");
                 let runtime_response = match case {
+                    "error_http" => r#"{"error":"internal"}"#,
+                    "error_invalid" => {
+                        r#"{"error":"internal: gateway_invalid_integration: unsupported integrated backend"}"#
+                    }
+                    "error_transient" => {
+                        r#"{"error":"internal: gateway_transient_failure: gateway did not become ready before timeout"}"#
+                    }
+                    "error_policy" => {
+                        r#"{"error":"internal: gateway_policy_blocked: gateway lifecycle is disabled by effective config"}"#
+                    }
                     "shape" => r#"{"status":"unavailable"}"#,
                     "typed" | "codex_env" | "codex_precedence" | "codex_sync" => {
                         r#"{"status":"available","client_wiring":{"openai_base_url":"http://gateway.test/openai","anthropic_base_url":"http://gateway.test/anthropic"}}"#
@@ -2938,6 +2956,8 @@ int getpwuid_r(uid_t uid, struct passwd *pwd, char *buf, size_t len, struct pass
                             let header = std::str::from_utf8(&bytes[..end]).unwrap();
                             let expected_path = if sync_case {
                                 "POST /v1/gateway/sync "
+                            } else if restart_case {
+                                "POST /v1/gateway/restart "
                             } else {
                                 "POST /v1/gateway/status "
                             };
@@ -2994,21 +3014,46 @@ int getpwuid_r(uid_t uid, struct passwd *pwd, char *buf, size_t len, struct pass
                             }
                         }
                     }
-                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", runtime_response.len(), runtime_response).unwrap();
+                    let status = if error_case {
+                        "500 Internal Server Error"
+                    } else {
+                        "200 OK"
+                    };
+                    write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", runtime_response.len(), runtime_response).unwrap();
                 });
                 let response = if sync_case {
                     client.gateway_sync(context.request.clone()).await_result()
+                } else if restart_case {
+                    client
+                        .gateway_restart(context.request.clone())
+                        .await_result()
                 } else {
                     call_gateway_status(&client, context)
-                }
-                .expect("typed runtime response");
+                };
                 server.join().expect("runtime fixture served one request");
-                augment_gateway_response(response, context)
+                if error_case {
+                    let err = response.expect_err("typed HTTP 500 must fail");
+                    assert!(
+                        format!("{err:#}").contains(runtime_response),
+                        "typed error must retain response body: {err:#}"
+                    );
+                    println!("private typed HTTP 500 response parsed for {case}");
+                    return Err(err);
+                }
+                augment_gateway_response(response.expect("typed runtime response"), context)
             };
-            let code = if sync_case {
+            let code = if sync_case || restart_case {
                 run_typed_action_with_dispatch(
-                    "substrate world gateway sync",
-                    GatewayAction::Sync,
+                    if sync_case {
+                        "substrate world gateway sync"
+                    } else {
+                        "substrate world gateway restart"
+                    },
+                    if sync_case {
+                        GatewayAction::Sync
+                    } else {
+                        GatewayAction::Restart
+                    },
                     false,
                     true,
                     &workspace,
@@ -3105,6 +3150,10 @@ int getpwuid_r(uid_t uid, struct passwd *pwd, char *buf, size_t len, struct pass
                 .strip_prefix(concat!(env!("CARGO_CRATE_NAME"), "::"))
                 .unwrap(),
             match case {
+                "error_http" => "http_failures_bubble_as_errors",
+                "error_invalid" => "invalid_integration_uses_exit_code_2",
+                "error_transient" => "transient_runtime_failures_use_exit_code_3",
+                "error_policy" => "policy_failures_use_exit_code_5",
                 "codex_sync" => "sync_builds_integrated_auth_payload_from_host_auth_file",
                 "codex_env" => "status_builds_integrated_auth_payload_from_allowed_env_override",
                 "codex_precedence" => "status_prefers_allowed_env_auth_over_host_auth_file",
@@ -3127,7 +3176,7 @@ int getpwuid_r(uid_t uid, struct passwd *pwd, char *buf, size_t len, struct pass
             .current_dir(workspace)
             .args([&test_name, "--exact", "--nocapture", "--skip", CHILD])
             .timeout(Duration::from_secs(20));
-        if matches!(case, "refused" | "metadata") {
+        if matches!(case, "refused" | "metadata") || error_case {
             command.env(OPENAI_API_KEY_ENV, KEY);
         }
         if codex_case && !sync_case {
@@ -3149,7 +3198,29 @@ int getpwuid_r(uid_t uid, struct passwd *pwd, char *buf, size_t len, struct pass
             1,
             "{stdout}\n{stderr}"
         );
-        if case == "refused" {
+        if error_case {
+            let (code, diagnostic) = match case {
+                "error_http" => (1, "substrate world gateway:"),
+                "error_invalid" => (2, "substrate world gateway sync: invalid integration"),
+                "error_transient" => (
+                    3,
+                    "substrate world gateway restart: transient runtime failure",
+                ),
+                "error_policy" => (
+                    5,
+                    "substrate world gateway status: policy or safety failure",
+                ),
+                _ => unreachable!(),
+            };
+            assert_eq!(output.status.code(), Some(code), "{stderr}");
+            assert!(stderr.contains(diagnostic), "{stderr}");
+            assert!(
+                stdout.contains(&format!(
+                    "private typed HTTP 500 response parsed for {case}"
+                )),
+                "{stdout}"
+            );
+        } else if case == "refused" {
             assert_eq!(output.status.code(), Some(3), "{stderr}");
             assert!(stdout.contains("observed private Unix ECONNREFUSED"));
             assert!(stderr.contains("substrate world gateway status: transient runtime failure"));
@@ -3326,6 +3397,30 @@ int getpwuid_r(uid_t uid, struct passwd *pwd, char *buf, size_t len, struct pass
             "case={case}, child exit={:?}, stdout:\n{stdout}stderr:\n{stderr}",
             output.status.code()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn world_gateway_http_failures_bubble_as_errors() {
+        private_gateway_status_case("error_http");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn world_gateway_invalid_integration_uses_exit_code_2() {
+        private_gateway_status_case("error_invalid");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn world_gateway_transient_runtime_failures_use_exit_code_3() {
+        private_gateway_status_case("error_transient");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn world_gateway_policy_failures_use_exit_code_5() {
+        private_gateway_status_case("error_policy");
     }
 
     #[cfg(target_os = "linux")]

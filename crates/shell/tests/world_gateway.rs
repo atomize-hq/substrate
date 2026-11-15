@@ -1537,6 +1537,7 @@ fn world_gateway_connection_refused_is_classified_as_transient_runtime_failure()
         ));
 }
 
+#[cfg(not(target_os = "linux"))]
 #[test]
 fn world_gateway_http_failures_bubble_as_errors() {
     let temp = short_socket_tempdir("sub-gwe-");
@@ -1564,6 +1565,7 @@ fn world_gateway_http_failures_bubble_as_errors() {
         .stderr(predicate::str::contains("substrate world gateway:"));
 }
 
+#[cfg(not(target_os = "linux"))]
 #[test]
 fn world_gateway_invalid_integration_uses_exit_code_2() {
     let temp = short_socket_tempdir("sub-gwi-");
@@ -1593,6 +1595,7 @@ fn world_gateway_invalid_integration_uses_exit_code_2() {
         ));
 }
 
+#[cfg(not(target_os = "linux"))]
 #[test]
 fn world_gateway_transient_runtime_failures_use_exit_code_3() {
     let temp = short_socket_tempdir("sub-gwt-");
@@ -1622,6 +1625,7 @@ fn world_gateway_transient_runtime_failures_use_exit_code_3() {
         ));
 }
 
+#[cfg(not(target_os = "linux"))]
 #[test]
 fn world_gateway_policy_failures_use_exit_code_5() {
     let temp = short_socket_tempdir("sub-gwp-");
