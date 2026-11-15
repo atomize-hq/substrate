@@ -315,13 +315,11 @@ fn command_mode_world_consistency_v1_nonpty_request_carries_canonical_net_allowe
 fn command_mode_world_consistency_v1_c_mode_does_not_host_canonicalize_cd_pwd() {
     ensure_substrate_built();
 
-    let temp = temp_dir("substrate-c5-command-mode-cd-");
-    let home = temp.path().join("home");
-    let project = temp.path().join("project");
+    let fixture = support::ShellEnvFixture::new_secure();
+    let home = fixture.home().to_path_buf();
+    let project = home.join("project");
     let substrate_home = home.join(".substrate");
-    fs::create_dir_all(&home).expect("create home");
     fs::create_dir_all(&project).expect("create project");
-    fs::create_dir_all(&substrate_home).expect("create substrate home");
     fs::write(home.join(".substrate/trace.jsonl"), "").expect("seed trace");
     write_profile(&project);
     write_policy(&substrate_home);
@@ -351,6 +349,8 @@ fn command_mode_world_consistency_v1_c_mode_does_not_host_canonicalize_cd_pwd() 
 
     // Create the directory in the world overlay via a non-builtin command.
     let out = substrate_base_command(&project, &home, &substrate_home, &sock)
+        .arg("--install-prefix")
+        .arg(&substrate_home)
         .arg("-c")
         .arg(format!("mkdir -p {dir_name}"))
         .output()
@@ -370,6 +370,8 @@ fn command_mode_world_consistency_v1_c_mode_does_not_host_canonicalize_cd_pwd() 
     // Regression: host-side fs::canonicalize()-driven cd failures.
     // If `cd` is interpreted on the host, it will fail because the path does not exist there.
     let out = substrate_base_command(&project, &home, &substrate_home, &sock)
+        .arg("--install-prefix")
+        .arg(&substrate_home)
         .arg("-c")
         .arg(format!("cd {dir_name} && pwd -P"))
         .output()
@@ -403,13 +405,11 @@ fn command_mode_world_consistency_v1_c_mode_does_not_host_canonicalize_cd_pwd() 
 fn command_mode_world_consistency_v1_pipe_mode_does_not_host_canonicalize_cd_pwd() {
     ensure_substrate_built();
 
-    let temp = temp_dir("substrate-c5-pipe-mode-cd-");
-    let home = temp.path().join("home");
-    let project = temp.path().join("project");
+    let fixture = support::ShellEnvFixture::new_secure();
+    let home = fixture.home().to_path_buf();
+    let project = home.join("project");
     let substrate_home = home.join(".substrate");
-    fs::create_dir_all(&home).expect("create home");
     fs::create_dir_all(&project).expect("create project");
-    fs::create_dir_all(&substrate_home).expect("create substrate home");
     fs::write(home.join(".substrate/trace.jsonl"), "").expect("seed trace");
     write_profile(&project);
     write_policy(&substrate_home);
@@ -438,6 +438,8 @@ fn command_mode_world_consistency_v1_pipe_mode_does_not_host_canonicalize_cd_pwd
     );
 
     let mut child = substrate_base_command(&project, &home, &substrate_home, &sock)
+        .arg("--install-prefix")
+        .arg(&substrate_home)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
