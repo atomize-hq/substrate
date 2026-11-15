@@ -27,6 +27,7 @@ use socket::{AgentSocket, SocketResponse};
 
 const SOCKET_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const REGRESSION_FLOOR_BACKEND_ID: &str = "cli:codex-host";
+#[cfg(not(target_os = "linux"))]
 const FIRST_ADDITIONAL_BACKEND_ID: &str = "api:openai";
 const WORLD_POLICY_BACKEND_ID: &str = "api:openai-world";
 const WORLD_POLICY_API_ENV: &str = "SUBSTRATE_TEST_GATEWAY_API_KEY";
@@ -371,12 +372,14 @@ impl Drop for RecordedGatewayRequestSocket {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 #[derive(Debug, Clone, PartialEq)]
 struct RecordedGatewayLifecycleRequest {
     path: String,
     body: JsonValue,
 }
 
+#[cfg(not(target_os = "linux"))]
 struct RecordedGatewayLifecycleSocket {
     _temp: TempDir,
     socket_path: PathBuf,
@@ -384,6 +387,7 @@ struct RecordedGatewayLifecycleSocket {
     handle: Option<thread::JoinHandle<()>>,
 }
 
+#[cfg(not(target_os = "linux"))]
 impl RecordedGatewayLifecycleSocket {
     fn start(
         status: JsonValue,
@@ -474,6 +478,7 @@ impl RecordedGatewayLifecycleSocket {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 impl Drop for RecordedGatewayLifecycleSocket {
     fn drop(&mut self) {
         if let Some(handle) = self.handle.take() {
@@ -550,6 +555,7 @@ fn gateway_config_with_default_backend(default_backend: &str) -> String {
     )
 }
 
+#[cfg(not(target_os = "linux"))]
 fn assert_gateway_lifecycle_backend(request: &RecordedGatewayLifecycleRequest, backend_id: &str) {
     assert_eq!(
         request.body.pointer("/env/SUBSTRATE_LLM_DEFAULT_BACKEND"),
@@ -558,6 +564,7 @@ fn assert_gateway_lifecycle_backend(request: &RecordedGatewayLifecycleRequest, b
     );
 }
 
+#[cfg(not(target_os = "linux"))]
 fn assert_gateway_lifecycle_no_integrated_auth(request: &RecordedGatewayLifecycleRequest) {
     assert_eq!(
         request.body.pointer("/integrated_auth"),
@@ -566,6 +573,7 @@ fn assert_gateway_lifecycle_no_integrated_auth(request: &RecordedGatewayLifecycl
     );
 }
 
+#[cfg(not(target_os = "linux"))]
 fn assert_gateway_lifecycle_cli_codex_auth(
     request: &RecordedGatewayLifecycleRequest,
     account_id: &str,
@@ -589,6 +597,7 @@ fn assert_gateway_lifecycle_cli_codex_auth(
     );
 }
 
+#[cfg(not(target_os = "linux"))]
 fn assert_gateway_lifecycle_api_env_auth(request: &RecordedGatewayLifecycleRequest, api_key: &str) {
     assert_eq!(
         request.body.pointer("/integrated_auth/backend_id"),
@@ -923,6 +932,7 @@ fn parse_world_gateway_status_json() -> Cli {
         .expect("gateway status --json should parse")
 }
 
+#[cfg(not(target_os = "linux"))]
 fn assert_gateway_unavailable(args: &[&str], expected_fragment: &str) {
     let mut cmd = substrate_shell_driver();
     cmd.args(args)
@@ -931,6 +941,7 @@ fn assert_gateway_unavailable(args: &[&str], expected_fragment: &str) {
         .stderr(predicate::str::contains(expected_fragment));
 }
 
+#[cfg(not(target_os = "linux"))]
 fn assert_gateway_unavailable_json(args: &[&str]) {
     let mut cmd = substrate_shell_driver();
     let assert = cmd
@@ -1059,6 +1070,7 @@ fn world_gateway_rejects_archived_command_ordering() {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 #[test]
 fn world_gateway_absent_state_is_explicit_for_status_sync_and_restart() {
     assert_gateway_unavailable(
@@ -2003,6 +2015,7 @@ fn world_gateway_status_prefers_allowed_env_auth_over_host_auth_file() {
     );
 }
 
+#[cfg(not(target_os = "linux"))]
 #[test]
 fn world_gateway_status_normalizes_originating_client_with_shared_helper() {
     let fixture = GatewayAuthFixture::new();
@@ -2036,6 +2049,7 @@ fn world_gateway_status_normalizes_originating_client_with_shared_helper() {
     );
 }
 
+#[cfg(not(target_os = "linux"))]
 #[test]
 fn world_gateway_lifecycle_requests_preserve_selected_backend_without_codex_fallback() {
     let fixture = GatewayAuthFixture::new();
@@ -2101,6 +2115,7 @@ fn world_gateway_lifecycle_requests_preserve_selected_backend_without_codex_fall
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 #[test]
 fn world_gateway_lifecycle_requests_emit_api_env_auth_when_allowed() {
     let fixture = GatewayAuthFixture::new();
@@ -2417,6 +2432,7 @@ fn world_gateway_status_and_sync_reject_retired_selectors_with_migration_guidanc
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 #[test]
 fn world_gateway_backend_matrix_keeps_regression_floor_and_first_proof_target_visible() {
     let cases = [
@@ -2520,6 +2536,7 @@ fn world_gateway_backend_matrix_keeps_regression_floor_and_first_proof_target_vi
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 #[test]
 fn world_gateway_empty_tuple_constraints_preserve_backend_selection_and_operator_workflow() {
     let empty_constraints_policy = gateway_policy_with_openai_runtime_constraints(

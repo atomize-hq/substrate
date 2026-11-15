@@ -3400,6 +3400,435 @@ int getpwuid_r(uid_t uid, struct passwd *pwd, char *buf, size_t len, struct pass
     }
 
     #[cfg(target_os = "linux")]
+    use super::GatewayAction;
+
+    #[cfg(target_os = "linux")]
+    #[derive(Clone, Copy)]
+    enum LifecycleFixtureAuth {
+        None,
+        Api,
+        ApiWithEmptyConstraints,
+        CodexFile,
+    }
+
+    #[cfg(target_os = "linux")]
+    fn private_gateway_lifecycle_steps(
+        test_name: &str,
+        auth: LifecycleFixtureAuth,
+        commands: &[(GatewayAction, bool)],
+        absent: bool,
+        codex_origin: bool,
+    ) {
+        use super::*;
+        use crate::execution::install_bootstrap::construct_unix_install_bootstrap_context;
+        use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+        use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+        use std::time::Duration;
+
+        const CHILD: &str = "__substrate_lifecycle_fixture_child__";
+        const COMPLETE: &str = "private gateway lifecycle dispatch completed";
+        const API_KEY: &str = "synthetic-lifecycle-gateway-key";
+        const ACCOUNT: &str = "acct_file_explicit";
+        const TOKEN: &str = "token-from-file";
+        const API_BACKEND: &str = "api:openai-world";
+        const CODEX_BACKEND: &str = "cli:codex-host";
+
+        let binary = std::env::current_exe().expect("resolve library test binary");
+        let child_role = std::env::args_os().any(|arg| arg == CHILD);
+        let auth = if child_role {
+            match std::env::var("SUBSTRATE_TEST_LIFECYCLE_AUTH")
+                .unwrap()
+                .as_str()
+            {
+                "none" => LifecycleFixtureAuth::None,
+                "api" => LifecycleFixtureAuth::Api,
+                "api-empty" => LifecycleFixtureAuth::ApiWithEmptyConstraints,
+                "codex-file" => LifecycleFixtureAuth::CodexFile,
+                _ => panic!("unexpected lifecycle fixture auth"),
+            }
+        } else {
+            auth
+        };
+        let backend = if matches!(auth, LifecycleFixtureAuth::CodexFile) {
+            CODEX_BACKEND
+        } else {
+            API_BACKEND
+        };
+        let leaf = |action| match action {
+            GatewayAction::Status => "status",
+            GatewayAction::Sync => "sync",
+            GatewayAction::Restart => "restart",
+        };
+
+        if child_role {
+            let index: usize = std::env::var("SUBSTRATE_TEST_LIFECYCLE_STEP")
+                .unwrap()
+                .parse()
+                .unwrap();
+            let (action, json) = commands[index];
+            let workspace = std::env::current_dir().expect("private fixture workspace");
+            let prefix = workspace.parent().unwrap().join("selected");
+            let carrier = construct_unix_install_bootstrap_context(
+                Some(&prefix),
+                binary.as_os_str(),
+                &binary,
+                None,
+                &workspace,
+            )
+            .expect("construct authenticated fixture install context");
+            let socket = Path::new("lifecycle.sock");
+            let client = AgentClient::unix_socket(socket).expect("private typed client");
+            let command = format!("substrate world gateway {}", leaf(action));
+            let mut calls = 0;
+            let dispatch = |actual_action, context: &GatewayLifecycleRequestContext| {
+                calls += 1;
+                assert_eq!(leaf(actual_action), leaf(action));
+                let send = || match actual_action {
+                    GatewayAction::Status => call_gateway_status(&client, context),
+                    GatewayAction::Sync => {
+                        client.gateway_sync(context.request.clone()).await_result()
+                    }
+                    GatewayAction::Restart => client
+                        .gateway_restart(context.request.clone())
+                        .await_result(),
+                };
+                if absent {
+                    let err = send().expect_err("the private socket must be absent");
+                    assert!(err.chain().any(|cause| cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == ErrorKind::NotFound
+                            && io.raw_os_error() == Some(libc::ENOENT))));
+                    return Err(err);
+                }
+
+                let listener = UnixListener::bind(socket).expect("bind private gateway socket");
+                let server = std::thread::spawn(move || {
+                    let (mut stream, _) = listener.accept().expect("accept lifecycle request");
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(10)))
+                        .unwrap();
+                    let mut reader = BufReader::new(&mut stream);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    assert!(line.starts_with(&format!("POST /v1/gateway/{} ", leaf(action))));
+                    let mut content_length = None;
+                    loop {
+                        line.clear();
+                        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if let Some((name, value)) = line.split_once(':') {
+                            if name.eq_ignore_ascii_case("content-length") {
+                                content_length = Some(value.trim().parse::<usize>().unwrap());
+                            }
+                        }
+                    }
+                    let mut body = vec![0; content_length.expect("content length")];
+                    reader.read_exact(&mut body).unwrap();
+                    let _: GatewayLifecycleRequestV1 = serde_json::from_slice(&body).unwrap();
+                    let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let selected = request.pointer("/env/SUBSTRATE_LLM_DEFAULT_BACKEND");
+                    assert_eq!(selected, Some(&serde_json::json!(backend)));
+                    if codex_origin {
+                        assert_eq!(
+                            request.pointer("/identity_tuple/client"),
+                            Some(&serde_json::json!("codex_host"))
+                        );
+                    }
+                    match auth {
+                        LifecycleFixtureAuth::None => {
+                            assert!(request.pointer("/integrated_auth").is_none())
+                        }
+                        LifecycleFixtureAuth::Api
+                        | LifecycleFixtureAuth::ApiWithEmptyConstraints => {
+                            assert_eq!(
+                                request.pointer("/integrated_auth/backend_id"),
+                                Some(&serde_json::json!(API_BACKEND))
+                            );
+                            assert_eq!(
+                                request.pointer("/integrated_auth/api_env/env/OPENAI_API_KEY"),
+                                Some(&serde_json::json!(API_KEY))
+                            );
+                            assert!(request.pointer("/integrated_auth/cli_codex").is_none());
+                        }
+                        LifecycleFixtureAuth::CodexFile => {
+                            assert_eq!(
+                                request.pointer("/integrated_auth/backend_id"),
+                                Some(&serde_json::json!(CODEX_BACKEND))
+                            );
+                            assert_eq!(
+                                request.pointer("/integrated_auth/cli_codex/account_id"),
+                                Some(&serde_json::json!(ACCOUNT))
+                            );
+                            assert_eq!(
+                                request.pointer("/integrated_auth/cli_codex/access_token"),
+                                Some(&serde_json::json!(TOKEN))
+                            );
+                        }
+                    }
+                    let response = r#"{"status":"available","client_wiring":{"openai_base_url":"http://gateway.test/openai","anthropic_base_url":"http://gateway.test/anthropic"}}"#;
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+                });
+                let response = send();
+                server.join().expect("serve exactly one lifecycle request");
+                augment_gateway_response(response.expect("typed lifecycle response"), context)
+            };
+            let code = if matches!(action, GatewayAction::Status) {
+                run_typed_status_with_dispatch(
+                    &command,
+                    &WorldGatewayStatusArgs { json },
+                    false,
+                    true,
+                    &workspace,
+                    &carrier,
+                    dispatch,
+                )
+            } else {
+                run_typed_action_with_dispatch(
+                    &command, action, false, true, &workspace, &carrier, dispatch,
+                )
+            }
+            .expect("render gateway action");
+            assert_eq!(calls, 1);
+            println!("{COMPLETE}");
+            std::io::stdout().flush().unwrap();
+            std::process::exit(code);
+        }
+
+        for (index, &(action, json)) in commands.iter().enumerate() {
+            let (fixture, _) = authenticated_gateway_fixture();
+            let home = fixture.path().join("home");
+            let workspace = fixture.path().join("workspace");
+            let control = workspace.join(".substrate");
+            for dir in [&home, &workspace, &control] {
+                fs::create_dir(dir).unwrap();
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let marker = control.join("workspace.yaml");
+            fs::write(&marker, "{}\n").unwrap();
+            fs::set_permissions(marker, fs::Permissions::from_mode(0o600)).unwrap();
+            let mut child = assert_cmd::Command::new(&binary);
+            child
+                .env_clear()
+                .env("HOME", &home)
+                .env("SUBSTRATE_TEST_LIFECYCLE_STEP", index.to_string())
+                .env(
+                    "SUBSTRATE_TEST_LIFECYCLE_AUTH",
+                    match auth {
+                        LifecycleFixtureAuth::None => "none",
+                        LifecycleFixtureAuth::Api => "api",
+                        LifecycleFixtureAuth::ApiWithEmptyConstraints => "api-empty",
+                        LifecycleFixtureAuth::CodexFile => "codex-file",
+                    },
+                )
+                .current_dir(&workspace)
+                .args([test_name, "--exact", "--nocapture", "--skip", CHILD])
+                .timeout(Duration::from_secs(20));
+
+            let selected = fixture.path().join("selected");
+            let mut policy =
+                format!("id: gateway-lifecycle-fixture\nllm:\n  allowed_backends: ['{backend}']\n");
+            if matches!(
+                auth,
+                LifecycleFixtureAuth::Api | LifecycleFixtureAuth::ApiWithEmptyConstraints
+            ) {
+                policy.push_str("  secrets:\n    env_allowed: [OPENAI_API_KEY]\n");
+                child.env(OPENAI_API_KEY_ENV, API_KEY);
+            }
+            if matches!(auth, LifecycleFixtureAuth::ApiWithEmptyConstraints) {
+                policy.push_str("  constraints:\n    routers: []\n    protocols: []\n    providers: []\n    auth_authorities: []\n");
+            }
+            if matches!(auth, LifecycleFixtureAuth::CodexFile) {
+                policy.push_str("agents:\n  host_credentials:\n    read:\n      allowed_backends: [cli:codex-host]\n");
+                let account_home = fixture.path().join("account-home");
+                let codex_home = account_home.join(".codex");
+                for dir in [&account_home, &codex_home] {
+                    fs::create_dir(dir).unwrap();
+                    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+                }
+                let auth_file = codex_home.join("auth.json");
+                fs::write(
+                    &auth_file,
+                    serde_json::json!({"account_id": ACCOUNT, "access_token": TOKEN}).to_string(),
+                )
+                .unwrap();
+                fs::set_permissions(auth_file, fs::Permissions::from_mode(0o600)).unwrap();
+                child
+                    .env("LD_PRELOAD", gateway_account_home_preload(fixture.path()))
+                    .env("SUBSTRATE_TEST_ACCOUNT_HOME", account_home);
+                let inventory = selected.join("agents/codex.yaml");
+                fs::write(
+                    &inventory,
+                    "version: 3\nid: codex\nconfig:\n  enabled: true\n  kind: cli\n  protocol: substrate.agent.session\n  placements:\n    host:\n      enabled: true\n      cli: {runtime_family: codex, binary: codex, mode: persistent}\n      capabilities: {session_start: true, session_resume: true, session_fork: true, session_stop: true, status_snapshot: true, event_stream: true, llm: true, mcp_client: false}\n      selection: {harness: codex, provider: test, connection_profile: 'global:test', model: test-model}\n",
+                ).unwrap();
+                fs::set_permissions(inventory, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            if codex_origin {
+                child.env("SUBSTRATE_AGENT_ID", "codex-host");
+            }
+            fs::write(selected.join("config.yaml"), format!(
+                "world: {{enabled: true}}\nllm:\n  enabled: true\n  gateway: {{enabled: true, mode: in_world}}\n  routing: {{default_backend: '{backend}'}}\n",
+            )).unwrap();
+            fs::write(selected.join("policy.yaml"), policy).unwrap();
+
+            let output = child.output().expect("run gateway lifecycle fixture");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(if absent { 4 } else { 0 }),
+                "{stdout}\n{stderr}"
+            );
+            let payload = stdout
+                .strip_prefix("\nrunning 1 test\n")
+                .and_then(|s| s.strip_suffix(&format!("{COMPLETE}\n")))
+                .unwrap_or_else(|| panic!("missing completed lifecycle fixture: {stdout:?}"));
+            if json {
+                assert!(stderr.is_empty(), "{stderr}");
+                let parsed: serde_json::Value = serde_json::from_str(payload.trim()).unwrap();
+                assert_eq!(
+                    parsed.pointer("/status"),
+                    Some(&serde_json::json!(if absent {
+                        "unavailable"
+                    } else {
+                        "available"
+                    }))
+                );
+                if absent {
+                    assert_eq!(parsed.pointer("/client_wiring"), None);
+                }
+                if test_name.ends_with(
+                    "empty_tuple_constraints_preserve_backend_selection_and_operator_workflow",
+                ) {
+                    for (pointer, value) in [
+                        ("/identity_tuple/router", "substrate_gateway"),
+                        ("/identity_tuple/provider", "openai"),
+                        ("/identity_tuple/protocol", "openai.responses"),
+                        ("/placement_posture/execution", "in_world"),
+                    ] {
+                        assert_eq!(parsed.pointer(pointer), Some(&serde_json::json!(value)));
+                    }
+                }
+            } else if absent {
+                assert!(stderr.contains(&format!("substrate world gateway {}: unavailable (required gateway/world component unavailable)", leaf(action))), "{stderr}");
+            } else {
+                assert!(
+                    payload.contains(&format!(
+                        "substrate world gateway {}: available",
+                        leaf(action)
+                    )),
+                    "{payload}"
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    macro_rules! lifecycle_fixture_name {
+        ($name:ident) => {
+            concat!(
+                "builtins::world_gateway::classification_tests::",
+                stringify!($name)
+            )
+        };
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn world_gateway_absent_state_is_explicit_for_status_sync_and_restart() {
+        private_gateway_lifecycle_steps(
+            lifecycle_fixture_name!(
+                world_gateway_absent_state_is_explicit_for_status_sync_and_restart
+            ),
+            LifecycleFixtureAuth::None,
+            &[
+                (GatewayAction::Status, false),
+                (GatewayAction::Status, true),
+                (GatewayAction::Sync, false),
+                (GatewayAction::Restart, false),
+            ],
+            true,
+            false,
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn world_gateway_status_normalizes_originating_client_with_shared_helper() {
+        private_gateway_lifecycle_steps(
+            lifecycle_fixture_name!(
+                world_gateway_status_normalizes_originating_client_with_shared_helper
+            ),
+            LifecycleFixtureAuth::None,
+            &[(GatewayAction::Status, true)],
+            false,
+            true,
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn world_gateway_lifecycle_requests_preserve_selected_backend_without_codex_fallback() {
+        private_gateway_lifecycle_steps(
+            lifecycle_fixture_name!(
+                world_gateway_lifecycle_requests_preserve_selected_backend_without_codex_fallback
+            ),
+            LifecycleFixtureAuth::None,
+            &[
+                (GatewayAction::Status, true),
+                (GatewayAction::Sync, false),
+                (GatewayAction::Restart, false),
+            ],
+            false,
+            false,
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn world_gateway_lifecycle_requests_emit_api_env_auth_when_allowed() {
+        private_gateway_lifecycle_steps(
+            lifecycle_fixture_name!(
+                world_gateway_lifecycle_requests_emit_api_env_auth_when_allowed
+            ),
+            LifecycleFixtureAuth::Api,
+            &[
+                (GatewayAction::Status, true),
+                (GatewayAction::Sync, false),
+                (GatewayAction::Restart, false),
+            ],
+            false,
+            false,
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn world_gateway_backend_matrix_keeps_regression_floor_and_first_proof_target_visible() {
+        for auth in [LifecycleFixtureAuth::CodexFile, LifecycleFixtureAuth::Api] {
+            private_gateway_lifecycle_steps(
+                lifecycle_fixture_name!(world_gateway_backend_matrix_keeps_regression_floor_and_first_proof_target_visible),
+                auth, &[(GatewayAction::Status, false)], false, false,
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn world_gateway_empty_tuple_constraints_preserve_backend_selection_and_operator_workflow() {
+        for auth in [
+            LifecycleFixtureAuth::Api,
+            LifecycleFixtureAuth::ApiWithEmptyConstraints,
+        ] {
+            private_gateway_lifecycle_steps(
+                lifecycle_fixture_name!(world_gateway_empty_tuple_constraints_preserve_backend_selection_and_operator_workflow),
+                auth, &[(GatewayAction::Status, true)], false, false,
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn world_gateway_http_failures_bubble_as_errors() {
         private_gateway_status_case("error_http");
