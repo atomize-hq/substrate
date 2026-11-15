@@ -1,11 +1,13 @@
 #![cfg(all(unix, target_os = "linux"))]
 
-#[path = "common.rs"]
-mod common;
+#[path = "support/mod.rs"]
+mod support;
 
-use common::substrate_shell_driver;
 use std::fs;
+use std::io::ErrorKind;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use support::{substrate_shell_driver, ShellEnvFixture};
 use tempfile::Builder;
 
 fn manager_manifest_path() -> PathBuf {
@@ -72,6 +74,8 @@ fn base_env_cmd(
         .env("HOME", home_dir)
         .env("USERPROFILE", home_dir)
         .env("SUBSTRATE_HOME", &substrate_home)
+        .arg("--install-prefix")
+        .arg(&substrate_home)
         .env("SUBSTRATE_MANAGER_MANIFEST", manager_manifest_path())
         .env("SHIM_TRACE_LOG", trace_path)
         .env("SUBSTRATE_CAGED", "0")
@@ -83,29 +87,40 @@ fn base_env_cmd(
 
 #[test]
 fn fail_closed_routing_true_exits_3_when_world_socket_unavailable() {
-    let temp = Builder::new()
-        .prefix("substrate-i1-fail-closed-routing-")
-        .tempdir_in("/tmp")
-        .expect("failed to allocate integration test temp dir");
-    let home = temp.path().join("home");
-    let project = temp.path().join("project");
+    let fixture = ShellEnvFixture::new_secure();
+    let home = fixture.home().to_path_buf();
+    let project = home.join("project");
     fs::create_dir_all(&home).expect("create home");
     fs::create_dir_all(&project).expect("create project");
     write_policy(&home.join(".substrate"), true);
 
-    let trace_path = temp.path().join("trace.jsonl");
+    let trace_path = home.join("trace.jsonl");
     fs::write(&trace_path, "").expect("seed trace log");
 
-    let socket_path = temp.path().join("sockdir/missing.sock");
-    fs::create_dir_all(socket_path.parent().expect("socket parent")).expect("create socket dir");
+    let socket_dir = Builder::new()
+        .prefix("sub-i1-sock-")
+        .tempdir_in("/tmp")
+        .expect("create private short socket directory");
+    let socket_path = socket_dir.path().join("missing.sock");
+    assert_eq!(
+        UnixStream::connect(&socket_path).unwrap_err().kind(),
+        ErrorKind::NotFound,
+        "private World endpoint must be absent"
+    );
 
     let marker = "should-not-run";
     let assert = base_env_cmd(&project, &home, &socket_path, &trace_path)
         .arg("-c")
-        .arg(format!("printf {marker}"))
+        .arg(format!(
+            "printf {marker}; printf executed > host-side-effect"
+        ))
         .assert()
         .code(3);
 
+    assert!(
+        !project.join("host-side-effect").exists(),
+        "required World must not execute the command on the host"
+    );
     let stdout = String::from_utf8_lossy(&assert.get_output().stdout);
     assert!(
         !stdout.contains(marker),
@@ -128,28 +143,37 @@ fn fail_closed_routing_true_exits_3_when_world_socket_unavailable() {
 
 #[test]
 fn require_world_false_warns_once_and_falls_back_to_host_when_world_socket_unavailable() {
-    let temp = Builder::new()
-        .prefix("substrate-i1-optional-world-")
-        .tempdir_in("/tmp")
-        .expect("failed to allocate integration test temp dir");
-    let home = temp.path().join("home");
-    let project = temp.path().join("project");
+    let fixture = ShellEnvFixture::new_secure();
+    let home = fixture.home().to_path_buf();
+    let project = home.join("project");
     fs::create_dir_all(&home).expect("create home");
     fs::create_dir_all(&project).expect("create project");
     write_policy(&home.join(".substrate"), false);
 
-    let trace_path = temp.path().join("trace.jsonl");
+    let trace_path = home.join("trace.jsonl");
     fs::write(&trace_path, "").expect("seed trace log");
 
-    let socket_path = temp.path().join("sockdir/missing.sock");
-    fs::create_dir_all(socket_path.parent().expect("socket parent")).expect("create socket dir");
+    let socket_dir = Builder::new()
+        .prefix("sub-i1-sock-")
+        .tempdir_in("/tmp")
+        .expect("create private short socket directory");
+    let socket_path = socket_dir.path().join("missing.sock");
+    assert_eq!(
+        UnixStream::connect(&socket_path).unwrap_err().kind(),
+        ErrorKind::NotFound,
+        "private World endpoint must be absent"
+    );
 
     let assert = base_env_cmd(&project, &home, &socket_path, &trace_path)
         .arg("-c")
-        .arg("printf fallback-ok")
+        .arg("printf fallback-ok; printf executed > host-side-effect")
         .assert()
         .success();
 
+    assert_eq!(
+        fs::read(project.join("host-side-effect")).expect("host fallback side effect"),
+        b"executed"
+    );
     let stdout = String::from_utf8_lossy(&assert.get_output().stdout);
     assert!(
         stdout.contains("fallback-ok"),
