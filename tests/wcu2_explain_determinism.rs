@@ -3,7 +3,20 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
 use serde::Deserialize;
+
+fn create_private_dir(path: &Path) {
+    #[cfg(unix)]
+    {
+        fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    #[cfg(not(unix))]
+    fs::create_dir(path).unwrap();
+}
 
 struct TempTree {
     root: PathBuf,
@@ -15,8 +28,22 @@ impl TempTree {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()));
-        fs::create_dir_all(&root).unwrap();
+        #[cfg(unix)]
+        let parent = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_absolute())
+            })
+            .expect("secure fixture requires XDG_RUNTIME_DIR or HOME");
+        #[cfg(not(unix))]
+        let parent = std::env::temp_dir();
+        let root = parent.join(format!("{prefix}-{}-{nanos}", std::process::id()));
+        create_private_dir(&root);
+        create_private_dir(&root.join("home"));
+        create_private_dir(&root.join(".substrate"));
         Self { root }
     }
 
@@ -36,6 +63,8 @@ fn write_file(path: &Path, body: &str) {
         fs::create_dir_all(parent).unwrap();
     }
     fs::write(path, body).unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -58,8 +87,12 @@ struct ExplainSource {
 
 fn run_current_show_output(workspace_root: &Path, substrate_home: &Path) -> std::process::Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_substrate"));
+    let home = substrate_home.parent().unwrap().join("home");
     cmd.current_dir(workspace_root)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
         .env("SUBSTRATE_HOME", substrate_home)
+        .env("SUBSTRATE_ROOT", substrate_home)
         .env_remove("SUBSTRATE_OVERRIDE_WORLD")
         .env_remove("SUBSTRATE_OVERRIDE_ANCHOR_MODE")
         .env_remove("SUBSTRATE_OVERRIDE_ANCHOR_PATH")
@@ -68,8 +101,10 @@ fn run_current_show_output(workspace_root: &Path, substrate_home: &Path) -> std:
         .env_remove("SUBSTRATE_OVERRIDE_SYNC_AUTO_SYNC")
         .env_remove("SUBSTRATE_OVERRIDE_SYNC_DIRECTION")
         .env_remove("SUBSTRATE_OVERRIDE_SYNC_CONFLICT_POLICY")
-        .env_remove("SUBSTRATE_OVERRIDE_SYNC_EXCLUDE")
-        .args(["config", "current", "show", "--json", "--explain"]);
+        .env_remove("SUBSTRATE_OVERRIDE_SYNC_EXCLUDE");
+    #[cfg(unix)]
+    cmd.arg("--install-prefix").arg(substrate_home);
+    cmd.args(["config", "current", "show", "--json", "--explain"]);
     let out = cmd.output().unwrap();
     assert!(
         out.status.success(),
