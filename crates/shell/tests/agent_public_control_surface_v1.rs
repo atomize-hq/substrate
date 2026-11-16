@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, Write};
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 #[cfg(unix)]
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
@@ -112,6 +112,54 @@ impl AgentControlFixture {
         }
     }
 
+    fn new_selected() -> Self {
+        let parent = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .expect("selected fixture requires a private parent");
+        let metadata = fs::symlink_metadata(&parent).expect("inspect selected fixture parent");
+        assert!(
+            parent.is_absolute()
+                && metadata.is_dir()
+                && metadata.uid() == unsafe { libc::geteuid() }
+                && metadata.mode() & 0o022 == 0,
+            "selected fixture parent must be an owned, non-writable directory: {parent:?}"
+        );
+        let temp = tempfile::Builder::new()
+            .prefix("sac-")
+            .tempdir_in(&parent)
+            .expect("allocate short temp dir");
+        let home = temp.path().join("h");
+        let substrate_home = temp.path().join("s");
+        let workspace_root = temp.path().join("w");
+        fs::create_dir_all(&home).expect("create HOME");
+        fs::create_dir_all(&substrate_home).expect("create SUBSTRATE_HOME");
+        fs::create_dir_all(substrate_home.join("shims")).expect("create shims dir");
+        fs::create_dir_all(&workspace_root).expect("create workspace root");
+        fs::write(substrate_home.join("trace.jsonl"), "").expect("seed trace");
+        let fake_codex = write_fake_codex_script(temp.path());
+        let fake_world_deps_bin = temp.path().join("world-deps-bin");
+        fs::create_dir_all(&fake_world_deps_bin).expect("create fake world deps bin");
+        let fake_world_codex = fake_world_deps_bin.join("codex");
+        fs::copy(&fake_codex, &fake_world_codex).expect("copy fake world codex");
+        let mut world_codex_perms = fs::metadata(&fake_world_codex)
+            .expect("fake world codex metadata")
+            .permissions();
+        world_codex_perms.set_mode(0o755);
+        fs::set_permissions(&fake_world_codex, world_codex_perms)
+            .expect("set fake world codex permissions");
+        let fake_claude = write_fake_claude_script(temp.path());
+        Self {
+            _temp: temp,
+            home,
+            substrate_home,
+            workspace_root,
+            fake_world_deps_bin,
+            fake_codex,
+            fake_claude,
+        }
+    }
+
     fn command(&self) -> assert_cmd::Command {
         let mut cmd = substrate_shell_driver();
         cmd.env("HOME", &self.home)
@@ -124,6 +172,29 @@ impl AgentControlFixture {
             .env("SUBSTRATE_MANAGER_MANIFEST", manager_manifest_path())
             .env("SHIM_TRACE_LOG", self.trace_path());
         cmd
+    }
+
+    fn selected_command(&self) -> assert_cmd::Command {
+        let mut cmd = self.command();
+        cmd.arg("--install-prefix").arg(&self.substrate_home);
+        cmd
+    }
+
+    fn init_workspace_selected(&self) {
+        fs::set_permissions(&self.substrate_home, fs::Permissions::from_mode(0o700))
+            .expect("secure selected test prefix");
+        let output = self
+            .selected_command()
+            .arg("workspace")
+            .arg("init")
+            .arg(&self.workspace_root)
+            .arg("--force")
+            .output()
+            .expect("run workspace init");
+        assert!(
+            output.status.success(),
+            "workspace init should succeed: {output:?}"
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -7885,8 +7956,8 @@ fn public_turn_routes_linux_world_member_follow_up_through_typed_submit_path() {
 #[test]
 #[serial]
 fn public_world_retained_cancelled_snapshot_preserves_explicit_terminal_truth() {
-    let fixture = AgentControlFixture::new();
-    fixture.init_workspace();
+    let fixture = AgentControlFixture::new_selected();
+    fixture.init_workspace_selected();
     fixture.write_runtime_inventory_with_member_backend(Some("codex-world"));
 
     let ts = "2026-06-02T00:00:00Z";
@@ -8416,8 +8487,8 @@ fn public_root_start_world_scope_reports_requested_backend_and_scope() {
 #[test]
 #[serial]
 fn public_command_mode_remains_shell_wrap_not_agent_prompt() {
-    let fixture = AgentControlFixture::new();
-    fixture.init_workspace();
+    let fixture = AgentControlFixture::new_selected();
+    fixture.init_workspace_selected();
     fs::write(
         fixture.workspace_root.join(".substrate/workspace.yaml"),
         "world:\n  enabled: false\n",
@@ -8435,7 +8506,12 @@ fn public_command_mode_remains_shell_wrap_not_agent_prompt() {
     )
     .expect("write host-only policy");
 
-    let output = fixture.run(&["-c", "printf shell-wrap"]);
+    let output = fixture
+        .selected_command()
+        .current_dir(&fixture.workspace_root)
+        .args(["-c", "printf shell-wrap"])
+        .output()
+        .expect("run substrate command");
     assert!(
         output.status.success(),
         "substrate -c must remain ordinary shell wrap mode: {output:?}"
