@@ -3,9 +3,29 @@
 mod support;
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use support::{temp_dir, AgentSocket, SocketResponse};
+use support::{AgentSocket, SocketResponse};
 use tempfile::Builder;
+
+fn secure_temp_dir(prefix: &str) -> tempfile::TempDir {
+    let parent = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+        })
+        .expect("secure test fixture requires XDG_RUNTIME_DIR or HOME");
+    let temp = Builder::new()
+        .prefix(prefix)
+        .tempdir_in(parent)
+        .expect("create private fixture root");
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700))
+        .expect("secure private fixture root");
+    temp
+}
 
 fn manager_manifest_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/manager_hooks.yaml")
@@ -33,7 +53,14 @@ limits:
 metadata: {}
 "#;
     fs::create_dir_all(substrate_home).expect("create SUBSTRATE_HOME");
+    fs::set_permissions(substrate_home, fs::Permissions::from_mode(0o700))
+        .expect("secure private install prefix");
     fs::write(substrate_home.join("policy.yaml"), profile).expect("write policy.yaml");
+    fs::set_permissions(
+        substrate_home.join("policy.yaml"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .expect("secure policy.yaml");
 }
 
 fn write_config(substrate_home: &Path, anchor_mode: &str, caged: bool) {
@@ -42,6 +69,11 @@ fn write_config(substrate_home: &Path, anchor_mode: &str, caged: bool) {
     );
     fs::create_dir_all(substrate_home).expect("create SUBSTRATE_HOME");
     fs::write(substrate_home.join("config.yaml"), config).expect("write config.yaml");
+    fs::set_permissions(
+        substrate_home.join("config.yaml"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .expect("secure config.yaml");
 }
 
 fn base_env_cmd(
@@ -59,16 +91,15 @@ fn base_env_cmd(
         .env("SUBSTRATE_MANAGER_MANIFEST", manager_manifest_path())
         .env("SHIM_TRACE_LOG", trace_path)
         .env("SUBSTRATE_OVERRIDE_WORLD", "enabled")
-        .env("SUBSTRATE_WORLD_SOCKET", socket_path);
+        .env("SUBSTRATE_WORLD_SOCKET", socket_path)
+        .arg("--install-prefix")
+        .arg(&substrate_home);
     cmd
 }
 
 #[test]
 fn wfgadax2_control_caged_required_allows_caged_workspace_execution() {
-    let temp = Builder::new()
-        .prefix("substrate-wfgadax2-control-")
-        .tempdir_in("/tmp")
-        .expect("create control tempdir");
+    let temp = secure_temp_dir("substrate-wfgadax2-control-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -110,7 +141,7 @@ fn wfgadax2_control_caged_required_allows_caged_workspace_execution() {
 
 #[test]
 fn wfgadax2_caged_required_rejects_world_caged_false_exit_2() {
-    let temp = temp_dir("substrate-wfgadax2-caged-false-");
+    let temp = secure_temp_dir("substrate-wfgadax2-caged-false-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -161,7 +192,7 @@ fn wfgadax2_caged_required_rejects_world_caged_false_exit_2() {
 
 #[test]
 fn wfgadax2_caged_required_rejects_anchor_mode_follow_cwd_exit_2() {
-    let temp = temp_dir("substrate-wfgadax2-follow-cwd-");
+    let temp = secure_temp_dir("substrate-wfgadax2-follow-cwd-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
