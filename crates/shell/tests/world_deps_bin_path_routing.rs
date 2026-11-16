@@ -2,7 +2,7 @@
 
 mod support;
 
-use support::{substrate_command_for_home, AgentSocket, ShellEnvFixture, SocketResponse};
+use support::{substrate_command_for_secure_home, AgentSocket, ShellEnvFixture, SocketResponse};
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -54,11 +54,11 @@ fn last_env(
 
 #[test]
 fn test_world_execute_injects_world_deps_bin_dir_and_prepends_path() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let (_sock_tmp, socket_path, _socket, records) =
         start_world_socket_execute_record("substrate-world-deps-path-");
 
-    substrate_command_for_home(&fixture)
+    substrate_command_for_secure_home(&fixture)
         .env("SUBSTRATE_WORLD_SOCKET", &socket_path)
         .env("SUBSTRATE_SOCKET_ACTIVATION_OVERRIDE", "manual")
         .env("PATH", "/usr/bin:/bin")
@@ -73,19 +73,21 @@ fn test_world_execute_injects_world_deps_bin_dir_and_prepends_path() {
         Some("/var/lib/substrate/world-deps/bin")
     );
     let path = env.get("PATH").and_then(|v| v.as_str()).unwrap_or_default();
+    assert_eq!(path, "/var/lib/substrate/world-deps/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games");
     assert!(
         path.starts_with("/var/lib/substrate/world-deps/bin:"),
         "expected PATH to be prepended with world-deps bin; got PATH={path:?}"
     );
+    println!("NON_PTY_DEFAULT_PATH_ASSERTIONS_PASSED");
 }
 
 #[test]
 fn test_world_execute_respects_world_deps_bin_override() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let (_sock_tmp, socket_path, _socket, records) =
         start_world_socket_execute_record("substrate-world-deps-path-override-");
 
-    substrate_command_for_home(&fixture)
+    substrate_command_for_secure_home(&fixture)
         .env("SUBSTRATE_WORLD_SOCKET", &socket_path)
         .env("SUBSTRATE_SOCKET_ACTIVATION_OVERRIDE", "manual")
         .env("SUBSTRATE_WORLD_DEPS_GUEST_BIN_DIR", "/tmp/custom-wdp-bin")
@@ -101,8 +103,10 @@ fn test_world_execute_respects_world_deps_bin_override() {
         Some("/tmp/custom-wdp-bin")
     );
     let path = env.get("PATH").and_then(|v| v.as_str()).unwrap_or_default();
+    assert_eq!(path, "/tmp/custom-wdp-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games");
     assert!(
         path.starts_with("/tmp/custom-wdp-bin:"),
         "expected PATH to be prepended with override world-deps bin; got PATH={path:?}"
     );
+    println!("NON_PTY_OVERRIDE_PATH_ASSERTIONS_PASSED");
 }
