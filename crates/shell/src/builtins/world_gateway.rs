@@ -3081,7 +3081,7 @@ int getpwuid_r(uid_t uid, struct passwd *pwd, char *buf, size_t len, struct pass
                 calls, 1,
                 "authenticated enabled World dispatches exactly once"
             );
-            writeln!(std::io::stdout(), "{COMPLETE}").unwrap();
+            println!("{COMPLETE}");
             std::io::stdout().flush().unwrap();
             std::process::exit(code);
         }

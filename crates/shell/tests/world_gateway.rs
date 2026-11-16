@@ -6,26 +6,40 @@ mod common;
 use clap::Parser;
 use common::substrate_shell_driver;
 use predicates::prelude::*;
+#[cfg(not(target_os = "linux"))]
 use serde_json::json;
+#[cfg(not(target_os = "linux"))]
 use serde_json::Value as JsonValue;
 use std::fs;
+#[cfg(not(target_os = "linux"))]
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::os::unix::net::UnixListener;
+#[cfg(not(target_os = "linux"))]
+use std::os::unix::net::UnixStream;
+#[cfg(not(target_os = "linux"))]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(not(target_os = "linux"))]
 use std::sync::{Arc, Mutex};
+#[cfg(not(target_os = "linux"))]
 use std::thread;
+#[cfg(not(target_os = "linux"))]
 use std::time::{Duration, Instant};
 use substrate_shell::execution::{Cli, SubCommands, WorldAction, WorldGatewayAction};
 use tempfile::TempDir;
 use transport_api_types::{InstallBootstrapContextCarrierV1, InstallBootstrapContextV1};
 
 #[path = "support/socket.rs"]
+#[cfg(not(target_os = "linux"))]
 mod socket;
 
+#[cfg(not(target_os = "linux"))]
 use socket::{AgentSocket, SocketResponse};
 
+#[cfg(not(target_os = "linux"))]
 const SOCKET_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(not(target_os = "linux"))]
 const REGRESSION_FLOOR_BACKEND_ID: &str = "cli:codex-host";
 #[cfg(not(target_os = "linux"))]
 const FIRST_ADDITIONAL_BACKEND_ID: &str = "api:openai";
@@ -291,6 +305,7 @@ config:
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 struct RecordedGatewayRequestSocket {
     _temp: TempDir,
     socket_path: PathBuf,
@@ -298,6 +313,7 @@ struct RecordedGatewayRequestSocket {
     handle: Option<thread::JoinHandle<()>>,
 }
 
+#[cfg(not(target_os = "linux"))]
 impl RecordedGatewayRequestSocket {
     fn start(response: JsonValue) -> Self {
         let temp = short_socket_tempdir("sub-gwr-");
@@ -364,6 +380,7 @@ impl RecordedGatewayRequestSocket {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 impl Drop for RecordedGatewayRequestSocket {
     fn drop(&mut self) {
         if let Some(handle) = self.handle.take() {
@@ -487,11 +504,13 @@ impl Drop for RecordedGatewayLifecycleSocket {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 struct HttpRequest {
     header: String,
     body: Vec<u8>,
 }
 
+#[cfg(not(target_os = "linux"))]
 fn read_http_request(stream: &mut UnixStream) -> std::io::Result<HttpRequest> {
     let mut header_bytes = Vec::new();
     let mut buf = [0u8; 1];
@@ -524,6 +543,7 @@ fn read_http_request(stream: &mut UnixStream) -> std::io::Result<HttpRequest> {
     Ok(HttpRequest { header, body })
 }
 
+#[cfg(not(target_os = "linux"))]
 fn write_http_json_response(stream: &mut UnixStream, body: &str) -> std::io::Result<()> {
     write!(
         stream,
@@ -643,6 +663,7 @@ config:
 "#
 }
 
+#[cfg(not(target_os = "linux"))]
 fn gateway_inventory_for_openai() -> &'static str {
     r#"version: 1
 id: openai
@@ -960,6 +981,7 @@ fn assert_gateway_unavailable_json(args: &[&str]) {
     assert_eq!(parsed.pointer("/client_wiring"), None);
 }
 
+#[cfg(not(target_os = "linux"))]
 fn gateway_socket_fixture() -> (TempDir, AgentSocket, std::path::PathBuf) {
     let temp = short_socket_tempdir("sub-gw-");
     let socket_path = temp.path().join("agent.sock");
@@ -993,6 +1015,7 @@ fn gateway_socket_fixture() -> (TempDir, AgentSocket, std::path::PathBuf) {
     (temp, socket, socket_path)
 }
 
+#[cfg(not(target_os = "linux"))]
 fn gateway_socket_fixture_with_status(
     status: JsonValue,
 ) -> (TempDir, AgentSocket, std::path::PathBuf) {
