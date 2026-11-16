@@ -647,6 +647,11 @@ fn shim_doctor_snapshot_uses_authenticated_a_under_conflicting_ambient_b() {
         "world:\n  enabled: true\n  deps:\n    builtins: disabled\n    inventory_mode: merged\n    enabled: []\n",
     )
     .expect("write selected Route D config");
+    fs::set_permissions(
+        selected_prefix.join("config.yaml"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .expect("secure selected Route D config");
     fs::remove_file(fixture.health_dir.join("world_deps.json"))
         .expect("remove selected world deps fixture so Route D collects a snapshot");
     fs::remove_file(fixture.health_dir.join("world_doctor.json"))
