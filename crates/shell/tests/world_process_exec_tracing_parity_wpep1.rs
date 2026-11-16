@@ -4,20 +4,18 @@ mod support;
 
 use serde_json::{json, Value};
 use std::fs;
-use std::path::PathBuf;
-use support::{get_substrate_binary, temp_dir, AgentSocket, SocketResponse};
+use support::{get_substrate_binary, temp_dir, AgentSocket, ShellEnvFixture, SocketResponse};
 use tempfile::Builder;
 
-fn setup_isolated_home(temp: &tempfile::TempDir) -> PathBuf {
-    let home = temp.path().join("home");
-    let substrate_home = home.join(".substrate");
-    fs::create_dir_all(substrate_home.join("shims")).expect("create shims directory");
+fn setup_isolated_home() -> ShellEnvFixture {
+    let fixture = ShellEnvFixture::new_secure();
+    let substrate_home = fixture.home().join(".substrate");
     fs::write(
         substrate_home.join("config.yaml"),
         "world:\n  enabled: true\n  anchor_mode: workspace\n  anchor_path: \"\"\n  caged: false\n\npolicy:\n  mode: observe\n\nsync:\n  auto_sync: false\n  direction: from_world\n  conflict_policy: prefer_host\n  exclude: []\n",
     )
     .expect("write default config");
-    home
+    fixture
 }
 
 fn read_trace(path: &std::path::Path) -> Vec<Value> {
@@ -43,16 +41,17 @@ fn shell_command_complete(events: &[Value]) -> &Value {
 #[test]
 fn world_command_complete_defaults_process_event_diagnostics_when_capture_unavailable() {
     let temp = temp_dir("substrate-wpep1-defaults-");
-    let home = setup_isolated_home(&temp);
+    let fixture = setup_isolated_home();
+    let home = fixture.home();
     let trace_path = temp.path().join("trace.jsonl");
     fs::write(&trace_path, "").expect("seed trace log");
 
     let socket_dir = Builder::new()
-        .prefix("substrate-wpep1-defaults-sock-")
+        .prefix("wpep1-")
         .tempdir_in("/tmp")
         .expect("create socket tempdir");
-    let socket_path = socket_dir.path().join("world-service.sock");
-    let _socket = AgentSocket::start(
+    let socket_path = socket_dir.path().join("world.sock");
+    let socket = AgentSocket::start(
         &socket_path,
         SocketResponse::CapabilitiesAndExecute {
             stdout: "ok\n".to_string(),
@@ -63,20 +62,27 @@ fn world_command_complete_defaults_process_event_diagnostics_when_capture_unavai
     );
 
     get_substrate_binary()
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
         .current_dir(temp.path())
         .env("SUBSTRATE_HOME", home.join(".substrate"))
         .env("SHIM_TRACE_LOG", &trace_path)
         .env("SUBSTRATE_OVERRIDE_WORLD", "enabled")
         .env("SUBSTRATE_SOCKET_ACTIVATION_OVERRIDE", "manual")
         .env("SUBSTRATE_WORLD_SOCKET", &socket_path)
+        .arg("--install-prefix")
+        .arg(home.join(".substrate"))
         .arg("-c")
         .arg("printf wpep1-defaults")
         .assert()
         .success();
 
-    let events = read_trace(&trace_path);
+    assert!(
+        socket.execute_request_count() > 0,
+        "expected mock World execution"
+    );
+
+    let events = read_trace(&home.join(".substrate/trace.jsonl"));
     let complete = shell_command_complete(&events);
     assert_eq!(
         complete
@@ -99,16 +105,17 @@ fn world_command_complete_defaults_process_event_diagnostics_when_capture_unavai
 #[test]
 fn world_process_events_append_before_command_complete_summary() {
     let temp = temp_dir("substrate-wpep1-persistence-");
-    let home = setup_isolated_home(&temp);
+    let fixture = setup_isolated_home();
+    let home = fixture.home();
     let trace_path = temp.path().join("trace.jsonl");
     fs::write(&trace_path, "").expect("seed trace log");
 
     let socket_dir = Builder::new()
-        .prefix("substrate-wpep1-persistence-sock-")
+        .prefix("wpep1-")
         .tempdir_in("/tmp")
         .expect("create socket tempdir");
-    let socket_path = socket_dir.path().join("world-service.sock");
-    let _socket = AgentSocket::start(
+    let socket_path = socket_dir.path().join("world.sock");
+    let socket = AgentSocket::start(
         &socket_path,
         SocketResponse::CapabilitiesAndExecuteWithProcessEvents {
             stdout: "ok\n".to_string(),
@@ -154,20 +161,27 @@ fn world_process_events_append_before_command_complete_summary() {
     );
 
     get_substrate_binary()
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
         .current_dir(temp.path())
         .env("SUBSTRATE_HOME", home.join(".substrate"))
         .env("SHIM_TRACE_LOG", &trace_path)
         .env("SUBSTRATE_OVERRIDE_WORLD", "enabled")
         .env("SUBSTRATE_SOCKET_ACTIVATION_OVERRIDE", "manual")
         .env("SUBSTRATE_WORLD_SOCKET", &socket_path)
+        .arg("--install-prefix")
+        .arg(home.join(".substrate"))
         .arg("-c")
         .arg("printf wpep1-persist")
         .assert()
         .success();
 
-    let events = read_trace(&trace_path);
+    assert!(
+        socket.execute_request_count() > 0,
+        "expected mock World execution"
+    );
+
+    let events = read_trace(&home.join(".substrate/trace.jsonl"));
     let process_start_idx = events
         .iter()
         .position(|event| {
