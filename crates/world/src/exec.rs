@@ -1955,6 +1955,42 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn test_install_bootstrap_carrier_excluded_from_captured_start_event() {
+        const KEY: &str = "SUBSTRATE_INSTALL_BOOTSTRAP_CONTEXT_V1";
+        let mut child = Command::new("/bin/sleep")
+            .arg("30")
+            .env_clear()
+            .env(KEY, "synthetic_inert_carrier")
+            .env("SUBSTRATE_WORLD_SOCKET", "benign")
+            .env("SUBSTRATE_INSTALL_BOOTSTRAP_CONTEXT_V1_EXTRA", "benign")
+            .env("SUBSTRATE_LONG_CONTROL", "x".repeat(5000))
+            .env("HTTP_PROXY", "http://user:pass@example.test")
+            .spawn()
+            .unwrap();
+        let pid = child.id() as libc::pid_t;
+        let mut state = build_tracked_process(pid, None);
+        refresh_tracked_process_metadata(pid, &mut state);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let env = state.env.as_ref().expect("read child environment");
+        assert!(!env.contains_key(KEY));
+        assert!(env.get("SUBSTRATE_WORLD_SOCKET").map(String::as_str) == Some("benign"));
+        assert!(env.contains_key("SUBSTRATE_INSTALL_BOOTSTRAP_CONTEXT_V1_EXTRA"));
+        assert!(env.get("SUBSTRATE_LONG_CONTROL").unwrap().len() == PROCESS_ENV_VALUE_MAX_BYTES);
+        assert!(env.get("HTTP_PROXY").map(String::as_str) == Some("http://***@example.test"));
+        let spec = ProcessCaptureSpec::from_env("test", &HashMap::new(), None);
+        let mut collector = TelemetryCollector::new(spec);
+        emit_start_event(&mut collector, pid, &state);
+        let telemetry = collector.finish();
+        let serialized = serde_json::to_value(&telemetry).unwrap();
+        let event_env = serialized["process_events"][0]["env"].as_object().unwrap();
+        assert!(!event_env.contains_key(KEY));
+        assert!(event_env.contains_key("SUBSTRATE_WORLD_SOCKET"));
+        assert_eq!(telemetry.process_events_status, ProcessEventsStatus::Ok);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn test_traced_fork_child_exits_and_delivers_signals() {
         use std::os::unix::process::CommandExt;
         use std::time::{Duration, Instant};

@@ -288,6 +288,10 @@ pub(crate) fn append_process_events_to_trace(process_telemetry: &ProcessTelemetr
 
     let _ = init_trace(None);
     for event in &process_telemetry.process_events {
+        let mut event = event.clone();
+        if let Some(env) = event.env.as_mut() {
+            env.remove(substrate_common::PROCESS_TELEMETRY_INSTALL_BOOTSTRAP_CONTEXT_ENV);
+        }
         let mut entry = serde_json::to_value(event)?;
         if let Some(obj) = entry.as_object_mut() {
             obj.insert(log_schema::COMPONENT.to_string(), json!("world-service"));
@@ -315,5 +319,95 @@ pub(crate) fn add_process_telemetry_summary(
         if let Some(dropped) = process_telemetry.process_events_dropped {
             log_entry[log_schema::PROCESS_EVENTS_DROPPED] = json!(dropped);
         }
+    }
+}
+
+#[cfg(test)]
+mod custody_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use substrate_common::{ProcessEvent, ProcessEventType};
+
+    #[test]
+    fn test_install_bootstrap_carrier_excluded_from_trace_append() {
+        const HELPER: &str = "SUBSTRATE_C06_TRACE_TEST_HELPER";
+        const KEY: &str = "SUBSTRATE_INSTALL_BOOTSTRAP_CONTEXT_V1";
+        if std::env::var_os(HELPER).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "execution::routing::telemetry::custody_tests::test_install_bootstrap_carrier_excluded_from_trace_append"])
+                .env(HELPER, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        substrate_trace::set_global_trace_context(
+            substrate_trace::TraceContext::explicit_product(temp.path()).unwrap(),
+        )
+        .unwrap();
+        let event = ProcessEvent {
+            event_type: ProcessEventType::WorldProcessStart,
+            ts: "synthetic".into(),
+            ts_unix_ns: 1,
+            session_id: "session".into(),
+            world_id: "world".into(),
+            pid: 1,
+            ppid: 0,
+            cwd: "/".into(),
+            parent_span: "span".into(),
+            parent_cmd_id: None,
+            argv: Some(vec!["benign-argv".into()]),
+            argv_omitted: None,
+            exe: None,
+            exit_code: None,
+            signal: None,
+            duration_ms: None,
+            env: Some(HashMap::from([
+                (KEY.into(), "synthetic_inert_carrier".into()),
+                ("SUBSTRATE_WORLD_SOCKET".into(), "benign".into()),
+                (
+                    "SUBSTRATE_INSTALL_BOOTSTRAP_CONTEXT_V1_EXTRA".into(),
+                    "benign".into(),
+                ),
+            ])),
+        };
+        let mut exit = event.clone();
+        exit.event_type = ProcessEventType::WorldProcessExit;
+        exit.ts_unix_ns = 2;
+        exit.env = None;
+        let mut telemetry = ProcessTelemetry::ok(vec![event, exit]);
+        telemetry.process_events_status = substrate_common::ProcessEventsStatus::Truncated;
+        telemetry.process_events_reason = Some("capture_overflow".into());
+        telemetry.process_events_dropped = Some(2);
+        append_process_events_to_trace(&telemetry).unwrap();
+        let contents = std::fs::read_to_string(temp.path().join("trace.jsonl")).unwrap();
+        let entries: Vec<serde_json::Value> = contents
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(entries.len(), 2);
+        let entry = &entries[0];
+        let env = entry["env"].as_object().unwrap();
+        assert!(!env.contains_key(KEY));
+        assert!(env.contains_key("SUBSTRATE_INSTALL_BOOTSTRAP_CONTEXT_V1_EXTRA"));
+        assert!(env.get("SUBSTRATE_WORLD_SOCKET").and_then(|v| v.as_str()) == Some("benign"));
+        assert_eq!(entry["argv"][0], "benign-argv");
+        let mut expected = telemetry.process_events[0].clone();
+        expected.env.as_mut().unwrap().remove(KEY);
+        let mut expected_entry = serde_json::to_value(expected).unwrap();
+        expected_entry["component"] = json!("world-service");
+        assert!(*entry == expected_entry);
+        assert_eq!(entries[1]["event_type"], "world_process_exit");
+        let mut summary = json!({});
+        add_process_telemetry_summary(&mut summary, &telemetry);
+        assert_eq!(summary["process_events_status"], "truncated");
+        assert_eq!(summary["process_events_reason"], "capture_overflow");
+        assert_eq!(summary["process_events_dropped"], 2);
+        assert!(telemetry.process_events[0]
+            .env
+            .as_ref()
+            .unwrap()
+            .contains_key(KEY));
     }
 }

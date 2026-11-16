@@ -392,7 +392,14 @@ pub fn redact_sensitive(arg: &str) -> String {
     }
 }
 
+/// Environment projection that must never enter process telemetry.
+pub const PROCESS_TELEMETRY_INSTALL_BOOTSTRAP_CONTEXT_ENV: &str =
+    "SUBSTRATE_INSTALL_BOOTSTRAP_CONTEXT_V1";
+
 pub fn process_env_key_allowlisted(key: &str) -> bool {
+    if key == PROCESS_TELEMETRY_INSTALL_BOOTSTRAP_CONTEXT_ENV {
+        return false;
+    }
     let key_upper = key.trim().to_ascii_uppercase();
     matches!(
         key_upper.as_str(),
@@ -585,6 +592,21 @@ mod tests {
         assert_eq!(redact_sensitive("normal_arg"), "normal_arg");
         assert_eq!(redact_sensitive("token=secret123"), "token=***");
         assert_eq!(redact_sensitive("--password"), "***");
+    }
+
+    #[test]
+    fn test_install_bootstrap_carrier_excluded_from_process_env() {
+        assert!(!process_env_key_allowlisted(
+            "SUBSTRATE_INSTALL_BOOTSTRAP_CONTEXT_V1"
+        ));
+        assert!(process_env_key_allowlisted("SUBSTRATE_WORLD_SOCKET"));
+        assert!(process_env_key_allowlisted("PATH"));
+        assert!(process_env_key_allowlisted(
+            "SUBSTRATE_INSTALL_BOOTSTRAP_CONTEXT_V1_EXTRA"
+        ));
+        assert!(process_env_key_allowlisted(
+            "substrate_install_bootstrap_context_v1"
+        ));
     }
 
     #[test]
