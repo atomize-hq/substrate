@@ -5,20 +5,31 @@ mod support;
 use assert_cmd::Command;
 use serde_json::{json, Value};
 use std::fs;
+use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use support::{substrate_command_for_home, AgentSocket, ShellEnvFixture, SocketResponse};
+use support::{AgentSocket, ShellEnvFixture, SocketResponse};
 use tempfile::{Builder, TempDir};
 
 struct ActivationFixture {
     shell: ShellEnvFixture,
     _socket_dir: TempDir,
     socket_path: PathBuf,
+    installed_witness: PathBuf,
 }
 
 impl ActivationFixture {
     fn new() -> Self {
-        let shell = ShellEnvFixture::new();
+        let shell = ShellEnvFixture::new_secure();
+        support::ensure_substrate_built();
+        let bin = shell.home().join(".substrate/bin");
+        fs::create_dir_all(&bin).expect("create installed witness bin");
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))
+            .expect("secure installed witness bin");
+        let installed_witness = bin.join("substrate");
+        std::os::unix::fs::symlink(support::binary_path(), &installed_witness)
+            .expect("create installed product witness");
         let socket_dir = Builder::new()
             .prefix("substrate-activation-sock-")
             .tempdir_in("/tmp")
@@ -28,6 +39,7 @@ impl ActivationFixture {
             shell,
             _socket_dir: socket_dir,
             socket_path,
+            installed_witness,
         }
     }
 
@@ -40,9 +52,23 @@ impl ActivationFixture {
     }
 
     fn base_command(&self) -> Command {
-        let mut cmd = substrate_command_for_home(&self.shell);
+        let mut cmd = Command::new(&self.installed_witness);
         let substrate_home = self.shell.home().join(".substrate");
-        cmd.env("SUBSTRATE_HOME", &substrate_home)
+        cmd.env("HOME", self.shell.home())
+            .env("USERPROFILE", self.shell.home())
+            .env("SHELL", "/bin/bash")
+            .env("TMPDIR", self.shell.home())
+            .current_dir(self.shell.home())
+            .env("SUBSTRATE_HOME", &substrate_home)
+            .env("SUBSTRATE_ROOT", &substrate_home)
+            .env("SUBSTRATE_OVERRIDE_WORLD", "enabled")
+            .env_remove("SUBSTRATE_NO_SHIMS")
+            .env_remove("SUBSTRATE_SHIM_PATH")
+            .env_remove("SUBSTRATE_SHIM_ORIGINAL_PATH")
+            .env_remove("SUBSTRATE_SHIM_DEPLOY_DIR")
+            .env_remove("SHIM_ORIGINAL_PATH")
+            .env_remove("PATH_BEFORE_SUBSTRATE_SHIM")
+            .env_remove("SUBSTRATE_WORLD_ID")
             .env("SUBSTRATE_WORLD_SOCKET", &self.socket_path)
             .env("SUBSTRATE_WORLD", "enabled")
             .env("SUBSTRATE_WORLD_ENABLED", "1");
@@ -113,7 +139,7 @@ fn assert_socket_metadata(socket: &Value, expected_path: &Path) {
 #[test]
 fn world_doctor_reports_socket_activation_in_json() {
     let fixture = ActivationFixture::new();
-    let _socket = AgentSocket::start(fixture.socket_path(), SocketResponse::Capabilities);
+    let socket_server = AgentSocket::start(fixture.socket_path(), SocketResponse::Capabilities);
 
     let assert = fixture
         .command_with_mode("socket_activation")
@@ -130,12 +156,16 @@ fn world_doctor_reports_socket_activation_in_json() {
         "doctor output missing socket activation mode: {payload:?}"
     );
     assert_socket_metadata(socket, fixture.socket_path());
+    assert!(
+        socket_server.connection_count() >= 2,
+        "doctor must probe and request the world report"
+    );
 }
 
 #[test]
 fn world_doctor_fails_when_socket_activation_unresponsive() {
     let fixture = ActivationFixture::new();
-    let _socket = AgentSocket::start(fixture.socket_path(), SocketResponse::Silent);
+    let socket_server = AgentSocket::start(fixture.socket_path(), SocketResponse::Silent);
 
     let assert = fixture
         .command_with_mode("socket_activation")
@@ -149,13 +179,17 @@ fn world_doctor_fails_when_socket_activation_unresponsive() {
         stderr.contains("socket activation") || stderr.contains("world-service readiness"),
         "expected socket activation error messaging in doctor stderr: {stderr}"
     );
+    assert!(
+        socket_server.connection_count() >= 1,
+        "doctor must probe the unresponsive socket"
+    );
 }
 
 #[test]
 fn shim_status_text_includes_socket_activation_details() {
     let fixture = ActivationFixture::new();
     fixture.seed_shims();
-    let _socket = AgentSocket::start(fixture.socket_path(), SocketResponse::Capabilities);
+    let socket_server = AgentSocket::start(fixture.socket_path(), SocketResponse::Capabilities);
 
     let assert = fixture
         .command_with_mode("socket_activation")
@@ -171,13 +205,27 @@ fn shim_status_text_includes_socket_activation_details() {
         stdout.contains(&fixture.socket_path_str()),
         "shim status text missing socket path: {stdout}"
     );
+    let mut probe = UnixStream::connect(fixture.socket_path()).expect("connect to mock");
+    probe
+        .write_all(b"GET /v1/capabilities HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .expect("probe mock");
+    let mut response = String::new();
+    probe
+        .read_to_string(&mut response)
+        .expect("read mock response");
+    assert!(response.contains(" 200 "), "mock must answer the probe");
+    assert_eq!(
+        socket_server.connection_count(),
+        1,
+        "shim status only reports socket metadata"
+    );
 }
 
 #[test]
 fn shim_status_json_reports_socket_activation_mode() {
     let fixture = ActivationFixture::new();
     fixture.seed_shims();
-    let _socket = AgentSocket::start(fixture.socket_path(), SocketResponse::Capabilities);
+    let socket_server = AgentSocket::start(fixture.socket_path(), SocketResponse::Capabilities);
 
     let assert = fixture
         .command_with_mode("socket_activation")
@@ -193,6 +241,20 @@ fn shim_status_json_reports_socket_activation_mode() {
         "shim status JSON missing activation mode"
     );
     assert_socket_metadata(socket, fixture.socket_path());
+    let mut probe = UnixStream::connect(fixture.socket_path()).expect("connect to mock");
+    probe
+        .write_all(b"GET /v1/capabilities HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .expect("probe mock");
+    let mut response = String::new();
+    probe
+        .read_to_string(&mut response)
+        .expect("read mock response");
+    assert!(response.contains(" 200 "), "mock must answer the probe");
+    assert_eq!(
+        socket_server.connection_count(),
+        1,
+        "shim status only reports socket metadata"
+    );
 }
 
 #[test]
@@ -212,12 +274,16 @@ fn shim_status_json_marks_manual_mode_when_socket_absent() {
         Some("manual"),
         "shim status JSON should report manual mode when no socket is present"
     );
+    assert_eq!(
+        socket.get("socket_exists").and_then(Value::as_bool),
+        Some(false)
+    );
 }
 
 #[test]
 fn world_doctor_text_reports_socket_activation_summary() {
     let fixture = ActivationFixture::new();
-    let _socket = AgentSocket::start(fixture.socket_path(), SocketResponse::Capabilities);
+    let socket_server = AgentSocket::start(fixture.socket_path(), SocketResponse::Capabilities);
 
     let assert = fixture
         .command_with_mode("socket_activation")
@@ -229,5 +295,9 @@ fn world_doctor_text_reports_socket_activation_summary() {
     assert!(
         stdout.contains("world-service socket: systemd-managed"),
         "doctor text output missing socket activation summary: {stdout}"
+    );
+    assert!(
+        socket_server.connection_count() >= 2,
+        "doctor must probe and request the world report"
     );
 }
