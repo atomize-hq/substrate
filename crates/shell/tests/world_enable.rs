@@ -176,6 +176,8 @@ impl WorldEnableFixture {
         fs::create_dir_all(&home).expect("failed to create fixture home");
         fs::create_dir_all(&legacy_prefix).expect("failed to create legacy prefix dir");
         fs::create_dir_all(&substrate_home).expect("failed to create substrate dir");
+        fs::set_permissions(&substrate_home, fs::Permissions::from_mode(0o700))
+            .expect("chmod fixture substrate dir");
         fs::create_dir_all(script_path.parent().unwrap()).expect("failed to create script dir");
         fs::create_dir_all(log_path.parent().unwrap()).expect("failed to create log dir");
         fs::create_dir_all(socket_path.parent().unwrap()).expect("failed to create socket dir");
