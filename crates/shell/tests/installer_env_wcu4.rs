@@ -129,6 +129,11 @@ fn config_current_show_is_not_affected_without_override_inputs() {
         "policy:\n  mode: disabled\n",
     )
     .expect("write config.yaml");
+    fs::set_permissions(
+        substrate_home.join("config.yaml"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .expect("secure config.yaml");
 
     let host_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
     let output = Command::new(binary_path())
