@@ -815,7 +815,9 @@ fn replay_keeps_standard_path_when_nft_succeeds() {
 
 #[test]
 fn replay_no_world_flag_reports_world_toggle() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
+    fs::set_permissions(fixture.home(), fs::Permissions::from_mode(0o700))
+        .expect("secure replay install prefix");
     let cwd = fixture.home().join("workspace-no-world-flag");
     fs::create_dir_all(&cwd).expect("failed to create replay cwd");
     let span_id = "span-no-world-flag";
@@ -829,6 +831,7 @@ fn replay_no_world_flag_reports_world_toggle() {
         &cwd,
         &path_override,
     );
+    cmd.arg("--install-prefix").arg(fixture.home());
     cmd.arg("--no-world");
     cmd.env("SUBSTRATE_WORLD_SOCKET", &missing_socket);
 
@@ -887,7 +890,9 @@ fn replay_no_world_flag_reports_world_toggle() {
 
 #[test]
 fn replay_env_override_reports_world_toggle() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
+    fs::set_permissions(fixture.home(), fs::Permissions::from_mode(0o700))
+        .expect("secure replay install prefix");
     let cwd = fixture.home().join("workspace-no-world-env");
     fs::create_dir_all(&cwd).expect("failed to create replay cwd");
     let span_id = "span-no-world-env";
@@ -903,6 +908,8 @@ fn replay_env_override_reports_world_toggle() {
     );
     cmd.env("SUBSTRATE_REPLAY_USE_WORLD", "disabled");
     cmd.env("SUBSTRATE_WORLD_SOCKET", &missing_socket);
+
+    cmd.arg("--install-prefix").arg(fixture.home());
 
     let assert = cmd.assert().success();
     let stderr = String::from_utf8_lossy(&assert.get_output().stderr);
@@ -1045,7 +1052,9 @@ fn replay_defaults_to_recorded_host_origin() {
 
 #[test]
 fn replay_recorded_host_origin_uses_replay_context_label() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
+    fs::set_permissions(fixture.home(), fs::Permissions::from_mode(0o700))
+        .expect("secure replay install prefix");
     let cwd = fixture
         .home()
         .join("workspace-recorded-host-replay-context");
@@ -1069,6 +1078,8 @@ fn replay_recorded_host_origin_uses_replay_context_label() {
         },
     );
 
+    cmd.arg("--install-prefix").arg(fixture.home());
+
     let assert = cmd.assert().success();
     let stderr = String::from_utf8_lossy(&assert.get_output().stderr);
     assert!(
@@ -1083,7 +1094,9 @@ fn replay_recorded_host_origin_uses_replay_context_label() {
 
 #[test]
 fn replay_recorded_host_origin_attributes_override_env() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
+    fs::set_permissions(fixture.home(), fs::Permissions::from_mode(0o700))
+        .expect("secure replay install prefix");
     let cwd = fixture.home().join("workspace-recorded-host-override-env");
     fs::create_dir_all(&cwd).expect("failed to create replay cwd");
     let span_id = "span-recorded-host-override-env";
@@ -1101,6 +1114,8 @@ fn replay_recorded_host_origin_attributes_override_env() {
         },
     );
     cmd.env("SUBSTRATE_OVERRIDE_WORLD", "disabled");
+
+    cmd.arg("--install-prefix").arg(fixture.home());
 
     let assert = cmd.assert().success();
     let stderr = String::from_utf8_lossy(&assert.get_output().stderr);
@@ -1147,7 +1162,9 @@ fn replay_recorded_host_origin_attributes_override_env() {
 
 #[test]
 fn replay_recorded_host_origin_attributes_workspace_config() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
+    fs::set_permissions(fixture.home(), fs::Permissions::from_mode(0o700))
+        .expect("secure replay install prefix");
     let cwd = fixture
         .home()
         .join("workspace-recorded-host-workspace-config");
@@ -1168,6 +1185,8 @@ fn replay_recorded_host_origin_attributes_workspace_config() {
         },
     );
     cmd.env("SUBSTRATE_OVERRIDE_WORLD", "enabled");
+
+    cmd.arg("--install-prefix").arg(fixture.home());
 
     let assert = cmd.assert().success();
     let stderr = String::from_utf8_lossy(&assert.get_output().stderr);
