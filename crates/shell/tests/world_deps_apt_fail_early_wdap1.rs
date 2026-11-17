@@ -656,7 +656,9 @@ fn current_install_linux_remediation_mentions_host_os_non_mutation() {
 #[cfg(unix)]
 #[test]
 fn current_install_conflicting_apt_pins_exits_2_before_world_execution() {
-    let fixture = ShellEnvFixture::new();
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(ws_root.join(".substrate")).expect("create workspace .substrate");
 
@@ -666,11 +668,24 @@ fn current_install_conflicting_apt_pins_exits_2_before_world_execution() {
     write_script_package(&fixture, "hello", "SCRIPT_TOKEN_WDAP1_CONFLICT");
     write_global_config_builtins_disabled(&fixture, "[]");
     write_workspace_config(&ws_root, "[]");
+    fs::set_permissions(
+        global_config_path(&fixture),
+        fs::Permissions::from_mode(0o600),
+    )
+    .expect("secure authenticated fixture config");
 
     let (_sock_tmp, socket_path, _socket, records) =
         start_world_socket_host_execute_record("substrate-wdap1-conflict-");
 
-    let output = world_deps_command(&fixture, &ws_root, &socket_path)
+    let mut cmd = support::substrate_command_for_secure_home(&fixture);
+    cmd.current_dir(&ws_root)
+        .env("SUBSTRATE_WORLD_SOCKET", &socket_path)
+        .env("SUBSTRATE_SOCKET_ACTIVATION_OVERRIDE", "manual")
+        .env(
+            "SUBSTRATE_WORLD_DEPS_GUEST_BIN_DIR",
+            fake_world_bin_dir(&fixture),
+        );
+    let output = cmd
         .args([
             "world",
             "deps",
