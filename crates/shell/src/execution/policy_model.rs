@@ -2262,6 +2262,14 @@ mod tests {
             "id: selected-global\nname: selected-global\n",
         )
         .expect("write selected policy");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                selected.path().join("policy.yaml"),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .expect("secure selected policy");
+        }
         let workspace = TempDir::new().expect("workspace");
         let authority = HostSessionAuthority::open(selected.path()).expect("open authority");
         let (policy, explain) = resolve_effective_policy_with_explain_for_bootstrap_home(
