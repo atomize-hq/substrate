@@ -18648,11 +18648,7 @@ mod tests {
             &["spawn_world_worker", "cancel_world_work"],
             &["retained"],
         );
-        write_runtime_inventory_entry(
-            substrate_home.path(),
-            "codex-world",
-            AgentExecutionScope::World,
-        );
+        write_pending_admission_world_inventory(substrate_home.path());
         let workspace_root = tempdir().expect("workspace root tempdir");
         activate_b_owned_dispatch_authority(
             substrate_home.path(),
@@ -18722,11 +18718,7 @@ mod tests {
             &["spawn_world_worker", "cancel_world_work"],
             &["retained"],
         );
-        write_runtime_inventory_entry(
-            substrate_home.path(),
-            "codex-world",
-            AgentExecutionScope::World,
-        );
+        write_pending_admission_world_inventory(substrate_home.path());
         let workspace_root = tempdir().expect("workspace root tempdir");
         activate_b_owned_dispatch_authority(
             substrate_home.path(),
@@ -43266,11 +43258,7 @@ agents:
             ],
             &["retained"],
         );
-        write_runtime_inventory_entry(
-            substrate_home.path(),
-            "codex-world",
-            AgentExecutionScope::World,
-        );
+        write_pending_admission_world_inventory(substrate_home.path());
         let workspace_root = tempdir().expect("workspace root tempdir");
         activate_b_owned_dispatch_authority(
             substrate_home.path(),
@@ -43712,11 +43700,7 @@ agents:
             &["spawn_world_worker", "cancel_world_work"],
             &["retained"],
         );
-        write_runtime_inventory_entry(
-            substrate_home.path(),
-            "codex-world",
-            AgentExecutionScope::World,
-        );
+        write_pending_admission_world_inventory(substrate_home.path());
         let workspace_root = tempdir().expect("workspace root tempdir");
         activate_b_owned_dispatch_authority(
             substrate_home.path(),
