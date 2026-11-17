@@ -36913,6 +36913,24 @@ agents:
     }
 
     #[cfg(target_os = "linux")]
+    fn write_pending_admission_world_inventory(substrate_home: &Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let agents_dir = substrate_home.join("agents");
+        fs::create_dir_all(&agents_dir).expect("create agents dir");
+        fs::set_permissions(&agents_dir, fs::Permissions::from_mode(0o700))
+            .expect("secure agents dir");
+        let binary = crate::execution::agent_runtime::validator::CODEX_WORLD_GUEST_ENTRYPOINT;
+        let raw = format!(
+            "version: 3\nid: codex\nconfig:\n  kind: cli\n  enabled: true\n  protocol: {PURE_AGENT_PROTOCOL}\n  placements:\n    world:\n      enabled: true\n      cli:\n        runtime_family: codex\n        binary: {binary}\n        mode: persistent\n      capabilities:\n        session_start: true\n        session_resume: true\n        session_fork: true\n        session_stop: true\n        status_snapshot: true\n        event_stream: true\n        llm: true\n        mcp_client: true\n      selection: {{harness: codex, provider: openai, connection_profile: 'built_in:codex-subscription', model: codex-mini-latest}}\n      runtime_projection:\n        mcp_servers: []\n        features: []\n"
+        );
+        let agent_path = agents_dir.join("codex.yaml");
+        fs::write(&agent_path, raw).expect("write agent file");
+        fs::set_permissions(agent_path, fs::Permissions::from_mode(0o600))
+            .expect("secure agent file");
+    }
+
+    #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "current_thread")]
     #[serial]
     async fn b4_pending_admission_retry_sends_transport_once() {
@@ -37135,11 +37153,7 @@ agents:
             &["spawn_world_worker", "cancel_world_work"],
             &["retained"],
         );
-        write_runtime_inventory_entry(
-            substrate_home.path(),
-            "codex-world",
-            AgentExecutionScope::World,
-        );
+        write_pending_admission_world_inventory(substrate_home.path());
         let workspace_root = tempdir().expect("workspace root tempdir");
         activate_b_owned_dispatch_authority(
             substrate_home.path(),
@@ -37289,11 +37303,7 @@ agents:
             &["spawn_world_worker", "cancel_world_work"],
             &["retained"],
         );
-        write_runtime_inventory_entry(
-            substrate_home.path(),
-            "codex-world",
-            AgentExecutionScope::World,
-        );
+        write_pending_admission_world_inventory(substrate_home.path());
 
         let workspace_root = tempdir().expect("workspace root tempdir");
         activate_b_owned_dispatch_authority(
@@ -37468,11 +37478,7 @@ agents:
             &["spawn_world_worker", "cancel_world_work"],
             &["retained"],
         );
-        write_runtime_inventory_entry(
-            substrate_home.path(),
-            "codex-world",
-            AgentExecutionScope::World,
-        );
+        write_pending_admission_world_inventory(substrate_home.path());
 
         let workspace_root = tempdir().expect("workspace root tempdir");
         activate_b_owned_dispatch_authority(
@@ -37659,11 +37665,7 @@ agents:
             &["spawn_world_worker", "cancel_world_work"],
             &["retained"],
         );
-        write_runtime_inventory_entry(
-            substrate_home.path(),
-            "codex-world",
-            AgentExecutionScope::World,
-        );
+        write_pending_admission_world_inventory(substrate_home.path());
 
         let workspace_root = tempdir().expect("workspace root tempdir");
         activate_b_owned_dispatch_authority(
@@ -37821,11 +37823,7 @@ agents:
             &["spawn_world_worker", "cancel_world_work"],
             &["retained"],
         );
-        write_runtime_inventory_entry(
-            substrate_home.path(),
-            "codex-world",
-            AgentExecutionScope::World,
-        );
+        write_pending_admission_world_inventory(substrate_home.path());
 
         let workspace_root = tempdir().expect("workspace root tempdir");
         activate_b_owned_dispatch_authority(
