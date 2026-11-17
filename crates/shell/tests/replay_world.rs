@@ -966,7 +966,9 @@ fn replay_env_override_reports_world_toggle() {
 
 #[test]
 fn replay_defaults_to_recorded_host_origin() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
+    fs::set_permissions(fixture.home(), fs::Permissions::from_mode(0o700))
+        .expect("secure replay install prefix");
     let cwd = fixture.home().join("workspace-recorded-host");
     fs::create_dir_all(&cwd).expect("failed to create replay cwd");
     let span_id = "span-recorded-host-default";
@@ -983,6 +985,8 @@ fn replay_defaults_to_recorded_host_origin() {
             ..TraceOptions::default()
         },
     );
+
+    cmd.arg("--install-prefix").arg(fixture.home());
 
     let assert = cmd.assert().success();
     let output = assert.get_output();
@@ -1352,7 +1356,9 @@ fn replay_unknown_source_fallback_uses_published_contract() {
 
 #[test]
 fn replay_flip_world_to_host_reports_reason() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
+    fs::set_permissions(fixture.home(), fs::Permissions::from_mode(0o700))
+        .expect("secure replay install prefix");
     let cwd = fixture.home().join("workspace-flip-world");
     fs::create_dir_all(&cwd).expect("failed to create replay cwd");
     let span_id = "span-flip-world-to-host";
@@ -1369,7 +1375,9 @@ fn replay_flip_world_to_host_reports_reason() {
             ..TraceOptions::default()
         },
     );
-    cmd.arg("--flip-world");
+    cmd.arg("--flip-world")
+        .arg("--install-prefix")
+        .arg(fixture.home());
 
     let assert = cmd.assert().success();
     let output = assert.get_output();
