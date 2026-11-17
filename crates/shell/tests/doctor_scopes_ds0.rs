@@ -1119,8 +1119,8 @@ fn host_doctor_text_omits_disable_line_when_enabled() {
 
 #[test]
 fn host_doctor_text_prints_cli_flag_attribution_once() {
-    let fixture = ShellEnvFixture::new();
-    let mut cmd = support::substrate_command_for_home(&fixture);
+    let fixture = ShellEnvFixture::new_secure();
+    let mut cmd = support::substrate_command_for_secure_home(&fixture);
     cmd.env_remove("SUBSTRATE_OVERRIDE_WORLD");
     let output = cmd
         .arg("host")
@@ -1139,8 +1139,8 @@ fn host_doctor_text_prints_cli_flag_attribution_once() {
 
 #[test]
 fn world_doctor_text_prints_env_override_attribution_once() {
-    let fixture = ShellEnvFixture::new();
-    let mut cmd = support::substrate_command_for_home(&fixture);
+    let fixture = ShellEnvFixture::new_secure();
+    let mut cmd = support::substrate_command_for_secure_home(&fixture);
     cmd.env("SUBSTRATE_OVERRIDE_WORLD", "disabled");
     let output = cmd
         .arg("world")
@@ -1158,7 +1158,7 @@ fn world_doctor_text_prints_env_override_attribution_once() {
 
 #[test]
 fn world_doctor_text_prefers_workspace_over_global_and_masks_paths() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     write_global_config(
         fixture.home(),
         r#"
@@ -1166,6 +1166,12 @@ world:
   enabled: true
 "#,
     );
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(
+        fixture.home().join(".substrate/config.yaml"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .expect("secure global config");
     write_workspace_config(
         fixture.home(),
         r#"
@@ -1174,7 +1180,7 @@ world:
 "#,
     );
 
-    let mut cmd = support::substrate_command_for_home(&fixture);
+    let mut cmd = support::substrate_command_for_secure_home(&fixture);
     cmd.env("SUBSTRATE_OVERRIDE_WORLD", "disabled");
     let output = cmd
         .arg("world")
