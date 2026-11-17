@@ -25157,6 +25157,66 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn write_v3_runtime_inventory_for_binding_parity(
+        substrate_home: &Path,
+        orchestrator_binary: &Path,
+        _member_binary: &Path,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::write(
+            substrate_home.join("config.yaml"),
+            "agents:\n  enabled: true\n  hub:\n    orchestrator_agent_id: claude_code-host\n",
+        )
+        .expect("write config");
+        fs::write(
+            substrate_home.join("policy.yaml"),
+            "agents:\n  allowed_backends:\n    - cli:claude_code-host\n    - cli:codex-world\n",
+        )
+        .expect("write policy");
+        let agents_dir = substrate_home.join("agents");
+        fs::create_dir_all(&agents_dir).expect("agents dir");
+        for (id, placement, family, binary, selection) in [
+            (
+                "claude_code",
+                "host",
+                "claude_code",
+                orchestrator_binary.display().to_string(),
+                "{harness: claude_code, provider: anthropic, connection_profile: 'workspace:team', model: workspace-model}",
+            ),
+            (
+                "codex",
+                "world",
+                "codex",
+                crate::execution::agent_runtime::validator::CODEX_WORLD_GUEST_ENTRYPOINT.to_string(),
+                "{harness: codex, provider: openai, connection_profile: 'built_in:codex-subscription', model: codex}",
+            ),
+        ] {
+            let binary = serde_json::to_string(&binary).expect("quote fixture binary");
+            fs::write(
+                agents_dir.join(format!("{id}.yaml")),
+                format!(
+                    "version: 3\nid: {id}\nconfig:\n  kind: cli\n  enabled: true\n  protocol: {PURE_AGENT_PROTOCOL}\n  placements:\n    {placement}:\n      enabled: true\n      cli:\n        runtime_family: {family}\n        binary: {binary}\n        mode: persistent\n      capabilities:\n        session_start: true\n        session_resume: true\n        session_fork: true\n        session_stop: true\n        status_snapshot: true\n        event_stream: true\n        llm: true\n        mcp_client: false\n      selection: {selection}\n      runtime_projection:\n        mcp_servers: []\n        features: []\n"
+                ),
+            )
+            .expect("write V3 agent file");
+        }
+        fs::set_permissions(substrate_home, fs::Permissions::from_mode(0o700))
+            .expect("private substrate home");
+        fs::set_permissions(&agents_dir, fs::Permissions::from_mode(0o700))
+            .expect("private agents dir");
+        for path in [
+            substrate_home.join("config.yaml"),
+            substrate_home.join("policy.yaml"),
+            agents_dir.join("claude_code.yaml"),
+            agents_dir.join("codex.yaml"),
+        ] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+                .expect("private fixture file");
+        }
+    }
+
+    #[cfg(unix)]
     fn seed_live_orchestrator_parent(
         startup_context: &RuntimeOrchestrationContext,
         manifest: &Arc<Mutex<AgentRuntimeSessionManifest>>,
@@ -26170,7 +26230,7 @@ mod tests {
             install_test_world_scoped_codex_runtime(&temp, &fake_member);
 
         _authority_env.install_home(&substrate_home);
-        write_runtime_inventory_with_world_member(
+        write_v3_runtime_inventory_for_binding_parity(
             &substrate_home,
             &fake_orchestrator,
             &fake_member,
@@ -26244,7 +26304,7 @@ mod tests {
             install_test_world_scoped_codex_runtime(&temp, &fake_member);
 
         _authority_env.install_home(&substrate_home);
-        write_runtime_inventory_with_world_member(
+        write_v3_runtime_inventory_for_binding_parity(
             &substrate_home,
             &fake_orchestrator,
             &fake_member,
@@ -33860,7 +33920,7 @@ mod tests {
             install_test_world_scoped_codex_runtime(&temp, &fake_member);
 
         _authority_env.install_home(&substrate_home);
-        write_runtime_inventory_with_world_member(
+        write_v3_runtime_inventory_for_binding_parity(
             &substrate_home,
             &fake_orchestrator,
             &fake_member,
