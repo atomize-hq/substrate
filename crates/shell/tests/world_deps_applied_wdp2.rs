@@ -2,7 +2,10 @@
 
 mod support;
 
-use support::{substrate_command_for_home, AgentSocket, ShellEnvFixture, SocketResponse};
+use support::{
+    substrate_command_for_home, substrate_command_for_secure_home, AgentSocket, ShellEnvFixture,
+    SocketResponse,
+};
 
 use predicates::prelude::*;
 use std::fs;
@@ -184,7 +187,7 @@ fn test_current_list_applied_backend_unavailable_exits_3_with_actionable_remedia
 
 #[test]
 fn test_current_show_explain_unknown_item_exits_2_not_3_even_if_backend_unavailable() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(&ws_root).expect("create ws root");
 
@@ -193,8 +196,13 @@ fn test_current_show_explain_unknown_item_exits_2_not_3_even_if_backend_unavaila
         "world:\n  deps:\n    builtins: disabled\n    enabled: []\n",
     );
     write_file(&workspace_config_path(&ws_root), "{}\n");
+    fs::set_permissions(
+        global_config_path(&fixture),
+        fs::Permissions::from_mode(0o600),
+    )
+    .expect("secure authenticated fixture config");
 
-    substrate_command_for_home(&fixture)
+    substrate_command_for_secure_home(&fixture)
         .current_dir(&ws_root)
         .env("SUBSTRATE_WORLD_SOCKET", ws_root.join("missing.sock"))
         .env("SUBSTRATE_SOCKET_ACTIVATION_OVERRIDE", "manual")
