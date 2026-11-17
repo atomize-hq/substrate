@@ -31319,11 +31319,19 @@ agents:
             &["continue_world_worker"],
             &["retained"],
         );
-        write_runtime_inventory_entry(
-            substrate_home.path(),
-            "codex-world",
-            AgentExecutionScope::World,
+        use std::os::unix::fs::PermissionsExt as _;
+        let agents_dir = substrate_home.path().join("agents");
+        fs::create_dir_all(&agents_dir).expect("create agents dir");
+        fs::set_permissions(&agents_dir, fs::Permissions::from_mode(0o700))
+            .expect("secure agents dir");
+        let agent_path = agents_dir.join("codex.yaml");
+        let binary = crate::execution::agent_runtime::validator::CODEX_WORLD_GUEST_ENTRYPOINT;
+        let raw = format!(
+            "version: 3\nid: codex\nconfig:\n  kind: cli\n  enabled: true\n  protocol: {PURE_AGENT_PROTOCOL}\n  placements:\n    world:\n      enabled: true\n      cli:\n        runtime_family: codex\n        binary: {binary}\n        mode: persistent\n      capabilities:\n        session_start: true\n        session_resume: true\n        session_fork: true\n        session_stop: true\n        status_snapshot: true\n        event_stream: true\n        llm: true\n        mcp_client: true\n      selection: {{harness: codex, provider: openai, connection_profile: 'built_in:codex-subscription', model: codex-mini-latest}}\n      runtime_projection:\n        mcp_servers: []\n        features: []\n"
         );
+        fs::write(&agent_path, raw).expect("write agent file");
+        fs::set_permissions(agent_path, fs::Permissions::from_mode(0o600))
+            .expect("secure agent file");
 
         let workspace_root = tempdir().expect("workspace root tempdir");
         let socket_home = tempdir().expect("socket tempdir");
@@ -44121,11 +44129,19 @@ agents:
             &["fork_world_worker"],
             &["retained"],
         );
-        write_runtime_inventory_entry(
-            substrate_home.path(),
-            "codex-world",
-            AgentExecutionScope::World,
+        use std::os::unix::fs::PermissionsExt as _;
+        let agents_dir = substrate_home.path().join("agents");
+        fs::create_dir_all(&agents_dir).expect("create agents dir");
+        fs::set_permissions(&agents_dir, fs::Permissions::from_mode(0o700))
+            .expect("secure agents dir");
+        let agent_path = agents_dir.join("codex.yaml");
+        let binary = crate::execution::agent_runtime::validator::CODEX_WORLD_GUEST_ENTRYPOINT;
+        let raw = format!(
+            "version: 3\nid: codex\nconfig:\n  kind: cli\n  enabled: true\n  protocol: {PURE_AGENT_PROTOCOL}\n  placements:\n    world:\n      enabled: true\n      cli:\n        runtime_family: codex\n        binary: {binary}\n        mode: persistent\n      capabilities:\n        session_start: true\n        session_resume: true\n        session_fork: true\n        session_stop: true\n        status_snapshot: true\n        event_stream: true\n        llm: true\n        mcp_client: true\n      selection: {{harness: codex, provider: openai, connection_profile: 'built_in:codex-subscription', model: codex-mini-latest}}\n      runtime_projection:\n        mcp_servers: []\n        features: []\n"
         );
+        fs::write(&agent_path, raw).expect("write agent file");
+        fs::set_permissions(agent_path, fs::Permissions::from_mode(0o600))
+            .expect("secure agent file");
 
         let workspace_root = tempdir().expect("workspace root tempdir");
         let expected_execute_cwd = workspace_root.path().display().to_string();
@@ -44365,11 +44381,19 @@ agents:
             &["fork_world_worker"],
             &["retained"],
         );
-        write_runtime_inventory_entry(
-            substrate_home.path(),
-            "codex-world",
-            AgentExecutionScope::World,
+        use std::os::unix::fs::PermissionsExt as _;
+        let agents_dir = substrate_home.path().join("agents");
+        fs::create_dir_all(&agents_dir).expect("create agents dir");
+        fs::set_permissions(&agents_dir, fs::Permissions::from_mode(0o700))
+            .expect("secure agents dir");
+        let agent_path = agents_dir.join("codex.yaml");
+        let binary = crate::execution::agent_runtime::validator::CODEX_WORLD_GUEST_ENTRYPOINT;
+        let raw = format!(
+            "version: 3\nid: codex\nconfig:\n  kind: cli\n  enabled: true\n  protocol: {PURE_AGENT_PROTOCOL}\n  placements:\n    world:\n      enabled: true\n      cli:\n        runtime_family: codex\n        binary: {binary}\n        mode: persistent\n      capabilities:\n        session_start: true\n        session_resume: true\n        session_fork: true\n        session_stop: true\n        status_snapshot: true\n        event_stream: true\n        llm: true\n        mcp_client: true\n      selection: {{harness: codex, provider: openai, connection_profile: 'built_in:codex-subscription', model: codex-mini-latest}}\n      runtime_projection:\n        mcp_servers: []\n        features: []\n"
         );
+        fs::write(&agent_path, raw).expect("write agent file");
+        fs::set_permissions(agent_path, fs::Permissions::from_mode(0o600))
+            .expect("secure agent file");
 
         let workspace_root = tempdir().expect("workspace root tempdir");
         let store = AgentRuntimeStateStore::new().expect("state store");
@@ -44591,11 +44615,19 @@ agents:
             &["fork_world_worker"],
             &["retained"],
         );
-        write_runtime_inventory_entry(
-            substrate_home.path(),
-            "codex-world",
-            AgentExecutionScope::World,
+        use std::os::unix::fs::PermissionsExt as _;
+        let agents_dir = substrate_home.path().join("agents");
+        fs::create_dir_all(&agents_dir).expect("create agents dir");
+        fs::set_permissions(&agents_dir, fs::Permissions::from_mode(0o700))
+            .expect("secure agents dir");
+        let agent_path = agents_dir.join("codex.yaml");
+        let binary = crate::execution::agent_runtime::validator::CODEX_WORLD_GUEST_ENTRYPOINT;
+        let raw = format!(
+            "version: 3\nid: codex\nconfig:\n  kind: cli\n  enabled: true\n  protocol: {PURE_AGENT_PROTOCOL}\n  placements:\n    world:\n      enabled: true\n      cli:\n        runtime_family: codex\n        binary: {binary}\n        mode: persistent\n      capabilities:\n        session_start: true\n        session_resume: true\n        session_fork: true\n        session_stop: true\n        status_snapshot: true\n        event_stream: true\n        llm: true\n        mcp_client: true\n      selection: {{harness: codex, provider: openai, connection_profile: 'built_in:codex-subscription', model: codex-mini-latest}}\n      runtime_projection:\n        mcp_servers: []\n        features: []\n"
         );
+        fs::write(&agent_path, raw).expect("write agent file");
+        fs::set_permissions(agent_path, fs::Permissions::from_mode(0o600))
+            .expect("secure agent file");
 
         let workspace_root = tempdir().expect("workspace root tempdir");
         let store = AgentRuntimeStateStore::new().expect("state store");
