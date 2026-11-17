@@ -31827,8 +31827,12 @@ mod tests {
         let agents_dir = substrate_home.join("agents");
         fs::create_dir_all(&agents_dir).expect("agents dir");
         fs::write(
-            agents_dir.join("codex-host.yaml"),
-            runtime_agent_file("codex-host", "host", "codex", &fake_orchestrator),
+            agents_dir.join("codex.yaml"),
+            format!(
+                "version: 3\nid: codex\nconfig:\n  kind: cli\n  enabled: true\n  protocol: {PURE_AGENT_PROTOCOL}\n  placements:\n    host:\n      enabled: true\n      selection: {{harness: codex, provider: openai, connection_profile: \"built_in:codex-subscription\", model: codex-mini-latest}}\n      cli:\n        runtime_family: codex\n        binary: {}\n        mode: persistent\n      capabilities:\n        session_start: true\n        session_resume: true\n        session_fork: true\n        session_stop: true\n        status_snapshot: true\n        event_stream: true\n        llm: true\n        mcp_client: false\n",
+                serde_json::to_string(&fake_orchestrator.display().to_string())
+                    .expect("serialize fake binary path")
+            ),
         )
         .expect("write codex agent file");
         use std::os::unix::fs::PermissionsExt as _;
@@ -31839,7 +31843,7 @@ mod tests {
         for trusted_file in [
             substrate_home.join("config.yaml"),
             substrate_home.join("policy.yaml"),
-            agents_dir.join("codex-host.yaml"),
+            agents_dir.join("codex.yaml"),
         ] {
             fs::set_permissions(&trusted_file, fs::Permissions::from_mode(0o600))
                 .expect("set private authority file mode");
@@ -32596,10 +32600,28 @@ mod tests {
         let agents_dir = substrate_home.join("agents");
         fs::create_dir_all(&agents_dir).expect("agents dir");
         fs::write(
-            agents_dir.join("codex-host.yaml"),
-            runtime_agent_file("codex-host", "host", "codex", &fake_orchestrator),
+            agents_dir.join("codex.yaml"),
+            format!(
+                "version: 3\nid: codex\nconfig:\n  kind: cli\n  enabled: true\n  protocol: {PURE_AGENT_PROTOCOL}\n  placements:\n    host:\n      enabled: true\n      selection: {{harness: codex, provider: openai, connection_profile: \"built_in:codex-subscription\", model: codex-mini-latest}}\n      cli:\n        runtime_family: codex\n        binary: {}\n        mode: persistent\n      capabilities:\n        session_start: true\n        session_resume: true\n        session_fork: true\n        session_stop: true\n        status_snapshot: true\n        event_stream: true\n        llm: true\n        mcp_client: false\n",
+                serde_json::to_string(&fake_orchestrator.display().to_string())
+                    .expect("serialize fake binary path")
+            ),
         )
         .expect("write codex agent file");
+
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&substrate_home, fs::Permissions::from_mode(0o700))
+            .expect("set private authority home mode");
+        fs::set_permissions(&agents_dir, fs::Permissions::from_mode(0o700))
+            .expect("set private inventory mode");
+        for trusted_file in [
+            substrate_home.join("config.yaml"),
+            substrate_home.join("policy.yaml"),
+            agents_dir.join("codex.yaml"),
+        ] {
+            fs::set_permissions(&trusted_file, fs::Permissions::from_mode(0o600))
+                .expect("set private authority file mode");
+        }
 
         let config = Arc::new(test_shell_config(&workspace_root, &substrate_home));
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
@@ -32877,10 +32899,28 @@ mod tests {
         let agents_dir = substrate_home.join("agents");
         fs::create_dir_all(&agents_dir).expect("agents dir");
         fs::write(
-            agents_dir.join("codex-host.yaml"),
-            runtime_agent_file("codex-host", "host", "codex", &fake_orchestrator),
+            agents_dir.join("codex.yaml"),
+            format!(
+                "version: 3\nid: codex\nconfig:\n  kind: cli\n  enabled: true\n  protocol: {PURE_AGENT_PROTOCOL}\n  placements:\n    host:\n      enabled: true\n      selection: {{harness: codex, provider: openai, connection_profile: \"built_in:codex-subscription\", model: codex-mini-latest}}\n      cli:\n        runtime_family: codex\n        binary: {}\n        mode: persistent\n      capabilities:\n        session_start: true\n        session_resume: true\n        session_fork: true\n        session_stop: true\n        status_snapshot: true\n        event_stream: true\n        llm: true\n        mcp_client: false\n",
+                serde_json::to_string(&fake_orchestrator.display().to_string())
+                    .expect("serialize fake binary path")
+            ),
         )
         .expect("write codex agent file");
+
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&substrate_home, fs::Permissions::from_mode(0o700))
+            .expect("set private authority home mode");
+        fs::set_permissions(&agents_dir, fs::Permissions::from_mode(0o700))
+            .expect("set private inventory mode");
+        for trusted_file in [
+            substrate_home.join("config.yaml"),
+            substrate_home.join("policy.yaml"),
+            agents_dir.join("codex.yaml"),
+        ] {
+            fs::set_permissions(&trusted_file, fs::Permissions::from_mode(0o600))
+                .expect("set private authority file mode");
+        }
 
         let config = Arc::new(test_shell_config(&workspace_root, &substrate_home));
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
@@ -33014,10 +33054,28 @@ mod tests {
         let agents_dir = substrate_home.join("agents");
         fs::create_dir_all(&agents_dir).expect("agents dir");
         fs::write(
-            agents_dir.join("codex-host.yaml"),
-            runtime_agent_file("codex-host", "host", "codex", &fake_orchestrator),
+            agents_dir.join("codex.yaml"),
+            format!(
+                "version: 3\nid: codex\nconfig:\n  kind: cli\n  enabled: true\n  protocol: {PURE_AGENT_PROTOCOL}\n  placements:\n    host:\n      enabled: true\n      selection: {{harness: codex, provider: openai, connection_profile: \"built_in:codex-subscription\", model: codex-mini-latest}}\n      cli:\n        runtime_family: codex\n        binary: {}\n        mode: persistent\n      capabilities:\n        session_start: true\n        session_resume: true\n        session_fork: true\n        session_stop: true\n        status_snapshot: true\n        event_stream: true\n        llm: true\n        mcp_client: false\n",
+                serde_json::to_string(&fake_orchestrator.display().to_string())
+                    .expect("serialize fake binary path")
+            ),
         )
         .expect("write codex agent file");
+
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&substrate_home, fs::Permissions::from_mode(0o700))
+            .expect("set private authority home mode");
+        fs::set_permissions(&agents_dir, fs::Permissions::from_mode(0o700))
+            .expect("set private inventory mode");
+        for trusted_file in [
+            substrate_home.join("config.yaml"),
+            substrate_home.join("policy.yaml"),
+            agents_dir.join("codex.yaml"),
+        ] {
+            fs::set_permissions(&trusted_file, fs::Permissions::from_mode(0o600))
+                .expect("set private authority file mode");
+        }
 
         let config = Arc::new(test_shell_config(&workspace_root, &substrate_home));
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
