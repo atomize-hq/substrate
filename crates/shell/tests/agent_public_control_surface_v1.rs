@@ -390,13 +390,13 @@ impl AgentControlFixture {
         fs::write(
             self.substrate_home.join("agents/codex.yaml"),
             if forward_codex {
-                cli_agent_file_v2_host_and_world(
+                cli_agent_file_v3_host_and_world(
                     "codex",
                     &self.fake_codex,
                     Path::new(CODEX_WORLD_GUEST_ENTRYPOINT),
                 )
             } else {
-                cli_agent_file_v2("codex", "host", &self.fake_codex)
+                cli_agent_file_v3("codex", "host", &self.fake_codex)
             },
         )
         .expect("write codex agent file");
@@ -407,7 +407,7 @@ impl AgentControlFixture {
             fs::write(
                 self.substrate_home
                     .join(format!("agents/{member_agent_id}.yaml")),
-                cli_agent_file_v2(member_agent_id, "world", &self.fake_codex),
+                cli_agent_file_v3(member_agent_id, "world", &self.fake_codex),
             )
             .unwrap_or_else(|_| panic!("write {member_agent_id} agent file"));
         }
@@ -417,6 +417,15 @@ impl AgentControlFixture {
         self.write_runtime_inventory_with_member_backend(
             include_world_backend.then_some("claude_code"),
         );
+    }
+
+    fn write_runtime_inventory_v3_single_placement(&self, placement: &str) {
+        self.write_runtime_inventory_v2_single_placement(placement);
+        fs::write(
+            self.substrate_home.join("agents/codex.yaml"),
+            cli_agent_file_v3("codex", placement, &self.fake_codex),
+        )
+        .expect("write version 3 codex agent file");
     }
 
     fn write_runtime_inventory_v2_single_placement(&self, placement: &str) {
@@ -476,7 +485,7 @@ impl AgentControlFixture {
         }
         fs::write(
             self.substrate_home.join("agents/claude_code.yaml"),
-            cli_agent_file_v2("claude_code", "world", &self.fake_codex),
+            cli_agent_file_v3("claude_code", "world", &self.fake_codex),
         )
         .expect("write unscoped claude_code agent file");
     }
@@ -505,7 +514,7 @@ impl AgentControlFixture {
         }
         fs::write(
             self.substrate_home.join("agents/codex.yaml"),
-            cli_agent_file_v2("codex", "host", &self.fake_codex),
+            cli_agent_file_v3("codex", "host", &self.fake_codex),
         )
         .expect("write unscoped codex agent file");
     }
@@ -757,10 +766,43 @@ fn write_host_runtime_inventory_with_binaries(
             fixture
                 .substrate_home
                 .join(format!("agents/{agent_id}.yaml")),
-            cli_agent_file_v2(agent_id, "host", binary),
+            cli_agent_file_v3(agent_id, "host", binary),
         )
         .unwrap_or_else(|_| panic!("write {agent_id} agent file"));
     }
+}
+
+fn fixture_v3_selection(family: &str) -> &'static str {
+    match family {
+        "codex" => "{harness: codex, provider: openai, connection_profile: \"built_in:codex-subscription\", model: codex-mini-latest}",
+        "claude_code" => "{harness: claude_code, provider: anthropic, connection_profile: \"built_in:claude-existing\", model: claude-sonnet-4-5-20250929}",
+        _ => panic!("unsupported fixture runtime family: {family}"),
+    }
+}
+
+fn cli_agent_file_v3(agent_id: &str, placement: &str, binary: &Path) -> String {
+    let selection = fixture_v3_selection(runtime_family_for_fixture_agent(agent_id));
+    cli_agent_file_v2(agent_id, placement, binary)
+        .replacen("version: 2\n", "version: 3\n", 1)
+        .replacen(
+            "      cli:\n",
+            &format!("      selection: {selection}\n      cli:\n"),
+            1,
+        )
+}
+
+fn cli_agent_file_v3_host_and_world(
+    agent_id: &str,
+    host_binary: &Path,
+    world_binary: &Path,
+) -> String {
+    let selection = fixture_v3_selection(runtime_family_for_fixture_agent(agent_id));
+    cli_agent_file_v2_host_and_world(agent_id, host_binary, world_binary)
+        .replacen("version: 2\n", "version: 3\n", 1)
+        .replace(
+            "      cli:\n",
+            &format!("      selection: {selection}\n      cli:\n"),
+        )
 }
 
 fn cli_agent_file_v2(agent_id: &str, placement: &str, binary: &Path) -> String {
@@ -3919,10 +3961,10 @@ fn public_stop_active_hsa_owner_requires_bound_delivery_and_terminal_closeout() 
 
 #[test]
 #[serial]
-fn public_start_requires_exact_backend_for_host_only_version_2_single_placement_inventory() {
+fn public_start_requires_exact_backend_for_host_only_version_3_single_placement_inventory() {
     let fixture = AgentControlFixture::new();
     fixture.init_workspace();
-    fixture.write_runtime_inventory_v2_single_placement("host");
+    fixture.write_runtime_inventory_v3_single_placement("host");
 
     let failed_output = fixture.run(&[
         "agent",
@@ -3930,10 +3972,14 @@ fn public_start_requires_exact_backend_for_host_only_version_2_single_placement_
         "--backend",
         "cli:codex",
         "--prompt",
-        "hello from version 2 host start",
+        "hello from version 3 host start",
         "--json",
     ]);
-    assert_eq!(failed_output.status.code(), Some(2));
+    assert_eq!(
+        failed_output.status.code(),
+        Some(2),
+        "selector failure output: {failed_output:?}"
+    );
     let stderr = String::from_utf8_lossy(&failed_output.stderr);
     assert!(
         stderr.contains(
@@ -3948,12 +3994,12 @@ fn public_start_requires_exact_backend_for_host_only_version_2_single_placement_
         "--backend",
         "cli:codex-host",
         "--prompt",
-        "hello from version 2 host start",
+        "hello from version 3 host start",
         "--json",
     ]);
     assert!(
         start_output.status.success(),
-        "public start should accept a host-only version 2 single-placement inventory: {start_output:?}"
+        "public start should accept a host-only version 3 single-placement inventory: {start_output:?}"
     );
 
     let start_records = parse_ndjson_output(&start_output);
@@ -3963,7 +4009,7 @@ fn public_start_requires_exact_backend_for_host_only_version_2_single_placement_
     assert_eq!(
         completed.get("backend_id").and_then(Value::as_str),
         Some("cli:codex-host"),
-        "Packet 2 must surface the placement-qualified exact backend id for host-only version 2 start flows: {completed}"
+        "Packet 2 must surface the placement-qualified exact backend id for host-only version 3 start flows: {completed}"
     );
     assert_eq!(
         completed.get("turn_outcome").and_then(Value::as_str),
@@ -3973,16 +4019,16 @@ fn public_start_requires_exact_backend_for_host_only_version_2_single_placement_
 
 #[test]
 #[serial]
-fn public_list_surfaces_world_only_version_2_single_placement_inventory_through_placement_qualified_exact_id(
+fn public_list_surfaces_world_only_version_3_single_placement_inventory_through_placement_qualified_exact_id(
 ) {
     let fixture = AgentControlFixture::new();
     fixture.init_workspace();
-    fixture.write_runtime_inventory_v2_single_placement("world");
+    fixture.write_runtime_inventory_v3_single_placement("world");
 
     let list_output = fixture.run(&["agent", "list", "--json"]);
     assert!(
         list_output.status.success(),
-        "public list should surface a world-only version 2 single-placement inventory through the legacy world backend id: {list_output:?}"
+        "public list should surface a world-only version 3 single-placement inventory through the legacy world backend id: {list_output:?}"
     );
 
     let json = parse_json_output(&list_output);
@@ -3992,11 +4038,11 @@ fn public_list_surfaces_world_only_version_2_single_placement_inventory_through_
     let codex = agents
         .iter()
         .find(|agent| agent.pointer("/agent_id").and_then(Value::as_str) == Some("codex-world"))
-        .expect("world-only version 2 placement-qualified row should be present");
+        .expect("world-only version 3 placement-qualified row should be present");
     assert_eq!(
         codex.pointer("/backend_id").and_then(Value::as_str),
         Some("cli:codex-world"),
-        "Packet 2 must surface the placement-qualified exact backend id for world-only version 2 list surfaces: {codex}"
+        "Packet 2 must surface the placement-qualified exact backend id for world-only version 3 list surfaces: {codex}"
     );
     assert_eq!(
         codex.pointer("/display_label").and_then(Value::as_str),

@@ -284,11 +284,11 @@ impl AgentSuccessorFixture {
         );
         self.write_agent_file(
             "claude_code.yaml",
-            &cli_agent_file("claude_code", "host", true, true, true),
+            &cli_agent_file_v3("claude_code", "host", true, true, true),
         );
         self.write_agent_file(
             "codex.yaml",
-            &cli_agent_file("codex", "world", true, false, true),
+            &cli_agent_file_v3("codex", "world", true, false, true),
         );
     }
 
@@ -296,11 +296,11 @@ impl AgentSuccessorFixture {
         self.seed_doctor_prereqs();
         self.write_agent_file(
             "claude_code.yaml",
-            &cli_agent_file("claude_code", "host", true, true, true),
+            &cli_agent_file_v3("claude_code", "host", true, true, true),
         );
         self.write_agent_file(
             "helper.yaml",
-            &cli_agent_file("helper", "host", false, true, true),
+            &cli_agent_file_v3("helper", "host", false, true, true),
         );
     }
 
@@ -342,31 +342,80 @@ impl AgentSuccessorFixture {
         );
         self.write_agent_file(
             "claude_code.yaml",
-            &cli_agent_file("claude_code", "host", true, true, true),
+            &cli_agent_file_v3("claude_code", "host", true, true, true),
         );
         self.write_agent_file(
             "codex.yaml",
-            &cli_agent_file("codex", "world", true, false, true),
+            &cli_agent_file_v3("codex", "world", true, false, true),
         );
     }
 }
 
-fn cli_agent_file(
+fn cli_agent_file_v3(
     agent_id: &str,
-    scope: &str,
+    placement: &str,
     llm: bool,
     mcp_client: bool,
     enabled: bool,
 ) -> String {
-    cli_agent_file_with_session_contract(
+    let selection = match runtime_family_for_fixture_agent(agent_id) {
+        "codex" => "{harness: codex, provider: openai, connection_profile: \"built_in:codex-subscription\", model: codex-mini-latest}",
+        "claude_code" => "{harness: claude_code, provider: anthropic, connection_profile: \"built_in:claude-existing\", model: claude-sonnet-4-5-20250929}",
+        _ => unreachable!("fixture runtime family must be supported"),
+    };
+    cli_agent_file_v2(agent_id, placement, llm, mcp_client, enabled)
+        .replacen("version: 2\n", "version: 3\n", 1)
+        .replacen(
+            "      cli:\n",
+            &format!("      selection: {selection}\n      cli:\n"),
+            1,
+        )
+}
+
+fn cli_agent_file_v3_with_session_contract<'a>(
+    agent_id: &str,
+    placement: &str,
+    llm: bool,
+    mcp_client: bool,
+    enabled: bool,
+    runtime_family: &'a str,
+    options: SessionContractOptions<'a>,
+) -> String {
+    let family = options.runtime_family.unwrap_or(runtime_family);
+    let selection = fixture_v3_selection(family);
+    cli_agent_file_v2_with_session_contract(
         agent_id,
-        scope,
+        placement,
         llm,
         mcp_client,
         enabled,
-        runtime_family_for_fixture_agent(agent_id),
-        SessionContractOptions::default(),
+        runtime_family,
+        options,
     )
+    .replacen("version: 2\n", "version: 3\n", 1)
+    .replacen(
+        "      cli:\n",
+        &format!("      selection: {selection}\n      cli:\n"),
+        1,
+    )
+}
+
+fn cli_agent_file_v3_host_and_world(agent_id: &str, llm: bool, mcp_client: bool) -> String {
+    let selection = fixture_v3_selection(runtime_family_for_fixture_agent(agent_id));
+    cli_agent_file_v2_host_and_world(agent_id, llm, mcp_client)
+        .replacen("version: 2\n", "version: 3\n", 1)
+        .replace(
+            "      cli:\n",
+            &format!("      selection: {selection}\n      cli:\n"),
+        )
+}
+
+fn fixture_v3_selection(family: &str) -> &'static str {
+    match family {
+        "codex" => "{harness: codex, provider: openai, connection_profile: \"built_in:codex-subscription\", model: codex-mini-latest}",
+        "claude_code" => "{harness: claude_code, provider: anthropic, connection_profile: \"built_in:claude-existing\", model: claude-sonnet-4-5-20250929}",
+        _ => panic!("unsupported fixture runtime family: {family}"),
+    }
 }
 
 fn cli_agent_file_v2(
@@ -446,57 +495,6 @@ fn cli_agent_file_v2_host_and_world(agent_id: &str, llm: bool, mcp_client: bool)
     format!(
         "version: 2\nid: {agent_id}\nconfig:\n  kind: cli\n  enabled: true\n  protocol: {PURE_AGENT_PROTOCOL}\n  placements:\n    host:\n      enabled: true\n      cli:\n        runtime_family: {runtime_family}\n        binary: sh\n        mode: persistent\n      capabilities:\n        session_start: true\n        session_resume: true\n        session_fork: true\n        session_stop: true\n        status_snapshot: true\n        event_stream: true\n        llm: {llm}\n        mcp_client: {mcp_client}\n    world:\n      enabled: true\n      cli:\n        runtime_family: {runtime_family}\n        binary: {TEST_CODEX_WORLD_GUEST_ENTRYPOINT}\n        mode: persistent\n      capabilities:\n        session_start: true\n        session_resume: true\n        session_fork: true\n        session_stop: true\n        status_snapshot: true\n        event_stream: true\n        llm: {llm}\n        mcp_client: false\n"
     )
-}
-
-fn cli_agent_file_with_session_contract<'a>(
-    agent_id: &str,
-    scope: &str,
-    llm: bool,
-    mcp_client: bool,
-    enabled: bool,
-    runtime_family: &'a str,
-    options: SessionContractOptions<'a>,
-) -> String {
-    let effective_agent_id = canonical_fixture_agent_id_ref(agent_id, scope);
-    let runtime_family = options.runtime_family.unwrap_or(runtime_family);
-    let binary = if scope == "world" && runtime_family == "codex" {
-        TEST_CODEX_WORLD_GUEST_ENTRYPOINT
-    } else {
-        options.binary
-    };
-    let mut body = format!(
-        "version: 1\nid: {effective_agent_id}\nconfig:\n  kind: cli\n  enabled: {enabled}\n"
-    );
-    if let Some(protocol) = options.protocol {
-        body.push_str(&format!("  protocol: {protocol}\n"));
-    }
-    body.push_str(&format!(
-        "  execution:\n    scope: {scope}\n  cli:\n    runtime_family: {runtime_family}\n    binary: {}\n    mode: {}\n  capabilities:\n",
-        binary, options.cli_mode
-    ));
-    for capability in [
-        "session_start",
-        "session_resume",
-        "session_fork",
-        "session_stop",
-        "status_snapshot",
-        "event_stream",
-    ] {
-        if matches!(
-            options.capability_override,
-            Some(CapabilityOverride::Omit(omitted)) if omitted == capability
-        ) {
-            continue;
-        }
-        let value = !matches!(
-            options.capability_override,
-            Some(CapabilityOverride::ForceFalse(false_capability))
-                if false_capability == capability
-        );
-        body.push_str(&format!("    {capability}: {value}\n"));
-    }
-    body.push_str(&format!("    llm: {llm}\n    mcp_client: {mcp_client}\n"));
-    body
 }
 
 fn write_live_runtime_manifest(
@@ -1493,7 +1491,7 @@ metadata: {}
     );
     fixture.write_agent_file(
         "claude_code.yaml",
-        &cli_agent_file("claude_code", "world", true, true, true),
+        &cli_agent_file_v3("claude_code", "world", true, true, true),
     );
 }
 
@@ -1503,7 +1501,7 @@ fn plural_agents_namespace_keeps_validate_as_the_only_compatibility_leaf() {
     fixture.init_workspace();
     fixture.write_agent_file(
         "codex.yaml",
-        &cli_agent_file("codex", "world", true, false, true),
+        &cli_agent_file_v3("codex", "world", true, false, true),
     );
 
     let validate = fixture.run(&["agents", "validate"]);
@@ -1642,7 +1640,7 @@ fn agent_list_json_locks_backend_id_derivation_role_and_omission_rules() {
 }
 
 #[test]
-fn agent_list_json_materializes_workspace_version_2_single_placement_shadow() {
+fn agent_list_json_materializes_workspace_version_3_single_placement_shadow() {
     let fixture = AgentSuccessorFixture::new();
     fixture.init_workspace();
     fixture.write_global_config_patch(
@@ -1661,24 +1659,24 @@ fn agent_list_json_materializes_workspace_version_2_single_placement_shadow() {
     );
     fixture.write_agent_file(
         "claude_code.yaml",
-        &cli_agent_file("claude_code", "host", true, true, true),
+        &cli_agent_file_v3("claude_code", "host", true, true, true),
     );
     fixture.write_agent_file(
         "codex.yaml",
-        &cli_agent_file("codex", "host", true, false, true),
+        &cli_agent_file_v3("codex", "host", true, false, true),
     );
     let workspace_agents_dir = fixture.workspace_root.join(".substrate").join("agents");
     fs::create_dir_all(&workspace_agents_dir).expect("create workspace agents directory");
     fs::write(
         workspace_agents_dir.join("codex.yaml"),
-        cli_agent_file_v2("codex", "world", true, false, true),
+        cli_agent_file_v3("codex", "world", true, false, true),
     )
-    .expect("write workspace version 2 agent file");
+    .expect("write workspace version 3 agent file");
 
     let output = fixture.run(&["agent", "list", "--json"]);
     assert!(
         output.status.success(),
-        "agent list should surface the workspace version 2 single-placement shadow: {output:?}"
+        "agent list should surface the workspace version 3 single-placement shadow: {output:?}"
     );
 
     let json = parse_json_output(&output);
@@ -1690,7 +1688,7 @@ fn agent_list_json_materializes_workspace_version_2_single_placement_shadow() {
             agent.pointer("/agent_id").and_then(Value::as_str),
             Some("codex") | Some("codex-host")
         )),
-        "workspace version 2 world truth must suppress the stale host-scoped codex row: {agents:?}"
+        "workspace version 3 world truth must suppress the stale host-scoped codex row: {agents:?}"
     );
     let codex = agents
         .iter()
@@ -1699,7 +1697,7 @@ fn agent_list_json_materializes_workspace_version_2_single_placement_shadow() {
     assert_eq!(
         codex.pointer("/backend_id").and_then(Value::as_str),
         Some("cli:codex-world"),
-        "Packet 2 must surface the placement-qualified exact backend id for single-placement version 2 inventory: {codex}"
+        "Packet 2 must surface the placement-qualified exact backend id for single-placement version 3 inventory: {codex}"
     );
     assert_eq!(
         codex.pointer("/display_label").and_then(Value::as_str),
@@ -1708,12 +1706,12 @@ fn agent_list_json_materializes_workspace_version_2_single_placement_shadow() {
     assert_eq!(
         codex.pointer("/execution/scope").and_then(Value::as_str),
         Some("world"),
-        "workspace version 2 shadow must surface the selected world placement through the placement-qualified row: {codex}"
+        "workspace version 3 shadow must surface the selected world placement through the placement-qualified row: {codex}"
     );
 }
 
 #[test]
-fn agent_list_json_host_only_workspace_version_2_shadow_suppresses_stale_global_world_row() {
+fn agent_list_json_host_only_workspace_version_3_shadow_suppresses_stale_global_world_row() {
     let fixture = AgentSuccessorFixture::new();
     fixture.init_workspace();
     fixture.write_global_config_patch(
@@ -1733,24 +1731,24 @@ fn agent_list_json_host_only_workspace_version_2_shadow_suppresses_stale_global_
     );
     fixture.write_agent_file(
         "claude_code.yaml",
-        &cli_agent_file("claude_code", "host", true, true, true),
+        &cli_agent_file_v3("claude_code", "host", true, true, true),
     );
     fixture.write_agent_file(
         "codex.yaml",
-        &cli_agent_file_v2_host_and_world("codex", true, false),
+        &cli_agent_file_v3_host_and_world("codex", true, false),
     );
     let workspace_agents_dir = fixture.workspace_root.join(".substrate").join("agents");
     fs::create_dir_all(&workspace_agents_dir).expect("create workspace agents directory");
     fs::write(
         workspace_agents_dir.join("codex.yaml"),
-        cli_agent_file_v2("codex", "host", true, false, true),
+        cli_agent_file_v3("codex", "host", true, false, true),
     )
-    .expect("write workspace version 2 host agent file");
+    .expect("write workspace version 3 host agent file");
 
     let output = fixture.run(&["agent", "list", "--json"]);
     assert!(
         output.status.success(),
-        "agent list should surface the workspace host-only version 2 shadow: {output:?}"
+        "agent list should surface the workspace host-only version 3 shadow: {output:?}"
     );
 
     let json = parse_json_output(&output);
@@ -1764,7 +1762,7 @@ fn agent_list_json_host_only_workspace_version_2_shadow_suppresses_stale_global_
     assert_eq!(
         codex.pointer("/backend_id").and_then(Value::as_str),
         Some("cli:codex-host"),
-        "Packet 2 must surface the placement-qualified exact backend id for single-placement version 2 inventory: {codex}"
+        "Packet 2 must surface the placement-qualified exact backend id for single-placement version 3 inventory: {codex}"
     );
     assert_eq!(
         codex.pointer("/display_label").and_then(Value::as_str),
@@ -1773,18 +1771,18 @@ fn agent_list_json_host_only_workspace_version_2_shadow_suppresses_stale_global_
     assert_eq!(
         codex.pointer("/execution/scope").and_then(Value::as_str),
         Some("host"),
-        "workspace version 2 shadow must surface the selected host placement through the placement-qualified row: {codex}"
+        "workspace version 3 shadow must surface the selected host placement through the placement-qualified row: {codex}"
     );
     assert!(
         agents
             .iter()
             .all(|agent| agent.pointer("/agent_id").and_then(Value::as_str) != Some("codex-world")),
-        "workspace host-only version 2 truth must suppress the stale global world row: {agents:?}"
+        "workspace host-only version 3 truth must suppress the stale global world row: {agents:?}"
     );
 }
 
 #[test]
-fn agent_list_json_host_only_workspace_version_2_shadow_suppresses_lower_root_v2_world_row() {
+fn agent_list_json_host_only_workspace_version_3_shadow_suppresses_lower_root_v3_world_row() {
     let fixture = AgentSuccessorFixture::new();
     fixture.init_workspace();
     fixture.write_global_config_patch(
@@ -1804,11 +1802,11 @@ fn agent_list_json_host_only_workspace_version_2_shadow_suppresses_lower_root_v2
     );
     fixture.write_agent_file(
         "claude_code.yaml",
-        &cli_agent_file("claude_code", "host", true, true, true),
+        &cli_agent_file_v3("claude_code", "host", true, true, true),
     );
     fixture.write_agent_file(
         "codex.yaml",
-        r#"version: 2
+        r#"version: 3
 id: codex
 config:
   kind: cli
@@ -1817,6 +1815,7 @@ config:
   placements:
     host:
       enabled: true
+      selection: {harness: codex, provider: openai, connection_profile: "built_in:codex-subscription", model: codex-mini-latest}
       cli:
         runtime_family: codex
         binary: sh
@@ -1832,6 +1831,7 @@ config:
         mcp_client: false
     world:
       enabled: true
+      selection: {harness: codex, provider: openai, connection_profile: "built_in:codex-subscription", model: codex-mini-latest}
       cli:
         runtime_family: codex
         binary: /var/lib/substrate/world-deps/bin/codex
@@ -1851,14 +1851,14 @@ config:
     fs::create_dir_all(&workspace_agents_dir).expect("create workspace agents directory");
     fs::write(
         workspace_agents_dir.join("codex.yaml"),
-        cli_agent_file_v2("codex", "host", true, false, true),
+        cli_agent_file_v3("codex", "host", true, false, true),
     )
-    .expect("write workspace host-only v2 agent file");
+    .expect("write workspace host-only v3 agent file");
 
     let output = fixture.run(&["agent", "list", "--json"]);
     assert!(
         output.status.success(),
-        "agent list should surface the workspace host-only version 2 shadow over lower-root v2 truth: {output:?}"
+        "agent list should surface the workspace host-only version 3 shadow over lower-root v3 truth: {output:?}"
     );
 
     let json = parse_json_output(&output);
@@ -1877,12 +1877,12 @@ config:
         agents
             .iter()
             .all(|agent| agent.pointer("/agent_id").and_then(Value::as_str) != Some("codex-world")),
-        "workspace host-only version 2 truth must suppress the stale lower-root v2 world row: {agents:?}"
+        "workspace host-only version 3 truth must suppress the stale lower-root v3 world row: {agents:?}"
     );
 }
 
 #[test]
-fn agent_list_surfaces_multi_enabled_version_2_inventory_with_exact_backend_ids() {
+fn agent_list_surfaces_multi_enabled_version_3_inventory_with_exact_backend_ids() {
     let fixture = AgentSuccessorFixture::new();
     fixture.init_workspace();
     fixture.write_global_config_patch(
@@ -1900,11 +1900,11 @@ fn agent_list_surfaces_multi_enabled_version_2_inventory_with_exact_backend_ids(
     );
     fixture.write_agent_file(
         "claude_code.yaml",
-        &cli_agent_file("claude_code", "host", true, true, true),
+        &cli_agent_file_v3("claude_code", "host", true, true, true),
     );
     fixture.write_agent_file(
         "codex.yaml",
-        r#"version: 2
+        r#"version: 3
 id: codex
 config:
   kind: cli
@@ -1913,6 +1913,7 @@ config:
   placements:
     host:
       enabled: true
+      selection: {harness: codex, provider: openai, connection_profile: "built_in:codex-subscription", model: codex-mini-latest}
       cli:
         runtime_family: codex
         binary: sh
@@ -1921,6 +1922,7 @@ config:
         llm: true
     world:
       enabled: true
+      selection: {harness: codex, provider: openai, connection_profile: "built_in:codex-subscription", model: codex-mini-latest}
       cli:
         runtime_family: codex
         binary: /var/lib/substrate/world-deps/bin/codex
@@ -1933,7 +1935,7 @@ config:
     let output = fixture.run(&["agent", "list", "--json"]);
     assert!(
         output.status.success(),
-        "agent list should surface both placement-qualified version 2 rows after Packet 2: {output:?}"
+        "agent list should surface both placement-qualified version 3 rows after Packet 2: {output:?}"
     );
 
     let json = parse_json_output(&output);
@@ -4760,7 +4762,7 @@ fn agent_status_alias_world_member_keeps_exact_backend_and_canonical_runtime_fam
     );
     fixture.write_agent_file(
         "codex.yaml",
-        &cli_agent_file_v2_host_and_world("codex", true, true),
+        &cli_agent_file_v3_host_and_world("codex", true, true),
     );
     write_live_runtime_manifest(
         &fixture,
@@ -5492,7 +5494,7 @@ fn agent_status_keeps_selected_orchestrator_host_scoped_when_trace_posture_says_
     );
     fixture.write_agent_file(
         "claude_code.yaml",
-        &cli_agent_file("claude_code", "host", true, true, true),
+        &cli_agent_file_v3("claude_code", "host", true, true, true),
     );
     fixture.write_trace_events(&[json!({
         "ts": "2026-04-05T00:00:00Z",
@@ -5747,7 +5749,7 @@ fn agent_doctor_json_locks_field_names_omissions_and_check_order() {
 }
 
 #[test]
-fn agent_doctor_json_accepts_host_only_version_2_orchestrator_inventory() {
+fn agent_doctor_json_accepts_host_only_version_3_orchestrator_inventory() {
     let fixture = AgentSuccessorFixture::new();
     fixture.init_workspace();
     fixture.seed_doctor_prereqs();
@@ -5767,17 +5769,17 @@ fn agent_doctor_json_accepts_host_only_version_2_orchestrator_inventory() {
     );
     fixture.write_agent_file(
         "claude_code.yaml",
-        &cli_agent_file_v2("claude_code", "host", true, true, true),
+        &cli_agent_file_v3("claude_code", "host", true, true, true),
     );
     fixture.write_agent_file(
         "helper.yaml",
-        &cli_agent_file("helper", "host", false, true, true),
+        &cli_agent_file_v3("helper", "host", false, true, true),
     );
 
     let output = fixture.run(&["agent", "doctor", "--json"]);
     assert!(
         output.status.success(),
-        "agent doctor should accept a host-only version 2 orchestrator inventory: {output:?}"
+        "agent doctor should accept a host-only version 3 orchestrator inventory: {output:?}"
     );
 
     let json = parse_json_output(&output);
@@ -5795,7 +5797,7 @@ fn agent_doctor_json_accepts_host_only_version_2_orchestrator_inventory() {
         json.pointer("/orchestrator/backend_id")
             .and_then(Value::as_str),
         Some("cli:claude_code-host"),
-        "Packet 2 must surface the placement-qualified exact backend id for host-only version 2 orchestrator inventory: {json}"
+        "Packet 2 must surface the placement-qualified exact backend id for host-only version 3 orchestrator inventory: {json}"
     );
     assert_eq!(
         json.pointer("/orchestrator/execution/scope")
@@ -5858,7 +5860,7 @@ fn agent_doctor_fails_at_orchestrator_selection_when_protocol_is_missing() {
     fixture.seed_doctor_prereqs();
     fixture.write_agent_file(
         "claude_code.yaml",
-        &cli_agent_file_with_session_contract(
+        &cli_agent_file_v3_with_session_contract(
             "claude_code",
             "host",
             true,
@@ -5874,7 +5876,7 @@ fn agent_doctor_fails_at_orchestrator_selection_when_protocol_is_missing() {
     );
     fixture.write_agent_file(
         "helper.yaml",
-        &cli_agent_file("helper", "host", false, true, true),
+        &cli_agent_file_v3("helper", "host", false, true, true),
     );
 
     let output = fixture.run(&["agent", "doctor", "--json"]);
@@ -5891,7 +5893,7 @@ fn agent_doctor_fails_at_orchestrator_selection_when_protocol_is_wrong() {
     fixture.seed_doctor_prereqs();
     fixture.write_agent_file(
         "claude_code.yaml",
-        &cli_agent_file_with_session_contract(
+        &cli_agent_file_v3_with_session_contract(
             "claude_code",
             "host",
             true,
@@ -5907,7 +5909,7 @@ fn agent_doctor_fails_at_orchestrator_selection_when_protocol_is_wrong() {
     );
     fixture.write_agent_file(
         "helper.yaml",
-        &cli_agent_file("helper", "host", false, true, true),
+        &cli_agent_file_v3("helper", "host", false, true, true),
     );
 
     let output = fixture.run(&["agent", "doctor", "--json"]);
@@ -5924,7 +5926,7 @@ fn agent_doctor_fails_at_orchestrator_selection_when_required_capability_is_fals
     fixture.seed_doctor_prereqs();
     fixture.write_agent_file(
         "claude_code.yaml",
-        &cli_agent_file_with_session_contract(
+        &cli_agent_file_v3_with_session_contract(
             "claude_code",
             "host",
             true,
@@ -5940,7 +5942,7 @@ fn agent_doctor_fails_at_orchestrator_selection_when_required_capability_is_fals
     );
     fixture.write_agent_file(
         "helper.yaml",
-        &cli_agent_file("helper", "host", false, true, true),
+        &cli_agent_file_v3("helper", "host", false, true, true),
     );
 
     let output = fixture.run(&["agent", "doctor", "--json"]);
@@ -5957,7 +5959,7 @@ fn agent_doctor_fails_at_orchestrator_selection_when_required_capability_is_omit
     fixture.seed_doctor_prereqs();
     fixture.write_agent_file(
         "claude_code.yaml",
-        &cli_agent_file_with_session_contract(
+        &cli_agent_file_v3_with_session_contract(
             "claude_code",
             "host",
             true,
@@ -5973,7 +5975,7 @@ fn agent_doctor_fails_at_orchestrator_selection_when_required_capability_is_omit
     );
     fixture.write_agent_file(
         "helper.yaml",
-        &cli_agent_file("helper", "host", false, true, true),
+        &cli_agent_file_v3("helper", "host", false, true, true),
     );
 
     let output = fixture.run(&["agent", "doctor", "--json"]);
@@ -5990,7 +5992,7 @@ fn agent_doctor_fails_at_runtime_realizability_when_selected_binary_is_missing()
     fixture.seed_doctor_prereqs();
     fixture.write_agent_file(
         "claude_code.yaml",
-        &cli_agent_file_with_session_contract(
+        &cli_agent_file_v3_with_session_contract(
             "claude_code",
             "host",
             true,
@@ -6044,7 +6046,7 @@ fn agent_doctor_fails_at_runtime_realizability_when_selected_cli_mode_is_per_req
     fixture.seed_doctor_prereqs();
     fixture.write_agent_file(
         "claude_code.yaml",
-        &cli_agent_file_with_session_contract(
+        &cli_agent_file_v3_with_session_contract(
             "claude_code",
             "host",
             true,
@@ -6216,7 +6218,7 @@ metadata: {}
     );
     fixture.write_agent_file(
         "codex.yaml",
-        &cli_agent_file_v2_host_and_world("codex", true, true),
+        &cli_agent_file_v3_host_and_world("codex", true, true),
     );
 
     let output = fixture.run(&["agent", "doctor", "--json"]);
@@ -6347,7 +6349,7 @@ metadata: {}
     );
     fixture.write_agent_file(
         "codex.yaml",
-        &cli_agent_file_v2_host_and_world("codex", true, true),
+        &cli_agent_file_v3_host_and_world("codex", true, true),
     );
 
     let output = fixture.run(&["agent", "doctor", "--json"]);
@@ -6570,7 +6572,7 @@ metadata: {}
     );
     fixture.write_agent_file(
         "claude_code.yaml",
-        &cli_agent_file("claude_code", "world", true, true, true),
+        &cli_agent_file_v3("claude_code", "world", true, true, true),
     );
     fixture.write_trace_events(&[
         json!({
@@ -6719,7 +6721,7 @@ metadata: {}
     );
     fixture.write_agent_file(
         "claude_code.yaml",
-        &cli_agent_file("claude_code", "world", true, true, true),
+        &cli_agent_file_v3("claude_code", "world", true, true, true),
     );
     fixture.write_trace_events(&[
         json!({
@@ -7499,11 +7501,11 @@ metadata: {}
     );
     fixture.write_agent_file(
         "claude_code.yaml",
-        &cli_agent_file_v2("claude_code", "host", true, true, true),
+        &cli_agent_file_v3("claude_code", "host", true, true, true),
     );
     fixture.write_agent_file(
         "codex.yaml",
-        &cli_agent_file_v2("codex", "host", true, false, true),
+        &cli_agent_file_v3("codex", "host", true, false, true),
     );
 
     let doctor = fixture.run(&["agent", "doctor", "--json"]);
