@@ -77,15 +77,29 @@ impl AgentControlFixture {
     }
 
     fn new_with_fake_codex(script_writer: fn(&Path) -> PathBuf) -> Self {
+        let parent = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .expect("fixture requires a private parent");
+        let metadata = fs::symlink_metadata(&parent).expect("inspect fixture parent");
+        assert!(
+            parent.is_absolute()
+                && metadata.is_dir()
+                && metadata.uid() == unsafe { libc::geteuid() }
+                && metadata.mode() & 0o022 == 0,
+            "fixture parent must be an owned, non-writable directory: {parent:?}"
+        );
         let temp = tempfile::Builder::new()
             .prefix("sac-")
-            .tempdir_in("/tmp")
+            .tempdir_in(&parent)
             .expect("allocate short temp dir");
         let home = temp.path().join("h");
         let substrate_home = temp.path().join("s");
         let workspace_root = temp.path().join("w");
         fs::create_dir_all(&home).expect("create HOME");
         fs::create_dir_all(&substrate_home).expect("create SUBSTRATE_HOME");
+        fs::set_permissions(&substrate_home, fs::Permissions::from_mode(0o700))
+            .expect("secure SUBSTRATE_HOME fixture");
         fs::create_dir_all(substrate_home.join("shims")).expect("create shims dir");
         fs::create_dir_all(&workspace_root).expect("create workspace root");
         fs::write(substrate_home.join("trace.jsonl"), "").expect("seed trace");
@@ -170,14 +184,14 @@ impl AgentControlFixture {
                 &self.fake_world_deps_bin,
             )
             .env("SUBSTRATE_MANAGER_MANIFEST", manager_manifest_path())
-            .env("SHIM_TRACE_LOG", self.trace_path());
+            .env("SHIM_TRACE_LOG", self.trace_path())
+            .arg("--install-prefix")
+            .arg(&self.substrate_home);
         cmd
     }
 
     fn selected_command(&self) -> assert_cmd::Command {
-        let mut cmd = self.command();
-        cmd.arg("--install-prefix").arg(&self.substrate_home);
-        cmd
+        self.command()
     }
 
     fn init_workspace_selected(&self) {
@@ -508,6 +522,8 @@ impl AgentControlFixture {
         ensure_substrate_built();
 
         std::process::Command::new(binary_path())
+            .arg("--install-prefix")
+            .arg(&self.substrate_home)
             .env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
             .env("SUBSTRATE_HOME", &self.substrate_home)
@@ -2450,6 +2466,8 @@ impl PtyRepl {
         }
 
         let mut cmd = CommandBuilder::new(binary_path());
+        cmd.arg("--install-prefix");
+        cmd.arg(&fixture.substrate_home);
         cmd.cwd(&fixture.workspace_root);
         cmd.env("HOME", &fixture.home);
         cmd.env("USERPROFILE", &fixture.home);

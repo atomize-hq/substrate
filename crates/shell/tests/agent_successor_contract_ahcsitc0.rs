@@ -7,6 +7,7 @@ use parking_lot::{ReentrantMutex, ReentrantMutexGuard};
 use serde_json::{json, Value};
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::sync::OnceLock;
@@ -157,14 +158,28 @@ struct AgentSuccessorFixture {
 
 impl AgentSuccessorFixture {
     fn new() -> Self {
+        let parent = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .expect("fixture requires a private parent");
+        let metadata = fs::symlink_metadata(&parent).expect("inspect fixture parent");
+        assert!(
+            parent.is_absolute()
+                && metadata.is_dir()
+                && metadata.uid() == unsafe { libc::geteuid() }
+                && metadata.mode() & 0o022 == 0,
+            "fixture parent must be an owned, non-writable directory: {parent:?}"
+        );
         let temp = Builder::new()
             .prefix("substrate-agent-successor-")
-            .tempdir_in("/tmp")
+            .tempdir_in(&parent)
             .expect("failed to allocate integration test temp dir");
         let home = temp.path().join("home");
         fs::create_dir_all(&home).expect("failed to create HOME fixture");
         let substrate_home = temp.path().join("substrate-home");
         fs::create_dir_all(&substrate_home).expect("failed to create SUBSTRATE_HOME fixture");
+        fs::set_permissions(&substrate_home, fs::Permissions::from_mode(0o700))
+            .expect("secure SUBSTRATE_HOME fixture");
         let workspace_root = temp.path().join("workspace");
         fs::create_dir_all(&workspace_root).expect("failed to create workspace root");
         let world_deps_bin = temp.path().join("world-deps-bin");
@@ -193,7 +208,9 @@ impl AgentSuccessorFixture {
         cmd.env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
             .env("SUBSTRATE_HOME", &self.substrate_home)
-            .env("SUBSTRATE_WORLD_DEPS_GUEST_BIN_DIR", &self.world_deps_bin);
+            .env("SUBSTRATE_WORLD_DEPS_GUEST_BIN_DIR", &self.world_deps_bin)
+            .arg("--install-prefix")
+            .arg(&self.substrate_home);
         cmd
     }
 
