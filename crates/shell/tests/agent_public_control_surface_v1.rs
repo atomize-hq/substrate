@@ -4289,6 +4289,384 @@ fn public_start_scope_host_and_disable_capability_flags_persist_narrowed_capabil
     }
 }
 
+// This case observes each toolbox episode before the headless provider exits.
+#[cfg(target_os = "linux")]
+fn selected_claude_install_headless_barriers(fixture: &AgentControlFixture) {
+    let script = fs::read_to_string(&fixture.fake_claude).expect("read case Claude fixture");
+    let loop_tail = "if [ \"$count\" -eq 1 ]; then\n  trap 'exit 0' INT TERM\n  while :; do sleep 1; done\nfi\nexit 0\n";
+    assert_eq!(script.matches(loop_tail).count(), 1);
+    let script = script.replacen(loop_tail, "exit 0\n", 1);
+    let arg_capture = r#"  printf '%s\n' "$arg" >> "$ARGS_PATH""#;
+    assert_eq!(script.matches(arg_capture).count(), 1);
+    let capture_both = r#"  printf '%s\0' "$arg" >> "$SCRIPT_DIR/selected-claude-$count.argv0"
+  printf '%s\n' "$arg" >> "$ARGS_PATH""#;
+    let script = script.replacen(arg_capture, capture_both, 1);
+    let stdin = "cat > \"$STDIN_PATH\"\n";
+    assert_eq!(script.matches(stdin).count(), 1);
+    let barrier = "touch \"$SCRIPT_DIR/selected-claude-$count.ready\"\nfor n in $(seq 1 300); do\n  [ -f \"$SCRIPT_DIR/selected-claude-$count.release\" ] && break\n  sleep 0.1\ndone\n[ -f \"$SCRIPT_DIR/selected-claude-$count.release\" ] || exit 92\n";
+    fs::write(
+        &fixture.fake_claude,
+        script.replacen(stdin, &format!("{barrier}{stdin}"), 1),
+    )
+    .expect("write case-only headless Claude fixture");
+}
+
+#[cfg(target_os = "linux")]
+fn selected_claude_spawn(fixture: &AgentControlFixture, args: &[&str]) -> Child {
+    ensure_substrate_built();
+    std::process::Command::new(binary_path())
+        .arg("--install-prefix")
+        .arg(&fixture.substrate_home)
+        .env("HOME", &fixture.home)
+        .env("USERPROFILE", &fixture.home)
+        .env("SUBSTRATE_HOME", &fixture.substrate_home)
+        .env(
+            "SUBSTRATE_WORLD_DEPS_GUEST_BIN_DIR",
+            &fixture.fake_world_deps_bin,
+        )
+        .env("SUBSTRATE_MANAGER_MANIFEST", manager_manifest_path())
+        .env("SHIM_TRACE_LOG", fixture.trace_path())
+        .env_remove("SHIM_ORIGINAL_PATH")
+        .env_remove("SUBSTRATE_WORLD")
+        .env_remove("SUBSTRATE_WORLD_ENABLED")
+        .env_remove("SUBSTRATE_WORLD_ID")
+        .env("SUBSTRATE_OVERRIDE_WORLD", "disabled")
+        .current_dir(&fixture.workspace_root)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn selected Claude command")
+}
+
+#[cfg(target_os = "linux")]
+fn selected_claude_observe_current_episode(
+    fixture: &AgentControlFixture,
+    invocation: u32,
+    expected_session: Option<&str>,
+) -> (String, String, String) {
+    let dir = fixture.fake_claude.parent().expect("fake Claude directory");
+    let ready = dir.join(format!("selected-claude-{invocation}.ready"));
+    assert!(
+        wait_for_path(&ready, Duration::from_secs(20)),
+        "Claude invocation did not reach its live episode barrier"
+    );
+    let root = read_json_file(
+        &fixture
+            .substrate_home
+            .join("authority-v1/state-root-v1.json"),
+    );
+    let sessions = root["session_namespace_map"]
+        .as_object()
+        .expect("HSA sessions");
+    assert_eq!(sessions.len(), 1, "one exact HSA session");
+    let (session, _) = sessions.iter().next().expect("HSA session");
+    if let Some(expected) = expected_session {
+        assert_eq!(session, expected);
+    }
+    let authority = fixture.load_hsa_authority(session);
+    assert_eq!(
+        authority
+            .pointer("/lifecycle_posture/kind")
+            .and_then(Value::as_str),
+        Some("ActiveAttached")
+    );
+    let participant = authority["active_authoritative_participant_id"]
+        .as_str()
+        .expect("current HSA participant")
+        .to_owned();
+    let status_output = fixture.run(&["agent", "toolbox", "status", "--json"]);
+    assert!(
+        status_output.status.success(),
+        "live toolbox status: {status_output:?}"
+    );
+    let status = parse_json_output(&status_output);
+    assert_eq!(status["eligibility"]["state"].as_str(), Some("allowed"));
+    assert_eq!(
+        status["active_orchestration_session_id"].as_str(),
+        Some(session.as_str())
+    );
+    let endpoint = status["endpoint"]
+        .as_str()
+        .expect("current episode endpoint")
+        .to_owned();
+    let env = fixture.read_fake_claude_env(invocation);
+    assert_eq!(
+        env.get("SUBSTRATE_AGENT_TOOLBOX_ENDPOINT")
+            .map(String::as_str),
+        Some(endpoint.as_str())
+    );
+    assert_eq!(
+        fixture.load_hsa_authority(session),
+        authority,
+        "episode status must resolve the same current HSA revision and participant"
+    );
+    fs::write(
+        dir.join(format!("selected-claude-{invocation}.release")),
+        "release",
+    )
+    .expect("release headless Claude turn");
+    (session.clone(), participant, endpoint)
+}
+
+#[cfg(target_os = "linux")]
+fn selected_claude_load_committed_handle(
+    fixture: &AgentControlFixture,
+    reference: &Value,
+) -> Value {
+    use sha2::{Digest as _, Sha256};
+    assert_eq!(
+        reference
+            .pointer("/object_kind/kind")
+            .and_then(Value::as_str),
+        Some("ResumeHandle")
+    );
+    assert_eq!(
+        reference
+            .pointer("/commitment/kind")
+            .and_then(Value::as_str),
+        Some("CanonicalSha256")
+    );
+    let version = reference["schema_version"]
+        .as_u64()
+        .expect("handle version");
+    let id = reference["ref_id"].as_str().expect("handle id");
+    let bytes = fs::read(fixture.substrate_home.join(format!(
+        "authority-v1/objects/resume-handle/v{version}/{id}.obj"
+    )))
+    .expect("read HSA handle object");
+    assert_eq!(
+        Some(format!("{:x}", Sha256::digest(&bytes)).as_str()),
+        reference
+            .pointer("/commitment/value/digest_hex")
+            .and_then(Value::as_str)
+    );
+    serde_json::from_slice(&bytes).expect("parse committed HSA handle")
+}
+
+// Capture the existing actor's own per-run CLI output at the ordinary spawn boundary.
+// This observes a path immediately before/after use; it does not make exec atomic.
+#[cfg(target_os = "linux")]
+fn selected_claude_capture_cli_image(stage: &str) -> Value {
+    use sha2::{Digest as _, Sha256};
+    use std::io::Read as _;
+
+    let path = fs::canonicalize(binary_path()).expect("resolve own per-run CLI image");
+    let mut file = fs::File::open(&path).expect("open own per-run CLI image");
+    let before = file.metadata().expect("inspect open CLI image");
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .expect("hash own per-run CLI image");
+    let after = file.metadata().expect("reinspect open CLI image");
+    let named = fs::metadata(&path).expect("inspect named CLI image");
+    assert!(before.is_file());
+    assert_eq!(
+        (before.dev(), before.ino(), before.len()),
+        (after.dev(), after.ino(), after.len())
+    );
+    assert_eq!(
+        (before.dev(), before.ino(), before.len()),
+        (named.dev(), named.ino(), named.len())
+    );
+    let image = json!({"path": path, "device": before.dev(), "inode": before.ino(), "uid": before.uid(), "length": before.len(), "sha256": format!("{:x}", Sha256::digest(&bytes))});
+    println!("SELECTED_CLAUDE_CLI_IMAGE {stage} {image}");
+    image
+}
+
+#[cfg(target_os = "linux")]
+fn selected_claude_accepted_routed_model(
+    fixture: &AgentControlFixture,
+    authority: &Value,
+    session: &str,
+    participant: &str,
+    registered: &Value,
+) -> String {
+    assert_eq!(
+        authority.pointer("/origin/kind").and_then(Value::as_str),
+        Some("StartIntent")
+    );
+    let intent = authority
+        .pointer("/origin/value/intent_id")
+        .and_then(Value::as_str)
+        .expect("HSA Start intent");
+    assert_eq!(registered["start_intent_id"].as_str(), Some(intent));
+    let context = read_json_file(
+        &fixture
+            .substrate_home
+            .join("run/agent-hub/ordinary-start-contexts")
+            .join(format!("{intent}.json")),
+    );
+    assert_eq!(context["intent_id"].as_str(), Some(intent));
+    assert_eq!(context["orchestration_session_id"].as_str(), Some(session));
+    assert_eq!(
+        context["original_participant_id"].as_str(),
+        Some(participant)
+    );
+    assert_eq!(context["original_run_id"], registered["start_run_id"]);
+    let native: transport_api_types::ResolvedAgentSelectionV1 =
+        serde_json::from_value(context["selections"]["native"].clone())
+            .expect("accepted native selection");
+    let requested: transport_api_types::ResolvedAgentSelectionV1 =
+        serde_json::from_value(context["selections"]["requested"].clone())
+            .expect("accepted requested selection");
+    native.validate().expect("native selection commitment");
+    requested
+        .validate()
+        .expect("requested selection commitment");
+    assert_eq!(
+        native, requested,
+        "Host must retain the same requested and native selection"
+    );
+    assert_eq!(native.backend_id, "cli:claude_code-host");
+    assert_eq!(
+        native.placement,
+        transport_api_types::AgentSelectionPlacementV1::Host
+    );
+    assert_eq!(
+        native.selection.harness,
+        transport_api_types::AgentHarnessFamilyV1::ClaudeCode
+    );
+    assert_eq!(native.selection.provider, "anthropic");
+    assert_eq!(
+        native.selection.connection_profile,
+        "built_in:claude-existing"
+    );
+    assert_eq!(native.selection.model, "claude-sonnet-4-5-20250929");
+    assert_eq!(native.upstream_model_id, native.selection.model);
+    assert_eq!(
+        native.routed_model_id, "claude-sonnet-4.5",
+        "Claude managed route model mapping"
+    );
+    native.routed_model_id
+}
+
+#[cfg(target_os = "linux")]
+fn selected_claude_assert_exact_invocation(
+    fixture: &AgentControlFixture,
+    invocation: u32,
+    visible_prompt: &str,
+    routed_model: &str,
+    resume: bool,
+) {
+    let dir = fixture.fake_claude.parent().expect("fake Claude directory");
+    let bytes = fs::read(dir.join(format!("selected-claude-{invocation}.argv0")))
+        .expect("read lossless Claude argv");
+    assert_eq!(
+        bytes.last(),
+        Some(&0),
+        "every captured argv element must be terminated"
+    );
+    let args: Vec<&str> = bytes[..bytes.len() - 1]
+        .split(|byte| *byte == 0)
+        .map(|arg| std::str::from_utf8(arg).expect("UTF-8 Claude argument"))
+        .collect();
+    let expected_prompt =
+        format!("{SELECTED_CLAUDE_TOOLBOX_CONTRACT}\n\nUser request:\n{visible_prompt}");
+    let mut expected = vec![
+        "--print",
+        "--output-format",
+        "stream-json",
+        "--model",
+        routed_model,
+        "--permission-mode",
+        "bypassPermissions",
+    ];
+    if resume {
+        expected.extend(["--resume", "thread-test"]);
+    }
+    expected.extend(["--verbose", expected_prompt.as_str()]);
+    assert_eq!(args, expected, "the entire provider argv must contain exactly one visible prompt and only the selected CLI flags");
+    assert!(
+        fs::read(dir.join(format!("fake-claude-{invocation}.stdin")))
+            .expect("read captured Claude stdin")
+            .is_empty(),
+        "Claude stdin must contain no hidden or replayed input"
+    );
+}
+
+#[cfg(target_os = "linux")]
+const SELECTED_CLAUDE_TOOLBOX_CONTRACT: &str = r#"Substrate host toolbox contract:
+- The runtime exports SUBSTRATE_AGENT_TOOLBOX_ENDPOINT plus SUBSTRATE_AGENT_TOOLBOX_VERSION=1.
+- Available tools: run_world_task, spawn_world_worker, fork_world_worker, continue_world_worker, inspect_world_worker, cancel_world_work, stop_world_worker.
+- Fresh world-dispatch requests require an authoritative world binding already attached to this orchestration session; host-only sessions cannot bootstrap the first binding through these tools.
+- The supported public bootstrap for a fresh world-bound session is `substrate agent start --backend <placement-qualified world backend> --scope world`; once that session exists, Substrate injects `world_id` and `world_generation` automatically.
+- Call the endpoint with versioned host-tool requests that provide only tool arguments; Substrate injects request_id, idempotency_key, orchestration_session_id, caller_participant_id, world_id, and world_generation before dispatch.
+- Fresh requests: run_world_task uses target_backend_id plus task payload and returns task_run_id; spawn_world_worker uses target_backend_id plus worker payload and returns participant_id.
+- Retained allocation receipts: fork_world_worker returns the child retained-worker participant_id plus explicit source_participant_id lineage.
+- Retained follow-ups: fork_world_worker, continue_world_worker, and stop_world_worker require the exact retained-worker participant_id.
+- Mixed follow-ups: inspect_world_worker and cancel_world_work require exactly one exact handle family: task_run_id for an active task, participant_id for a retained worker, or exact_target.accepted_retained_turn / exact_target.pending_retained_admission for receipt-targeted retained control.
+- Do not provide runtime-owned fields. Substrate injects request_id, idempotency_key, orchestration_session_id, caller_participant_id, world_id, and world_generation.
+- Never provide more than one follow-up handle family in the same call; reuse the exact receipt handle returned by Substrate."#;
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_selected_claude_headless_fake_preserves_both_scripted_exchanges() {
+    let fixture = AgentControlFixture::new();
+    selected_claude_install_headless_barriers(&fixture);
+    let dir = fixture.fake_claude.parent().expect("fake Claude directory");
+    for (invocation, prompt, text) in [
+        (1, "first visible prompt", "startup prompt success"),
+        (2, "second visible\nprompt", "follow-up prompt success"),
+    ] {
+        fs::write(
+            dir.join(format!("selected-claude-{invocation}.release")),
+            "release",
+        )
+        .expect("release fake");
+        let output = std::process::Command::new(&fixture.fake_claude)
+            .args(["--print", prompt])
+            .stdin(Stdio::null())
+            .output()
+            .expect("run headless fake");
+        assert!(
+            output.status.success(),
+            "headless fake must exit successfully"
+        );
+        let records = parse_ndjson_output(&output);
+        assert_eq!(records.len(), 4);
+        assert_eq!(
+            records
+                .iter()
+                .map(|event| event["type"].as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                Some("system"),
+                Some("assistant"),
+                Some("user"),
+                Some("result")
+            ]
+        );
+        assert!(records
+            .iter()
+            .all(|event| event["session_id"].as_str() == Some("thread-test")));
+        assert_eq!(records[0]["subtype"].as_str(), Some("init"));
+        assert_eq!(
+            records[1]
+                .pointer("/message/content/0/text")
+                .and_then(Value::as_str),
+            Some(text)
+        );
+        assert_eq!(
+            records[2]
+                .pointer("/message/content/0/text")
+                .and_then(Value::as_str),
+            Some("ack")
+        );
+        assert_eq!(records[3]["subtype"].as_str(), Some("success"));
+        assert_eq!(records[3]["is_error"].as_bool(), Some(false));
+        assert_eq!(fixture.read_fake_claude_prompt(invocation), prompt);
+        let argv = fs::read(dir.join(format!("selected-claude-{invocation}.argv0")))
+            .expect("read fake argv capture");
+        assert_eq!(argv, format!("--print\0{prompt}\0").as_bytes());
+        assert!(
+            fs::read(dir.join(format!("fake-claude-{invocation}.stdin")))
+                .expect("read fake stdin")
+                .is_empty()
+        );
+    }
+    assert!(!fixture.fake_claude_args_path(3).exists());
+}
+
 #[test]
 #[serial]
 fn public_selected_claude_code_host_start_and_turn_preserve_authoritative_toolbox_surface_without_codex_fallback(
@@ -4304,7 +4682,10 @@ fn public_selected_claude_code_host_start_and_turn_preserve_authoritative_toolbo
         ],
     );
 
-    let start_output = fixture.run(&[
+    admit_controlled_gateway_fixture(&fixture, true);
+    #[cfg(target_os = "linux")]
+    selected_claude_install_headless_barriers(&fixture);
+    let start_args_public = [
         "agent",
         "start",
         "--backend",
@@ -4312,7 +4693,33 @@ fn public_selected_claude_code_host_start_and_turn_preserve_authoritative_toolbo
         "--prompt",
         "hello from claude start",
         "--json",
-    ]);
+    ];
+    #[cfg(target_os = "linux")]
+    let start_image_before = selected_claude_capture_cli_image("start_before");
+    #[cfg(target_os = "linux")]
+    let start_child = selected_claude_spawn(&fixture, &start_args_public);
+    #[cfg(target_os = "linux")]
+    let (live_start_session, live_start_participant, live_start_endpoint) =
+        selected_claude_observe_current_episode(&fixture, 1, None);
+    #[cfg(target_os = "linux")]
+    let start_output = start_child
+        .wait_with_output()
+        .expect("wait for selected Claude Start");
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(
+            start_image_before,
+            selected_claude_capture_cli_image("start_after")
+        );
+        println!(
+            "SELECTED_CLAUDE_START argv={start_args_public:?} status={} stdout={} stderr={}",
+            start_output.status,
+            String::from_utf8_lossy(&start_output.stdout),
+            String::from_utf8_lossy(&start_output.stderr)
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    let start_output = fixture.run(&start_args_public);
     assert!(
         start_output.status.success(),
         "selected claude_code host start should succeed: {start_output:?}"
@@ -4342,7 +4749,11 @@ fn public_selected_claude_code_host_start_and_turn_preserve_authoritative_toolbo
     );
     assert_eq!(
         start_json.get("session_posture").and_then(Value::as_str),
-        Some("active")
+        Some(if cfg!(target_os = "linux") {
+            "detached_reattachable"
+        } else {
+            "active"
+        })
     );
     assert_eq!(
         start_json.get("state").and_then(Value::as_str),
@@ -4358,28 +4769,89 @@ fn public_selected_claude_code_host_start_and_turn_preserve_authoritative_toolbo
         .as_str()
         .expect("start participant id")
         .to_string();
-    let persisted_session = fixture.load_orchestration_session(&orchestration_session_id);
-    assert_eq!(
-        persisted_session
-            .get("active_session_handle_id")
-            .and_then(Value::as_str),
-        Some(participant_id.as_str())
-    );
-    assert_eq!(
-        persisted_session
-            .pointer("/startup_prompt/state")
-            .and_then(Value::as_str),
-        Some("completed")
-    );
-    let persisted_participant =
-        fixture.load_participant(&orchestration_session_id, &participant_id);
-    assert_eq!(
+    #[cfg(target_os = "linux")]
+    let (settled_start_ref, routed_model) = {
+        assert_eq!(orchestration_session_id, live_start_session);
+        assert_eq!(participant_id, live_start_participant);
+        let authority = fixture.load_hsa_authority(&orchestration_session_id);
+        assert_eq!(
+            authority["active_authoritative_participant_id"].as_str(),
+            Some(participant_id.as_str())
+        );
+        assert_eq!(authority["authority_revision"].as_u64(), Some(3));
+        assert_eq!(
+            authority
+                .pointer("/lifecycle_posture/kind")
+                .and_then(Value::as_str),
+            Some("ParkedResumable")
+        );
+        let refs = authority["internal_resume_handle_refs"]
+            .as_array()
+            .expect("resume handles");
+        assert_eq!(refs.len(), 2);
+        let registered = selected_claude_load_committed_handle(&fixture, &refs[0]);
+        let settled = selected_claude_load_committed_handle(&fixture, &refs[1]);
+        assert_eq!(
+            registered.pointer("/state/kind").and_then(Value::as_str),
+            Some("Registered")
+        );
+        assert_eq!(
+            settled.pointer("/state/kind").and_then(Value::as_str),
+            Some("Settled")
+        );
+        assert_eq!(
+            settled.pointer("/state/value/registered_resume_handle_ref"),
+            Some(&refs[0])
+        );
+        for object in [&registered, &settled] {
+            assert_eq!(
+                object["orchestration_session_id"].as_str(),
+                Some(orchestration_session_id.as_str())
+            );
+            assert_eq!(
+                object["participant_id"].as_str(),
+                Some(participant_id.as_str())
+            );
+            assert_eq!(object["backend_id"].as_str(), Some("cli:claude_code-host"));
+            assert_eq!(
+                object["internal_uaa_session_id"].as_str(),
+                Some("thread-test")
+            );
+        }
+        let routed = selected_claude_accepted_routed_model(
+            &fixture,
+            &authority,
+            &orchestration_session_id,
+            &participant_id,
+            &registered,
+        );
+        (refs[1].clone(), routed)
+    };
+    #[cfg(not(target_os = "linux"))]
+    {
+        let persisted_session = fixture.load_orchestration_session(&orchestration_session_id);
+        assert_eq!(
+            persisted_session
+                .get("active_session_handle_id")
+                .and_then(Value::as_str),
+            Some(participant_id.as_str())
+        );
+        assert_eq!(
+            persisted_session
+                .pointer("/startup_prompt/state")
+                .and_then(Value::as_str),
+            Some("completed")
+        );
+        let persisted_participant =
+            fixture.load_participant(&orchestration_session_id, &participant_id);
+        assert_eq!(
         persisted_participant
             .pointer("/internal/uaa_session_id")
             .and_then(Value::as_str),
         Some("thread-test"),
         "selected claude_code host start must persist the runtime-owned successor continuity handle"
     );
+    }
 
     let start_args = fixture.read_fake_claude_args(1);
     assert!(
@@ -4404,6 +4876,14 @@ fn public_selected_claude_code_host_start_and_turn_preserve_authoritative_toolbo
         arg_value(&start_args, "--resume").is_none(),
         "selected claude_code host start must not resume a prior runtime session on the first visible turn: {start_args:?}"
     );
+    #[cfg(target_os = "linux")]
+    selected_claude_assert_exact_invocation(
+        &fixture,
+        1,
+        "hello from claude start",
+        &routed_model,
+        false,
+    );
     let start_prompt = fixture.read_fake_claude_prompt(1);
     assert!(
         start_prompt.contains("hello from claude start"),
@@ -4420,12 +4900,14 @@ fn public_selected_claude_code_host_start_and_turn_preserve_authoritative_toolbo
         "selected claude_code host start must expose the frozen host-tool vocabulary: {start_prompt:?}"
     );
     let start_env = fixture.read_fake_claude_env(1);
+    #[cfg(target_os = "linux")]
+    let expected_start_endpoint = live_start_endpoint;
+    #[cfg(not(target_os = "linux"))]
+    let expected_start_endpoint =
+        expected_toolbox_endpoint(&fixture.substrate_home, &orchestration_session_id);
     assert_eq!(
         start_env.get("SUBSTRATE_AGENT_TOOLBOX_ENDPOINT").map(String::as_str),
-        Some(expected_toolbox_endpoint(
-            &fixture.substrate_home,
-            &orchestration_session_id,
-        ).as_str()),
+        Some(expected_start_endpoint.as_str()),
         "selected claude_code host start must receive the authoritative runtime-owned toolbox endpoint env: {start_env:?}"
     );
     assert_eq!(
@@ -4446,7 +4928,7 @@ fn public_selected_claude_code_host_start_and_turn_preserve_authoritative_toolbo
         fixture.fake_codex_args_path(1)
     );
 
-    let turn_output = fixture.run(&[
+    let turn_args_public = [
         "agent",
         "turn",
         "--session",
@@ -4456,7 +4938,33 @@ fn public_selected_claude_code_host_start_and_turn_preserve_authoritative_toolbo
         "--prompt",
         "hello from claude turn",
         "--json",
-    ]);
+    ];
+    #[cfg(target_os = "linux")]
+    let turn_image_before = selected_claude_capture_cli_image("turn_before");
+    #[cfg(target_os = "linux")]
+    let turn_child = selected_claude_spawn(&fixture, &turn_args_public);
+    #[cfg(target_os = "linux")]
+    let (_, live_turn_participant, live_turn_endpoint) =
+        selected_claude_observe_current_episode(&fixture, 2, Some(&orchestration_session_id));
+    #[cfg(target_os = "linux")]
+    let turn_output = turn_child
+        .wait_with_output()
+        .expect("wait for selected Claude Turn");
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(
+            turn_image_before,
+            selected_claude_capture_cli_image("turn_after")
+        );
+        println!(
+            "SELECTED_CLAUDE_TURN argv={turn_args_public:?} status={} stdout={} stderr={}",
+            turn_output.status,
+            String::from_utf8_lossy(&turn_output.stdout),
+            String::from_utf8_lossy(&turn_output.stderr)
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    let turn_output = fixture.run(&turn_args_public);
     assert!(
         turn_output.status.success(),
         "selected claude_code host turn should succeed: {turn_output:?}"
@@ -4486,6 +4994,70 @@ fn public_selected_claude_code_host_start_and_turn_preserve_authoritative_toolbo
     );
     assert_empty_warnings(turn_json);
 
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(
+            turn_json["orchestration_session_id"].as_str(),
+            Some(orchestration_session_id.as_str())
+        );
+        assert_eq!(
+            turn_json["participant_id"].as_str(),
+            Some(live_turn_participant.as_str())
+        );
+        let root = read_json_file(
+            &fixture
+                .substrate_home
+                .join("authority-v1/state-root-v1.json"),
+        );
+        let intents = root["successor_transition_intent_map"]
+            .as_object()
+            .expect("successor intents");
+        let resumes: Vec<_> = intents
+            .values()
+            .filter(|intent| {
+                intent.pointer("/mode/kind").and_then(Value::as_str) == Some("ResumeOneTurn")
+            })
+            .collect();
+        assert_eq!(resumes.len(), 1);
+        let resume = resumes[0];
+        assert_eq!(resume["resume_handle_ref"], settled_start_ref);
+        assert_eq!(
+            resume["orchestration_session_id"].as_str(),
+            Some(orchestration_session_id.as_str())
+        );
+        assert_eq!(
+            resume["source_authoritative_participant_id"].as_str(),
+            Some(participant_id.as_str())
+        );
+        assert_eq!(
+            resume["target_authoritative_participant_id"].as_str(),
+            Some(live_turn_participant.as_str())
+        );
+        assert_eq!(
+            resume
+                .pointer("/input_handoff/kind")
+                .and_then(Value::as_str),
+            Some("Accepted")
+        );
+        assert_eq!(
+            resume
+                .pointer("/state/value/post_turn/kind")
+                .and_then(Value::as_str),
+            Some("Applied")
+        );
+        let authority = fixture.load_hsa_authority(&orchestration_session_id);
+        assert_eq!(
+            authority["active_authoritative_participant_id"].as_str(),
+            Some(live_turn_participant.as_str())
+        );
+        assert_eq!(
+            authority
+                .pointer("/lifecycle_posture/kind")
+                .and_then(Value::as_str),
+            Some("ParkedResumable")
+        );
+    }
+
     let turn_args = fixture.read_fake_claude_args(2);
     assert_eq!(
         arg_value(&turn_args, "--resume"),
@@ -4502,6 +5074,14 @@ fn public_selected_claude_code_host_start_and_turn_preserve_authoritative_toolbo
         Some("bypassPermissions"),
         "selected claude_code host turn must keep the non-interactive backend policy contract: {turn_args:?}"
     );
+    #[cfg(target_os = "linux")]
+    selected_claude_assert_exact_invocation(
+        &fixture,
+        2,
+        "hello from claude turn",
+        &routed_model,
+        true,
+    );
     let turn_prompt = fixture.read_fake_claude_prompt(2);
     assert!(
         turn_prompt.contains("hello from claude turn"),
@@ -4512,12 +5092,14 @@ fn public_selected_claude_code_host_start_and_turn_preserve_authoritative_toolbo
         "selected claude_code host turn must keep the authoritative host toolbox contract disclosed at the prompt boundary: {turn_prompt:?}"
     );
     let turn_env = fixture.read_fake_claude_env(2);
+    #[cfg(target_os = "linux")]
+    let expected_turn_endpoint = live_turn_endpoint;
+    #[cfg(not(target_os = "linux"))]
+    let expected_turn_endpoint =
+        expected_toolbox_endpoint(&fixture.substrate_home, &orchestration_session_id);
     assert_eq!(
         turn_env.get("SUBSTRATE_AGENT_TOOLBOX_ENDPOINT").map(String::as_str),
-        Some(expected_toolbox_endpoint(
-            &fixture.substrate_home,
-            &orchestration_session_id,
-        ).as_str()),
+        Some(expected_turn_endpoint.as_str()),
         "selected claude_code host turn must keep using the same runtime-owned toolbox endpoint env: {turn_env:?}"
     );
     assert_eq!(
@@ -4537,6 +5119,21 @@ fn public_selected_claude_code_host_start_and_turn_preserve_authoritative_toolbo
         "selected claude_code host turn must not introduce a hidden codex fallback"
     );
 
+    assert!(
+        !fixture.fake_claude_args_path(3).exists(),
+        "exactly two Claude launches, without hidden input replay"
+    );
+    assert_eq!(start_prompt.matches("hello from claude start").count(), 1);
+    assert_eq!(turn_prompt.matches("hello from claude turn").count(), 1);
+    assert!(
+        !turn_prompt.contains("hello from claude start"),
+        "the accepted Start input must not be replayed"
+    );
+    assert!(
+        !start_prompt.contains("hello from claude turn"),
+        "Start must not contain the later input"
+    );
+
     let stop_output = fixture.run(&[
         "agent",
         "stop",
@@ -4554,6 +5151,14 @@ fn public_selected_claude_code_host_start_and_turn_preserve_authoritative_toolbo
         Some("cli:claude_code-host")
     );
     assert_empty_warnings(&stop_json);
+    assert!(
+        !fixture.fake_claude_args_path(3).exists(),
+        "Stop must not launch another provider"
+    );
+    assert!(
+        !fixture.fake_codex_args_path(1).exists(),
+        "Stop must not launch Codex"
+    );
 }
 
 #[test]
