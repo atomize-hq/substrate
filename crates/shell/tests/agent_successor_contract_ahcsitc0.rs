@@ -7448,10 +7448,20 @@ fn agent_status_ignores_malformed_nested_rows_when_parent_surface_is_filtered_ou
 
 #[test]
 fn nested_gateway_policy_does_not_inherit_agent_hub_success_by_implication() {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
     let fixture = AgentSuccessorFixture::new();
     fixture.init_workspace();
-    fixture.write_global_config_patch(
-        r#"agents:
+    let mut config = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(fixture.substrate_home.join("config.yaml"))
+        .expect("create private gateway config fixture");
+    config
+        .write_all(
+            br#"agents:
   enabled: true
   hub:
     orchestrator_agent_id: claude_code-host
@@ -7462,9 +7472,17 @@ llm:
   routing:
     default_backend: cli:codex-host
 "#,
-    );
-    fixture.write_global_policy_patch(
-        r#"id: "ahcsitc2-policy"
+        )
+        .expect("write gateway config fixture");
+    let mut policy = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(fixture.substrate_home.join("policy.yaml"))
+        .expect("create private gateway policy fixture");
+    policy
+        .write_all(
+            br#"id: "ahcsitc2-policy"
 name: "ahcsitc2-policy"
 
 world_fs:
@@ -7498,14 +7516,29 @@ limits:
 
 metadata: {}
 "#,
-    );
-    fixture.write_agent_file(
+        )
+        .expect("write gateway policy fixture");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(fixture.substrate_home.join("agents"))
+        .expect("create private gateway agent directory");
+    let write_agent = |name: &str, contents: String| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(fixture.substrate_home.join("agents").join(name))
+            .expect("create private gateway agent fixture");
+        file.write_all(contents.as_bytes())
+            .expect("write gateway agent fixture");
+    };
+    write_agent(
         "claude_code.yaml",
-        &cli_agent_file_v3("claude_code", "host", true, true, true),
+        cli_agent_file_v3("claude_code", "host", true, true, true),
     );
-    fixture.write_agent_file(
+    write_agent(
         "codex.yaml",
-        &cli_agent_file_v3("codex", "host", true, false, true),
+        cli_agent_file_v3("codex", "host", true, false, true),
     );
 
     let doctor = fixture.run(&["agent", "doctor", "--json"]);
