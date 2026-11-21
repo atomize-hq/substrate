@@ -6304,9 +6304,9 @@ fn role_for_entry<'a>(agent_id: &str, effective_config: &'a SubstrateConfig) -> 
     }
 }
 
-// Placement-aware version-2 rows expose a human-facing label separate from the exact selector.
+// Placement-aware rows expose a human-facing label separate from the exact selector.
 fn display_label_for_entry(entry: &AgentInventoryEntryV1) -> String {
-    if entry.file.version == 2 {
+    if matches!(entry.file.version, 2 | 3) {
         if let Some(logical_agent_id) = entry.file.id.strip_suffix("-host") {
             return format!("{logical_agent_id} (host)");
         }
@@ -8640,6 +8640,30 @@ mod tests {
         );
         entry.file.config.execution.scope = scope;
         entry
+    }
+
+    #[test]
+    fn test_display_label_for_entry_preserves_placement_and_fallback() {
+        for (version, id, expected) in [
+            (2, "codex-host", "codex (host)"),
+            (2, "codex-world", "codex (world)"),
+            (3, "codex-host", "codex (host)"),
+            (3, "codex-world", "codex (world)"),
+            (3, "claude_code-host", "claude_code (host)"),
+            (3, "my-agent-world", "my-agent (world)"),
+            (3, "codex", "codex"),
+            (2, "codex", "codex"),
+            (1, "codex-host", "codex-host"),
+            (4, "codex-world", "codex-world"),
+        ] {
+            let mut entry = inventory_entry_for_test(id, "codex", AgentExecutionScope::Host);
+            entry.file.version = version;
+            assert_eq!(
+                display_label_for_entry(&entry),
+                expected,
+                "version {version}, id {id}"
+            );
+        }
     }
 
     #[test]
