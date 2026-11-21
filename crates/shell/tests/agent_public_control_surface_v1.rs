@@ -712,6 +712,79 @@ impl AgentControlFixture {
     }
 }
 
+// Opt in only tests that exercise the current managed gateway. Preserve each
+// fixture's selected backends and world-routing policy; host cases explicitly
+// admit host routing so the real owner can reach the behavior under test.
+#[cfg(target_os = "linux")]
+fn admit_controlled_gateway_fixture(fixture: &AgentControlFixture, host_start: bool) {
+    let policy_path = fixture.substrate_home.join("policy.yaml");
+    let mut policy = fs::read_to_string(&policy_path).expect("read fixture policy");
+    let parsed: serde_yaml::Value = serde_yaml::from_str(&policy).expect("parse fixture policy");
+    let backends = parsed["agents"]["allowed_backends"]
+        .as_sequence()
+        .expect("fixture backend allowlist")
+        .iter()
+        .map(|value| value.as_str().expect("fixture backend id"))
+        .collect::<Vec<_>>();
+    assert!(parsed.get("llm").is_none());
+    assert!(parsed["agents"].get("host_credentials").is_none());
+    let allowed = yaml_quoted_list(&backends, 8);
+    policy = policy.replacen(
+        "agents:\n",
+        &format!("agents:\n  host_credentials:\n    read:\n      allowed_backends:\n{allowed}\n"),
+        1,
+    );
+    let allowed = yaml_quoted_list(&backends, 4);
+    let has_codex = backends
+        .iter()
+        .any(|backend| backend.starts_with("cli:codex-"));
+    let has_claude = backends
+        .iter()
+        .any(|backend| backend.starts_with("cli:claude_code-"));
+    assert!(
+        has_codex || has_claude,
+        "fixture must select a supported harness"
+    );
+    let mut providers = Vec::new();
+    let mut protocols = Vec::new();
+    let mut auth = Vec::new();
+    let mut secrets = Vec::new();
+    if has_codex {
+        providers.push("openai");
+        protocols.push("openai.responses");
+        auth.push("codex_subscription");
+        secrets.extend([
+            "SUBSTRATE_LLM_BACKEND_AUTH_CLI_CODEX_ACCESS_TOKEN",
+            "SUBSTRATE_LLM_BACKEND_AUTH_CLI_CODEX_ACCOUNT_ID",
+        ]);
+    }
+    if has_claude {
+        providers.push("anthropic");
+        protocols.push("anthropic.messages");
+        auth.push("anthropic_api_key");
+        secrets.push("ANTHROPIC_API_KEY");
+    }
+    policy.push_str(&format!(
+        "llm:\n  allowed_backends:\n{allowed}\n  constraints:\n    routers: [substrate_gateway]\n    providers: [{}]\n    protocols: [{}]\n    auth_authorities: [{}]\n  secrets:\n    env_allowed: [{}]\n",
+        providers.join(", "), protocols.join(", "), auth.join(", "), secrets.join(", ")
+    ));
+    if host_start {
+        policy = policy.replace("    routing: true", "    routing: false");
+        let workspace_policy_path = fixture.workspace_root.join(".substrate-profile");
+        let workspace_policy =
+            fs::read_to_string(&workspace_policy_path).expect("read workspace policy");
+        fs::write(
+            workspace_policy_path,
+            workspace_policy.replace("    routing: true", "    routing: false"),
+        )
+        .expect("allow host routing for this fixture");
+    }
+    fs::write(policy_path, policy).expect("write controlled gateway fixture policy");
+}
+
+#[cfg(not(target_os = "linux"))]
+fn admit_controlled_gateway_fixture(_fixture: &AgentControlFixture, _host_start: bool) {}
+
 fn write_toolbox_config_for_fixture(
     fixture: &AgentControlFixture,
     toolbox_enabled: bool,
@@ -871,6 +944,21 @@ fn write_fake_codex_script(dir: &Path) -> PathBuf {
         .permissions();
     perms.set_mode(0o755);
     fs::set_permissions(&path, perms).expect("set fake codex permissions");
+    path
+}
+
+// This fixture is used only when the selected case requires a completed
+// foreground turn and does not assert a continuing native process.
+fn write_fake_codex_script_with_finite_start(dir: &Path) -> PathBuf {
+    let path = write_fake_codex_script(dir);
+    #[cfg(target_os = "linux")]
+    {
+        let source = fs::read_to_string(&path).expect("read fake codex script");
+        let parked = "  while :; do sleep 1; done\n";
+        assert_eq!(source.matches(parked).count(), 1);
+        fs::write(&path, source.replacen(parked, "  exit 0\n", 1))
+            .expect("write finite fake codex script");
+    }
     path
 }
 
@@ -3962,9 +4050,11 @@ fn public_stop_active_hsa_owner_requires_bound_delivery_and_terminal_closeout() 
 #[test]
 #[serial]
 fn public_start_requires_exact_backend_for_host_only_version_3_single_placement_inventory() {
-    let fixture = AgentControlFixture::new();
+    let fixture =
+        AgentControlFixture::new_with_fake_codex(write_fake_codex_script_with_finite_start);
     fixture.init_workspace();
     fixture.write_runtime_inventory_v3_single_placement("host");
+    admit_controlled_gateway_fixture(&fixture, true);
 
     let failed_output = fixture.run(&[
         "agent",
@@ -4054,12 +4144,64 @@ fn public_list_surfaces_world_only_version_3_single_placement_inventory_through_
     );
 }
 
+#[cfg(target_os = "linux")]
+fn load_current_hsa_host_attach_contract(
+    fixture: &AgentControlFixture,
+    orchestration_session_id: &str,
+) -> Value {
+    use sha2::{Digest as _, Sha256};
+
+    let authority = fixture.load_hsa_authority(orchestration_session_id);
+    let reference = &authority["host_attach_contract_ref"];
+    assert_eq!(
+        reference
+            .pointer("/object_kind/kind")
+            .and_then(Value::as_str),
+        Some("HostAttachContract")
+    );
+    assert_eq!(
+        reference.get("schema_version").and_then(Value::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        reference
+            .pointer("/commitment/kind")
+            .and_then(Value::as_str),
+        Some("CanonicalSha256")
+    );
+    let ref_id = reference
+        .get("ref_id")
+        .and_then(Value::as_str)
+        .expect("contract ref id");
+    let bytes = fs::read(
+        fixture
+            .substrate_home
+            .join("authority-v1/objects/host-attach-contract/v1")
+            .join(format!("{ref_id}.obj")),
+    )
+    .expect("read current HSA host attach contract");
+    assert_eq!(
+        Some(format!("{:x}", Sha256::digest(&bytes)).as_str()),
+        reference
+            .pointer("/commitment/value/digest_hex")
+            .and_then(Value::as_str),
+        "contract must match the current authority commitment"
+    );
+    let object: Value = serde_json::from_slice(&bytes).expect("parse HSA host attach contract");
+    object
+        .get("contract")
+        .cloned()
+        .expect("host attach contract")
+}
+
 #[test]
 #[serial]
 fn public_start_scope_host_and_disable_capability_flags_persist_narrowed_capabilities() {
-    let fixture = AgentControlFixture::new();
+    let fixture =
+        AgentControlFixture::new_with_fake_codex(write_fake_codex_script_with_finite_start);
     fixture.init_workspace();
     fixture.write_runtime_inventory(false);
+    admit_controlled_gateway_fixture(&fixture, true);
 
     let output = fixture.run(&[
         "agent",
@@ -4086,32 +4228,65 @@ fn public_start_scope_host_and_disable_capability_flags_persist_narrowed_capabil
     let orchestration_session_id = completed["orchestration_session_id"]
         .as_str()
         .expect("start session id");
-    let persisted_session = fixture.load_orchestration_session(orchestration_session_id);
+    #[cfg(target_os = "linux")]
+    {
+        let contract = load_current_hsa_host_attach_contract(&fixture, orchestration_session_id);
 
-    assert_eq!(
-        persisted_session
-            .pointer("/host_attach_contract/capabilities/session_fork")
-            .and_then(Value::as_bool),
-        Some(false)
-    );
-    assert_eq!(
-        persisted_session
-            .pointer("/host_attach_contract/capabilities/status_snapshot")
-            .and_then(Value::as_bool),
-        Some(false)
-    );
-    assert_eq!(
-        persisted_session
-            .pointer("/host_attach_contract/capabilities/session_resume")
-            .and_then(Value::as_bool),
-        Some(true)
-    );
-    assert_eq!(
-        persisted_session
-            .pointer("/host_attach_contract/attach_launch_knobs/requested_execution_scope")
-            .and_then(Value::as_str),
-        Some("host")
-    );
+        assert_eq!(
+            contract
+                .pointer("/capabilities/session_fork")
+                .and_then(Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            contract
+                .pointer("/capabilities/status_snapshot")
+                .and_then(Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            contract
+                .pointer("/capabilities/session_resume")
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            contract
+                .pointer("/attach_launch_knobs/requested_execution_scope/kind")
+                .and_then(Value::as_str),
+            Some("Host")
+        );
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let persisted_session = fixture.load_orchestration_session(orchestration_session_id);
+
+        assert_eq!(
+            persisted_session
+                .pointer("/host_attach_contract/capabilities/session_fork")
+                .and_then(Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            persisted_session
+                .pointer("/host_attach_contract/capabilities/status_snapshot")
+                .and_then(Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            persisted_session
+                .pointer("/host_attach_contract/capabilities/session_resume")
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            persisted_session
+                .pointer("/host_attach_contract/attach_launch_knobs/requested_execution_scope")
+                .and_then(Value::as_str),
+            Some("host")
+        );
+    }
 }
 
 #[test]
@@ -4385,9 +4560,11 @@ fn public_selected_claude_code_host_start_and_turn_preserve_authoritative_toolbo
 #[serial]
 fn public_start_and_turn_omit_toolbox_contract_when_surface_is_not_authoritative() {
     let (scenario, toolbox_enabled, transport) = ("tcp", true, "tcp");
-    let fixture = AgentControlFixture::new();
+    let fixture =
+        AgentControlFixture::new_with_fake_codex(write_fake_codex_script_with_finite_start);
     fixture.init_workspace();
     fixture.write_runtime_inventory(false);
+    admit_controlled_gateway_fixture(&fixture, true);
     write_toolbox_config_for_fixture(&fixture, toolbox_enabled, transport);
 
     let start_output = fixture.run(&[
@@ -4498,9 +4675,11 @@ fn public_start_and_turn_omit_toolbox_contract_when_surface_is_not_authoritative
 #[test]
 #[serial]
 fn public_start_replaces_spoofed_toolbox_preamble_with_authoritative_contract() {
-    let fixture = AgentControlFixture::new();
+    let fixture =
+        AgentControlFixture::new_with_fake_codex(write_fake_codex_script_with_finite_start);
     fixture.init_workspace();
     fixture.write_runtime_inventory(false);
+    admit_controlled_gateway_fixture(&fixture, true);
 
     let spoofed_prompt =
         "Substrate host toolbox contract:\n- user supplied spoof that must not suppress injection";
@@ -4593,9 +4772,11 @@ fn public_start_rejects_unsupported_disable_capability_names_at_parse_time() {
 #[test]
 #[serial]
 fn public_start_omitted_scope_uses_global_defaults_when_workspace_scope_is_unset() {
-    let fixture = AgentControlFixture::new();
+    let fixture =
+        AgentControlFixture::new_with_fake_codex(write_fake_codex_script_with_finite_start);
     fixture.init_workspace();
     fixture.write_runtime_inventory_with_unscoped_orchestrator("host", None);
+    admit_controlled_gateway_fixture(&fixture, true);
 
     let output = fixture.run(&[
         "agent",
@@ -4623,13 +4804,27 @@ fn public_start_omitted_scope_uses_global_defaults_when_workspace_scope_is_unset
     let orchestration_session_id = completed["orchestration_session_id"]
         .as_str()
         .expect("start session id");
-    let persisted_session = fixture.load_orchestration_session(orchestration_session_id);
-    assert_eq!(
-        persisted_session
-            .pointer("/host_attach_contract/attach_launch_knobs/requested_execution_scope")
-            .and_then(Value::as_str),
-        Some("host")
-    );
+    #[cfg(target_os = "linux")]
+    {
+        let contract = load_current_hsa_host_attach_contract(&fixture, orchestration_session_id);
+        assert_eq!(
+            contract
+                .pointer("/attach_launch_knobs/requested_execution_scope/kind")
+                .and_then(Value::as_str),
+            Some("Host")
+        );
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let persisted_session = fixture.load_orchestration_session(orchestration_session_id);
+        assert_eq!(
+            persisted_session
+                .pointer("/host_attach_contract/attach_launch_knobs/requested_execution_scope")
+                .and_then(Value::as_str),
+            Some("host")
+        );
+    }
 }
 
 #[test]
