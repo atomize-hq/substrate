@@ -1176,6 +1176,153 @@ fn write_json_file(path: &Path, value: &Value) {
     .unwrap_or_else(|err| panic!("failed to write fixture json {}: {err}", path.display()));
 }
 
+// The recorded path checks bound, but do not eliminate, the exec path race.
+fn toolbox_lane_capture_cli<T: std::fmt::Debug>(
+    fixture: &AgentSuccessorFixture,
+    label: &str,
+    operation: impl FnOnce() -> T,
+) -> T {
+    fn fingerprint() -> (PathBuf, u64, u64, String) {
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+
+        let path = PathBuf::from(common::binary_path())
+            .canonicalize()
+            .expect("resolve fixture CLI path");
+        let mut file = fs::File::open(&path).expect("open fixture CLI");
+        let metadata = file.metadata().expect("inspect opened fixture CLI");
+        assert!(metadata.is_file(), "fixture CLI must be a regular file");
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).expect("hash fixture CLI");
+        let hash = format!("{:x}", Sha256::digest(&bytes));
+        (path, metadata.dev(), metadata.ino(), hash)
+    }
+
+    let before = fingerprint();
+    let mut argv = vec![
+        OsString::from("--install-prefix"),
+        fixture.substrate_home.clone().into(),
+    ];
+    let cwd = if label == "workspace init --force" {
+        argv.extend([
+            OsString::from("workspace"),
+            OsString::from("init"),
+            fixture.workspace_root.clone().into(),
+            OsString::from("--force"),
+        ]);
+        std::env::current_dir().expect("read test cwd")
+    } else {
+        argv.extend(label.split_ascii_whitespace().map(OsString::from));
+        fixture.workspace_root.clone()
+    };
+    eprintln!(
+        "TOOLBOX_LANE_CLI_COMMAND executable_argument={:?} resolved={:?} argv={argv:?} cwd={cwd:?} home={:?} substrate_home={:?} world_deps_bin={:?}",
+        common::binary_path(), before.0, fixture.home, fixture.substrate_home, fixture.world_deps_bin
+    );
+    eprintln!("TOOLBOX_LANE_CLI_BEFORE {label} {before:?}");
+    let result = operation();
+    let after = fingerprint();
+    eprintln!("TOOLBOX_LANE_CLI_AFTER {label} {after:?}");
+    eprintln!("TOOLBOX_LANE_CLI_RESULT {label} {result:?}");
+    assert_eq!(before, after, "fixture CLI identity changed during {label}");
+    result
+}
+
+// A3 compatibility reads do not publish authority. The CLI's separate HSA-first
+// probe may create this empty lock layout. The owned fixture is serialized;
+// path-based directory enumeration still has a replacement race.
+fn toolbox_lane_has_only_empty_guard_layout(fixture: &AgentSuccessorFixture) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    fn check_directory(path: &Path, expected: &[&str]) {
+        let metadata = fs::symlink_metadata(path).expect("inspect fixture guard directory");
+        assert!(metadata.is_dir() && !metadata.file_type().is_symlink());
+        assert_eq!(metadata.mode() & 0o7777, 0o700);
+        let opened = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)
+            .expect("open fixture guard directory without following links");
+        let opened = opened.metadata().expect("inspect opened guard directory");
+        assert_eq!(
+            (metadata.dev(), metadata.ino()),
+            (opened.dev(), opened.ino())
+        );
+        let mut names = fs::read_dir(path)
+            .expect("read fixture guard directory")
+            .map(|entry| entry.expect("read fixture guard entry").file_name())
+            .collect::<Vec<_>>();
+        names.sort();
+        let mut expected = expected
+            .iter()
+            .map(|name| OsString::from(*name))
+            .collect::<Vec<_>>();
+        expected.sort();
+        assert_eq!(names, expected, "unexpected authority layout entry");
+        let after = fs::symlink_metadata(path).expect("reinspect fixture guard directory");
+        assert_eq!((opened.dev(), opened.ino()), (after.dev(), after.ino()));
+    }
+
+    let root = fixture.substrate_home.join("authority-v1");
+    match fs::symlink_metadata(&root) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(error) => panic!("inspect fixture authority layout: {error}"),
+        Ok(metadata) => assert!(metadata.is_dir() && !metadata.file_type().is_symlink()),
+    }
+    check_directory(&root, &["keys", "lock", "objects", "tmp"]);
+    for name in ["keys", "objects", "tmp"] {
+        check_directory(&root.join(name), &[]);
+    }
+    check_directory(&root.join("lock"), &["root.lock"]);
+    let lock = root.join("lock/root.lock");
+    let before = fs::symlink_metadata(&lock).expect("inspect fixture root lock");
+    assert!(before.is_file() && !before.file_type().is_symlink());
+    assert_eq!(before.mode() & 0o7777, 0o600);
+    assert_eq!(before.len(), 0);
+    let opened = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&lock)
+        .expect("open fixture root lock without following links");
+    let opened = opened.metadata().expect("inspect opened root lock");
+    assert_eq!((before.dev(), before.ino()), (opened.dev(), opened.ino()));
+    assert_eq!(opened.len(), 0);
+    true
+}
+
+// Snapshot only the fixture's diagnostic artifacts, including directory names.
+fn toolbox_lane_snapshot_diagnostics(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+    fn visit(root: &Path, path: &Path, snapshot: &mut Vec<(PathBuf, Option<Vec<u8>>)>) {
+        let metadata = fs::symlink_metadata(path).expect("inspect diagnostic fixture artifact");
+        let relative = path
+            .strip_prefix(root)
+            .expect("diagnostic artifact under root");
+        if metadata.is_dir() {
+            snapshot.push((relative.to_path_buf(), None));
+            for entry in fs::read_dir(path).expect("read diagnostic fixture directory") {
+                visit(
+                    root,
+                    &entry.expect("read diagnostic fixture entry").path(),
+                    snapshot,
+                );
+            }
+        } else {
+            assert!(
+                metadata.is_file(),
+                "diagnostic artifact must be a regular file"
+            );
+            snapshot.push((
+                relative.to_path_buf(),
+                Some(fs::read(path).expect("read diagnostic fixture bytes")),
+            ));
+        }
+    }
+    let mut snapshot = Vec::new();
+    visit(root, root, &mut snapshot);
+    snapshot.sort_by(|left, right| left.0.cmp(&right.0));
+    snapshot
+}
+
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -2050,11 +2197,69 @@ fn agent_status_json_uses_locked_top_level_field_names() {
 #[test]
 fn agent_toolbox_status_json_reports_template_when_no_active_orchestrator_session_exists() {
     let fixture = AgentSuccessorFixture::new();
-    fixture.init_workspace();
+    common::ensure_substrate_built();
+    toolbox_lane_capture_cli(&fixture, "workspace init --force", || {
+        fixture.init_workspace()
+    });
     fixture.seed_inventory_for_toolbox_contracts("uds");
-    let expected_template = expected_toolbox_endpoint_template(&fixture.substrate_home);
+    let expected_template = if cfg!(target_os = "linux") {
+        use sha2::{Digest, Sha256};
+        fn toolbox_lane_digest(domain: &str, parts: &[&[u8]]) -> String {
+            let mut hash = Sha256::new();
+            hash.update(domain.as_bytes());
+            for part in parts {
+                hash.update((part.len() as u64).to_be_bytes());
+                hash.update(part);
+            }
+            hash.finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect()
+        }
+        let home = fixture.substrate_home.as_os_str().as_encoded_bytes();
+        let uid = unsafe { libc::geteuid() };
+        let uid_bytes = uid.to_be_bytes();
+        let store = toolbox_lane_digest(
+            "substrate.host-execution-episode.legacy-store-path.v1",
+            &[home],
+        );
+        let namespace = toolbox_lane_digest(
+            "substrate.host-execution-episode.store-path.v1",
+            &[home, &uid_bytes, store.as_bytes()],
+        );
+        let endpoint = toolbox_lane_digest(
+            "substrate.host-execution-episode.toolbox-path.v1",
+            &[
+                home,
+                &uid_bytes,
+                store.as_bytes(),
+                b"<orchestration_session_id>",
+                b"legacy-participant-projection",
+                b"legacy-toolbox-projection",
+            ],
+        );
+        let suffix = PathBuf::from(format!("u{uid}"))
+            .join(&namespace[..16])
+            .join(format!("{}.sock", &endpoint[..32]));
+        let preferred = fixture
+            .substrate_home
+            .join("run/agent-toolbox")
+            .join(&suffix);
+        let path = if preferred.as_os_str().len() > TOOLBOX_UNIX_PATH_FALLBACK_THRESHOLD {
+            PathBuf::from(format!("/tmp/substrate-agent-toolbox-u{uid}"))
+                .join(&namespace[..16])
+                .join(format!("{}.sock", &endpoint[..32]))
+        } else {
+            preferred
+        };
+        format!("unix://{}", path.display())
+    } else {
+        expected_toolbox_endpoint_template(&fixture.substrate_home)
+    };
 
-    let output = fixture.run(&["agent", "toolbox", "status", "--json"]);
+    let output = toolbox_lane_capture_cli(&fixture, "agent toolbox status --json", || {
+        fixture.run(&["agent", "toolbox", "status", "--json"])
+    });
     assert!(
         output.status.success(),
         "toolbox status should succeed when the surface is enabled but no session is active: {output:?}"
@@ -2163,23 +2368,32 @@ fn agent_toolbox_status_json_publishes_non_codex_live_tool_posture_without_overc
 #[test]
 fn agent_toolbox_env_requires_an_active_orchestrator_session() {
     let fixture = AgentSuccessorFixture::new();
-    fixture.init_workspace();
+    common::ensure_substrate_built();
+    toolbox_lane_capture_cli(&fixture, "workspace init --force", || {
+        fixture.init_workspace()
+    });
     fixture.seed_inventory_for_toolbox_contracts("uds");
 
-    let output = fixture.run(&["agent", "toolbox", "env", "--json"]);
+    let output = toolbox_lane_capture_cli(&fixture, "agent toolbox env --json", || {
+        fixture.run(&["agent", "toolbox", "env", "--json"])
+    });
     assert_eq!(
         output.status.code(),
         Some(3),
         "toolbox env must fail with dependency-unavailable when no orchestrator session is active: {output:?}"
     );
     assert!(
-        String::from_utf8_lossy(&output.stdout).trim().is_empty(),
+        output.stdout.is_empty(),
         "failed toolbox env commands must not emit stdout: {output:?}"
     );
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("no live host-scoped orchestrator participant found"),
+        stderr.contains(if cfg!(target_os = "linux") {
+            "no live host-scoped HSA orchestrator participant found"
+        } else {
+            "no live host-scoped orchestrator participant found"
+        }),
         "stderr must explain the missing active session: {stderr}"
     );
 }
@@ -2187,7 +2401,10 @@ fn agent_toolbox_env_requires_an_active_orchestrator_session() {
 #[test]
 fn agent_toolbox_env_trace_history_does_not_authorize_active_session() {
     let fixture = AgentSuccessorFixture::new();
-    fixture.init_workspace();
+    common::ensure_substrate_built();
+    toolbox_lane_capture_cli(&fixture, "workspace init --force", || {
+        fixture.init_workspace()
+    });
     fixture.seed_inventory_for_toolbox_contracts("uds");
     fixture.write_trace_events(&[
         json!({
@@ -2224,16 +2441,26 @@ fn agent_toolbox_env_trace_history_does_not_authorize_active_session() {
         }),
     ]);
 
-    let output = fixture.run(&["agent", "toolbox", "env", "--json"]);
+    let output = toolbox_lane_capture_cli(&fixture, "agent toolbox env --json", || {
+        fixture.run(&["agent", "toolbox", "env", "--json"])
+    });
     assert_eq!(
         output.status.code(),
         Some(3),
         "trace history must not authorize an active toolbox session: {output:?}"
     );
+    assert!(
+        output.stdout.is_empty(),
+        "failed toolbox env commands must not emit stdout: {output:?}"
+    );
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("no live host-scoped orchestrator participant found"),
+        stderr.contains(if cfg!(target_os = "linux") {
+            "no live host-scoped HSA orchestrator participant found"
+        } else {
+            "no live host-scoped orchestrator participant found"
+        }),
         "trace-only active history must fail closed at the authoritative live manifest boundary: {stderr}"
     );
 }
@@ -2600,7 +2827,10 @@ fn agent_status_keeps_multiple_active_parent_candidates_visible_but_toolbox_fail
 #[test]
 fn agent_toolbox_env_invalidated_manifest_and_trace_still_fail_closed() {
     let fixture = AgentSuccessorFixture::new();
-    fixture.init_workspace();
+    common::ensure_substrate_built();
+    toolbox_lane_capture_cli(&fixture, "workspace init --force", || {
+        fixture.init_workspace()
+    });
     fixture.seed_inventory_for_toolbox_contracts("uds");
     write_invalidated_runtime_manifest(
         &fixture,
@@ -2626,15 +2856,25 @@ fn agent_toolbox_env_invalidated_manifest_and_trace_still_fail_closed() {
         "data": { "message": "historical trace must not resurrect an invalidated session" }
     })]);
 
-    let output = fixture.run(&["agent", "toolbox", "env", "--json"]);
+    let output = toolbox_lane_capture_cli(&fixture, "agent toolbox env --json", || {
+        fixture.run(&["agent", "toolbox", "env", "--json"])
+    });
     assert_eq!(
         output.status.code(),
         Some(3),
         "invalidated manifests must not be resurrected by trace fallback: {output:?}"
     );
     assert!(
+        output.stdout.is_empty(),
+        "failed toolbox env commands must not emit stdout: {output:?}"
+    );
+    assert!(
         String::from_utf8_lossy(&output.stderr)
-            .contains("no live host-scoped orchestrator participant found"),
+            .contains(if cfg!(target_os = "linux") {
+                "no live host-scoped HSA orchestrator participant found"
+            } else {
+                "no live host-scoped orchestrator participant found"
+            }),
         "invalidated manifests must keep toolbox env behind the authoritative live-manifest contract"
     );
 }
@@ -2737,7 +2977,10 @@ fn agent_toolbox_status_json_reports_active_world_binding_from_live_parent_sessi
 #[test]
 fn agent_toolbox_surfaces_prefer_canonical_session_roots_over_flat_compatibility_files() {
     let fixture = AgentSuccessorFixture::new();
-    fixture.init_workspace();
+    common::ensure_substrate_built();
+    toolbox_lane_capture_cli(&fixture, "workspace init --force", || {
+        fixture.init_workspace()
+    });
     fixture.seed_inventory_for_toolbox_contracts("uds");
     write_live_runtime_manifest(
         &fixture,
@@ -2770,7 +3013,50 @@ fn agent_toolbox_surfaces_prefer_canonical_session_roots_over_flat_compatibility
         None,
     );
 
-    let status_output = fixture.run(&["agent", "toolbox", "status", "--json"]);
+    let diagnostics_root = fixture.substrate_home.join("run/agent-hub");
+    let diagnostics_before = toolbox_lane_snapshot_diagnostics(&diagnostics_root);
+    assert!(!fixture.substrate_home.join("authority-v1").exists());
+
+    assert!(!toolbox_lane_has_only_empty_guard_layout(&fixture));
+    let agent_status = toolbox_lane_capture_cli(&fixture, "agent status --json", || {
+        fixture.run(&["agent", "status", "--json"])
+    });
+    if cfg!(target_os = "linux") {
+        assert!(!toolbox_lane_has_only_empty_guard_layout(&fixture));
+    }
+    assert_eq!(
+        toolbox_lane_snapshot_diagnostics(&diagnostics_root),
+        diagnostics_before,
+        "agent status must preserve diagnostic bytes"
+    );
+    assert!(
+        agent_status.status.success(),
+        "diagnostic status: {agent_status:?}"
+    );
+    let agent_json = parse_json_output(&agent_status);
+    let sessions = agent_json["sessions"].as_array().expect("status sessions");
+    let selected = find_session_by_participant(sessions, "ash_canonical_toolbox");
+    assert_eq!(
+        selected
+            .pointer("/orchestration_session_id")
+            .and_then(Value::as_str),
+        Some("0195f8f1-7a34-7b7f-9c4d-9a7c2f5d6fb4"),
+        "canonical participant must outrank the conflicting flat participant: {agent_json}"
+    );
+
+    if cfg!(target_os = "linux") {
+        assert!(!toolbox_lane_has_only_empty_guard_layout(&fixture));
+    }
+    let status_output = toolbox_lane_capture_cli(&fixture, "agent toolbox status --json", || {
+        fixture.run(&["agent", "toolbox", "status", "--json"])
+    });
+    let guard_after_status = toolbox_lane_has_only_empty_guard_layout(&fixture);
+    eprintln!("TOOLBOX_LANE_GUARD after toolbox status present={guard_after_status}");
+    assert_eq!(
+        toolbox_lane_snapshot_diagnostics(&diagnostics_root),
+        diagnostics_before,
+        "toolbox status must preserve diagnostic bytes"
+    );
     assert!(
         status_output.status.success(),
         "toolbox status must prefer the canonical session-root record over conflicting flat compatibility files: {status_output:?}"
@@ -2783,29 +3069,75 @@ fn agent_toolbox_surfaces_prefer_canonical_session_roots_over_flat_compatibility
         Some("0195f8f1-7a34-7b7f-9c4d-9a7c2f5d6fb4")
     );
 
-    let env_output = fixture.run(&["agent", "toolbox", "env", "--json"]);
-    assert!(
-        env_output.status.success(),
-        "toolbox env must resolve from the same canonical session-root record chosen by toolbox status: {env_output:?}"
-    );
-    let env_json = parse_json_output(&env_output);
-    let expected_endpoint = expected_toolbox_endpoint(
-        &fixture.substrate_home,
-        "0195f8f1-7a34-7b7f-9c4d-9a7c2f5d6fb4",
-    );
+    if cfg!(target_os = "linux") {
+        assert_eq!(
+            toolbox_lane_has_only_empty_guard_layout(&fixture),
+            guard_after_status
+        );
+    }
+    let env_output = toolbox_lane_capture_cli(&fixture, "agent toolbox env --json", || {
+        fixture.run(&["agent", "toolbox", "env", "--json"])
+    });
+    let guard_after_env = toolbox_lane_has_only_empty_guard_layout(&fixture);
+    eprintln!("TOOLBOX_LANE_GUARD after toolbox env present={guard_after_env}");
+    if cfg!(target_os = "linux") {
+        assert_eq!(guard_after_env, guard_after_status);
+    }
     assert_eq!(
-        env_json
-            .pointer("/SUBSTRATE_AGENT_TOOLBOX_ENDPOINT")
-            .and_then(Value::as_str),
-        Some(expected_endpoint.as_str()),
-        "canonical participant and parent records must outrank conflicting flat compatibility files on both toolbox surfaces: {env_json}"
+        toolbox_lane_snapshot_diagnostics(&diagnostics_root),
+        diagnostics_before,
+        "toolbox env must preserve diagnostic bytes"
     );
+    if cfg!(target_os = "linux") {
+        assert_eq!(
+            status_json
+                .pointer("/eligibility/state")
+                .and_then(Value::as_str),
+            Some("dependency_unavailable")
+        );
+        assert!(status_json.get("endpoint").is_none_or(Value::is_null));
+        assert_eq!(
+            env_output.status.code(),
+            Some(3),
+            "legacy diagnostics must not authorize toolbox env: {env_output:?}"
+        );
+        assert!(env_output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&env_output.stderr)
+            .contains("legacy session projection has no exact current HSA toolbox authority"));
+    } else {
+        assert!(
+            env_output.status.success(),
+            "toolbox env must resolve the canonical legacy session: {env_output:?}"
+        );
+        let env_json = parse_json_output(&env_output);
+        let expected_endpoint = expected_toolbox_endpoint(
+            &fixture.substrate_home,
+            "0195f8f1-7a34-7b7f-9c4d-9a7c2f5d6fb4",
+        );
+        assert_eq!(
+            env_json
+                .pointer("/SUBSTRATE_AGENT_TOOLBOX_ENDPOINT")
+                .and_then(Value::as_str),
+            Some(expected_endpoint.as_str())
+        );
+    }
+    assert_eq!(
+        toolbox_lane_snapshot_diagnostics(&diagnostics_root),
+        diagnostics_before,
+        "diagnostic reads must preserve every legacy artifact byte"
+    );
+    if !cfg!(target_os = "linux") {
+        assert!(!guard_after_env);
+    }
 }
 
 #[test]
 fn agent_toolbox_surfaces_fall_back_to_flat_participant_when_canonical_root_is_incomplete() {
     let fixture = AgentSuccessorFixture::new();
-    fixture.init_workspace();
+    common::ensure_substrate_built();
+    toolbox_lane_capture_cli(&fixture, "workspace init --force", || {
+        fixture.init_workspace()
+    });
     fixture.seed_inventory_for_toolbox_contracts("uds");
     write_active_orchestration_session(
         &fixture,
@@ -2822,7 +3154,49 @@ fn agent_toolbox_surfaces_fall_back_to_flat_participant_when_canonical_root_is_i
         RuntimeParticipantOptions::host_orchestrator("running", true, "2026-04-06T00:00:02Z"),
     );
 
-    let status_output = fixture.run(&["agent", "toolbox", "status", "--json"]);
+    let diagnostics_root = fixture.substrate_home.join("run/agent-hub");
+    let diagnostics_before = toolbox_lane_snapshot_diagnostics(&diagnostics_root);
+    assert!(!fixture.substrate_home.join("authority-v1").exists());
+    assert!(!toolbox_lane_has_only_empty_guard_layout(&fixture));
+    let agent_status = toolbox_lane_capture_cli(&fixture, "agent status --json", || {
+        fixture.run(&["agent", "status", "--json"])
+    });
+    if cfg!(target_os = "linux") {
+        assert!(!toolbox_lane_has_only_empty_guard_layout(&fixture));
+    }
+    assert_eq!(
+        toolbox_lane_snapshot_diagnostics(&diagnostics_root),
+        diagnostics_before,
+        "agent status must preserve diagnostic bytes"
+    );
+    assert!(
+        agent_status.status.success(),
+        "diagnostic status: {agent_status:?}"
+    );
+    let agent_json = parse_json_output(&agent_status);
+    let sessions = agent_json["sessions"].as_array().expect("status sessions");
+    let selected = find_session_by_participant(sessions, "ash_flat_fallback");
+    assert_eq!(
+        selected
+            .pointer("/orchestration_session_id")
+            .and_then(Value::as_str),
+        Some("0195f8f1-7a34-7b7f-9c4d-9a7c2f5d6fb5"),
+        "the parent-only canonical root must use its flat participant: {agent_json}"
+    );
+
+    if cfg!(target_os = "linux") {
+        assert!(!toolbox_lane_has_only_empty_guard_layout(&fixture));
+    }
+    let status_output = toolbox_lane_capture_cli(&fixture, "agent toolbox status --json", || {
+        fixture.run(&["agent", "toolbox", "status", "--json"])
+    });
+    let guard_after_status = toolbox_lane_has_only_empty_guard_layout(&fixture);
+    eprintln!("TOOLBOX_LANE_GUARD after toolbox status present={guard_after_status}");
+    assert_eq!(
+        toolbox_lane_snapshot_diagnostics(&diagnostics_root),
+        diagnostics_before,
+        "toolbox status must preserve diagnostic bytes"
+    );
     assert!(
         status_output.status.success(),
         "toolbox status must keep the flat compatibility participant fallback when the canonical session root is parent-only: {status_output:?}"
@@ -2835,23 +3209,66 @@ fn agent_toolbox_surfaces_fall_back_to_flat_participant_when_canonical_root_is_i
         Some("0195f8f1-7a34-7b7f-9c4d-9a7c2f5d6fb5")
     );
 
-    let env_output = fixture.run(&["agent", "toolbox", "env", "--json"]);
-    assert!(
-        env_output.status.success(),
-        "toolbox env must share the same flat compatibility fallback when the canonical participant is missing: {env_output:?}"
-    );
-    let env_json = parse_json_output(&env_output);
-    let expected_endpoint = expected_toolbox_endpoint(
-        &fixture.substrate_home,
-        "0195f8f1-7a34-7b7f-9c4d-9a7c2f5d6fb5",
-    );
+    if cfg!(target_os = "linux") {
+        assert_eq!(
+            toolbox_lane_has_only_empty_guard_layout(&fixture),
+            guard_after_status
+        );
+    }
+    let env_output = toolbox_lane_capture_cli(&fixture, "agent toolbox env --json", || {
+        fixture.run(&["agent", "toolbox", "env", "--json"])
+    });
+    let guard_after_env = toolbox_lane_has_only_empty_guard_layout(&fixture);
+    eprintln!("TOOLBOX_LANE_GUARD after toolbox env present={guard_after_env}");
+    if cfg!(target_os = "linux") {
+        assert_eq!(guard_after_env, guard_after_status);
+    }
     assert_eq!(
-        env_json
-            .pointer("/SUBSTRATE_AGENT_TOOLBOX_ENDPOINT")
-            .and_then(Value::as_str),
-        Some(expected_endpoint.as_str()),
-        "flat compatibility participant fallback must stay readable when the canonical root is incomplete: {env_json}"
+        toolbox_lane_snapshot_diagnostics(&diagnostics_root),
+        diagnostics_before,
+        "toolbox env must preserve diagnostic bytes"
     );
+    if cfg!(target_os = "linux") {
+        assert_eq!(
+            status_json
+                .pointer("/eligibility/state")
+                .and_then(Value::as_str),
+            Some("dependency_unavailable")
+        );
+        assert!(status_json.get("endpoint").is_none_or(Value::is_null));
+        assert_eq!(
+            env_output.status.code(),
+            Some(3),
+            "flat fallback must not authorize toolbox env: {env_output:?}"
+        );
+        assert!(env_output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&env_output.stderr)
+            .contains("legacy session projection has no exact current HSA toolbox authority"));
+    } else {
+        assert!(
+            env_output.status.success(),
+            "toolbox env must resolve the flat legacy fallback: {env_output:?}"
+        );
+        let env_json = parse_json_output(&env_output);
+        let expected_endpoint = expected_toolbox_endpoint(
+            &fixture.substrate_home,
+            "0195f8f1-7a34-7b7f-9c4d-9a7c2f5d6fb5",
+        );
+        assert_eq!(
+            env_json
+                .pointer("/SUBSTRATE_AGENT_TOOLBOX_ENDPOINT")
+                .and_then(Value::as_str),
+            Some(expected_endpoint.as_str())
+        );
+    }
+    assert_eq!(
+        toolbox_lane_snapshot_diagnostics(&diagnostics_root),
+        diagnostics_before,
+        "diagnostic reads must preserve every legacy artifact byte"
+    );
+    if !cfg!(target_os = "linux") {
+        assert!(!guard_after_env);
+    }
 }
 
 #[test]
@@ -3860,7 +4277,10 @@ fn agent_status_json_surfaces_awaiting_attention_fields_from_parent_session_trut
 fn agent_status_json_derives_awaiting_attention_from_obligation_projection() {
     let authority_env = AuthorityEnvGuard::preserve();
     let fixture = AgentSuccessorFixture::new();
-    fixture.init_workspace();
+    common::ensure_substrate_built();
+    toolbox_lane_capture_cli(&fixture, "workspace init --force", || {
+        fixture.init_workspace()
+    });
     fixture.seed_inventory_for_list_and_status_contracts();
     write_runtime_participant(
         &fixture,
@@ -3891,14 +4311,29 @@ fn agent_status_json_derives_awaiting_attention_from_obligation_projection() {
     );
 
     authority_env.install_home(&fixture.substrate_home);
-    let persist_result =
-        substrate_shell::execution::agent_dev_support::persist_runtime_alert_for_dev_support(
-            "0195f8f1-7a34-7b7f-9c4d-9a7c2f5d6fbd",
-            "obl_attention",
-            Some("attention needed from obligation projection".to_string()),
-        );
-    persist_result.expect("persist runtime alert obligation");
-    let output = fixture.run(&["agent", "status", "--json"]);
+    // A3 diagnostic input only: this is not HSA or a C1 materialization.
+    assert!(!fixture.substrate_home.join("authority-v1").exists());
+    let diagnostics_root = fixture.substrate_home.join("run/agent-hub");
+    let obligation = diagnostics_root
+        .join("sessions/0195f8f1-7a34-7b7f-9c4d-9a7c2f5d6fbd/obligations/obl_attention.json");
+    write_json_file(
+        &obligation,
+        &json!({
+            "orchestration_session_id": "0195f8f1-7a34-7b7f-9c4d-9a7c2f5d6fbd",
+            "obligation_id": "obl_attention",
+            "kind": "runtime_alert",
+            "attention_required": true,
+            "state": "pending",
+            "attach_state": "eligible",
+            "created_at": "2026-04-05T00:00:06Z",
+            "updated_at": "2026-04-05T00:00:06Z",
+            "summary": "attention needed from obligation projection"
+        }),
+    );
+    let diagnostics_before = toolbox_lane_snapshot_diagnostics(&diagnostics_root);
+    let output = toolbox_lane_capture_cli(&fixture, "agent status --json", || {
+        fixture.run(&["agent", "status", "--json"])
+    });
     assert!(
         output.status.success(),
         "agent status should project detached attention from obligation truth: {output:?}"
@@ -3919,6 +4354,12 @@ fn agent_status_json_derives_awaiting_attention_from_obligation_projection() {
             .and_then(Value::as_u64),
         Some(1)
     );
+    assert_eq!(
+        toolbox_lane_snapshot_diagnostics(&diagnostics_root),
+        diagnostics_before,
+        "status must not mutate diagnostic inputs"
+    );
+    assert!(!fixture.substrate_home.join("authority-v1").exists());
 }
 
 #[test]
