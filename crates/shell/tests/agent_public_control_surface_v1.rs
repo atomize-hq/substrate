@@ -7572,14 +7572,539 @@ fn public_start_fails_closed_when_bootstrap_detaches_before_startup_stabilizes()
     );
 }
 
+#[cfg(target_os = "linux")]
+fn write_case8_fake_with_exit_observer(dir: &Path) -> PathBuf {
+    let path = write_fake_codex_script_exit_after_startup_prompt(dir);
+    let script = fs::read_to_string(&path).expect("read original case8 fake");
+    let terminal = "  printf '{\"type\":\"turn.completed\",\"thread_id\":\"thread-test\",\"turn_id\":\"turn-1\"}\\r\\n'\n";
+    assert_eq!(script.matches(terminal).count(), 1);
+    let observe = "  printf '%s %s\\n' \"$$\" \"$PPID\" > \"$SCRIPT_DIR/case8-owner-ready\"\n  IFS= read -r _ < \"$SCRIPT_DIR/case8-owner-release\"\n";
+    fs::write(
+        &path,
+        script.replacen(terminal, &format!("{observe}{terminal}"), 1),
+    )
+    .expect("write case8 observer handshake");
+    path
+}
+
+// Observe the same actor-owned CLI path around Start; this does not make exec atomic.
+#[cfg(target_os = "linux")]
+fn case8_capture_cli_image(stage: &str) -> Value {
+    use sha2::{Digest as _, Sha256};
+    use std::io::Read as _;
+
+    let path = fs::canonicalize(binary_path()).expect("resolve own per-run CLI image");
+    let mut file = fs::File::open(&path).expect("open own per-run CLI image");
+    let before = file.metadata().expect("inspect open CLI image");
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .expect("hash own per-run CLI image");
+    let after = file.metadata().expect("reinspect open CLI image");
+    let named = fs::metadata(&path).expect("inspect named CLI image");
+    assert!(before.is_file());
+    assert_eq!(
+        (before.dev(), before.ino(), before.len()),
+        (after.dev(), after.ino(), after.len())
+    );
+    assert_eq!(
+        (before.dev(), before.ino(), before.len()),
+        (named.dev(), named.ino(), named.len())
+    );
+    let image = json!({"path": path, "device": before.dev(), "inode": before.ino(), "uid": before.uid(), "length": before.len(), "sha256": format!("{:x}", Sha256::digest(&bytes))});
+    println!("CASE8_CLI_IMAGE {stage} {image}");
+    image
+}
+
+#[cfg(target_os = "linux")]
+fn case8_start_with_observed_owner_exit(fixture: &AgentControlFixture) -> Output {
+    use std::io::Read as _;
+    use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd};
+
+    ensure_substrate_built();
+    let dir = fixture.fake_codex.parent().expect("fake directory");
+    let ready_path = dir.join("case8-owner-ready");
+    let release_path = dir.join("case8-owner-release");
+    for path in [&ready_path, &release_path] {
+        nix::unistd::mkfifo(
+            path,
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        )
+        .expect("create case8 observer FIFO");
+    }
+    let mut ready = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(ready_path)
+        .expect("open ready FIFO");
+    let mut release = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(release_path)
+        .expect("open release FIFO");
+    let image_before = case8_capture_cli_image("before");
+    let child = std::process::Command::new(binary_path())
+        .env("TMPDIR", support::common::shared_tmpdir())
+        .env_remove("SHIM_ORIGINAL_PATH")
+        .env_remove("SUBSTRATE_WORLD")
+        .env_remove("SUBSTRATE_WORLD_ENABLED")
+        .env_remove("SUBSTRATE_WORLD_ID")
+        .env("SUBSTRATE_OVERRIDE_WORLD", "disabled")
+        .env("HOME", &fixture.home)
+        .env("USERPROFILE", &fixture.home)
+        .env("SUBSTRATE_HOME", &fixture.substrate_home)
+        .env(
+            "SUBSTRATE_WORLD_DEPS_GUEST_BIN_DIR",
+            &fixture.fake_world_deps_bin,
+        )
+        .env("SUBSTRATE_MANAGER_MANIFEST", manager_manifest_path())
+        .env("SHIM_TRACE_LOG", fixture.trace_path())
+        .arg("--install-prefix")
+        .arg(&fixture.substrate_home)
+        .current_dir(&fixture.workspace_root)
+        .args([
+            "agent",
+            "start",
+            "--backend",
+            "cli:codex-host",
+            "--prompt",
+            "hello from parked start",
+            "--json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn original case8 Start");
+    let mut ready_poll = [nix::poll::PollFd::new(
+        ready.as_fd(),
+        nix::poll::PollFlags::POLLIN,
+    )];
+    assert_eq!(
+        nix::poll::poll(&mut ready_poll, 30_000_u16).expect("wait for exact fake handshake"),
+        1
+    );
+    let mut bytes = [0_u8; 32];
+    let n = ready.read(&mut bytes).expect("read helper parent PID");
+    let handshake = std::str::from_utf8(&bytes[..n]).expect("PID bytes");
+    let pids: Vec<i32> = handshake
+        .split_whitespace()
+        .map(|s| s.parse().expect("PID"))
+        .collect();
+    assert_eq!(pids.len(), 2, "fake and helper PIDs required");
+    let (fake_pid, pid) = (pids[0], pids[1]);
+    // Pin the handshake's helper before reading any identity attributes.
+    let descriptor = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    assert!(
+        descriptor >= 0,
+        "pidfd_open failed: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: a successful pidfd_open returns a new owned descriptor.
+    let pidfd = unsafe { OwnedFd::from_raw_fd(descriptor as i32) };
+    let mut live_poll = [nix::poll::PollFd::new(
+        pidfd.as_fd(),
+        nix::poll::PollFlags::POLLIN,
+    )];
+    assert_eq!(
+        nix::poll::poll(&mut live_poll, 0_u8).expect("check live helper"),
+        0
+    );
+    let fake_stat =
+        fs::read_to_string(format!("/proc/{fake_pid}/stat")).expect("read live fake stat");
+    let fake_tail = fake_stat.rsplit_once(')').expect("fake stat comm").1;
+    let fake_parent: i32 = fake_tail
+        .split_whitespace()
+        .nth(1)
+        .expect("fake parent")
+        .parse()
+        .expect("parent PID");
+    let fake_cmd = fs::read(format!("/proc/{fake_pid}/cmdline")).expect("read live fake command");
+    let fake_path = fixture.fake_codex.to_str().expect("fake path UTF-8");
+    assert!(
+        case8_matches_fake_identity(fake_parent, pid, &fake_cmd, fake_path.as_bytes()),
+        "the live exact fake must remain the pinned helper's child"
+    );
+    assert!(
+        !case8_matches_fake_identity(fake_parent, pid + 1, &fake_cmd, fake_path.as_bytes()),
+        "wrong helper identity must be rejected"
+    );
+    assert!(
+        !case8_matches_fake_identity(fake_parent, pid, &fake_cmd, b"/not-the-fixture/fake"),
+        "wrong fake identity must be rejected"
+    );
+    let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+    let cmdline = fs::read(proc_dir.join("cmdline")).expect("read live helper command");
+    assert!(cmdline
+        .split(|byte| *byte == 0)
+        .any(|arg| arg == b"__owner-helper"));
+    assert_eq!(
+        fs::read_link(proc_dir.join("exe")).expect("read live helper executable"),
+        fs::canonicalize(binary_path()).expect("canonical CLI")
+    );
+    let environment = fs::read(proc_dir.join("environ")).expect("read live helper environment");
+    let expected_home = format!("SUBSTRATE_HOME={}", fixture.substrate_home.display());
+    assert!(environment
+        .split(|byte| *byte == 0)
+        .any(|entry| entry == expected_home.as_bytes()));
+    let root = read_json_file(
+        &fixture
+            .substrate_home
+            .join("authority-v1/state-root-v1.json"),
+    );
+    let sessions = root["session_namespace_map"]
+        .as_object()
+        .expect("live fixture sessions");
+    assert_eq!(
+        sessions.len(),
+        1,
+        "the observed helper must have one exact fixture session"
+    );
+    let (observed_session, observed_record) = sessions.iter().next().expect("live fixture session");
+    assert_eq!(observed_record["kind"].as_str(), Some("Authority"));
+    let observed_participant = observed_record
+        .pointer("/value/active_authoritative_participant_id")
+        .and_then(Value::as_str)
+        .expect("live fixture participant")
+        .to_owned();
+    let observed_session = observed_session.to_owned();
+    assert_eq!(
+        nix::poll::poll(&mut live_poll, 0_u8).expect("recheck live helper"),
+        0
+    );
+    let fake_stat_after =
+        fs::read_to_string(format!("/proc/{fake_pid}/stat")).expect("recheck live fake");
+    let parent_after: i32 = fake_stat_after
+        .rsplit_once(')')
+        .expect("fake stat comm")
+        .1
+        .split_whitespace()
+        .nth(1)
+        .expect("fake parent")
+        .parse()
+        .expect("parent PID");
+    assert_eq!(
+        parent_after, pid,
+        "fake must remain a child through identity validation"
+    );
+    writeln!(release, "release").expect("release original terminal frame");
+    let output = child.wait_with_output().expect("wait for original Start");
+    let mut exit_poll = [nix::poll::PollFd::new(
+        pidfd.as_fd(),
+        nix::poll::PollFlags::POLLIN,
+    )];
+    assert_eq!(
+        nix::poll::poll(&mut exit_poll, 30_000_u16).expect("wait for owned helper exit"),
+        1,
+        "exact owner helper did not exit"
+    );
+    assert!(
+        exit_poll[0]
+            .revents()
+            .is_some_and(|events| events.contains(nix::poll::PollFlags::POLLIN)),
+        "pidfd must report the exact helper's exit"
+    );
+    let (wait_pid, wait_code, wait_status) =
+        case8_wait_pidfd(pidfd.as_raw_fd()).expect("wait for adopted exact helper by pidfd");
+    assert_eq!(wait_pid, pid, "waited helper must match pinned identity");
+    assert!(
+        case8_successful_exit(wait_code, wait_status),
+        "helper closeout failed: code={wait_code} status={wait_status}"
+    );
+    let image_after = case8_capture_cli_image("after");
+    assert_eq!(
+        image_before, image_after,
+        "actor-owned CLI image changed across Start and helper closeout"
+    );
+    assert!(
+        output.status.success(),
+        "observed case8 Start must succeed: {output:?}"
+    );
+    let records = parse_ndjson_output(&output);
+    let completed = find_ndjson_record(&records, "completed");
+    assert_eq!(
+        completed["orchestration_session_id"].as_str(),
+        Some(observed_session.as_str())
+    );
+    assert_eq!(
+        completed["participant_id"].as_str(),
+        Some(observed_participant.as_str())
+    );
+    eprintln!(
+        "CASE8_OWNER_EXIT pid={pid} exact_fixture_home={} session={observed_session} participant={observed_participant} observed_with=pidfd wait_code={wait_code} wait_status={wait_status}",
+        fixture.substrate_home.display(),
+    );
+    output
+}
+
+#[cfg(target_os = "linux")]
+fn case8_matches_fake_identity(
+    parent: i32,
+    helper: i32,
+    cmdline: &[u8],
+    expected_fake: &[u8],
+) -> bool {
+    parent == helper && cmdline.split(|b| *b == 0).any(|arg| arg == expected_fake)
+}
+
+#[cfg(target_os = "linux")]
+fn case8_wait_pidfd(fd: i32) -> std::io::Result<(i32, i32, i32)> {
+    // SAFETY: waitid initializes siginfo for the exact pidfd and WEXITED event.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::waitid(libc::P_PIDFD, fd as libc::id_t, &mut info, libc::WEXITED) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: a successful WEXITED wait initialized the child status fields.
+    Ok((unsafe { info.si_pid() }, info.si_code, unsafe {
+        info.si_status()
+    }))
+}
+
+#[cfg(target_os = "linux")]
+fn case8_successful_exit(code: i32, status: i32) -> bool {
+    code == libc::CLD_EXITED && status == 0
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn case8_wait_status_rejects_nonzero_and_reaped_child() {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    let mut child = std::process::Command::new("/bin/sh")
+        .args(["-c", "exit 7"])
+        .spawn()
+        .expect("spawn owned child");
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0) };
+    assert!(fd >= 0, "pidfd_open: {}", std::io::Error::last_os_error());
+    // SAFETY: pidfd_open produced a fresh descriptor.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+    let (pid, code, status) = case8_wait_pidfd(fd.as_raw_fd()).expect("wait owned child");
+    assert_eq!(pid, child.id() as i32);
+    assert_eq!((code, status), (libc::CLD_EXITED, 7));
+    assert!(!case8_successful_exit(code, status));
+    assert!(!case8_successful_exit(libc::CLD_KILLED, 0));
+    assert_eq!(
+        case8_wait_pidfd(fd.as_raw_fd())
+            .expect_err("reaped child must fail")
+            .raw_os_error(),
+        Some(libc::ECHILD)
+    );
+    assert_eq!(
+        child
+            .wait()
+            .expect_err("reaped child handle must fail")
+            .raw_os_error(),
+        Some(libc::ECHILD)
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn case8_owner_readback(fixture: &AgentControlFixture, session: &str, participant: &str) -> Value {
+    case8_run_handoff(
+        fixture,
+        session,
+        participant,
+        "case8_exact_fixture_materialized_readback",
+        "CASE8_OWNER_READBACK=",
+        None,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn case8_run_handoff(
+    fixture: &AgentControlFixture,
+    session: &str,
+    participant: &str,
+    test_name: &str,
+    marker: &str,
+    operation: Option<&str>,
+) -> Value {
+    use sha2::{Digest as _, Sha256};
+    use std::io::Read as _;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    let build = std::process::Command::new("cargo")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args([
+            "test",
+            "-p",
+            "shell",
+            "--lib",
+            "--no-run",
+            "--locked",
+            "--offline",
+            "--message-format=json",
+        ])
+        .output()
+        .expect("build same-crate readback test");
+    assert!(build.status.success(), "readback build failed: {build:?}");
+    let executable = String::from_utf8(build.stdout)
+        .expect("cargo JSON output")
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find_map(|message| {
+            (message["reason"] == "compiler-artifact"
+                && message["target"]["kind"]
+                    .as_array()
+                    .is_some_and(|kinds| kinds.iter().any(|kind| kind == "lib"))
+                && message["profile"]["test"] == true)
+                .then(|| message["executable"].as_str().map(str::to_owned))
+                .flatten()
+        })
+        .expect("same-crate test executable");
+    let binary_hash = format!(
+        "{:x}",
+        Sha256::digest(fs::read(&executable).expect("read test executable"))
+    );
+    let full_test_name = format!(
+        "execution::agent_runtime::obligation_ledger::direct_host_inbox::tests::{test_name}"
+    );
+    let (mut sender, receiver) = UnixStream::pair().expect("create case8 handoff pair");
+    let request = json!({"home": fixture.substrate_home, "session": session, "participant": participant, "operation": operation});
+    let bytes = serde_json::to_vec(&request).expect("encode exact readback identity");
+    assert!((1..=8192).contains(&bytes.len()));
+    let header = (bytes.len() as u32).to_be_bytes();
+    sender
+        .write_all(&header[..1])
+        .expect("send first frame fragment");
+    let input: OwnedFd = receiver.into();
+    let mut child = std::process::Command::new(&executable)
+        .args([
+            full_test_name.as_str(),
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .stdin(Stdio::from(input))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn exact readback test");
+    let mut stdout = std::io::BufReader::new(child.stdout.take().expect("readback stdout"));
+    let mut prefix = String::new();
+    loop {
+        let mut line = String::new();
+        assert!(
+            stdout
+                .read_line(&mut line)
+                .expect("read frame acknowledgement")
+                > 0,
+            "readback closed before frame acknowledgement"
+        );
+        let ready = line.contains("CASE8_FRAME_FIRST_BYTE");
+        prefix.push_str(&line);
+        if ready {
+            break;
+        }
+    }
+    sender
+        .write_all(&header[1..])
+        .expect("send remaining frame header");
+    let midpoint = bytes.len() / 2;
+    sender
+        .write_all(&bytes[..midpoint])
+        .expect("send first request fragment");
+    sender
+        .write_all(&bytes[midpoint..])
+        .expect("send remaining request fragment");
+    let mut rest = String::new();
+    stdout
+        .read_to_string(&mut rest)
+        .expect("read completed handoff output");
+    let output = child.wait_with_output().expect("wait for readback");
+    drop(sender);
+    assert!(output.status.success(), "owner readback failed: {output:?}");
+    assert_eq!(
+        binary_hash,
+        format!(
+            "{:x}",
+            Sha256::digest(fs::read(&executable).expect("reread test executable"))
+        )
+    );
+    let stdout = format!("{prefix}{rest}");
+    let json = stdout
+        .lines()
+        .find_map(|line| line.split_once(marker).map(|(_, value)| value))
+        .expect("exact owner readback marker");
+    let result: Value = serde_json::from_str(json).expect("owner readback JSON");
+    eprintln!(
+        "CASE8_HANDOFF test={test_name} executable={} sha256={binary_hash} result={result}",
+        fs::canonicalize(&executable)
+            .expect("readback executable realpath")
+            .display()
+    );
+    result
+}
+
 #[test]
 #[serial]
 fn public_start_persists_detached_session_when_hidden_owner_helper_exits() {
+    #[cfg(target_os = "linux")]
+    {
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "case8_isolated_start_closeout_witness",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .output()
+            .expect("run isolated case8 witness");
+        assert!(
+            output.status.success(),
+            "isolated witness failed: {output:?}"
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            stdout.matches("CASE8_ISOLATED_WITNESS_COMPLETED").count(),
+            1,
+            "exact witness must complete once: {output:?}"
+        );
+        print!("{}", stdout);
+        eprint!("{}", String::from_utf8_lossy(&output.stderr));
+    }
+    #[cfg(not(target_os = "linux"))]
+    case8_assert_original_start();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "run only as an isolated exact libtest subprocess"]
+fn case8_isolated_start_closeout_witness() {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    assert_eq!(
+        args,
+        [
+            "case8_isolated_start_closeout_witness",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1"
+        ]
+    );
+    // SAFETY: this isolated process owns its descendants; no primary libtest process is changed.
+    assert_eq!(
+        unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) },
+        0,
+        "set subreaper: {}",
+        std::io::Error::last_os_error()
+    );
+    case8_assert_original_start();
+    println!("CASE8_ISOLATED_WITNESS_COMPLETED");
+}
+
+fn case8_assert_original_start() {
+    #[cfg(not(target_os = "linux"))]
     let fixture =
         AgentControlFixture::new_with_fake_codex(write_fake_codex_script_exit_after_startup_prompt);
+    #[cfg(target_os = "linux")]
+    let fixture = AgentControlFixture::new_with_fake_codex(write_case8_fake_with_exit_observer);
     fixture.init_workspace();
     fixture.write_runtime_inventory(false);
+    admit_controlled_gateway_fixture(&fixture, true);
 
+    #[cfg(target_os = "linux")]
+    let start_output = case8_start_with_observed_owner_exit(&fixture);
+    #[cfg(not(target_os = "linux"))]
     let start_output = fixture.run(&[
         "agent",
         "start",
@@ -7596,6 +8121,14 @@ fn public_start_persists_detached_session_when_hidden_owner_helper_exits() {
     let start_records = parse_ndjson_output(&start_output);
     let start_json = find_ndjson_record(&start_records, "completed");
     assert_empty_warnings(start_json);
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(start_json["state"].as_str(), Some("active"));
+        assert_eq!(
+            start_json["session_posture"].as_str(),
+            Some("detached_reattachable")
+        );
+    }
 
     let orchestration_session_id = start_json["orchestration_session_id"]
         .as_str()
@@ -7606,70 +8139,146 @@ fn public_start_persists_detached_session_when_hidden_owner_helper_exits() {
         .expect("start participant id")
         .to_string();
 
-    let persisted_session = fixture.load_orchestration_session(&orchestration_session_id);
-    assert_eq!(
-        persisted_session.get("state").and_then(Value::as_str),
-        Some("active")
-    );
-    assert_eq!(
-        persisted_session.get("posture").and_then(Value::as_str),
-        Some("parked_resumable"),
-        "stored session must already be detached-normalized before any later reattach"
-    );
-    assert_eq!(
-        persisted_session
-            .get("active_session_handle_id")
-            .and_then(Value::as_str),
-        Some(participant_id.as_str())
-    );
-    assert!(persisted_session
-        .get("attached_participant_id")
-        .is_none_or(Value::is_null));
-    assert_eq!(
-        persisted_session
-            .get("pending_inbox_count")
-            .and_then(Value::as_u64),
-        Some(0)
-    );
-    assert_eq!(
-        persisted_session
-            .get("shell_owner_pid")
-            .and_then(Value::as_u64),
-        Some(0),
-        "detached normalization must clear the dead helper pid from persisted session truth"
-    );
-    assert!(persisted_session
-        .get("closed_at")
-        .is_none_or(Value::is_null));
+    #[cfg(target_os = "linux")]
+    {
+        let read = case8_owner_readback(&fixture, &orchestration_session_id, &participant_id);
+        assert_eq!(
+            read["session"].as_str(),
+            Some(orchestration_session_id.as_str())
+        );
+        assert_eq!(read["participant"].as_str(), Some(participant_id.as_str()));
+        assert_eq!(
+            read["materialized_pending_local_attention"].as_u64(),
+            Some(0)
+        );
+        let authority = fixture.load_hsa_authority(&orchestration_session_id);
+        assert_eq!(
+            authority
+                .pointer("/lifecycle_posture/kind")
+                .and_then(Value::as_str),
+            Some("ParkedResumable")
+        );
+        assert_eq!(
+            authority["active_authoritative_participant_id"].as_str(),
+            Some(participant_id.as_str())
+        );
+        assert_eq!(
+            authority["authority_revision"].as_u64(),
+            read["authority_revision"].as_u64()
+        );
+        let handles = authority["internal_resume_handle_refs"]
+            .as_array()
+            .expect("resume handles");
+        let handle_ref = handles.last().expect("settled handle");
+        assert_eq!(
+            handle_ref, &read["settlement_ref"],
+            "the current handle must be the exact delivered Start settlement"
+        );
+        use sha2::{Digest as _, Sha256};
+        let version = handle_ref["schema_version"]
+            .as_u64()
+            .expect("handle version");
+        let id = handle_ref["ref_id"].as_str().expect("handle id");
+        let bytes = fs::read(fixture.substrate_home.join(format!(
+            "authority-v1/objects/resume-handle/v{version}/{id}.obj"
+        )))
+        .expect("read settled handle");
+        assert_eq!(
+            Some(format!("{:x}", Sha256::digest(&bytes)).as_str()),
+            handle_ref
+                .pointer("/commitment/value/digest_hex")
+                .and_then(Value::as_str)
+        );
+        let handle = fixture.load_hsa_object(handle_ref);
+        assert_eq!(
+            handle.pointer("/state/kind").and_then(Value::as_str),
+            Some("Settled")
+        );
+        assert_eq!(
+            handle["orchestration_session_id"].as_str(),
+            Some(orchestration_session_id.as_str())
+        );
+        assert_eq!(
+            handle["participant_id"].as_str(),
+            Some(participant_id.as_str())
+        );
+        assert_eq!(
+            handle["internal_uaa_session_id"].as_str(),
+            Some("thread-test")
+        );
+        assert!(
+            !fixture.fake_codex_args_path(2).exists(),
+            "Start must execute only once"
+        );
+    }
 
-    let persisted_participant =
-        fixture.load_participant(&orchestration_session_id, &participant_id);
-    assert_eq!(
-        persisted_participant
-            .pointer("/internal/uaa_session_id")
-            .and_then(Value::as_str),
-        Some("thread-test"),
-        "detached normalization must preserve the durable internal.uaa_session_id"
-    );
-    assert_eq!(
-        persisted_participant
-            .pointer("/internal/shell_owner_pid")
-            .and_then(Value::as_u64),
-        Some(0),
-        "detached normalization must clear the dead helper pid from participant truth"
-    );
-    assert_eq!(
-        persisted_participant
-            .pointer("/internal/attached_client_present")
-            .and_then(Value::as_bool),
-        Some(false)
-    );
-    assert_eq!(
-        persisted_participant
-            .pointer("/internal/resume_eligible")
-            .and_then(Value::as_bool),
-        Some(true)
-    );
+    #[cfg(not(target_os = "linux"))]
+    {
+        let persisted_session = fixture.load_orchestration_session(&orchestration_session_id);
+        assert_eq!(
+            persisted_session.get("state").and_then(Value::as_str),
+            Some("active")
+        );
+        assert_eq!(
+            persisted_session.get("posture").and_then(Value::as_str),
+            Some("parked_resumable"),
+            "stored session must already be detached-normalized before any later reattach"
+        );
+        assert_eq!(
+            persisted_session
+                .get("active_session_handle_id")
+                .and_then(Value::as_str),
+            Some(participant_id.as_str())
+        );
+        assert!(persisted_session
+            .get("attached_participant_id")
+            .is_none_or(Value::is_null));
+        assert_eq!(
+            persisted_session
+                .get("pending_inbox_count")
+                .and_then(Value::as_u64),
+            Some(0)
+        );
+        assert_eq!(
+            persisted_session
+                .get("shell_owner_pid")
+                .and_then(Value::as_u64),
+            Some(0),
+            "detached normalization must clear the dead helper pid from persisted session truth"
+        );
+        assert!(persisted_session
+            .get("closed_at")
+            .is_none_or(Value::is_null));
+
+        let persisted_participant =
+            fixture.load_participant(&orchestration_session_id, &participant_id);
+        assert_eq!(
+            persisted_participant
+                .pointer("/internal/uaa_session_id")
+                .and_then(Value::as_str),
+            Some("thread-test"),
+            "detached normalization must preserve the durable internal.uaa_session_id"
+        );
+        assert_eq!(
+            persisted_participant
+                .pointer("/internal/shell_owner_pid")
+                .and_then(Value::as_u64),
+            Some(0),
+            "detached normalization must clear the dead helper pid from participant truth"
+        );
+        assert_eq!(
+            persisted_participant
+                .pointer("/internal/attached_client_present")
+                .and_then(Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            persisted_participant
+                .pointer("/internal/resume_eligible")
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+    }
 }
 
 #[test]
@@ -7811,6 +8420,257 @@ fn detached_pending_inbox_normalizes_to_awaiting_attention() {
             .and_then(Value::as_u64),
         Some(1)
     );
+}
+
+#[cfg(target_os = "linux")]
+fn case8_fixture_bytes(fixture: &AgentControlFixture) -> BTreeMap<PathBuf, String> {
+    use sha2::{Digest as _, Sha256};
+    let mut result = BTreeMap::new();
+    let mut pending = vec![
+        fixture.substrate_home.join("authority-v1"),
+        fixture.substrate_home.join("direct-host-inbox-ledger-v1"),
+        fixture.substrate_home.join("host_inbox"),
+    ];
+    while let Some(path) = pending.pop() {
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                result.insert(
+                    path.strip_prefix(&fixture.substrate_home)
+                        .expect("fixture path")
+                        .to_owned(),
+                    "absent".to_string(),
+                );
+                continue;
+            }
+            Err(error) => panic!("inspect fixture state: {error}"),
+        };
+        let value = if metadata.file_type().is_symlink() {
+            format!(
+                "link:{}",
+                fs::read_link(&path).expect("read link").display()
+            )
+        } else if metadata.is_dir() {
+            pending.extend(
+                fs::read_dir(&path)
+                    .expect("read fixture directory")
+                    .map(|entry| entry.expect("fixture entry").path()),
+            );
+            "directory".to_string()
+        } else {
+            format!(
+                "{:x}",
+                Sha256::digest(fs::read(&path).expect("read fixture file"))
+            )
+        };
+        result.insert(
+            path.strip_prefix(&fixture.substrate_home)
+                .expect("fixture path")
+                .to_owned(),
+            format!(
+                "{value}:{}:{}:{:o}",
+                metadata.uid(),
+                metadata.gid(),
+                metadata.mode()
+            ),
+        );
+    }
+    result
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn case8_other_fixture_write_request_is_refused() {
+    let fixture =
+        AgentControlFixture::new_with_fake_codex(write_fake_codex_script_with_finite_start);
+    fixture.init_workspace();
+    fixture.write_runtime_inventory(false);
+    admit_controlled_gateway_fixture(&fixture, true);
+    let output = fixture.run(&[
+        "agent",
+        "start",
+        "--backend",
+        "cli:codex-host",
+        "--prompt",
+        "separate case8 refusal fixture",
+        "--json",
+    ]);
+    assert!(
+        output.status.success(),
+        "separate fixture Start: {output:?}"
+    );
+    let records = parse_ndjson_output(&output);
+    let completed = find_ndjson_record(&records, "completed");
+    let session = completed["orchestration_session_id"]
+        .as_str()
+        .expect("session");
+    let participant = completed["participant_id"].as_str().expect("participant");
+    let current = case8_owner_readback(&fixture, session, participant);
+    assert_eq!(
+        current["materialized_pending_local_attention"].as_u64(),
+        Some(0)
+    );
+    let before = case8_fixture_bytes(&fixture);
+    let rejected = case8_run_handoff(
+        &fixture,
+        session,
+        participant,
+        "case8_exact_fixture_materialized_readback",
+        "CASE8_WRITE_REJECTED=",
+        Some("publish"),
+    );
+    assert_eq!(rejected["refused"].as_bool(), Some(true));
+    assert_eq!(
+        case8_fixture_bytes(&fixture),
+        before,
+        "write refusal must leave the other fixture untouched"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn case8_owned_nonempty_pending_count() {
+    use sha2::{Digest as _, Sha256};
+    fn read_marker(reader: &mut impl BufRead, marker: &str) -> String {
+        loop {
+            let mut line = String::new();
+            assert!(
+                reader.read_line(&mut line).expect("read owner fixture") > 0,
+                "fixture ended before {marker}"
+            );
+            if let Some((_, value)) = line.split_once(marker) {
+                return value.trim().to_owned();
+            }
+        }
+    }
+    let build = std::process::Command::new("cargo")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args([
+            "test",
+            "-p",
+            "shell",
+            "--lib",
+            "--no-run",
+            "--locked",
+            "--offline",
+            "--message-format=json",
+        ])
+        .output()
+        .expect("build same-crate owned fixture");
+    assert!(build.status.success(), "owned fixture build: {build:?}");
+    let executable = String::from_utf8(build.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find_map(|m| {
+            (m["reason"] == "compiler-artifact"
+                && m["target"]["kind"]
+                    .as_array()
+                    .is_some_and(|k| k.iter().any(|v| v == "lib"))
+                && m["profile"]["test"] == true)
+                .then(|| m["executable"].as_str().map(str::to_owned))
+                .flatten()
+        })
+        .expect("owned fixture executable");
+    let digest = format!("{:x}", Sha256::digest(fs::read(&executable).unwrap()));
+    let mut child = std::process::Command::new(&executable).args([
+        "execution::agent_runtime::obligation_ledger::direct_host_inbox::tests::case8_owned_materialized_producer",
+        "--exact", "--nocapture", "--test-threads=1"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().expect("spawn owned fixture");
+    let mut input = child.stdin.take().unwrap();
+    let mut output = std::io::BufReader::new(child.stdout.take().unwrap());
+    let trigger = b"case8-owned-producer-v1";
+    let header = (trigger.len() as u32).to_be_bytes();
+    input.write_all(&header[..1]).unwrap();
+    input.flush().unwrap();
+    read_marker(&mut output, "CASE8_FRAME_FIRST_BYTE");
+    input.write_all(&header[1..]).unwrap();
+    input.write_all(trigger).unwrap();
+    input.flush().unwrap();
+    let owned_home = PathBuf::from(read_marker(&mut output, "CASE8_OWN_HOME="));
+    let mut fixture =
+        AgentControlFixture::new_with_fake_codex(write_fake_codex_script_with_finite_start);
+    // The fixture's unused home is task-created. Keep it outside the private
+    // supervisor's `s` discovery before selecting the producer-owned home.
+    fs::rename(
+        &fixture.substrate_home,
+        fixture.substrate_home.with_file_name("unused"),
+    )
+    .expect("retire unused fixture home");
+    fixture.substrate_home = owned_home;
+    fs::create_dir_all(fixture.substrate_home.join("shims")).unwrap();
+    fs::write(fixture.substrate_home.join("trace.jsonl"), "").unwrap();
+    fixture.init_workspace();
+    fixture.write_runtime_inventory(false);
+    admit_controlled_gateway_fixture(&fixture, true);
+    let start = fixture.run(&[
+        "agent",
+        "start",
+        "--backend",
+        "cli:codex-host",
+        "--prompt",
+        "case8 owned start",
+        "--json",
+    ]);
+    assert!(start.status.success(), "actual owned Start: {start:?}");
+    let records = parse_ndjson_output(&start);
+    let completed = find_ndjson_record(&records, "completed");
+    let session = completed["orchestration_session_id"]
+        .as_str()
+        .expect("session");
+    let participant = completed["participant_id"].as_str().expect("participant");
+    writeln!(
+        input,
+        "{}",
+        json!({"session": session, "participant": participant})
+    )
+    .unwrap();
+    input.flush().unwrap();
+    let receipt: Value =
+        serde_json::from_str(&read_marker(&mut output, "CASE8_OWN_RECEIPT=")).unwrap();
+    let turn = fixture.run(&[
+        "agent",
+        "turn",
+        "--session",
+        session,
+        "--backend",
+        "cli:codex-host",
+        "--prompt",
+        "case8 owned turn",
+        "--json",
+    ]);
+    assert!(turn.status.success(), "actual owned Turn: {turn:?}");
+    let turn_records = parse_ndjson_output(&turn);
+    let turn_completed = find_ndjson_record(&turn_records, "completed");
+    assert_eq!(
+        turn_completed["orchestration_session_id"].as_str(),
+        Some(session)
+    );
+    let current = fixture.load_hsa_authority(session);
+    let successor = current["active_authoritative_participant_id"]
+        .as_str()
+        .expect("current participant");
+    writeln!(
+        input,
+        "{}",
+        json!({"session": session, "participant": successor})
+    )
+    .unwrap();
+    input.flush().unwrap();
+    let result: Value =
+        serde_json::from_str(&read_marker(&mut output, "CASE8_OWN_RESULT=")).unwrap();
+    drop(input);
+    let status = child.wait().expect("owned fixture exit");
+    assert!(status.success(), "owned fixture failed: {status}");
+    assert_eq!(result["materialized_pending_local_attention"], 1);
+    assert_eq!(result["session"], session);
+    assert_eq!(result["participant"], successor);
+    assert_eq!(
+        digest,
+        format!("{:x}", Sha256::digest(fs::read(&executable).unwrap()))
+    );
+    eprintln!("CASE8_OWNED_PROOF executable={} sha256={digest} start={start:?} turn={turn:?} receipt={receipt} result={result}", executable);
 }
 
 #[test]

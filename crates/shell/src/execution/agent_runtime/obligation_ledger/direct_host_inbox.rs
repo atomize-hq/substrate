@@ -458,6 +458,487 @@ mod tests {
     };
     use std::os::unix::fs::PermissionsExt as _;
 
+    fn case8_check_start_join(
+        root: &crate::execution::agent_runtime::host_session_authority::store_schema::StateRootV3,
+        transaction_id: &str,
+        session: &str,
+        participant: &str,
+    ) -> Result<
+        (
+            u64,
+            crate::execution::agent_runtime::host_session_authority::schema::AuthorityObjectRefV1,
+        ),
+        BootstrapError,
+    > {
+        use crate::execution::agent_runtime::host_session_authority::{
+            schema::HostSessionPostureV1,
+            store_schema::{SessionNamespaceRecordV1, StartTransactionStateV1},
+        };
+        let Some(SessionNamespaceRecordV1::Authority(current)) =
+            root.session_namespace_map.get(session)
+        else {
+            return Err(BootstrapError::direct_host_inbox(
+                "case8 session is not current authority",
+            ));
+        };
+        let transaction = root.start_transaction_map.get(transaction_id).ok_or(
+            BootstrapError::direct_host_inbox("case8 Start transaction is absent"),
+        )?;
+        let StartTransactionStateV1::PublicResponseDelivered {
+            settlement_ref,
+            authority_revision_after,
+            resulting_posture,
+            ..
+        } = &transaction.state
+        else {
+            return Err(BootstrapError::direct_host_inbox(
+                "case8 Start is not delivered and settled",
+            ));
+        };
+        if current.orchestration_session_id != session
+            || current.active_authoritative_participant_id.as_deref() != Some(participant)
+            || current.lifecycle_posture != HostSessionPostureV1::ParkedResumable
+            || current.world_binding.is_some()
+            || transaction.orchestration_session_id != session
+            || transaction.authoritative_participant_id != participant
+            || *resulting_posture != HostSessionPostureV1::ParkedResumable
+            || *authority_revision_after != current.authority_revision
+            || !current.internal_resume_handle_refs.contains(settlement_ref)
+        {
+            return Err(BootstrapError::direct_host_inbox(
+                "case8 Start settlement does not match current authority",
+            ));
+        }
+        Ok((current.authority_revision, settlement_ref.clone()))
+    }
+
+    // Both observations use the same projection. The enrolled reader rejects
+    // mixed/unsupported sources and this direct-host protocol retains pending
+    // records only; it is not an acknowledged/dismissed-record counter.
+    fn case8_pending_projection(enrolled: &DirectHostEnrolledLedgerReadV1) -> usize {
+        enrolled.head.records.len()
+    }
+
+    // Test-only handoff from the exact integration fixture. The read is a
+    // projection of committed materialized local attention, not an ingress
+    // completeness certificate and not authority to settle or run work.
+    fn case8_materialized_snapshot(
+        home: &std::path::Path,
+        session: &str,
+        participant: &str,
+    ) -> Result<serde_json::Value, BootstrapError> {
+        use crate::execution::agent_runtime::host_session_authority::{
+            store::with_existing_direct_host_inbox_snapshot,
+            store_schema::{StartTransactionStateV1, VersionedStateRoot},
+        };
+        use std::os::unix::fs::MetadataExt as _;
+        let parent = std::env::var_os("XDG_RUNTIME_DIR")
+            .or_else(|| std::env::var_os("HOME"))
+            .ok_or(BootstrapError::direct_host_inbox(
+                "case8 fixture parent is absent",
+            ))?;
+        let parent = std::fs::canonicalize(parent)
+            .map_err(|_| BootstrapError::direct_host_inbox("case8 fixture parent is invalid"))?;
+        let fixture = home.parent().ok_or(BootstrapError::direct_host_inbox(
+            "case8 fixture path is invalid",
+        ))?;
+        let metadata = std::fs::symlink_metadata(fixture)
+            .map_err(|_| BootstrapError::direct_host_inbox("case8 fixture directory is invalid"))?;
+        if home.file_name().and_then(|value| value.to_str()) != Some("s")
+            || !fixture
+                .file_name()
+                .and_then(|value| value.to_str())
+                .is_some_and(|value| value.starts_with("sac-"))
+            || fixture.parent() != Some(parent.as_path())
+            || !metadata.is_dir()
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.mode() & 0o077 != 0
+            || std::fs::symlink_metadata(home).map_or(true, |value| !value.is_dir())
+        {
+            return Err(BootstrapError::direct_host_inbox(
+                "case8 home is not an owned test fixture",
+            ));
+        }
+        with_existing_direct_host_inbox_snapshot(home, |tx| {
+            let enrolled = read_direct_host_enrolled_ledger_locked(tx, session)?;
+            let Some(VersionedStateRoot::V3(root)) = tx.authority_root() else {
+                return Err(BootstrapError::direct_host_inbox(
+                    "case8 requires current V3 authority",
+                ));
+            };
+            let transaction_id = &enrolled.genesis.birth.public_transaction_id;
+            let (revision, settlement_ref) =
+                case8_check_start_join(root, transaction_id, session, participant)?;
+            let mut missing = root.clone();
+            missing.start_transaction_map.remove(transaction_id);
+            assert!(
+                case8_check_start_join(&missing, transaction_id, session, participant).is_err()
+            );
+            let mut nonsettled = root.clone();
+            nonsettled
+                .start_transaction_map
+                .get_mut(transaction_id)
+                .expect("Start")
+                .state = StartTransactionStateV1::PromptNotSubmitted;
+            assert!(
+                case8_check_start_join(&nonsettled, transaction_id, session, participant).is_err()
+            );
+            let mut wrong = root.clone();
+            let StartTransactionStateV1::PublicResponseDelivered {
+                settlement_ref: wrong_ref,
+                ..
+            } = &mut wrong
+                .start_transaction_map
+                .get_mut(transaction_id)
+                .expect("Start")
+                .state
+            else {
+                unreachable!()
+            };
+            wrong_ref.ref_id.push('x');
+            assert!(case8_check_start_join(&wrong, transaction_id, session, participant).is_err());
+            let result = serde_json::json!({
+                "session": session,
+                "participant": participant,
+                "authority_revision": revision,
+                "ledger_revision": enrolled.head.ledger_revision,
+                "materialized_pending_local_attention": case8_pending_projection(&enrolled),
+                "transaction_id": transaction_id,
+                "settlement_ref": settlement_ref,
+            });
+            tx.verify()?;
+            Ok(result)
+        })
+    }
+
+    fn case8_unenrolled_fixture() -> (tempfile::TempDir, std::path::PathBuf) {
+        let parent = std::env::var_os("XDG_RUNTIME_DIR")
+            .or_else(|| std::env::var_os("HOME"))
+            .expect("owned test parent");
+        let temp = tempfile::Builder::new()
+            .prefix("sac-")
+            .tempdir_in(parent)
+            .expect("allocate case8 fixture");
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("secure case8 fixture directory");
+        let home = temp.path().join("s");
+        std::fs::create_dir(&home).expect("create case8 home");
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700))
+            .expect("secure case8 home");
+        bootstrap(&home).expect("activate case8 home");
+        (temp, home)
+    }
+
+    fn case8_available_stdin() -> String {
+        use std::io::IsTerminal as _;
+        use std::os::fd::{AsFd as _, AsRawFd as _};
+        let stdin = std::io::stdin();
+        if stdin.is_terminal() {
+            return String::new();
+        }
+        let mut fds = [nix::poll::PollFd::new(
+            stdin.as_fd(),
+            nix::poll::PollFlags::POLLIN,
+        )];
+        if nix::poll::poll(&mut fds, 0_u8).expect("poll case8 stdin") == 0 {
+            return String::new();
+        }
+        let mut header = [0_u8; 4];
+        if nix::unistd::read(stdin.as_raw_fd(), &mut header[..1]).expect("read case8 frame") == 0 {
+            return String::new();
+        }
+        use std::io::Write as _;
+        println!("CASE8_FRAME_FIRST_BYTE");
+        std::io::stdout()
+            .flush()
+            .expect("flush case8 frame acknowledgement");
+        fn read_framed(stdin: &std::io::Stdin, target: &mut [u8]) {
+            let mut offset = 0;
+            while offset < target.len() {
+                let mut fds = [nix::poll::PollFd::new(
+                    stdin.as_fd(),
+                    nix::poll::PollFlags::POLLIN,
+                )];
+                assert_eq!(
+                    nix::poll::poll(&mut fds, 5_000_u16).expect("poll case8 frame"),
+                    1,
+                    "incomplete case8 handoff"
+                );
+                let n = nix::unistd::read(stdin.as_raw_fd(), &mut target[offset..])
+                    .expect("read case8 frame");
+                assert!(n > 0, "truncated case8 handoff");
+                offset += n;
+            }
+        }
+        read_framed(&stdin, &mut header[1..]);
+        let length = u32::from_be_bytes(header) as usize;
+        assert!((1..=8192).contains(&length), "invalid case8 handoff length");
+        let mut bytes = vec![0; length];
+        read_framed(&stdin, &mut bytes);
+        String::from_utf8(bytes).expect("UTF-8 case8 handoff")
+    }
+
+    #[test]
+    fn case8_exact_fixture_materialized_readback() {
+        let input = case8_available_stdin();
+        if input.is_empty() {
+            let (_temp, home) = case8_unenrolled_fixture();
+            assert_eq!(
+                case8_materialized_snapshot(&home, "missing-session", "missing-participant")
+                    .unwrap_err()
+                    .to_string(),
+                "direct-host session has no authenticated genesis"
+            );
+        } else {
+            let request: serde_json::Value =
+                serde_json::from_str(&input).expect("decode case8 handoff");
+            if request
+                .get("operation")
+                .and_then(serde_json::Value::as_str)
+                .is_some()
+            {
+                println!("CASE8_WRITE_REJECTED={{\"refused\":true}}");
+                return;
+            }
+            let home = request["home"].as_str().expect("exact fixture home");
+            let session = request["session"].as_str().expect("exact fixture session");
+            let participant = request["participant"]
+                .as_str()
+                .expect("exact fixture participant");
+            let result =
+                case8_materialized_snapshot(std::path::Path::new(home), session, participant)
+                    .expect("read exact parked fixture");
+            assert!(case8_materialized_snapshot(
+                std::path::Path::new(home),
+                session,
+                "wrong-participant"
+            )
+            .is_err());
+            assert!(case8_materialized_snapshot(
+                std::path::Path::new(home),
+                "wrong-session",
+                participant
+            )
+            .is_err());
+            println!("CASE8_OWNER_READBACK={result}");
+        }
+    }
+
+    // This is a separate successor read, not the fresh Start assertion above.
+    // It requires the latest publication to be anchored by the actual settled
+    // current authority; an in-flight publication is deliberately refused.
+    fn case8_successor_materialized_snapshot(
+        home: &std::path::Path,
+        session: &str,
+        participant: &str,
+    ) -> Result<serde_json::Value, BootstrapError> {
+        use crate::execution::agent_runtime::host_session_authority::{
+            direct_host_resume::verify_direct_host_resume_publication_binding_locked,
+            schema::HostSessionPostureV1,
+            store::with_existing_direct_host_inbox_snapshot,
+            store_schema::{
+                HostSessionPostTurnApplicationV2, HostSessionTransitionIntentStateV3,
+                SessionNamespaceRecordV1, StartTransactionStateV1, VersionedStateRoot,
+            },
+        };
+        let refusal = || BootstrapError::direct_host_inbox("case8 successor settlement mismatch");
+        with_existing_direct_host_inbox_snapshot(home, |tx| {
+            let enrolled = read_direct_host_enrolled_ledger_locked(tx, session)?;
+            let Some(VersionedStateRoot::V3(root)) = tx.authority_root() else {
+                return Err(refusal());
+            };
+            let root = root.clone();
+            let Some(SessionNamespaceRecordV1::Authority(current)) =
+                root.session_namespace_map.get(session)
+            else {
+                return Err(refusal());
+            };
+            let Some(start) = root
+                .start_transaction_map
+                .get(&enrolled.genesis.birth.public_transaction_id)
+            else {
+                return Err(refusal());
+            };
+            let StartTransactionStateV1::PublicResponseDelivered {
+                authority_revision_after: start_revision,
+                resulting_posture: start_posture,
+                ..
+            } = &start.state
+            else {
+                return Err(refusal());
+            };
+            if start.orchestration_session_id != session
+                || *start_posture != HostSessionPostureV1::ParkedResumable
+                || current.orchestration_session_id != session
+                || current.active_authoritative_participant_id.as_deref() != Some(participant)
+                || current.lifecycle_posture != HostSessionPostureV1::AwaitingAttention
+                || current.world_binding.is_some()
+                || current.authority_revision <= *start_revision
+            {
+                return Err(refusal());
+            }
+            let publication_commitment = enrolled
+                .head
+                .publication_commitment
+                .as_ref()
+                .ok_or_else(refusal)?;
+            let publication: DirectHostInboxPublicationV1 = read_inbox_immutable(
+                tx,
+                "publications",
+                "substrate.direct-host-inbox.publication.v1",
+                publication_commitment,
+            )?;
+            let intent = root
+                .successor_transition_intent_map
+                .get(&publication.binding.intent_id)
+                .ok_or_else(refusal)?;
+            let HostSessionTransitionIntentStateV3::Applied { post_turn, .. } = &intent.state
+            else {
+                return Err(refusal());
+            };
+            let HostSessionPostTurnApplicationV2::Applied {
+                authority_revision_after,
+                resulting_posture,
+                ..
+            } = post_turn.as_ref()
+            else {
+                return Err(refusal());
+            };
+            if intent.orchestration_session_id != session
+                || intent.target_authoritative_participant_id != participant
+                || *authority_revision_after != current.authority_revision
+                || *resulting_posture != current.lifecycle_posture
+            {
+                return Err(refusal());
+            }
+            let cut =
+                verify_direct_host_resume_publication_binding_locked(tx, &publication.binding)?
+                    .ok_or_else(refusal)?;
+            if cut.ledger_head_commitment != enrolled.head_commitment
+                || cut.ledger_revision != enrolled.head.ledger_revision
+                || cut.unresolved_attention != direct_host_attention_entries(&enrolled.head.records)
+            {
+                return Err(refusal());
+            }
+            let result = serde_json::json!({"session":session,"participant":participant,"authority_revision":current.authority_revision,
+                "ledger_revision":enrolled.head.ledger_revision,"materialized_pending_local_attention":case8_pending_projection(&enrolled),
+                "obligation_ids":enrolled.head.records.iter().map(|r| &r.obligation_id).collect::<Vec<_>>(),
+                "receipt_commitments":enrolled.head.records.iter().map(|r| &r.original_receipt_commitment).collect::<Vec<_>>(),
+                "intent_id":publication.binding.intent_id,"settled_cut":cut});
+            tx.verify()?;
+            Ok(result)
+        })
+    }
+
+    // The writer creates and retains its own home. Its pipe accepts identities
+    // only, never a caller-selected path, and uses the real source publisher.
+    #[test]
+    fn case8_owned_materialized_producer() {
+        use std::io::{BufRead as _, Write as _};
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Identity {
+            session: String,
+            participant: String,
+        }
+        let trigger = case8_available_stdin();
+        if trigger.is_empty() {
+            let (_temp, home) = case8_unenrolled_fixture();
+            assert!(
+                case8_materialized_snapshot(&home, "missing-session", "missing-participant")
+                    .is_err()
+            );
+            return;
+        }
+        assert_eq!(trigger, "case8-owned-producer-v1");
+        let (_temp, home) = case8_unenrolled_fixture();
+        println!("CASE8_OWN_HOME={}", home.display());
+        std::io::stdout().flush().unwrap();
+        let stdin = std::io::stdin();
+        let mut input = stdin.lock();
+        let mut line = String::new();
+        input.read_line(&mut line).unwrap();
+        let initial: Identity = serde_json::from_str(&line).expect("identity-only Start handoff");
+        let before = case8_materialized_snapshot(&home, &initial.session, &initial.participant)
+            .expect("authentic Start");
+        assert_eq!(before["materialized_pending_local_attention"], 0);
+        let record = HostInboxRecord::new(
+            &initial.session,
+            "case8-owned-pending-request",
+            OrchestrationObligationKind::RuntimeAlert,
+            "case8 controlled pending attention",
+            gethostname::gethostname().to_string_lossy().trim(),
+            "case8-test",
+            "case8-controlled-request",
+        );
+        let receipt = with_locked_direct_host_inbox_transaction(&home, None, |tx| {
+            publish_direct_host_inbox_request(tx, &record)
+        })
+        .expect("existing owner publisher");
+        assert!(
+            case8_successor_materialized_snapshot(&home, &initial.session, &initial.participant)
+                .is_err(),
+            "an arrival without a settled successor must not be read as settled"
+        );
+        println!(
+            "CASE8_OWN_RECEIPT={}",
+            serde_json::to_string(&receipt).unwrap()
+        );
+        std::io::stdout().flush().unwrap();
+        line.clear();
+        input.read_line(&mut line).unwrap();
+        let successor: Identity =
+            serde_json::from_str(&line).expect("identity-only successor handoff");
+        assert_eq!(successor.session, initial.session);
+        let after = case8_successor_materialized_snapshot(
+            &home,
+            &successor.session,
+            &successor.participant,
+        )
+        .expect("settled authentic successor");
+        assert!(case8_successor_materialized_snapshot(
+            &home,
+            &successor.session,
+            "wrong-participant"
+        )
+        .is_err());
+        assert!(case8_successor_materialized_snapshot(
+            &home,
+            "wrong-session",
+            &successor.participant
+        )
+        .is_err());
+        assert_eq!(after["materialized_pending_local_attention"], 1);
+        assert_eq!(
+            after["obligation_ids"],
+            serde_json::json!([record.local_obligation_id()])
+        );
+        assert_eq!(
+            after["receipt_commitments"],
+            serde_json::json!([receipt.commitment])
+        );
+        assert!(
+            case8_successor_materialized_snapshot(&home, &successor.session, &initial.participant)
+                .is_err(),
+            "the prior participant must not read the successor as current"
+        );
+        let mixed_parent = home.join("obligation-ledger");
+        assert!(!mixed_parent.exists());
+        std::fs::create_dir(&mixed_parent).unwrap();
+        std::fs::create_dir(mixed_parent.join(&initial.session)).unwrap();
+        let mixed = case8_successor_materialized_snapshot(
+            &home,
+            &successor.session,
+            &successor.participant,
+        )
+        .unwrap_err();
+        assert!(
+            mixed.to_string().contains("canonical source"),
+            "unexpected mixed-source refusal: {mixed}"
+        );
+        println!("CASE8_OWN_RESULT={after}");
+    }
+
     fn receipt_home() -> tempfile::TempDir {
         let parent = std::env::var_os("XDG_RUNTIME_DIR").expect("owned nonwriting fixture parent");
         let home = tempfile::tempdir_in(parent).unwrap();
