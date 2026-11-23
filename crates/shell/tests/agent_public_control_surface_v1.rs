@@ -3369,9 +3369,24 @@ fn public_start_indeterminate_handoff_retries_without_provider_replay() {
 #[test]
 #[serial]
 fn public_turn_plain_human_streams_events_before_completion_summary() {
+    #[cfg(target_os = "linux")]
+    let fixture = AgentControlFixture::new_with_fake_codex(|dir| {
+        let path = write_fake_codex_script_with_finite_start(dir);
+        // Keep provider success and process exit without an exact terminal turn match.
+        let source = fs::read_to_string(&path).expect("read selected fake codex");
+        let terminal = r#"printf '{"type":"turn.completed","thread_id":"thread-test","turn_id":"turn-%s"}\r\n' "$count""#;
+        assert_eq!(source.matches(terminal).count(), 1);
+        let mismatched_terminal =
+            terminal.replace(r#""turn_id":"turn-%s""#, r#""turn_id":"unbound-turn-%s""#);
+        fs::write(&path, source.replacen(terminal, &mismatched_terminal, 1))
+            .expect("withhold exact resumed terminal evidence");
+        path
+    });
+    #[cfg(not(target_os = "linux"))]
     let fixture = AgentControlFixture::new();
     fixture.init_workspace();
     fixture.write_runtime_inventory(false);
+    admit_controlled_gateway_fixture(&fixture, true);
 
     let start_output = fixture.run(&[
         "agent",
@@ -3511,6 +3526,17 @@ fn public_turn_plain_human_streams_events_before_completion_summary() {
         "substituted turn input",
         "--json",
     ]);
+    #[cfg(target_os = "linux")]
+    assert!(
+        mismatched_retry.status.code() == Some(2)
+            && mismatched_retry.stdout.is_empty()
+            && String::from_utf8_lossy(&mismatched_retry.stderr)
+                == format!(
+                    "runtime_start_failed: durable public successor request identity conflicts with the retry for {orchestration_session_id}\n"
+                ),
+        "substituted ResumeOneTurn input must fail closed: {mismatched_retry:?}"
+    );
+    #[cfg(not(target_os = "linux"))]
     assert!(
         !mismatched_retry.status.success()
             && String::from_utf8_lossy(&mismatched_retry.stderr)
