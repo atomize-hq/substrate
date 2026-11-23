@@ -1545,6 +1545,7 @@ fn read_json_file(path: &Path) -> Value {
     .unwrap_or_else(|err| panic!("failed to parse {}: {err}", path.display()))
 }
 
+#[cfg(not(target_os = "linux"))]
 fn expected_toolbox_endpoint(substrate_home: &Path, orchestration_session_id: &str) -> String {
     let socket_name = format!("{orchestration_session_id}.sock");
     let preferred = substrate_home
@@ -2891,11 +2892,37 @@ fn public_start_plain_human_streams_events_before_completion_summary() {
 #[test]
 #[serial]
 fn public_start_emits_streaming_ndjson_and_durable_hsa_continuity() {
+    #[cfg(target_os = "linux")]
+    let fixture =
+        AgentControlFixture::new_with_fake_codex(write_fake_codex_script_with_finite_start);
+    #[cfg(not(target_os = "linux"))]
     let fixture = AgentControlFixture::new();
+
+    #[cfg(target_os = "linux")]
+    let cli_image = {
+        ensure_substrate_built();
+        let image = host_lane_capture_cli_image("baseline");
+        let mut init_command = fixture.command();
+        init_command
+            .arg("workspace")
+            .arg("init")
+            .arg(&fixture.workspace_root)
+            .arg("--force");
+        let init_output = host_lane_run_witnessed(&mut init_command, &image, "workspace-init")
+            .expect("run workspace init");
+        assert!(
+            init_output.status.success(),
+            "workspace init should succeed: {init_output:?}"
+        );
+        image
+    };
+    #[cfg(not(target_os = "linux"))]
     fixture.init_workspace();
     fixture.write_runtime_inventory(false);
+    #[cfg(target_os = "linux")]
+    admit_controlled_gateway_fixture(&fixture, true);
 
-    let start_output = fixture.run(&[
+    let start_args = [
         "agent",
         "start",
         "--backend",
@@ -2903,7 +2930,25 @@ fn public_start_emits_streaming_ndjson_and_durable_hsa_continuity() {
         "--prompt",
         "hello from start",
         "--json",
-    ]);
+    ];
+    #[cfg(target_os = "linux")]
+    let start_output = {
+        let mut command = fixture.command();
+        command
+            .current_dir(&fixture.workspace_root)
+            .env(
+                "SUBSTRATE_LLM_BACKEND_AUTH_CLI_CODEX_ACCESS_TOKEN",
+                "host-lane-test-token",
+            )
+            .env(
+                "SUBSTRATE_LLM_BACKEND_AUTH_CLI_CODEX_ACCOUNT_ID",
+                "host-lane-test-account",
+            )
+            .args(start_args);
+        host_lane_run_witnessed(&mut command, &cli_image, "start").expect("run public Start")
+    };
+    #[cfg(not(target_os = "linux"))]
+    let start_output = fixture.run(&start_args);
     assert!(
         start_output.status.success(),
         "public start should succeed: {start_output:?}"
@@ -2957,6 +3002,32 @@ fn public_start_emits_streaming_ndjson_and_durable_hsa_continuity() {
         .as_str()
         .expect("start participant id")
         .to_string();
+    #[cfg(target_os = "linux")]
+    let authority_root = read_json_file(
+        &fixture
+            .substrate_home
+            .join("authority-v1/state-root-v1.json"),
+    );
+    #[cfg(target_os = "linux")]
+    let authority = {
+        assert_eq!(
+            authority_root.get("schema_version").and_then(Value::as_u64),
+            Some(3)
+        );
+        let record = authority_root
+            .get("session_namespace_map")
+            .and_then(|sessions| sessions.get(&orchestration_session_id))
+            .expect("HSA session for public Start");
+        assert_eq!(
+            record.get("kind").and_then(Value::as_str),
+            Some("Authority")
+        );
+        record
+            .get("value")
+            .cloned()
+            .expect("HSA authority record value")
+    };
+    #[cfg(not(target_os = "linux"))]
     let authority = fixture.load_hsa_authority(&orchestration_session_id);
     assert_eq!(
         authority
@@ -3053,12 +3124,90 @@ fn public_start_emits_streaming_ndjson_and_durable_hsa_continuity() {
         !start_stdin.contains("First visible operator request:"),
         "start prompt must not be rewritten into a bootstrap+visible composed payload: {start_stdin:?}"
     );
+    #[cfg(target_os = "linux")]
+    let expected_endpoint = {
+        use sha2::{Digest as _, Sha256};
+
+        let store_id = authority_root
+            .get("authority_store_id")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .expect("nonempty HSA authority store id");
+        assert!(!orchestration_session_id.is_empty());
+        assert!(!participant_id.is_empty());
+        assert_eq!(
+            authority
+                .get("orchestration_session_id")
+                .and_then(Value::as_str),
+            Some(orchestration_session_id.as_str())
+        );
+        assert_eq!(
+            authority
+                .pointer("/workspace_binding/authority_store_id")
+                .and_then(Value::as_str),
+            Some(store_id)
+        );
+        let digest = |domain: &str, parts: &[&[u8]]| {
+            let mut hasher = Sha256::new();
+            hasher.update(domain.as_bytes());
+            for part in parts {
+                hasher.update((part.len() as u64).to_be_bytes());
+                hasher.update(*part);
+            }
+            format!("{:x}", hasher.finalize())
+        };
+        let uid = unsafe { libc::geteuid() };
+        let uid_bytes = uid.to_be_bytes();
+        let home = fixture.substrate_home.as_os_str().as_encoded_bytes();
+        let episode = digest(
+            "substrate.host-execution-episode.identity.v1",
+            &[
+                store_id.as_bytes(),
+                orchestration_session_id.as_bytes(),
+                participant_id.as_bytes(),
+                b"runtime-toolbox",
+                participant_id.as_bytes(),
+            ],
+        );
+        let episode_id = format!("hee_{}", &episode[..32]);
+        let namespace = digest(
+            "substrate.host-execution-episode.store-path.v1",
+            &[home, &uid_bytes, store_id.as_bytes()],
+        );
+        let endpoint = digest(
+            "substrate.host-execution-episode.toolbox-path.v1",
+            &[
+                home,
+                &uid_bytes,
+                store_id.as_bytes(),
+                orchestration_session_id.as_bytes(),
+                participant_id.as_bytes(),
+                episode_id.as_bytes(),
+            ],
+        );
+        let preferred = fixture
+            .substrate_home
+            .join("run")
+            .join("agent-toolbox")
+            .join(format!("u{uid}"))
+            .join(&namespace[..16])
+            .join(format!("{}.sock", &endpoint[..32]));
+        let path = if preferred.as_os_str().len() <= TOOLBOX_UNIX_PATH_FALLBACK_THRESHOLD {
+            preferred
+        } else {
+            PathBuf::from("/tmp")
+                .join(format!("substrate-agent-toolbox-u{uid}"))
+                .join(&namespace[..16])
+                .join(format!("{}.sock", &endpoint[..32]))
+        };
+        format!("unix://{}", path.display())
+    };
+    #[cfg(not(target_os = "linux"))]
+    let expected_endpoint =
+        expected_toolbox_endpoint(&fixture.substrate_home, &orchestration_session_id);
     assert_eq!(
         start_env.get("SUBSTRATE_AGENT_TOOLBOX_ENDPOINT").map(String::as_str),
-        Some(expected_toolbox_endpoint(
-            &fixture.substrate_home,
-            &orchestration_session_id,
-        ).as_str()),
+        Some(expected_endpoint.as_str()),
         "startup exec must receive the authoritative runtime-owned toolbox endpoint env: {start_env:?}"
     );
     assert_eq!(
