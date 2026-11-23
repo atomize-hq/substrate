@@ -3266,6 +3266,7 @@ fn public_start_indeterminate_handoff_retries_without_provider_replay() {
     );
     fixture.init_workspace();
     fixture.write_runtime_inventory(false);
+    admit_controlled_gateway_fixture(&fixture, true);
     let start_args = [
         "agent",
         "start",
