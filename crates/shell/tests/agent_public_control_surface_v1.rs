@@ -2870,9 +2870,37 @@ fn wait_for_shell_owned_session_ready(
 #[test]
 #[serial]
 fn public_start_plain_human_streams_events_before_completion_summary() {
+    #[cfg(target_os = "linux")]
+    let fixture =
+        AgentControlFixture::new_with_fake_codex(write_fake_codex_script_with_finite_start);
+    #[cfg(not(target_os = "linux"))]
     let fixture = AgentControlFixture::new();
+
+    #[cfg(target_os = "linux")]
+    let cli_image = {
+        ensure_substrate_built();
+        let image = host_lane_capture_cli_image("baseline");
+        let mut init_command = fixture.command();
+        init_command
+            .arg("workspace")
+            .arg("init")
+            .arg(&fixture.workspace_root)
+            .arg("--force");
+        let init_output = host_lane_run_witnessed(&mut init_command, &image, "workspace-init")
+            .expect("run workspace init");
+        assert!(
+            init_output.status.success(),
+            "workspace init should succeed: {init_output:?}"
+        );
+        image
+    };
+    #[cfg(not(target_os = "linux"))]
     fixture.init_workspace();
     fixture.write_runtime_inventory(false);
+    #[cfg(target_os = "linux")]
+    admit_controlled_gateway_fixture(&fixture, true);
+    #[cfg(target_os = "linux")]
+    assert_eq!(host_lane_capture_cli_image("start-before"), cli_image);
 
     assert_plain_human_prompt_streams_before_summary(
         &fixture,
@@ -2887,6 +2915,8 @@ fn public_start_plain_human_streams_events_before_completion_summary() {
         "start",
         "startup prompt success",
     );
+    #[cfg(target_os = "linux")]
+    assert_eq!(host_lane_capture_cli_image("start-after"), cli_image);
 }
 
 #[test]

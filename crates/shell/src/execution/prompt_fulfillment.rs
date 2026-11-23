@@ -1065,6 +1065,40 @@ fn codex_lifecycle_event(
             ),
         ),
         codex::ThreadEvent::Error(error) => typed_adapter_error("codex", error.message),
+        codex::ThreadEvent::ItemStarted(codex::ItemEnvelope {
+            item:
+                codex::ItemSnapshot {
+                    payload: codex::ItemPayload::AgentMessage(content),
+                    ..
+                },
+            ..
+        })
+        | codex::ThreadEvent::ItemCompleted(codex::ItemEnvelope {
+            item:
+                codex::ItemSnapshot {
+                    payload: codex::ItemPayload::AgentMessage(content),
+                    ..
+                },
+            ..
+        }) => AgentWrapperEvent {
+            agent_kind: AgentWrapperKind::new("codex").expect("static agent kind"),
+            kind: AgentWrapperEventKind::TextOutput,
+            channel: None,
+            text: Some(content.text),
+            message: None,
+            data: Some(raw),
+        },
+        codex::ThreadEvent::ItemDelta(codex::ItemDelta {
+            delta: codex::ItemDeltaPayload::AgentMessage(content),
+            ..
+        }) => AgentWrapperEvent {
+            agent_kind: AgentWrapperKind::new("codex").expect("static agent kind"),
+            kind: AgentWrapperEventKind::TextOutput,
+            channel: None,
+            text: Some(content.text_delta),
+            message: None,
+            data: Some(raw),
+        },
         _ => typed_event("codex", AgentWrapperEventKind::Unknown, None, raw),
     }
 }
@@ -1188,6 +1222,226 @@ fn typed_adapter_error(agent_kind: &str, message: String) -> AgentWrapperEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_completed_agent_message_keeps_exact_text_and_raw_metadata() {
+        let native: codex::ThreadEvent = serde_json::from_value(serde_json::json!({
+            "type": "item.completed",
+            "thread_id": "thread-test",
+            "turn_id": "turn-1",
+            "item_id": "msg-1",
+            "status": "completed",
+            "item_type": "agent_message",
+            "content": {"text": "startup prompt success", "extra_content": true},
+            "extra_item": "kept",
+        }))
+        .expect("parse the native completed agent-message shape");
+        let raw = serde_json::to_value(&native).expect("serialize native event");
+        let mapped = codex_start_event(native);
+
+        assert_eq!(mapped.agent_kind, AgentWrapperKind::new("codex").unwrap());
+        assert_eq!(mapped.kind, AgentWrapperEventKind::TextOutput);
+        assert_eq!(mapped.channel, None);
+        assert_eq!(mapped.text.as_deref(), Some("startup prompt success"));
+        assert_eq!(mapped.message, None);
+        assert_eq!(mapped.data, Some(raw));
+    }
+
+    #[test]
+    fn codex_started_delta_and_completed_events_preserve_stateless_duplicates() {
+        let frames = [
+            serde_json::json!({
+                "type": "item.started", "thread_id": "thread-1", "turn_id": "turn-1",
+                "item_id": "item-1", "item_type": "agent_message",
+                "content": {"text": "  prefix\n"},
+            }),
+            serde_json::json!({
+                "type": "item.delta", "thread_id": "thread-1", "turn_id": "turn-1",
+                "item_id": "item-1", "item_type": "agent_message",
+                "delta": {"text_delta": ""},
+            }),
+            serde_json::json!({
+                "type": "item.delta", "thread_id": "thread-1", "turn_id": "turn-1",
+                "item_id": "item-1", "item_type": "agent_message",
+                "delta": {"text_delta": "  prefix\n"},
+            }),
+            serde_json::json!({
+                "type": "item.completed", "thread_id": "thread-1", "turn_id": "turn-1",
+                "item_id": "item-1", "item_type": "agent_message",
+                "content": {"text": "  prefix\n"},
+            }),
+            serde_json::json!({
+                "type": "item.started", "thread_id": "thread-1", "turn_id": "turn-1",
+                "item_id": "item-2", "item_type": "agent_message",
+                "content": {"text": ""},
+            }),
+            serde_json::json!({
+                "type": "item.completed", "thread_id": "thread-1", "turn_id": "turn-1",
+                "item_id": "item-2", "item_type": "agent_message",
+                "content": {"text": ""},
+            }),
+        ];
+        let mut start_text = Vec::new();
+        let mut resume_text = Vec::new();
+        for frame in frames {
+            let native: codex::ThreadEvent = serde_json::from_value(frame).unwrap();
+            let raw = serde_json::to_value(&native).unwrap();
+            let start = codex_start_event(native.clone());
+            let resume = codex_resume_event(native);
+            for mapped in [&start, &resume] {
+                assert_eq!(mapped.agent_kind, AgentWrapperKind::new("codex").unwrap());
+                assert_eq!(mapped.kind, AgentWrapperEventKind::TextOutput);
+                assert_eq!(mapped.channel, None);
+                assert_eq!(mapped.message, None);
+                assert_eq!(mapped.data.as_ref(), Some(&raw));
+            }
+            start_text.push(start.text.unwrap());
+            resume_text.push(resume.text.unwrap());
+        }
+        let expected = vec!["  prefix\n", "", "  prefix\n", "  prefix\n", "", ""]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        assert_eq!(start_text, expected);
+        assert_eq!(resume_text, expected);
+    }
+
+    #[test]
+    fn codex_non_agent_items_remain_unknown_without_exposed_text() {
+        let frames = [
+            serde_json::json!({
+                "type": "item.started", "thread_id": "t", "turn_id": "u", "item_id": "r",
+                "item_type": "reasoning", "content": {"text": "reasoning"},
+            }),
+            serde_json::json!({
+                "type": "item.delta", "thread_id": "t", "turn_id": "u", "item_id": "r",
+                "item_type": "reasoning", "delta": {"text_delta": "reasoning"},
+            }),
+            serde_json::json!({
+                "type": "item.completed", "thread_id": "t", "turn_id": "u", "item_id": "c",
+                "item_type": "command_execution", "content": {"command": "echo tool"},
+            }),
+            serde_json::json!({
+                "type": "item.failed", "thread_id": "t", "turn_id": "u", "item_id": "i",
+                "error": {"message": "item failure"},
+            }),
+        ];
+        for frame in frames {
+            let native: codex::ThreadEvent = serde_json::from_value(frame).unwrap();
+            let raw = serde_json::to_value(&native).unwrap();
+            for mapped in [
+                codex_start_event(native.clone()),
+                codex_resume_event(native),
+            ] {
+                assert_eq!(mapped.kind, AgentWrapperEventKind::Unknown);
+                assert_eq!(mapped.text, None);
+                assert_eq!(mapped.message, None);
+                assert_eq!(mapped.data.as_ref(), Some(&raw));
+            }
+        }
+    }
+
+    #[test]
+    fn codex_malformed_agent_text_still_fails_typed_parsing() {
+        for frame in [
+            serde_json::json!({
+                "type": "item.completed", "thread_id": "t", "turn_id": "u", "item_id": "i",
+                "item_type": "agent_message", "content": {},
+            }),
+            serde_json::json!({
+                "type": "item.delta", "thread_id": "t", "turn_id": "u", "item_id": "i",
+                "item_type": "agent_message", "delta": {"text_delta": 17},
+            }),
+        ] {
+            assert!(serde_json::from_value::<codex::ThreadEvent>(frame).is_err());
+        }
+    }
+
+    #[test]
+    fn codex_lifecycle_wrappers_preserve_status_error_and_raw_hash() {
+        let frames = [
+            (
+                serde_json::json!({"type": "thread.started", "thread_id": "t"}),
+                "exchange_opened",
+                "thread.started",
+                "t",
+                None,
+            ),
+            (
+                serde_json::json!({"type": "turn.started", "thread_id": "t", "turn_id": "u"}),
+                "started",
+                "turn.started",
+                "u",
+                None,
+            ),
+            (
+                serde_json::json!({"type": "turn.completed", "thread_id": "t", "turn_id": "u"}),
+                "completed",
+                "turn.completed",
+                "u",
+                None,
+            ),
+            (
+                serde_json::json!({"type": "turn.failed", "thread_id": "t", "turn_id": "u", "error": {"message": "native failure"}}),
+                "failed",
+                "turn.failed",
+                "u",
+                Some("native failure"),
+            ),
+        ];
+        for (frame, phase, kind, turn_id, message) in frames {
+            let native: codex::ThreadEvent = serde_json::from_value(frame).unwrap();
+            let raw = serde_json::to_value(&native).unwrap();
+            let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&raw).unwrap()));
+            for (mapped, provider_kind) in [
+                (codex_start_event(native.clone()), kind),
+                (
+                    codex_resume_event(native),
+                    if phase == "exchange_opened" {
+                        "thread.resumed"
+                    } else {
+                        kind
+                    },
+                ),
+            ] {
+                assert_eq!(mapped.agent_kind, AgentWrapperKind::new("codex").unwrap());
+                assert_eq!(
+                    mapped.kind,
+                    if message.is_some() {
+                        AgentWrapperEventKind::Error
+                    } else {
+                        AgentWrapperEventKind::Status
+                    }
+                );
+                assert_eq!(mapped.channel, None);
+                assert_eq!(mapped.text, None);
+                assert_eq!(mapped.message.as_deref(), message);
+                assert_eq!(
+                    mapped.data,
+                    Some(serde_json::json!({
+                        "schema": AGENT_API_TURN_LIFECYCLE_V1,
+                        "provider": "codex",
+                        "session": {"id": "t"},
+                        "turn": {"thread_id": "t", "turn_id": turn_id, "phase": phase},
+                        "evidence": {"provider_event_kind": provider_kind, "raw_event_sha256": digest.as_str()},
+                    }))
+                );
+            }
+        }
+        let native: codex::ThreadEvent = serde_json::from_value(serde_json::json!({
+            "type": "error", "message": "transport error", "code": "example",
+        }))
+        .unwrap();
+        for mapped in [
+            codex_start_event(native.clone()),
+            codex_resume_event(native),
+        ] {
+            assert_eq!(mapped.kind, AgentWrapperEventKind::Error);
+            assert_eq!(mapped.message.as_deref(), Some("transport error"));
+            assert_eq!(mapped.text, None);
+            assert_eq!(mapped.data, None);
+        }
+    }
 
     fn exact_resume_extensions(session_id: &str) -> BTreeMap<String, serde_json::Value> {
         BTreeMap::from([(
