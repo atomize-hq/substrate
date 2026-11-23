@@ -3999,7 +3999,18 @@ fn build_authority_managed_successor_launch_plan_with_ordinary_source(
             revalidate_source()?;
             let issued = match authority
                 .issue_successor(&resolved, &request)
-                .map_err(|error| anyhow::anyhow!(error.to_string()))?
+                .map_err(|error| {
+                    if matches!(launch_intent, AttachLaunchIntent::Reattach)
+                        && error.is_attach_terminal_snapshot()
+                    {
+                        config_model::user_error(format!(
+                            "session_not_reattachable: orchestration session {} has Terminal posture",
+                            orchestration_session_id
+                        ))
+                    } else {
+                        anyhow::anyhow!(error.to_string())
+                    }
+                })?
             {
                 SuccessorTransitionIssueOutcomeV1::Issued(intent)
                 | SuccessorTransitionIssueOutcomeV1::Joined(intent) => intent,

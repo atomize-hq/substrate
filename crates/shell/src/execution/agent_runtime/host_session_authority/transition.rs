@@ -272,8 +272,20 @@ pub(crate) enum ApplicationCrashPointV1 {
     RootCommitted,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TransitionProtocolErrorReason {
+    Generic,
+    AttachTerminalSnapshot,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct TransitionProtocolError(String);
+pub(crate) struct TransitionProtocolError(String, TransitionProtocolErrorReason);
+
+impl TransitionProtocolError {
+    pub(crate) fn is_attach_terminal_snapshot(&self) -> bool {
+        self.1 == TransitionProtocolErrorReason::AttachTerminalSnapshot
+    }
+}
 
 impl fmt::Display for TransitionProtocolError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -4611,14 +4623,31 @@ fn validate_new_successor_request(
     };
     if request.authority_precondition != expected_precondition
         || request.source_authoritative_participant_id.as_deref() != Some(active_participant_id)
-        || !matches!(
-            durable_current.lifecycle_posture,
-            HostSessionPostureV1::ParkedResumable
-                | HostSessionPostureV1::DetachedReconciled
-                | HostSessionPostureV1::AwaitingAttention
-                | HostSessionPostureV1::StaleRecoverable
-        )
     {
+        return Err(error(
+            "successor issuance precondition does not match current authority",
+        ));
+    }
+    if !matches!(
+        durable_current.lifecycle_posture,
+        HostSessionPostureV1::ParkedResumable
+            | HostSessionPostureV1::DetachedReconciled
+            | HostSessionPostureV1::AwaitingAttention
+            | HostSessionPostureV1::StaleRecoverable
+    ) {
+        if request.mode == HostSessionTransitionModeV1::Attach
+            && durable_current.lifecycle_posture == HostSessionPostureV1::Terminal
+        {
+            let mut expected_lineage = durable_current.authoritative_participant_lineage.clone();
+            expected_lineage.push(request.target_authoritative_participant_id.clone());
+            if request.resulting_authoritative_lineage == expected_lineage
+                && request.transition_input.is_none()
+                && request.resume_handle_ref.is_none()
+                && request.post_turn_disposition.is_none()
+            {
+                return Err(attach_terminal_snapshot_error());
+            }
+        }
         return Err(error(
             "successor issuance precondition does not match current authority",
         ));
@@ -6188,9 +6217,396 @@ fn stop_expiry_at(
 }
 
 fn error(message: impl Into<String>) -> TransitionProtocolError {
-    TransitionProtocolError(message.into())
+    TransitionProtocolError(message.into(), TransitionProtocolErrorReason::Generic)
 }
 
 fn protocol_error(error: impl fmt::Display) -> TransitionProtocolError {
-    TransitionProtocolError(error.to_string())
+    TransitionProtocolError(error.to_string(), TransitionProtocolErrorReason::Generic)
+}
+
+fn attach_terminal_snapshot_error() -> TransitionProtocolError {
+    TransitionProtocolError(
+        "successor issuance precondition does not match current authority".into(),
+        TransitionProtocolErrorReason::AttachTerminalSnapshot,
+    )
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod host_lane_terminal_snapshot_tests {
+    use super::super::schema::{
+        AgentExecutionScopeV1, HostAttachExecutionClientStartV1, HostAttachModePreferenceV1,
+        RuntimeBackendKindV1,
+    };
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn host_lane_timestamp(value: &str) -> TimestampV1 {
+        TimestampV1::parse(value).unwrap()
+    }
+
+    fn host_lane_authority() -> (tempfile::TempDir, HostSessionAuthority, WorkspaceBindingV1) {
+        let safe_parent = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(std::env::var_os("HOME").expect("tests require HOME"))
+                    .join(".cache")
+            });
+        fs::create_dir_all(&safe_parent).unwrap();
+        let parent = tempfile::tempdir_in(safe_parent).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let home = parent.path().join("home");
+        fs::create_dir(&home).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+        let authority = HostSessionAuthority::open(&home).unwrap();
+        let root = authority.bootstrap().unwrap();
+        let binding = WorkspaceBindingV1 {
+            workspace_root: root.bootstrap_home.clone(),
+            authority_store_root: root.bootstrap_home.clone(),
+            authority_store_id: root.authority_store_id,
+        };
+        (parent, authority, binding)
+    }
+
+    fn host_lane_start_request(binding: WorkspaceBindingV1) -> IssueHostSessionTransitionRequestV1 {
+        IssueHostSessionTransitionRequestV1 {
+            intent_id: "intent-start-1".into(),
+            issuer_request_id: "request-start-1".into(),
+            mode: HostSessionTransitionModeV1::Start,
+            authority_precondition: HostSessionAuthorityPreconditionV1::ExpectedAbsent,
+            orchestration_session_id: "session-start-1".into(),
+            shell_trace_session_id: "trace-start-1".into(),
+            caller: HostSessionTransitionCallerV1 {
+                kind: HostSessionTransitionCallerKindV1::PublicCli,
+                caller_participant_id: None,
+                auto_attach_obligation_id: None,
+                auto_attach_claim_owner: None,
+            },
+            source_authoritative_participant_id: None,
+            target_authoritative_participant_id: "participant-start-1".into(),
+            target_participant_lease_token: b"lease-start-1".to_vec(),
+            run_id: "run-start-1".into(),
+            resulting_authoritative_lineage: vec!["participant-start-1".into()],
+            workspace_binding: binding,
+            world_binding: None,
+            start_contract: StartContractMaterialV1 {
+                descriptor: AgentDescriptorV1 {
+                    schema_version: 1,
+                    agent_id: "codex".into(),
+                    backend_id: "cli:codex".into(),
+                    backend_kind: RuntimeBackendKindV1::Codex,
+                    protocol: "substrate.agent.session".into(),
+                    execution_scope: AgentExecutionScopeV1::Host,
+                    binary_path: "/usr/bin/codex".into(),
+                },
+                policy: PolicyObjectHashInputV1 {
+                    schema_version: 1,
+                    policy_revision: "policy-1".into(),
+                    canonical_policy_snapshot_sha256:
+                        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                },
+                capabilities: HostAttachCapabilitiesV1 {
+                    session_resume: true,
+                    session_fork: true,
+                    session_stop: true,
+                    status_snapshot: true,
+                    event_stream: true,
+                },
+                launch_knobs: HostAttachLaunchKnobsV1 {
+                    requested_execution_scope: AgentExecutionScopeV1::Host,
+                    host_execution_client_start: HostAttachExecutionClientStartV1::StartNow,
+                    attach_mode_preference: HostAttachModePreferenceV1::ContinuityPreferred,
+                },
+            },
+            transition_input: None,
+        }
+    }
+
+    fn host_lane_issue_and_claim_start(
+        authority: &HostSessionAuthority,
+        request: &IssueHostSessionTransitionRequestV1,
+    ) -> ApplyHostSessionTransitionRequestV1 {
+        let TransitionIssueOutcomeV1::Issued(issued) = authority
+            .issue_start_at(
+                request,
+                host_lane_timestamp("2026-07-14T12:00:00.000000000Z"),
+                300,
+            )
+            .unwrap()
+        else {
+            panic!("first issuance must commit")
+        };
+        let claim = ClaimHostSessionTransitionRequestV1 {
+            intent_id: issued.intent_id.clone(),
+            issuer_request_id: issued.issuer_request_id.clone(),
+            payload_commitment: issued.payload_commitment.clone(),
+            expected_intent_revision: issued.intent_revision,
+            claim_id: "claim-apply-1".into(),
+            claimant_attempt_id: "attempt-apply-1".into(),
+        };
+        let TransitionClaimOutcomeV1::Claimed(claimed) = authority
+            .claim_start_at(
+                &claim,
+                host_lane_timestamp("2026-07-14T12:01:00.000000000Z"),
+                30,
+            )
+            .unwrap()
+        else {
+            panic!("first claim must commit")
+        };
+        let HostSessionTransitionIntentStateV2::Claimed { claim_revision, .. } = claimed.state
+        else {
+            panic!("claimed outcome must retain a claim")
+        };
+        ApplyHostSessionTransitionRequestV1 {
+            intent_id: claimed.intent_id,
+            issuer_request_id: claimed.issuer_request_id,
+            payload_commitment: claimed.payload_commitment,
+            expected_intent_revision: claimed.intent_revision,
+            claim_id: claim.claim_id,
+            expected_claim_revision: claim_revision,
+        }
+    }
+
+    fn host_lane_attach_successor_request(
+        current: &ResolvedCurrentAuthorityV1,
+        target_participant_id: &str,
+    ) -> IssueSuccessorTransitionRequestV1 {
+        let mut lineage = current.authority.authoritative_participant_lineage.clone();
+        lineage.push(target_participant_id.to_string());
+        IssueSuccessorTransitionRequestV1 {
+            intent_id: "intent-attach-1".into(),
+            issuer_request_id: "request-attach-1".into(),
+            mode: HostSessionTransitionModeV1::Attach,
+            authority_precondition: HostSessionAuthorityPreconditionV1::ExpectedRevision {
+                authority_revision: current.observation.authority_revision,
+                authority_record_commitment: current
+                    .observation
+                    .authority_record_commitment
+                    .clone(),
+                active_authoritative_participant_id: current
+                    .authority
+                    .active_authoritative_participant_id
+                    .clone()
+                    .unwrap(),
+                authoritative_lineage_commitment: current
+                    .observation
+                    .authoritative_lineage_commitment
+                    .clone(),
+                lifecycle_posture: current.authority.lifecycle_posture,
+            },
+            orchestration_session_id: current.authority.orchestration_session_id.clone(),
+            shell_trace_session_id: current.authority.shell_trace_session_id.clone(),
+            caller: HostSessionTransitionCallerV1 {
+                kind: HostSessionTransitionCallerKindV1::Repl,
+                caller_participant_id: current
+                    .authority
+                    .active_authoritative_participant_id
+                    .clone(),
+                auto_attach_obligation_id: None,
+                auto_attach_claim_owner: None,
+            },
+            source_authoritative_participant_id: current
+                .authority
+                .active_authoritative_participant_id
+                .clone(),
+            target_authoritative_participant_id: target_participant_id.into(),
+            target_participant_lease_token: b"lease-attach-1".to_vec(),
+            run_id: "run-attach-1".into(),
+            resulting_authoritative_lineage: lineage,
+            workspace_binding: current.authority.workspace_binding.clone(),
+            world_binding: current.authority.world_binding.clone(),
+            resume_handle_ref: None,
+            transition_input: None,
+            post_turn_disposition: None,
+        }
+    }
+
+    #[test]
+    fn host_lane_terminal_snapshot_and_mismatches_preserve_refusal_reason() {
+        for generic in [error("generic fixture"), protocol_error("generic fixture")] {
+            assert!(!generic.is_attach_terminal_snapshot());
+            assert_eq!(generic.to_string(), "generic fixture");
+        }
+        // A real Start builds typed inputs; Terminal below is a synthetic in-memory
+        // validator snapshot and is not a claim about an authenticated Stop.
+        let (_parent, authority, binding) = host_lane_authority();
+        let start = host_lane_start_request(binding);
+        let application = host_lane_issue_and_claim_start(&authority, &start);
+        authority
+            .apply_start_at(
+                &application,
+                host_lane_timestamp("2026-07-14T12:01:10.000000000Z"),
+            )
+            .unwrap();
+        let mut current = authority
+            .resolve_current_exact(&start.orchestration_session_id, None)
+            .unwrap();
+        let mut root = authority.read_a12b_root().unwrap();
+        let persisted_before = root.clone();
+        current.authority.lifecycle_posture = HostSessionPostureV1::Terminal;
+        current.observation.authority_record_commitment =
+            AuthorityObjectCommitmentV1::CanonicalSha256 {
+                digest_hex: canonical_sha256(&authority_hash_input(&current.authority)).unwrap(),
+            };
+        root.session_namespace_map.insert(
+            start.orchestration_session_id.clone(),
+            SessionNamespaceRecordV1::Authority(Box::new(current.authority.clone())),
+        );
+        let synthetic_before = root.clone();
+        let request = host_lane_attach_successor_request(&current, "participant-attach-1");
+        let terminal =
+            validate_new_successor_request(&root, &current.authority, &current, &request, 300)
+                .unwrap_err();
+        assert!(terminal.is_attach_terminal_snapshot());
+        assert_eq!(
+            terminal.to_string(),
+            "successor issuance precondition does not match current authority"
+        );
+
+        let mut stale_revision = request.clone();
+        if let HostSessionAuthorityPreconditionV1::ExpectedRevision {
+            authority_revision, ..
+        } = &mut stale_revision.authority_precondition
+        {
+            *authority_revision += 1;
+        } else {
+            panic!("expected revision precondition");
+        }
+        let stale = validate_new_successor_request(
+            &root,
+            &current.authority,
+            &current,
+            &stale_revision,
+            300,
+        )
+        .unwrap_err();
+        assert!(!stale.is_attach_terminal_snapshot());
+        assert_eq!(stale.to_string(), terminal.to_string());
+
+        let mut wrong_commitment = request.clone();
+        if let HostSessionAuthorityPreconditionV1::ExpectedRevision {
+            authority_record_commitment,
+            ..
+        } = &mut wrong_commitment.authority_precondition
+        {
+            *authority_record_commitment = AuthorityObjectCommitmentV1::CanonicalSha256 {
+                digest_hex: "f".repeat(64),
+            };
+        } else {
+            panic!("expected revision precondition");
+        }
+        let mismatch = validate_new_successor_request(
+            &root,
+            &current.authority,
+            &current,
+            &wrong_commitment,
+            300,
+        )
+        .unwrap_err();
+        assert!(!mismatch.is_attach_terminal_snapshot());
+        assert_eq!(mismatch.to_string(), terminal.to_string());
+
+        let mut wrong_identity = request.clone();
+        if let HostSessionAuthorityPreconditionV1::ExpectedRevision {
+            active_authoritative_participant_id,
+            ..
+        } = &mut wrong_identity.authority_precondition
+        {
+            *active_authoritative_participant_id = "participant-other".into();
+        } else {
+            panic!("expected revision precondition");
+        }
+        wrong_identity.source_authoritative_participant_id = Some("participant-other".into());
+        wrong_identity.resulting_authoritative_lineage[0] = "participant-other".into();
+        let mismatch = validate_new_successor_request(
+            &root,
+            &current.authority,
+            &current,
+            &wrong_identity,
+            300,
+        )
+        .unwrap_err();
+        assert!(!mismatch.is_attach_terminal_snapshot());
+        assert_eq!(mismatch.to_string(), terminal.to_string());
+
+        let mut wrong_observation = current.clone();
+        wrong_observation.observation.authority_record_commitment =
+            AuthorityObjectCommitmentV1::CanonicalSha256 {
+                digest_hex: "e".repeat(64),
+            };
+        let mismatch = validate_new_successor_request(
+            &root,
+            &current.authority,
+            &wrong_observation,
+            &request,
+            300,
+        )
+        .unwrap_err();
+        assert!(!mismatch.is_attach_terminal_snapshot());
+        assert_eq!(
+            mismatch.to_string(),
+            "exact current authority commitments no longer match durable state"
+        );
+
+        let mut wrong_lineage = request.clone();
+        wrong_lineage
+            .resulting_authoritative_lineage
+            .insert(1, "participant-extra".into());
+        let mut unexpected_input = request.clone();
+        unexpected_input.transition_input = Some(b"unexpected".to_vec());
+        let mut unexpected_handle = request.clone();
+        unexpected_handle.resume_handle_ref = current.authority.host_attach_contract_ref.clone();
+        assert!(unexpected_handle.resume_handle_ref.is_some());
+        let mut unexpected_disposition = request.clone();
+        unexpected_disposition.post_turn_disposition =
+            Some(HostPostTurnDispositionV1::ReconcileToAttentionParkOrTerminal);
+        for (label, malformed) in [
+            ("lineage", wrong_lineage),
+            ("input", unexpected_input),
+            ("handle", unexpected_handle),
+            ("post-turn disposition", unexpected_disposition),
+        ] {
+            assert!(
+                validate_successor_request_shape(&malformed, 300).is_ok(),
+                "{label} must reach the posture check"
+            );
+            let refusal = validate_new_successor_request(
+                &root,
+                &current.authority,
+                &current,
+                &malformed,
+                300,
+            )
+            .unwrap_err();
+            assert!(
+                !refusal.is_attach_terminal_snapshot(),
+                "{label} must remain generic"
+            );
+            assert_eq!(
+                refusal.to_string(),
+                terminal.to_string(),
+                "{label} must retain the posture refusal precedence"
+            );
+        }
+
+        let mut resume = request.clone();
+        resume.mode = HostSessionTransitionModeV1::ResumeOneTurn;
+        let refusal =
+            validate_new_successor_request(&root, &current.authority, &current, &resume, 300)
+                .unwrap_err();
+        assert!(!refusal.is_attach_terminal_snapshot());
+        assert_eq!(refusal.to_string(), terminal.to_string());
+        assert_eq!(
+            root, synthetic_before,
+            "validator must not mutate its snapshot or issue a successor"
+        );
+        assert_eq!(
+            authority.read_a12b_root().unwrap(),
+            persisted_before,
+            "validator must not publish an HSA change"
+        );
+    }
 }

@@ -6602,61 +6602,522 @@ fn public_reattach_fails_closed_when_persisted_attach_contract_disables_continui
     );
 }
 
+#[cfg(target_os = "linux")]
+fn host_lane_capture_cli_image(stage: &str) -> Value {
+    use sha2::{Digest as _, Sha256};
+    use std::io::Read as _;
+
+    let named_path = PathBuf::from(binary_path());
+    let path = fs::canonicalize(&named_path).expect("resolve per-run CLI image");
+    let mut file = fs::File::open(&path).expect("open per-run CLI image");
+    let before = file.metadata().expect("inspect open CLI image");
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .expect("hash per-run CLI image");
+    let after = file.metadata().expect("reinspect open CLI image");
+    let named = fs::metadata(&path).expect("inspect named CLI image");
+    assert!(before.is_file());
+    assert_eq!(
+        (before.dev(), before.ino(), before.len()),
+        (after.dev(), after.ino(), after.len()),
+        "open CLI image changed while hashing"
+    );
+    assert_eq!(
+        (before.dev(), before.ino(), before.len()),
+        (named.dev(), named.ino(), named.len()),
+        "named CLI image changed while hashing"
+    );
+    assert_eq!(
+        fs::canonicalize(&named_path).expect("recheck CLI path"),
+        path
+    );
+    let image = json!({
+        "named_path": named_path,
+        "path": path,
+        "device": before.dev(),
+        "inode": before.ino(),
+        "length": before.len(),
+        "sha256": format!("{:x}", Sha256::digest(&bytes))
+    });
+    println!("HOST_LANE_CLI_IMAGE {stage} {image}");
+    image
+}
+
+#[cfg(target_os = "linux")]
+fn host_lane_run_witnessed(
+    command: &mut assert_cmd::Command,
+    expected_image: &Value,
+    stage: &str,
+) -> std::io::Result<Output> {
+    let before = host_lane_capture_cli_image(&format!("{stage}-before"));
+    assert_eq!(&before, expected_image, "CLI image changed before {stage}");
+    let result = command.output();
+    let after = host_lane_capture_cli_image(&format!("{stage}-after"));
+    assert_eq!(&after, expected_image, "CLI image changed during {stage}");
+    result
+}
+
 #[test]
 #[serial]
 fn public_reattach_fails_closed_for_terminal_session_even_when_continuity_metadata_remains() {
-    let fixture = AgentControlFixture::new();
-    fixture.init_workspace();
-    fixture.write_runtime_inventory(false);
+    #[cfg(target_os = "linux")]
+    {
+        let fixture =
+            AgentControlFixture::new_with_fake_codex(write_fake_codex_script_with_finite_start);
+        ensure_substrate_built();
+        let cli_image = host_lane_capture_cli_image("baseline");
+        let mut init_command = fixture.command();
+        init_command
+            .arg("workspace")
+            .arg("init")
+            .arg(&fixture.workspace_root)
+            .arg("--force");
+        let init_output = host_lane_run_witnessed(&mut init_command, &cli_image, "workspace-init")
+            .expect("run workspace init");
+        assert!(
+            init_output.status.success(),
+            "workspace init should succeed: {init_output:?}"
+        );
+        fixture.write_runtime_inventory(false);
+        admit_controlled_gateway_fixture(&fixture, true);
 
-    let ts = "2026-05-05T00:00:00Z";
-    let orchestration_session_id = "sess_terminal_continuity";
-    write_orchestration_session(
-        &fixture,
-        "codex",
-        orchestration_session_id,
-        Some("ash_terminal_continuity"),
-        "active",
-        None,
-        None,
-        ts,
-    );
-    write_runtime_participant(
-        &fixture,
-        "ash_terminal_continuity",
-        "codex",
-        orchestration_session_id,
-        "running",
-        false,
-        Some("uaa-ambient-detached"),
-        None,
-        ts,
-    );
+        let mut start_command = fixture.command();
+        start_command
+            .current_dir(&fixture.workspace_root)
+            .env(
+                "SUBSTRATE_LLM_BACKEND_AUTH_CLI_CODEX_ACCESS_TOKEN",
+                "host-lane-test-token",
+            )
+            .env(
+                "SUBSTRATE_LLM_BACKEND_AUTH_CLI_CODEX_ACCOUNT_ID",
+                "host-lane-test-account",
+            )
+            .args([
+                "agent",
+                "start",
+                "--backend",
+                "cli:codex-host",
+                "--prompt",
+                "establish terminal continuity fixture",
+                "--json",
+            ]);
+        let start_output = host_lane_run_witnessed(&mut start_command, &cli_image, "start")
+            .expect("run public Start for terminal continuity fixture");
+        if !start_output.status.success() {
+            use std::io::Read as _;
+            use std::os::unix::fs::OpenOptionsExt as _;
 
-    let output = fixture.run(&[
-        "agent",
-        "reattach",
-        "--session",
-        orchestration_session_id,
-        "--json",
-    ]);
-    assert!(
-        !output.status.success(),
-        "public reattach must fail closed for terminal public posture even if continuity metadata remains: {output:?}"
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("session_not_reattachable"),
-        "terminal reattach denial must report detached-posture gating: {output:?}"
-    );
-    assert!(
-        stderr.contains("Terminal"),
-        "terminal reattach denial must report the resolved non-reattachable posture: {output:?}"
-    );
-    assert!(
-        !fixture.fake_codex_args_path(1).exists(),
-        "terminal reattach denial must fail before launching the backend runtime"
-    );
+            let io_category = |error: &std::io::Error| match error.kind() {
+                std::io::ErrorKind::NotFound => "not_observed",
+                std::io::ErrorKind::PermissionDenied => "permission_denied",
+                _ => "other_io",
+            };
+            let marker_path = fixture
+                .fake_codex
+                .parent()
+                .map(|parent| parent.join("fake-codex.count"));
+            let (marker, count, errno) = if let Some(path) = marker_path {
+                match fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+                    .open(path)
+                {
+                    Err(error) => (io_category(&error), 0, error.raw_os_error().unwrap_or(-1)),
+                    Ok(mut file) => match file.metadata() {
+                        Err(error) => (io_category(&error), 0, error.raw_os_error().unwrap_or(-1)),
+                        Ok(metadata) if !metadata.is_file() => ("non_regular", 0, -1),
+                        Ok(metadata) if metadata.len() == 0 || metadata.len() > 20 => {
+                            ("invalid_numeric", 0, -1)
+                        }
+                        Ok(metadata) => {
+                            let mut bytes = [0u8; 20];
+                            match file.read(&mut bytes) {
+                                Err(error) => {
+                                    (io_category(&error), 0, error.raw_os_error().unwrap_or(-1))
+                                }
+                                Ok(length) if length as u64 != metadata.len() => {
+                                    ("invalid_numeric", 0, -1)
+                                }
+                                Ok(length) => {
+                                    let digits = &bytes[..length];
+                                    let number = if digits.iter().all(u8::is_ascii_digit) {
+                                        std::str::from_utf8(digits)
+                                            .ok()
+                                            .and_then(|s| s.parse::<u64>().ok())
+                                    } else {
+                                        None
+                                    };
+                                    match number {
+                                        Some(value) if value > 0 => ("observed_numeric", value, -1),
+                                        _ => ("invalid_numeric", 0, -1),
+                                    }
+                                }
+                            }
+                        }
+                    },
+                }
+            } else {
+                ("fixture_path_unavailable", 0, -1)
+            };
+
+            let mut records = Vec::<Value>::new();
+            let mut scan_complete = true;
+            for (index, line) in start_output
+                .stdout
+                .split(|byte| *byte == b'\n')
+                .filter(|line| !line.is_empty())
+                .enumerate()
+            {
+                if index >= 1024 || line.len() > 65_536 {
+                    scan_complete = false;
+                    break;
+                }
+                match serde_json::from_slice::<Value>(line) {
+                    Ok(record) => records.push(record),
+                    Err(_) => {
+                        scan_complete = false;
+                        break;
+                    }
+                }
+            }
+            let accepted: Vec<_> = records
+                .iter()
+                .filter(|record| {
+                    record.get("kind").and_then(Value::as_str) == Some("accepted")
+                        && record.get("action").and_then(Value::as_str) == Some("start")
+                })
+                .collect();
+            let public_identity = if accepted.len() == 1
+                && accepted[0].get("backend_id").and_then(Value::as_str) == Some("cli:codex-host")
+                && accepted[0].get("scope").and_then(Value::as_str) == Some("host")
+            {
+                accepted[0]
+                    .get("orchestration_session_id")
+                    .and_then(Value::as_str)
+                    .zip(accepted[0].get("participant_id").and_then(Value::as_str))
+                    .filter(|(session, participant)| !session.is_empty() && !participant.is_empty())
+            } else {
+                None
+            };
+            let mut saw_lifecycle = false;
+            let mut saw_matched_exchange = false;
+            for envelope in &records {
+                if envelope.get("kind").and_then(Value::as_str) != Some("event")
+                    || envelope.get("event_kind").and_then(Value::as_str) != Some("message")
+                {
+                    continue;
+                }
+                let Some(event) = envelope.get("data") else {
+                    continue;
+                };
+                let Some(lifecycle) = event.pointer("/data/uaa_event") else {
+                    continue;
+                };
+                if lifecycle.get("schema").and_then(Value::as_str)
+                    != Some("agent_api.turn.lifecycle.v1")
+                {
+                    continue;
+                }
+                saw_lifecycle = true;
+                let native_id = lifecycle.pointer("/session/id").and_then(Value::as_str);
+                let evidence_hash = lifecycle
+                    .pointer("/evidence/raw_event_sha256")
+                    .and_then(Value::as_str);
+                let identity_matches = public_identity.is_some_and(|(session, participant)| {
+                    event
+                        .get("orchestration_session_id")
+                        .and_then(Value::as_str)
+                        == Some(session)
+                        && event.get("participant_id").and_then(Value::as_str) == Some(participant)
+                });
+                if identity_matches
+                    && lifecycle.get("provider").and_then(Value::as_str) == Some("codex")
+                    && lifecycle.pointer("/turn/phase").and_then(Value::as_str)
+                        == Some("exchange_opened")
+                    && lifecycle
+                        .pointer("/evidence/provider_event_kind")
+                        .and_then(Value::as_str)
+                        == Some("thread.started")
+                    && native_id.is_some_and(|id| !id.is_empty())
+                    && native_id == lifecycle.pointer("/turn/thread_id").and_then(Value::as_str)
+                    && lifecycle
+                        .pointer("/turn/turn_id")
+                        .and_then(Value::as_str)
+                        .is_some()
+                    && evidence_hash.is_some_and(|hash| {
+                        hash.len() == 64
+                            && hash
+                                .bytes()
+                                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                    })
+                {
+                    saw_matched_exchange = true;
+                }
+            }
+            let exchange = if !scan_complete {
+                "output_unavailable"
+            } else if saw_matched_exchange {
+                "matching_exchange_shape_delivered"
+            } else if saw_lifecycle && public_identity.is_none() {
+                "identity_unavailable"
+            } else if saw_lifecycle {
+                "no_matching_exchange_shape"
+            } else {
+                "no_lifecycle_observed"
+            };
+            let failures: Vec<_> = records
+                .iter()
+                .filter(|record| record.get("kind").and_then(Value::as_str) == Some("failed"))
+                .collect();
+            let terminal = if !scan_complete {
+                "output_unavailable"
+            } else if failures.iter().any(|record| record.get("message").and_then(Value::as_str).is_some_and(|message| {
+                message.starts_with("failed to register durable public Start continuity:")
+                    || message.starts_with("submission_outcome_unknown: authenticated provider acceptance was not durably recorded after the no-replay barrier: failed to register durable public Start continuity:")
+            })) {
+                "registration_error_string_reported"
+            } else if failures.is_empty() {
+                "no_failed_envelope_observed"
+            } else {
+                "other_or_generic_failure"
+            };
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "HSR1_DIAGNOSTIC marker={} count={} errno={} exchange={} terminal={}",
+                marker,
+                count,
+                errno,
+                exchange,
+                terminal
+            );
+        }
+        assert!(
+            start_output.status.success(),
+            "public Start must succeed: {start_output:?}"
+        );
+        let start_records = parse_ndjson_output(&start_output);
+        let accepted = find_ndjson_record(&start_records, "accepted");
+        assert_eq!(accepted.get("scope").and_then(Value::as_str), Some("host"));
+        let completed = find_ndjson_record(&start_records, "completed");
+        assert_eq!(
+            completed.get("turn_outcome").and_then(Value::as_str),
+            Some("success")
+        );
+        let orchestration_session_id = completed["orchestration_session_id"]
+            .as_str()
+            .expect("Start session id")
+            .to_string();
+        let participant_id = completed["participant_id"]
+            .as_str()
+            .expect("Start participant id")
+            .to_string();
+        let parked = fixture.load_hsa_authority(&orchestration_session_id);
+        assert_eq!(
+            parked
+                .get("orchestration_session_id")
+                .and_then(Value::as_str),
+            Some(orchestration_session_id.as_str())
+        );
+        assert_eq!(
+            parked
+                .get("active_authoritative_participant_id")
+                .and_then(Value::as_str),
+            Some(participant_id.as_str())
+        );
+        assert_eq!(
+            parked
+                .pointer("/lifecycle_posture/kind")
+                .and_then(Value::as_str),
+            Some("ParkedResumable")
+        );
+        let handle_refs = parked
+            .get("internal_resume_handle_refs")
+            .and_then(Value::as_array)
+            .expect("Start resume handle refs");
+        let settled_ref = handle_refs.last().expect("Start settled resume handle");
+        let settled_handle = fixture.load_hsa_object(settled_ref);
+        assert_eq!(
+            settled_handle
+                .pointer("/state/kind")
+                .and_then(Value::as_str),
+            Some("Settled")
+        );
+        assert_eq!(
+            settled_handle
+                .get("internal_uaa_session_id")
+                .and_then(Value::as_str),
+            Some("thread-test")
+        );
+
+        let mut stop_command = fixture.command();
+        stop_command.current_dir(&fixture.workspace_root).args([
+            "agent",
+            "stop",
+            "--session",
+            &orchestration_session_id,
+            "--json",
+        ]);
+        let stop_output = host_lane_run_witnessed(&mut stop_command, &cli_image, "stop")
+            .expect("run substrate command");
+        assert!(
+            stop_output.status.success(),
+            "public Stop must succeed: {stop_output:?}"
+        );
+        let stop = parse_json_output(&stop_output);
+        assert_eq!(stop.get("state").and_then(Value::as_str), Some("terminal"));
+        let terminal = fixture.load_hsa_authority(&orchestration_session_id);
+        assert_eq!(
+            terminal
+                .get("orchestration_session_id")
+                .and_then(Value::as_str),
+            Some(orchestration_session_id.as_str())
+        );
+        assert_eq!(
+            terminal
+                .get("active_authoritative_participant_id")
+                .and_then(Value::as_str),
+            Some(participant_id.as_str())
+        );
+        assert_eq!(
+            terminal
+                .pointer("/lifecycle_posture/kind")
+                .and_then(Value::as_str),
+            Some("Terminal")
+        );
+        assert_eq!(
+            terminal.get("internal_resume_handle_refs"),
+            parked.get("internal_resume_handle_refs")
+        );
+        assert_eq!(fixture.load_hsa_object(settled_ref), settled_handle);
+
+        let authority_root_path = fixture
+            .substrate_home
+            .join("authority-v1/state-root-v1.json");
+        let root_before = read_json_file(&authority_root_path);
+        let successors_before = root_before
+            .get("successor_transition_intent_map")
+            .and_then(Value::as_object)
+            .expect("successor intent map before reattach")
+            .clone();
+        let count_path = fixture
+            .fake_codex
+            .parent()
+            .expect("fake codex parent")
+            .join("fake-codex.count");
+        let count_before = fs::read(&count_path).expect("read invocation count before reattach");
+        assert_eq!(
+            count_before, b"1",
+            "Start must be the only provider launch before reattach"
+        );
+        let args_before =
+            fs::read(fixture.fake_codex_args_path(1)).expect("read Start args before reattach");
+        assert!(
+            !fixture.fake_codex_args_path(2).exists(),
+            "no second provider launch before reattach"
+        );
+
+        let mut reattach_command = fixture.command();
+        reattach_command.current_dir(&fixture.workspace_root).args([
+            "agent",
+            "reattach",
+            "--session",
+            &orchestration_session_id,
+            "--json",
+        ]);
+        let output = host_lane_run_witnessed(&mut reattach_command, &cli_image, "reattach")
+            .expect("run substrate command");
+        assert!(
+            !output.status.success(),
+            "public reattach must fail closed for terminal public posture even if continuity metadata remains: {output:?}"
+        );
+        assert_eq!(
+            fs::read(&count_path).expect("read invocation count after reattach"),
+            count_before,
+            "reattach must not launch the backend runtime"
+        );
+        assert_eq!(
+            fs::read(fixture.fake_codex_args_path(1)).expect("read Start args after reattach"),
+            args_before,
+            "reattach must preserve the existing invocation arguments"
+        );
+        assert!(
+            !fixture.fake_codex_args_path(2).exists(),
+            "terminal reattach denial must fail before launching the backend runtime"
+        );
+        let root_after = read_json_file(&authority_root_path);
+        assert_eq!(
+            root_after
+                .get("successor_transition_intent_map")
+                .and_then(Value::as_object),
+            Some(&successors_before),
+            "terminal reattach must not issue a successor transition"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("session_not_reattachable"),
+            "terminal reattach denial must report detached-posture gating: {output:?}"
+        );
+        assert!(
+            stderr.contains("Terminal"),
+            "terminal reattach denial must report the resolved non-reattachable posture: {output:?}"
+        );
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let fixture = AgentControlFixture::new();
+        fixture.init_workspace();
+        fixture.write_runtime_inventory(false);
+
+        let ts = "2026-05-05T00:00:00Z";
+        let orchestration_session_id = "sess_terminal_continuity";
+        write_orchestration_session(
+            &fixture,
+            "codex",
+            orchestration_session_id,
+            Some("ash_terminal_continuity"),
+            "active",
+            None,
+            None,
+            ts,
+        );
+        write_runtime_participant(
+            &fixture,
+            "ash_terminal_continuity",
+            "codex",
+            orchestration_session_id,
+            "running",
+            false,
+            Some("uaa-ambient-detached"),
+            None,
+            ts,
+        );
+
+        let output = fixture.run(&[
+            "agent",
+            "reattach",
+            "--session",
+            orchestration_session_id,
+            "--json",
+        ]);
+        assert!(
+            !output.status.success(),
+            "public reattach must fail closed for terminal public posture even if continuity metadata remains: {output:?}"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("session_not_reattachable"),
+            "terminal reattach denial must report detached-posture gating: {output:?}"
+        );
+        assert!(
+            stderr.contains("Terminal"),
+            "terminal reattach denial must report the resolved non-reattachable posture: {output:?}"
+        );
+        assert!(
+            !fixture.fake_codex_args_path(1).exists(),
+            "terminal reattach denial must fail before launching the backend runtime"
+        );
+    }
 }
 
 #[test]
