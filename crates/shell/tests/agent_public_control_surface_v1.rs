@@ -9320,6 +9320,7 @@ fn public_start_reports_runtime_start_failed_for_missing_bootstrap_handle() {
         AgentControlFixture::new_with_fake_codex(write_fake_codex_script_without_session_handle);
     fixture.init_workspace();
     fixture.write_runtime_inventory(false);
+    admit_controlled_gateway_fixture(&fixture, true);
 
     let start_output = fixture.run(&[
         "agent",
@@ -9330,27 +9331,111 @@ fn public_start_reports_runtime_start_failed_for_missing_bootstrap_handle() {
         "hello from broken bootstrap",
         "--json",
     ]);
-    assert_eq!(
-        start_output.status.code(),
-        Some(2),
-        "broken bootstrap must fail closed instead of reporting a successful parked session: {start_output:?}"
-    );
-    assert!(
-        start_output.stdout.is_empty(),
-        "broken bootstrap must not emit public prompt envelopes when startup ownership never becomes authoritative: {start_output:?}"
-    );
-    let stderr = stderr_text(&start_output);
-    assert!(
-        stderr.contains("runtime_start_failed"),
-        "broken bootstrap must keep the runtime_start_failed taxonomy: {start_output:?}"
-    );
-    assert!(
-        stderr.contains("failed to establish attached control ownership")
-            || stderr.contains("timed out waiting for authoritative owner-helper readiness")
-            || stderr.contains("missing an active participant")
-            || stderr.contains("owner_unreachable"),
-        "broken bootstrap failure should explain the missing ownership/bootstrap continuity: {start_output:?}"
-    );
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(
+            start_output.status.code(),
+            Some(1),
+            "missing authenticated acceptance must fail closed after submission: {start_output:?}"
+        );
+        assert!(
+            start_output.stderr.is_empty(),
+            "failure after accepted must use the public NDJSON envelope: {start_output:?}"
+        );
+        let records = parse_ndjson_output(&start_output);
+        for kind in ["accepted", "failed"] {
+            assert_eq!(
+                records
+                    .iter()
+                    .filter(|record| record.get("kind").and_then(Value::as_str) == Some(kind))
+                    .count(),
+                1,
+                "broken bootstrap must produce exactly one {kind} envelope: {records:?}"
+            );
+        }
+        let accepted = find_ndjson_record(&records, "accepted");
+        assert_eq!(records.first(), Some(accepted));
+        assert_eq!(
+            accepted.get("action").and_then(Value::as_str),
+            Some("start")
+        );
+        assert_eq!(
+            accepted.get("backend_id").and_then(Value::as_str),
+            Some("cli:codex-host")
+        );
+        assert_eq!(accepted.get("scope").and_then(Value::as_str), Some("host"));
+        let session = accepted
+            .get("orchestration_session_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .expect("accepted Start must identify the orchestration session");
+        let participant = accepted
+            .get("participant_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .expect("accepted Start must identify its participant");
+        assert!(
+            records.iter().any(|record| {
+                record.pointer("/data/data/code").and_then(Value::as_str)
+                    == Some("agent_wrapper_error")
+                    && record
+                        .pointer("/data/orchestration_session_id")
+                        .and_then(Value::as_str)
+                        == Some(session)
+                    && record
+                        .pointer("/data/participant_id")
+                        .and_then(Value::as_str)
+                        == Some(participant)
+                    && record.pointer("/data/backend_id").and_then(Value::as_str)
+                        == Some("cli:codex-host")
+            }),
+            "the wrapper failure must belong to the accepted Start: {records:?}"
+        );
+        let failed = find_ndjson_record(&records, "failed");
+        assert_eq!(records.last(), Some(failed));
+        assert_eq!(failed.get("terminal").and_then(Value::as_bool), Some(true));
+        assert_eq!(failed.get("stage").and_then(Value::as_str), Some("runtime"));
+        assert_eq!(
+            failed.get("error_code").and_then(Value::as_str),
+            Some("submission_outcome_unknown")
+        );
+        assert_eq!(
+            failed.get("message").and_then(Value::as_str),
+            Some("submission_outcome_unknown: authenticated provider acceptance was not durably recorded after the no-replay barrier: attached control turn ended before ownership could be established"),
+            "broken bootstrap must identify missing authenticated acceptance and ownership"
+        );
+        assert!(
+            records.iter().all(|record| {
+                record.get("kind").and_then(Value::as_str) != Some("completed")
+                    && record.get("summary").is_none()
+            }),
+            "broken bootstrap must not report completed or a success summary: {records:?}"
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        assert_eq!(
+            start_output.status.code(),
+            Some(2),
+            "broken bootstrap must fail closed instead of reporting a successful parked session: {start_output:?}"
+        );
+        assert!(
+            start_output.stdout.is_empty(),
+            "broken bootstrap must not emit public prompt envelopes when startup ownership never becomes authoritative: {start_output:?}"
+        );
+        let stderr = stderr_text(&start_output);
+        assert!(
+            stderr.contains("runtime_start_failed"),
+            "broken bootstrap must keep the runtime_start_failed taxonomy: {start_output:?}"
+        );
+        assert!(
+            stderr.contains("failed to establish attached control ownership")
+                || stderr.contains("timed out waiting for authoritative owner-helper readiness")
+                || stderr.contains("missing an active participant")
+                || stderr.contains("owner_unreachable"),
+            "broken bootstrap failure should explain the missing ownership/bootstrap continuity: {start_output:?}"
+        );
+    }
 }
 
 #[test]
