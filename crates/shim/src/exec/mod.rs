@@ -68,7 +68,14 @@ pub fn run_shim() -> Result<i32> {
     let argv: Vec<String> = std::iter::once(ctx.command_name.clone())
         .chain(args.iter().map(|s| s.to_string_lossy().to_string()))
         .collect();
-    let command_str = argv.join(" ");
+    let command_str = if env::var("SHIM_LOG_OPTS").as_deref() == Ok("raw") {
+        argv.join(" ")
+    } else {
+        std::iter::once(ctx.command_name.clone())
+            .chain(crate::logger::redact_sensitive_argv(&args))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
 
     let mode = policy_mode();
     if mode != PolicyMode::Disabled {

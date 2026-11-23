@@ -1208,6 +1208,7 @@ fn test_credential_redaction() -> Result<()> {
 
     // Verify credentials were redacted in log payloads that include argv
     let log_content = fs::read_to_string(&trace_path)?;
+    println!("synthetic redaction trace:\n{log_content}");
     let mut redacted_entry = None;
     for line in log_content.lines() {
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
@@ -1250,6 +1251,286 @@ fn test_credential_redaction() -> Result<()> {
         .iter()
         .any(|a| a.contains("https://api.example.com")));
 
+    let entries = log_content
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    assert!(!entries.is_empty(), "trace must contain events");
+    assert!(entries.iter().any(|entry| entry["argv"]
+        .as_array()
+        .is_some_and(|argv| !argv.is_empty())));
+    for event_type in ["command_start", "command_complete"] {
+        let spans: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry["event_type"] == event_type)
+            .collect();
+        assert!(!spans.is_empty(), "missing {event_type} span");
+        for span in spans {
+            let cmd = span["cmd"].as_str().expect("span cmd");
+            let command = span["command"].as_str().expect("legacy span command");
+            assert_eq!(cmd, command);
+            assert!(cmd.contains("curl"));
+            assert!(cmd.contains("https://api.example.com"));
+            for secret in ["secret123", "mykey456", "supersecret"] {
+                assert!(
+                    !cmd.contains(secret),
+                    "{event_type} cmd leaked {secret}: {cmd}"
+                );
+            }
+            assert!(cmd.contains("Authorization: ***"));
+            assert!(cmd.contains("X-API-Key: ***"));
+        }
+    }
+    for entry in &entries {
+        let serialized = serde_json::to_string(entry)?;
+        for secret in ["secret123", "mykey456", "supersecret"] {
+            assert!(
+                !serialized.contains(secret),
+                "trace event leaked {secret}: {serialized}"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn test_trace_redaction_when_policy_disabled() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TempDir::new()?;
+    let shim_dir = temp.path().join("shims");
+    let bin_dir = temp.path().join("bin");
+    fs::create_dir_all(&shim_dir)?;
+    fs::create_dir_all(&bin_dir)?;
+
+    let fixture = bin_dir.join("curl");
+    fs::write(&fixture, "#!/bin/bash\nexit 0\n")?;
+    fs::set_permissions(&fixture, fs::Permissions::from_mode(0o755))?;
+    let shim = shim_dir.join("curl");
+    fs::copy(get_shim_binary_path(), &shim)?;
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755))?;
+
+    let trace = temp.path().join("trace.jsonl");
+    let mut cmd = Command::new(&shim);
+    cmd.args(["--token", "disabled-secret-401", "visible-disabled"])
+        .env(
+            "PATH",
+            format!("{}:{}", shim_dir.display(), bin_dir.display()),
+        )
+        .env("SHIM_ORIGINAL_PATH", &bin_dir)
+        .env("SHIM_TRACE_LOG", &trace)
+        .env("SUBSTRATE_POLICY_MODE", "disabled")
+        .env_remove("SHIM_LOG_OPTS")
+        .env_remove("SHIM_ACTIVE")
+        .env_remove("SHIM_DEPTH");
+    let output = run_with_retry(cmd)?;
+    assert!(
+        output.status.success(),
+        "fixture failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let log = fs::read_to_string(&trace)?;
+    println!("synthetic disabled-policy trace:\n{log}");
+    let entries = log
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    assert!(!entries.is_empty(), "trace must contain events");
+    assert!(entries.iter().any(|entry| entry["argv"]
+        .as_array()
+        .is_some_and(|argv| !argv.is_empty())));
+    for event_type in ["command_start", "command_complete"] {
+        let spans: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry["event_type"] == event_type)
+            .collect();
+        assert!(!spans.is_empty(), "missing {event_type} span");
+        for span in spans {
+            let command = span["cmd"].as_str().expect("span cmd");
+            assert_eq!(span["command"].as_str(), Some(command));
+            assert!(command.contains("curl"));
+            assert!(command.contains("visible-disabled"));
+            assert!(
+                !command.contains("disabled-secret-401"),
+                "{event_type} cmd leaked: {command}"
+            );
+            assert!(command.contains("***"));
+        }
+    }
+    for entry in &entries {
+        let serialized = serde_json::to_string(entry)?;
+        assert!(
+            !serialized.contains("disabled-secret-401"),
+            "trace event leaked: {serialized}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn test_trace_redaction_preserves_raw_policy_and_child_argv() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TempDir::new()?;
+    for denied in [true, false] {
+        let prefix = temp.path().join(if denied { "denied" } else { "allowed" });
+        let shim_dir = prefix.join("shims");
+        let bin_dir = prefix.join("bin");
+        fs::create_dir_all(&shim_dir)?;
+        fs::create_dir_all(&bin_dir)?;
+        let policy = if denied {
+            deny_policy_yaml("synthetic-deny", "*fixture-secret-501*")
+        } else {
+            allow_policy_yaml("synthetic-allow", "*")
+        };
+        fs::write(prefix.join("policy.yaml"), policy)?;
+
+        let fixture = bin_dir.join("curl");
+        fs::write(
+            &fixture,
+            "#!/bin/bash\nprintf executed > \"$1\"\nshift\nprintf '%s\\n' \"$@\"\n",
+        )?;
+        fs::set_permissions(&fixture, fs::Permissions::from_mode(0o755))?;
+        let shim = shim_dir.join("curl");
+        fs::copy(get_shim_binary_path(), &shim)?;
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755))?;
+        let marker = prefix.join("executed");
+        let trace = prefix.join("trace.jsonl");
+        let mut cmd = Command::new(&shim);
+        cmd.arg(&marker)
+            .args(["--token", "fixture-secret-501", "visible-data"])
+            .env(
+                "PATH",
+                format!("{}:{}", shim_dir.display(), bin_dir.display()),
+            )
+            .env("SHIM_ORIGINAL_PATH", &bin_dir)
+            .env("SHIM_TRACE_LOG", &trace)
+            .env("SUBSTRATE_POLICY_MODE", "enforce")
+            .env_remove("SHIM_LOG_OPTS")
+            .env_remove("SHIM_ACTIVE")
+            .env_remove("SHIM_DEPTH")
+            .current_dir(&prefix);
+        let output = run_with_retry(cmd)?;
+        let log = fs::read_to_string(&trace)?;
+        println!("synthetic policy trace (denied={denied}):\n{log}");
+        if denied {
+            assert_eq!(output.status.code(), Some(126));
+            assert!(String::from_utf8_lossy(&output.stderr).contains("command denied by policy"));
+            assert!(output.stdout.is_empty());
+            assert!(!marker.exists(), "denied fixture must not execute");
+        } else {
+            assert!(
+                output.status.success(),
+                "fixture failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(fs::read_to_string(&marker)?, "executed");
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                "--token\nfixture-secret-501\nvisible-data\n"
+            );
+        }
+
+        let entries = log
+            .lines()
+            .map(serde_json::from_str::<Value>)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        assert!(!entries.is_empty(), "trace must contain events");
+        if !denied {
+            assert!(entries.iter().any(|entry| entry["argv"]
+                .as_array()
+                .is_some_and(|argv| !argv.is_empty())));
+        }
+        for event_type in ["command_start", "command_complete"] {
+            let spans: Vec<_> = entries
+                .iter()
+                .filter(|entry| entry["event_type"] == event_type)
+                .collect();
+            assert!(!spans.is_empty(), "missing {event_type} span");
+            for span in spans {
+                let command = span["cmd"].as_str().expect("span cmd");
+                assert_eq!(span["command"].as_str(), Some(command));
+                assert!(command.contains("curl"));
+                assert!(command.contains("visible-data"));
+                assert!(
+                    !command.contains("fixture-secret-501"),
+                    "{event_type} cmd leaked: {command}"
+                );
+                assert!(command.contains("***"));
+            }
+        }
+        for entry in &entries {
+            let serialized = serde_json::to_string(entry)?;
+            assert!(
+                !serialized.contains("fixture-secret-501"),
+                "trace event leaked: {serialized}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn test_raw_logging_preserves_trace_command() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TempDir::new()?;
+    let shim_dir = temp.path().join("shims");
+    let bin_dir = temp.path().join("bin");
+    fs::create_dir_all(&shim_dir)?;
+    fs::create_dir_all(&bin_dir)?;
+    let fixture = bin_dir.join("curl");
+    fs::write(&fixture, "#!/bin/bash\nexit 0\n")?;
+    fs::set_permissions(&fixture, fs::Permissions::from_mode(0o755))?;
+    let shim = shim_dir.join("curl");
+    fs::copy(get_shim_binary_path(), &shim)?;
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755))?;
+    let trace = temp.path().join("trace.jsonl");
+    let mut cmd = Command::new(&shim);
+    cmd.args(["--token", "raw-synthetic-601", "***", "visible-after-stars"])
+        .env(
+            "PATH",
+            format!("{}:{}", shim_dir.display(), bin_dir.display()),
+        )
+        .env("SHIM_ORIGINAL_PATH", &bin_dir)
+        .env("SHIM_TRACE_LOG", &trace)
+        .env("SHIM_LOG_OPTS", "raw")
+        .env("SUBSTRATE_POLICY_MODE", "disabled")
+        .env_remove("SHIM_ACTIVE")
+        .env_remove("SHIM_DEPTH");
+    let output = run_with_retry(cmd)?;
+    assert!(
+        output.status.success(),
+        "fixture failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let log = fs::read_to_string(&trace)?;
+    println!("synthetic raw-mode trace:\n{log}");
+    let entries = log
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    assert!(!entries.is_empty(), "trace must contain events");
+    assert!(entries.iter().any(|entry| entry["argv"]
+        .as_array()
+        .is_some_and(|argv| !argv.is_empty())));
+    for event_type in ["command_start", "command_complete"] {
+        let spans: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry["event_type"] == event_type)
+            .collect();
+        assert!(!spans.is_empty(), "missing {event_type} span");
+        for span in spans {
+            let expected = "curl --token raw-synthetic-601 *** visible-after-stars";
+            assert_eq!(span["cmd"].as_str(), Some(expected));
+            assert_eq!(span["command"].as_str(), Some(expected));
+        }
+    }
     Ok(())
 }
 
