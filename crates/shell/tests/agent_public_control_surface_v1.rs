@@ -9361,6 +9361,7 @@ fn public_start_survives_slow_startup_prompt_completion_after_bootstrap_readines
     );
     fixture.init_workspace();
     fixture.write_runtime_inventory(false);
+    admit_controlled_gateway_fixture(&fixture, true);
 
     let start_output = fixture.run(&[
         "agent",
@@ -9401,24 +9402,123 @@ fn public_start_survives_slow_startup_prompt_completion_after_bootstrap_readines
     let orchestration_session_id = completed["orchestration_session_id"]
         .as_str()
         .expect("slow start session id");
-    let persisted_session = fixture.load_orchestration_session(orchestration_session_id);
-    assert_eq!(
-        persisted_session
-            .pointer("/startup_prompt/state")
-            .and_then(Value::as_str),
-        Some("completed"),
-        "slow startup prompt completion must persist completed startup prompt state"
-    );
-    assert_eq!(
-        persisted_session.get("state").and_then(Value::as_str),
-        Some("active"),
-        "slow startup prompt completion must still produce a live durable session"
-    );
-    assert_eq!(
-        persisted_session.get("posture").and_then(Value::as_str),
-        Some("parked_resumable"),
-        "slow startup prompt completion must still return a parked host session"
-    );
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(
+            completed.get("turn_outcome").and_then(Value::as_str),
+            Some("success")
+        );
+        assert_eq!(
+            completed.get("state").and_then(Value::as_str),
+            Some("active")
+        );
+        assert_eq!(
+            completed.get("session_posture").and_then(Value::as_str),
+            Some("detached_reattachable")
+        );
+        let participant_id = completed["participant_id"]
+            .as_str()
+            .expect("slow start participant id");
+        let authority = fixture.load_hsa_authority(orchestration_session_id);
+        assert_eq!(
+            authority
+                .get("active_authoritative_participant_id")
+                .and_then(Value::as_str),
+            Some(participant_id)
+        );
+        assert_eq!(
+            authority
+                .pointer("/lifecycle_posture/kind")
+                .and_then(Value::as_str),
+            Some("ParkedResumable"),
+            "slow startup prompt completion must durably park the HSA session"
+        );
+        let handle_refs = authority
+            .get("internal_resume_handle_refs")
+            .and_then(Value::as_array)
+            .expect("slow start resume handle refs");
+        assert_eq!(
+            handle_refs.len(),
+            2,
+            "slow startup must durably register and settle its inaugural turn"
+        );
+        let registered_handle = fixture.load_hsa_object(&handle_refs[0]);
+        let settled_handle = fixture.load_hsa_object(&handle_refs[1]);
+        assert_eq!(
+            registered_handle
+                .pointer("/state/kind")
+                .and_then(Value::as_str),
+            Some("Registered")
+        );
+        assert_eq!(
+            settled_handle
+                .pointer("/state/kind")
+                .and_then(Value::as_str),
+            Some("Settled")
+        );
+        assert_eq!(
+            settled_handle.pointer("/state/value/registered_resume_handle_ref"),
+            Some(&handle_refs[0])
+        );
+        assert_eq!(
+            settled_handle
+                .pointer("/state/value/completion_kind/kind")
+                .and_then(Value::as_str),
+            Some("ResumableClean"),
+            "slow startup prompt completion must durably settle cleanly"
+        );
+        for handle in [&registered_handle, &settled_handle] {
+            assert_eq!(
+                handle
+                    .get("orchestration_session_id")
+                    .and_then(Value::as_str),
+                Some(orchestration_session_id)
+            );
+            assert_eq!(
+                handle.get("participant_id").and_then(Value::as_str),
+                Some(participant_id)
+            );
+            assert_eq!(
+                handle.get("backend_id").and_then(Value::as_str),
+                Some("cli:codex-host")
+            );
+            assert_eq!(
+                handle
+                    .get("internal_uaa_session_id")
+                    .and_then(Value::as_str),
+                Some("thread-test")
+            );
+        }
+        assert!(
+            !canonical_orchestration_session_path(
+                &fixture.substrate_home,
+                orchestration_session_id
+            )
+            .exists(),
+            "authority-managed slow Start must not create legacy StateStore authority"
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let persisted_session = fixture.load_orchestration_session(orchestration_session_id);
+        assert_eq!(
+            persisted_session
+                .pointer("/startup_prompt/state")
+                .and_then(Value::as_str),
+            Some("completed"),
+            "slow startup prompt completion must persist completed startup prompt state"
+        );
+        assert_eq!(
+            persisted_session.get("state").and_then(Value::as_str),
+            Some("active"),
+            "slow startup prompt completion must still produce a live durable session"
+        );
+        assert_eq!(
+            persisted_session.get("posture").and_then(Value::as_str),
+            Some("parked_resumable"),
+            "slow startup prompt completion must still return a parked host session"
+        );
+    }
 }
 
 #[test]
