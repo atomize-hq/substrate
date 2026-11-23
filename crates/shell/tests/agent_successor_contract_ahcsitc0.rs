@@ -2465,6 +2465,555 @@ fn agent_toolbox_env_trace_history_does_not_authorize_active_session() {
     );
 }
 
+// These selected Host cases require a live owner; legacy fixture records are diagnostic only.
+#[cfg(target_os = "linux")]
+struct ToolboxLaneFixture {
+    fixture: Option<AgentSuccessorFixture>,
+    preserve: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl std::ops::Deref for ToolboxLaneFixture {
+    type Target = AgentSuccessorFixture;
+
+    fn deref(&self) -> &Self::Target {
+        self.fixture.as_ref().expect("owned selected Host fixture")
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ToolboxLaneFixture {
+    fn drop(&mut self) {
+        if self.preserve || std::thread::panicking() {
+            if let Some(fixture) = self.fixture.take() {
+                let AgentSuccessorFixture { _temp, .. } = fixture;
+                eprintln!("TOOLBOX_LANE_FIXTURE_PRESERVED {:?}", _temp.keep());
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct ToolboxLaneLiveHost {
+    child: Option<std::process::Child>,
+    reaped: Option<std::process::ExitStatus>,
+    cleanup_started: bool,
+    release: PathBuf,
+    stdout: PathBuf,
+    stderr: PathBuf,
+    session: String,
+    authority: Value,
+    root_bytes: Vec<u8>,
+    root_store: String,
+    root_revision: u64,
+    endpoint: String,
+    global_policy: Vec<u8>,
+    workspace_policy: Vec<u8>,
+}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Debug for ToolboxLaneLiveHost {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ToolboxLaneLiveHost")
+            .field("child", &self.child)
+            .field("reaped", &self.reaped)
+            .field("session", &self.session)
+            .field("root_store", &self.root_store)
+            .field("root_revision", &self.root_revision)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl ToolboxLaneLiveHost {
+    fn toolbox_lane_cleanup(&mut self) -> Result<std::process::ExitStatus, String> {
+        if let Some(status) = self.reaped {
+            return Ok(status);
+        }
+        if self.cleanup_started {
+            return Err("owned Start cleanup already attempted; reconcile the same job".into());
+        }
+        self.cleanup_started = true;
+        fs::write(&self.release, "release")
+            .map_err(|error| format!("release selected fake CLI: {error}"))?;
+        let child = self.child.as_mut().ok_or("owned Start handle missing")?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    self.reaped = Some(status);
+                    return Ok(status);
+                }
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Ok(None) => break,
+                Err(error) => return Err(format!("poll owned Start failed: {error}")),
+            }
+        }
+        // The still-owned Child has not been reaped; no external PID is consulted.
+        if let Err(error) = child.kill() {
+            return match child.try_wait() {
+                Ok(Some(status)) => { self.reaped = Some(status); Err(format!("owned Start exceeded its grace period; termination returned {error}; reaped={status}")) }
+                outcome => Err(format!("owned Start termination failed after its grace period: {error}; reap={outcome:?}")),
+            };
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    self.reaped = Some(status);
+                    return Err(format!("owned Start exceeded its grace period and was reaped after termination: {status}"));
+                }
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(25))
+                }
+                outcome => {
+                    return Err(format!(
+                    "owned Start unreaped after termination: {outcome:?}; reconcile the same job"
+                ))
+                }
+            }
+        }
+    }
+
+    fn toolbox_lane_finish(&mut self) {
+        let status = self
+            .toolbox_lane_cleanup()
+            .unwrap_or_else(|error| panic!("{error}"));
+        let stdout = fs::read(&self.stdout).expect("read Start stdout");
+        let stderr = fs::read(&self.stderr).expect("read Start stderr");
+        assert!(
+            status.success(),
+            "selected Start failed: status={status} stdout={} stderr={}",
+            String::from_utf8_lossy(&stdout),
+            String::from_utf8_lossy(&stderr)
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ToolboxLaneLiveHost {
+    fn drop(&mut self) {
+        if let Err(error) = self.toolbox_lane_cleanup() {
+            eprintln!("TOOLBOX_LANE_OWNED_START_CLEANUP_FAILED {error}; preserve fixture and reconcile the same job");
+        }
+    }
+}
+
+// Independently bind the observable endpoint to the current HSA episode identity.
+#[cfg(target_os = "linux")]
+fn toolbox_lane_expected_episode_endpoint(
+    home: &Path,
+    store: &str,
+    session: &str,
+    participant: &str,
+) -> (String, String) {
+    use sha2::{Digest, Sha256};
+    fn toolbox_lane_identity_digest(domain: &str, parts: &[&[u8]]) -> String {
+        let mut digest = Sha256::new();
+        digest.update(domain.as_bytes());
+        for part in parts {
+            digest.update((part.len() as u64).to_be_bytes());
+            digest.update(part);
+        }
+        format!("{:x}", digest.finalize())
+    }
+    let episode = format!(
+        "hee_{}",
+        &toolbox_lane_identity_digest(
+            "substrate.host-execution-episode.identity.v1",
+            &[
+                store.as_bytes(),
+                session.as_bytes(),
+                participant.as_bytes(),
+                b"runtime-toolbox",
+                participant.as_bytes()
+            ],
+        )[..32]
+    );
+    let uid = unsafe { libc::geteuid() };
+    let uid_bytes = uid.to_be_bytes();
+    let home_bytes = home.as_os_str().as_encoded_bytes();
+    let namespace = toolbox_lane_identity_digest(
+        "substrate.host-execution-episode.store-path.v1",
+        &[home_bytes, &uid_bytes, store.as_bytes()],
+    );
+    let identity = toolbox_lane_identity_digest(
+        "substrate.host-execution-episode.toolbox-path.v1",
+        &[
+            home_bytes,
+            &uid_bytes,
+            store.as_bytes(),
+            session.as_bytes(),
+            participant.as_bytes(),
+            episode.as_bytes(),
+        ],
+    );
+    let suffix = PathBuf::from(format!("u{uid}"))
+        .join(&namespace[..16])
+        .join(format!("{}.sock", &identity[..32]));
+    let preferred = home.join("run/agent-toolbox").join(&suffix);
+    let path = if preferred.as_os_str().len() > TOOLBOX_UNIX_PATH_FALLBACK_THRESHOLD {
+        PathBuf::from(format!("/tmp/substrate-agent-toolbox-u{uid}"))
+            .join(&namespace[..16])
+            .join(format!("{}.sock", &identity[..32]))
+    } else {
+        preferred
+    };
+    (episode, format!("unix://{}", path.display()))
+}
+
+#[cfg(target_os = "linux")]
+fn toolbox_lane_fake_image(path: &Path) -> (u64, u64, String) {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .expect("open selected fake CLI without following a link");
+    let metadata = file.metadata().expect("inspect selected fake CLI");
+    assert!(metadata.is_file());
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .expect("read selected fake CLI");
+    (
+        metadata.dev(),
+        metadata.ino(),
+        format!("{:x}", Sha256::digest(&bytes)),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn toolbox_lane_selected_host(fixture: &AgentSuccessorFixture) -> ToolboxLaneLiveHost {
+    use std::os::unix::fs::FileTypeExt;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let dir = fixture.home.join("toolbox-lane-selected-host");
+    fs::create_dir(&dir).expect("create selected host fixture");
+    let fake = dir.join("fake-claude.sh");
+    fs::write(&fake, r##"#!/bin/sh
+set -eu
+dir=${0%/*}
+endpoint=${SUBSTRATE_AGENT_TOOLBOX_ENDPOINT-}
+bound=0
+case "$endpoint" in unix://*) [ -S "${endpoint#unix://}" ] && bound=1 ;; esac
+printf '%s\n%s\n' "$endpoint" "$bound" > "$dir/endpoint"
+: > "$dir/ready"
+n=0
+while [ ! -f "$dir/release" ] && [ "$n" -lt 300 ]; do sleep 0.1; n=$((n + 1)); done
+[ -f "$dir/release" ] || exit 92
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"thread-test"}' '{"type":"assistant","session_id":"thread-test","message":{"content":[{"type":"text","text":"startup prompt success"}]}}' '{"type":"user","session_id":"thread-test","message":{"content":[{"type":"text","text":"ack"}]}}' '{"type":"result","subtype":"success","session_id":"thread-test","is_error":false}'
+"##).expect("write finite selected fake CLI");
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755))
+        .expect("make fake CLI executable");
+    fixture.write_global_config_patch("agents:\n  enabled: true\n  hub:\n    orchestrator_agent_id: claude_code-host\n  toolbox:\n    enabled: true\n    bind:\n      transport: uds\n");
+    fixture.write_agent_file(
+        "claude_code-host.yaml",
+        &cli_agent_file_v3_with_session_contract(
+            "claude_code",
+            "host",
+            true,
+            true,
+            true,
+            "claude_code",
+            SessionContractOptions {
+                binary: fake.to_str().expect("UTF-8 fixture path"),
+                ..SessionContractOptions::default()
+            },
+        ),
+    );
+    let template = "id: test-policy\nname: Test Policy\nworld_fs:\n  host_visible: true\n  fail_closed:\n    routing: true\n  write:\n    enabled: true\nnet_allowed: []\ncmd_allowed: []\ncmd_denied: []\ncmd_isolated: []\nrequire_approval: false\nallow_shell_operators: true\nlimits:\n  max_memory_mb: null\n  max_cpu_percent: null\n  max_runtime_ms: null\n  max_egress_bytes: null\nmetadata: {}\n";
+    let mut workspace: serde_yaml::Value =
+        serde_yaml::from_str(template).expect("parse workspace policy");
+    let mut global: serde_yaml::Value = serde_yaml::from_str(&format!("{template}agents:\n  allowed_backends: [cli:claude_code-host]\n  host_credentials:\n    read:\n      allowed_backends: [cli:claude_code-host]\nllm:\n  allowed_backends: [cli:claude_code-host]\n  constraints:\n    routers: [substrate_gateway]\n    providers: [anthropic]\n    protocols: [anthropic.messages]\n    auth_authorities: [anthropic_api_key]\n  secrets:\n    env_allowed: [ANTHROPIC_API_KEY]\n")).expect("parse global policy");
+    for policy in [&mut workspace, &mut global] {
+        assert_eq!(
+            policy["world_fs"]["fail_closed"]["routing"].as_bool(),
+            Some(true)
+        );
+        policy["world_fs"]["fail_closed"]["routing"] = serde_yaml::Value::Bool(false);
+    }
+    fixture.write_global_policy_patch(
+        &serde_yaml::to_string(&global).expect("serialize global policy"),
+    );
+    fs::write(
+        fixture.workspace_root.join(".substrate-profile"),
+        serde_yaml::to_string(&workspace).expect("serialize workspace policy"),
+    )
+    .expect("write workspace policy");
+    let global_policy =
+        fs::read(fixture.substrate_home.join("policy.yaml")).expect("capture global policy");
+    let workspace_policy = fs::read(fixture.workspace_root.join(".substrate-profile"))
+        .expect("capture workspace policy");
+    let stdout = dir.join("start.stdout");
+    let stderr = dir.join("start.stderr");
+    let fake_before = toolbox_lane_fake_image(&fake);
+    eprintln!("TOOLBOX_LANE_FAKE_BEFORE path={fake:?} image={fake_before:?}");
+    let mut live = toolbox_lane_capture_cli(
+        fixture,
+        "agent start --backend cli:claude_code-host --prompt toolbox-lane --json",
+        || {
+            let child = Command::new(common::binary_path())
+                .arg("--install-prefix")
+                .arg(&fixture.substrate_home)
+                .env("HOME", &fixture.home)
+                .env("USERPROFILE", &fixture.home)
+                .env("SUBSTRATE_HOME", &fixture.substrate_home)
+                .env(
+                    "SUBSTRATE_WORLD_DEPS_GUEST_BIN_DIR",
+                    &fixture.world_deps_bin,
+                )
+                .env(
+                    "SUBSTRATE_MANAGER_MANIFEST",
+                    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                        .join("../../config/manager_hooks.yaml"),
+                )
+                .env("SHIM_TRACE_LOG", fixture.substrate_home.join("trace.jsonl"))
+                .env_remove("SHIM_ORIGINAL_PATH")
+                .env_remove("SUBSTRATE_WORLD")
+                .env_remove("SUBSTRATE_WORLD_ENABLED")
+                .env_remove("SUBSTRATE_WORLD_ID")
+                .env("SUBSTRATE_OVERRIDE_WORLD", "disabled")
+                .current_dir(&fixture.workspace_root)
+                .args([
+                    "agent",
+                    "start",
+                    "--backend",
+                    "cli:claude_code-host",
+                    "--prompt",
+                    "toolbox-lane",
+                    "--json",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(
+                    fs::File::create(&stdout).expect("create Start stdout"),
+                ))
+                .stderr(Stdio::from(
+                    fs::File::create(&stderr).expect("create Start stderr"),
+                ))
+                .spawn()
+                .expect("spawn owned selected Start");
+            ToolboxLaneLiveHost {
+                child: Some(child),
+                reaped: None,
+                cleanup_started: false,
+                release: dir.join("release"),
+                stdout: stdout.clone(),
+                stderr: stderr.clone(),
+                session: String::new(),
+                authority: Value::Null,
+                root_bytes: Vec::new(),
+                root_store: String::new(),
+                root_revision: 0,
+                endpoint: String::new(),
+                global_policy,
+                workspace_policy,
+            }
+        },
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !dir.join("ready").exists() {
+        if let Some(status) = live
+            .child
+            .as_mut()
+            .expect("owned Start child")
+            .try_wait()
+            .expect("poll selected Start")
+        {
+            live.reaped = Some(status);
+            panic!(
+                "selected Start exited before fake CLI readiness: {status}; stderr={}",
+                fs::read_to_string(&live.stderr).unwrap_or_default()
+            );
+        }
+        assert!(
+            Instant::now() < deadline,
+            "selected fake CLI did not become ready"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let fake_after = toolbox_lane_fake_image(&fake);
+    eprintln!("TOOLBOX_LANE_FAKE_AFTER path={fake:?} image={fake_after:?}");
+    assert_eq!(
+        fake_before, fake_after,
+        "selected fake CLI image changed during Start"
+    );
+    let root_bytes = fs::read(
+        fixture
+            .substrate_home
+            .join("authority-v1/state-root-v1.json"),
+    )
+    .expect("read HSA root at live barrier");
+    let root: Value = serde_json::from_slice(&root_bytes).expect("parse the captured HSA root");
+    assert_eq!(root["schema_version"].as_u64(), Some(3));
+    let sessions = root["session_namespace_map"]
+        .as_object()
+        .expect("HSA sessions");
+    assert_eq!(sessions.len(), 1);
+    let (session, record) = sessions.iter().next().expect("selected HSA session");
+    assert_eq!(record["kind"].as_str(), Some("Authority"));
+    let authority = record["value"].clone();
+    assert_eq!(
+        authority
+            .pointer("/lifecycle_posture/kind")
+            .and_then(Value::as_str),
+        Some("ActiveAttached")
+    );
+    let participant = authority["active_authoritative_participant_id"]
+        .as_str()
+        .expect("current HSA participant");
+    assert_eq!(
+        authority["orchestration_session_id"].as_str(),
+        Some(session.as_str())
+    );
+    let store = root["authority_store_id"].as_str().expect("HSA store id");
+    let (episode, expected_endpoint) = toolbox_lane_expected_episode_endpoint(
+        &fixture.substrate_home,
+        store,
+        session,
+        participant,
+    );
+    let endpoint_file =
+        fs::read_to_string(dir.join("endpoint")).expect("read selected fake endpoint");
+    let mut values = endpoint_file.lines();
+    let endpoint = values.next().expect("selected endpoint").to_owned();
+    assert_eq!(
+        endpoint, expected_endpoint,
+        "selected endpoint must bind the exact HSA session, participant and episode {episode}"
+    );
+    assert_eq!(
+        values.next(),
+        Some("1"),
+        "selected fake must observe a bound socket"
+    );
+    assert!(values.next().is_none());
+    let socket = Path::new(
+        endpoint
+            .strip_prefix("unix://")
+            .expect("Unix toolbox endpoint"),
+    );
+    assert!(fs::symlink_metadata(socket)
+        .expect("inspect live toolbox socket")
+        .file_type()
+        .is_socket());
+    live.session = session.clone();
+    live.authority = authority;
+    live.root_store = store.to_owned();
+    live.root_revision = root["root_revision"].as_u64().expect("HSA root revision");
+    live.root_bytes = root_bytes;
+    live.endpoint = endpoint;
+    live
+}
+
+#[cfg(target_os = "linux")]
+fn toolbox_lane_assert_current_authority(
+    fixture: &AgentSuccessorFixture,
+    live: &ToolboxLaneLiveHost,
+) {
+    use sha2::{Digest, Sha256};
+    let current = fs::read(
+        fixture
+            .substrate_home
+            .join("authority-v1/state-root-v1.json"),
+    )
+    .expect("read current HSA root");
+    let expected_digest = format!("{:x}", Sha256::digest(&live.root_bytes));
+    let observed_digest = format!("{:x}", Sha256::digest(&current));
+    eprintln!(
+        "TOOLBOX_LANE_ROOT store={} revision={} session={} expected_sha256={} observed_sha256={}",
+        live.root_store, live.root_revision, live.session, expected_digest, observed_digest
+    );
+    assert!(current == live.root_bytes, "complete HSA root changed across toolbox read: store={} revision={} expected_sha256={} observed_sha256={}", live.root_store, live.root_revision, expected_digest, observed_digest);
+    let root: Value = serde_json::from_slice(&current).expect("parse current HSA root");
+    assert!(
+        root["session_namespace_map"][live.session.as_str()]["value"] == live.authority,
+        "toolbox reads must retain exact selected HSA authority"
+    );
+    assert_eq!(
+        fs::read(fixture.substrate_home.join("policy.yaml")).expect("read global policy"),
+        live.global_policy
+    );
+    assert_eq!(
+        fs::read(fixture.workspace_root.join(".substrate-profile")).expect("read workspace policy"),
+        live.workspace_policy
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn agent_toolbox_env_prefers_live_manifest_over_trace_fallback() {
+    use std::io::Write;
+
+    let mut fixture = ToolboxLaneFixture {
+        fixture: Some(AgentSuccessorFixture::new()),
+        preserve: true,
+    };
+    common::ensure_substrate_built();
+    toolbox_lane_capture_cli(&fixture, "workspace init --force", || {
+        fixture.init_workspace()
+    });
+    let mut live = toolbox_lane_selected_host(&fixture);
+    let trace_session = "0195f8f1-7a34-7b7f-9c4d-9a7c2f5d6fab";
+    assert_ne!(live.session, trace_session);
+    let mut trace = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(fixture.substrate_home.join("trace.jsonl"))
+        .expect("open trace fixture");
+    writeln!(trace, "{}", json!({
+        "ts": "2099-04-06T00:00:03Z", "event_type": "agent_event",
+        "session_id": "ses_agent_hub", "component": "agent-hub", "kind": "status",
+        "agent_id": "claude_code-host", "orchestration_session_id": trace_session,
+        "run_id": "0195f8f1-7a35-7b7f-9c4d-9a7c2f5d6fac", "backend_id": "cli:claude_code-host",
+        "client": "claude_code", "router": "agent_hub", "protocol": "substrate.agent.session",
+        "role": "orchestrator", "data": { "message": "trace fallback should lose to live manifest" }
+    })).expect("append conflicting trace history");
+    toolbox_lane_assert_current_authority(&fixture, &live);
+    let status = toolbox_lane_capture_cli(&fixture, "agent toolbox status --json", || {
+        fixture.run(&["agent", "toolbox", "status", "--json"])
+    });
+    toolbox_lane_assert_current_authority(&fixture, &live);
+    assert!(status.status.success(), "live toolbox status: {status:?}");
+    let status_json = parse_json_output(&status);
+    assert_eq!(
+        status_json
+            .pointer("/eligibility/state")
+            .and_then(Value::as_str),
+        Some("allowed")
+    );
+    assert_eq!(
+        status_json
+            .pointer("/active_orchestration_session_id")
+            .and_then(Value::as_str),
+        Some(live.session.as_str())
+    );
+    assert_eq!(
+        status_json.pointer("/endpoint").and_then(Value::as_str),
+        Some(live.endpoint.as_str())
+    );
+    toolbox_lane_assert_current_authority(&fixture, &live);
+    let output = toolbox_lane_capture_cli(&fixture, "agent toolbox env --json", || {
+        fixture.run(&["agent", "toolbox", "env", "--json"])
+    });
+    toolbox_lane_assert_current_authority(&fixture, &live);
+    assert!(
+        output.status.success(),
+        "toolbox env should prefer the live manifest: {output:?}"
+    );
+    let json = parse_json_output(&output);
+    assert_eq!(json.pointer("/SUBSTRATE_AGENT_TOOLBOX_ENDPOINT").and_then(Value::as_str), Some(live.endpoint.as_str()), "toolbox env must use the authoritative live manifest and ignore trace history for active-session authorization: {json}");
+    toolbox_lane_assert_current_authority(&fixture, &live);
+    live.toolbox_lane_finish();
+    fixture.preserve = false;
+}
+
+#[cfg(not(target_os = "linux"))]
 #[test]
 fn agent_toolbox_env_prefers_live_manifest_over_trace_fallback() {
     let fixture = AgentSuccessorFixture::new();
@@ -2879,6 +3428,51 @@ fn agent_toolbox_env_invalidated_manifest_and_trace_still_fail_closed() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn agent_toolbox_status_json_omits_active_world_binding_non_fatally_for_live_host_session() {
+    let mut fixture = ToolboxLaneFixture {
+        fixture: Some(AgentSuccessorFixture::new()),
+        preserve: true,
+    };
+    common::ensure_substrate_built();
+    toolbox_lane_capture_cli(&fixture, "workspace init --force", || {
+        fixture.init_workspace()
+    });
+    let mut live = toolbox_lane_selected_host(&fixture);
+    assert!(
+        live.authority
+            .get("world_binding")
+            .is_none_or(Value::is_null),
+        "selected Host authority must have no World binding"
+    );
+    toolbox_lane_assert_current_authority(&fixture, &live);
+    let output = toolbox_lane_capture_cli(&fixture, "agent toolbox status --json", || {
+        fixture.run(&["agent", "toolbox", "status", "--json"])
+    });
+    toolbox_lane_assert_current_authority(&fixture, &live);
+    assert!(output.status.success(), "toolbox status should remain readable when the live host session has no binding proof: {output:?}");
+    let json = parse_json_output(&output);
+    assert_eq!(
+        json.pointer("/eligibility/state").and_then(Value::as_str),
+        Some("allowed")
+    );
+    assert_eq!(
+        json.pointer("/active_orchestration_session_id")
+            .and_then(Value::as_str),
+        Some(live.session.as_str())
+    );
+    assert_eq!(
+        json.pointer("/endpoint").and_then(Value::as_str),
+        Some(live.endpoint.as_str())
+    );
+    assert!(json.get("active_world_binding").is_none(), "toolbox status must keep active_world_binding optional for live host sessions without projected binding state: {json}");
+    toolbox_lane_assert_current_authority(&fixture, &live);
+    live.toolbox_lane_finish();
+    fixture.preserve = false;
+}
+
+#[cfg(not(target_os = "linux"))]
 #[test]
 fn agent_toolbox_status_json_omits_active_world_binding_non_fatally_for_live_host_session() {
     let fixture = AgentSuccessorFixture::new();
