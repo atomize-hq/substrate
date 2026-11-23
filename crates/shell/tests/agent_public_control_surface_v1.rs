@@ -8017,6 +8017,7 @@ fn public_start_split_bootstrap_retry_timeout_emits_single_terminal_failure() {
     );
     fixture.init_workspace();
     fixture.write_runtime_inventory(false);
+    admit_controlled_gateway_fixture(&fixture, true);
 
     let start_output = fixture.run(&[
         "agent",
@@ -8027,110 +8028,339 @@ fn public_start_split_bootstrap_retry_timeout_emits_single_terminal_failure() {
         "hello from clean bootstrap",
         "--json",
     ]);
-    assert_eq!(
-        start_output.status.code(),
-        Some(1),
-        "split bootstrap start must surface the accepted-then-terminal failure contract when readiness reconciliation times out: {start_output:?}"
-    );
-    let records = parse_ndjson_output(&start_output);
-    assert_eq!(
-        records
-            .first()
-            .and_then(|record| record.get("kind"))
-            .and_then(Value::as_str),
-        Some("accepted"),
-        "split bootstrap retry timeout must preserve the accepted envelope before terminal failure: {records:?}"
-    );
-    assert_eq!(
-        records
-            .iter()
-            .filter(|record| {
-                matches!(
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(
+            start_output.status.code(),
+            Some(2),
+            "registered but unsettled split bootstrap Start must fail closed: {start_output:?}"
+        );
+        assert_eq!(
+            stderr_text(&start_output),
+            "owner_unreachable: durable Start remains in progress; the real prompt was not replayed\n",
+            "incomplete split bootstrap must retain the exact no-replay failure: {start_output:?}"
+        );
+        let records = parse_ndjson_output(&start_output);
+        assert_eq!(
+            records
+                .first()
+                .and_then(|record| record.get("kind"))
+                .and_then(Value::as_str),
+            Some("accepted"),
+            "incomplete split bootstrap must preserve accepted before failure: {records:?}"
+        );
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| record.get("kind").and_then(Value::as_str) == Some("accepted"))
+                .count(),
+            1,
+            "split bootstrap must emit exactly one accepted envelope: {records:?}"
+        );
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| matches!(
                     record.get("kind").and_then(Value::as_str),
                     Some("completed" | "failed")
-                )
-            })
-            .count(),
-        1,
-        "split bootstrap retry timeout must emit exactly one terminal envelope after accepted: {records:?}"
-    );
-    let failed = find_ndjson_record(&records, "failed");
-    assert_eq!(failed.get("terminal").and_then(Value::as_bool), Some(true));
-    assert_eq!(failed.get("stage").and_then(Value::as_str), Some("runtime"));
-    assert!(
-        failed
-            .get("error_code")
+                ))
+                .count(),
+            1,
+            "split bootstrap must emit exactly one terminal envelope: {records:?}"
+        );
+        assert!(
+            records.iter().all(|record| !matches!(
+                record.get("kind").and_then(Value::as_str),
+                Some("completed" | "summary")
+            )),
+            "unsettled Start must not report successful completion: {records:?}"
+        );
+        let accepted = find_ndjson_record(&records, "accepted");
+        assert_eq!(
+            accepted.get("action").and_then(Value::as_str),
+            Some("start"),
+            "{accepted}"
+        );
+        assert_eq!(
+            accepted.get("backend_id").and_then(Value::as_str),
+            Some("cli:codex-host"),
+            "{accepted}"
+        );
+        assert_eq!(
+            accepted.get("scope").and_then(Value::as_str),
+            Some("host"),
+            "{accepted}"
+        );
+        let failed = find_ndjson_record(&records, "failed");
+        assert_eq!(
+            failed.get("terminal").and_then(Value::as_bool),
+            Some(true),
+            "{failed}"
+        );
+        assert_eq!(
+            failed.get("stage").and_then(Value::as_str),
+            Some("runtime"),
+            "{failed}"
+        );
+        assert_eq!(
+            failed.get("error_code").and_then(Value::as_str),
+            Some("owner_unreachable"),
+            "{failed}"
+        );
+        assert_eq!(
+            failed.get("message").and_then(Value::as_str),
+            Some("startup prompt stream ended before terminal completion"),
+            "{failed}"
+        );
+        let session_id = accepted
+            .get("orchestration_session_id")
             .and_then(Value::as_str)
-            .is_some_and(|code| code == "owner_unreachable"),
-        "split bootstrap retry timeout must keep the startup-stream owner_unreachable classifier: {failed}"
-    );
-    assert!(
-        failed
-            .get("message")
+            .expect("accepted session id");
+        let participant_id = accepted
+            .get("participant_id")
             .and_then(Value::as_str)
-            .is_some_and(|message| {
-                message.contains("startup prompt stream ended before terminal completion")
-            }),
-        "split bootstrap retry timeout must explain the terminalized startup prompt stream failure: {failed}"
-    );
-    assert!(
-        records
-            .iter()
-            .all(|record| record.get("kind").and_then(Value::as_str) != Some("completed")),
-        "split bootstrap retry timeout must not also emit completed: {records:?}"
-    );
-    let orchestration_session_id = records
-        .iter()
-        .find_map(|record| {
-            record
+            .expect("accepted participant id");
+        let root = read_json_file(
+            &fixture
+                .substrate_home
+                .join("authority-v1/state-root-v1.json"),
+        );
+        assert_eq!(
+            root.get("schema_version").and_then(Value::as_u64),
+            Some(3),
+            "{root}"
+        );
+        let transactions = root
+            .get("start_transaction_map")
+            .and_then(Value::as_object)
+            .expect("durable Start transactions");
+        assert_eq!(
+            transactions.len(),
+            1,
+            "split bootstrap must have one durable Start transaction: {root}"
+        );
+        let transaction = transactions
+            .values()
+            .next()
+            .expect("sole Start transaction");
+        assert_eq!(
+            transaction
                 .get("orchestration_session_id")
+                .and_then(Value::as_str),
+            Some(session_id),
+            "{transaction}"
+        );
+        assert_eq!(
+            transaction
+                .get("authoritative_participant_id")
+                .and_then(Value::as_str),
+            Some(participant_id),
+            "{transaction}"
+        );
+        assert_eq!(
+            transaction.get("public_backend_id"),
+            accepted.get("backend_id"),
+            "{transaction}"
+        );
+        assert_eq!(
+            transaction.get("public_scope"),
+            accepted.get("scope"),
+            "{transaction}"
+        );
+        assert_eq!(
+            transaction.pointer("/state/kind").and_then(Value::as_str),
+            Some("ContinuationRegistered"),
+            "incomplete split bootstrap must stop after registration: {transaction}"
+        );
+        let authority = fixture.load_hsa_authority(session_id);
+        assert_eq!(
+            authority
+                .get("orchestration_session_id")
+                .and_then(Value::as_str),
+            Some(session_id),
+            "{authority}"
+        );
+        assert_eq!(
+            authority
+                .get("active_authoritative_participant_id")
+                .and_then(Value::as_str),
+            Some(participant_id),
+            "{authority}"
+        );
+        // EOF cannot settle the real inaugural turn or establish successful resumability.
+        assert_eq!(authority.pointer("/lifecycle_posture/kind").and_then(Value::as_str), Some("ActiveAttached"), "registration must preserve authority until exact settlement: {authority}; transaction: {transaction}");
+        let handles = authority
+            .get("internal_resume_handle_refs")
+            .and_then(Value::as_array)
+            .expect("HSA continuation refs");
+        assert_eq!(
+            handles.len(),
+            1,
+            "unsettled split bootstrap must retain exactly its registered handle: {authority}"
+        );
+        assert_eq!(transaction.pointer("/state/value/registration_ref"), handles.first(), "registration must reference the exact HSA handle: {transaction}; authority: {authority}");
+        assert_eq!(
+            authority.get("authority_revision"),
+            transaction.pointer("/state/value/authority_revision_after"),
+            "registration revision must join HSA: {transaction}; authority: {authority}"
+        );
+        let registered = fixture.load_hsa_object(&handles[0]);
+        assert_eq!(
+            registered.pointer("/state/kind").and_then(Value::as_str),
+            Some("Registered"),
+            "{registered}"
+        );
+        assert_eq!(
+            registered
+                .get("internal_uaa_session_id")
+                .and_then(Value::as_str),
+            Some("thread-test"),
+            "{registered}"
+        );
+        assert_eq!(
+            registered.get("participant_id").and_then(Value::as_str),
+            Some(participant_id),
+            "{registered}"
+        );
+        for field in [
+            "authority_store_id",
+            "orchestration_session_id",
+            "backend_id",
+            "protocol",
+            "start_intent_id",
+            "start_application_result_ref",
+            "start_run_id",
+        ] {
+            assert!(
+                transaction.get(field).is_some(),
+                "Start transaction must bind {field}: {transaction}"
+            );
+            assert_eq!(registered.get(field), transaction.get(field), "registered continuation must join exact Start {field}: {registered}; transaction: {transaction}");
+        }
+        assert_eq!(
+            registered.get("authority_revision_after"),
+            authority.get("authority_revision"),
+            "registered object revision must match HSA: {registered}; authority: {authority}"
+        );
+        assert!(
+            !canonical_orchestration_session_path(&fixture.substrate_home, session_id).exists(),
+            "incomplete HSA Start must not create a legacy successful/resumable snapshot"
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.fake_codex.with_extension("count"))
+                .expect("split bootstrap invocation count"),
+            "1",
+            "incomplete real Start must not launch a hidden bootstrap or provider retry"
+        );
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        assert_eq!(
+            start_output.status.code(),
+            Some(1),
+            "split bootstrap start must surface the accepted-then-terminal failure contract when readiness reconciliation times out: {start_output:?}"
+        );
+        let records = parse_ndjson_output(&start_output);
+        assert_eq!(
+            records
+                .first()
+                .and_then(|record| record.get("kind"))
+                .and_then(Value::as_str),
+            Some("accepted"),
+            "split bootstrap retry timeout must preserve the accepted envelope before terminal failure: {records:?}"
+        );
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| {
+                    matches!(
+                        record.get("kind").and_then(Value::as_str),
+                        Some("completed" | "failed")
+                    )
+                })
+                .count(),
+            1,
+            "split bootstrap retry timeout must emit exactly one terminal envelope after accepted: {records:?}"
+        );
+        let failed = find_ndjson_record(&records, "failed");
+        assert_eq!(failed.get("terminal").and_then(Value::as_bool), Some(true));
+        assert_eq!(failed.get("stage").and_then(Value::as_str), Some("runtime"));
+        assert!(
+            failed
+                .get("error_code")
                 .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-        .expect("split bootstrap accepted session id");
-    let reconciled_session = wait_for_session_posture(
-        &fixture,
-        &orchestration_session_id,
-        "parked_resumable",
-        Duration::from_secs(5),
-    );
-    assert_eq!(
-        reconciled_session.get("state").and_then(Value::as_str),
-        Some("active"),
-        "readiness timeout must reconcile the failed start onto detached live session truth"
-    );
-    assert_ne!(
-        reconciled_session.get("posture").and_then(Value::as_str),
-        Some("active_attached"),
-        "failed start must not leave behind stale active_attached posture"
-    );
-    assert_eq!(
-        reconciled_session
-            .pointer("/startup_prompt/state")
-            .and_then(Value::as_str),
-        Some("failed"),
-        "readiness-timeout fallback failure must terminalize startup prompt tracking"
-    );
-    assert_eq!(
-        reconciled_session
-            .pointer("/startup_prompt/participant_id")
-            .and_then(Value::as_str),
-        reconciled_session
-            .get("active_session_handle_id")
-            .and_then(Value::as_str),
-        "terminalized startup prompt must remain pinned to the failed authoritative participant"
-    );
-    assert!(
-        reconciled_session
-            .get("attached_participant_id")
-            .is_none_or(Value::is_null),
-        "readiness-timeout reconciliation must clear attached ownership once the helper detaches: {reconciled_session}"
-    );
-    let stderr = stderr_text(&start_output);
-    assert!(
-        stderr.contains("startup prompt stream ended before terminal completion"),
-        "split bootstrap retry timeout stderr should match the terminal failed envelope message: {start_output:?}"
-    );
+                .is_some_and(|code| code == "owner_unreachable"),
+            "split bootstrap retry timeout must keep the startup-stream owner_unreachable classifier: {failed}"
+        );
+        assert!(
+            failed
+                .get("message")
+                .and_then(Value::as_str)
+                .is_some_and(|message| {
+                    message.contains("startup prompt stream ended before terminal completion")
+                }),
+            "split bootstrap retry timeout must explain the terminalized startup prompt stream failure: {failed}"
+        );
+        assert!(
+            records
+                .iter()
+                .all(|record| record.get("kind").and_then(Value::as_str) != Some("completed")),
+            "split bootstrap retry timeout must not also emit completed: {records:?}"
+        );
+        let orchestration_session_id = records
+            .iter()
+            .find_map(|record| {
+                record
+                    .get("orchestration_session_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .expect("split bootstrap accepted session id");
+        let reconciled_session = wait_for_session_posture(
+            &fixture,
+            &orchestration_session_id,
+            "parked_resumable",
+            Duration::from_secs(5),
+        );
+        assert_eq!(
+            reconciled_session.get("state").and_then(Value::as_str),
+            Some("active"),
+            "readiness timeout must reconcile the failed start onto detached live session truth"
+        );
+        assert_ne!(
+            reconciled_session.get("posture").and_then(Value::as_str),
+            Some("active_attached"),
+            "failed start must not leave behind stale active_attached posture"
+        );
+        assert_eq!(
+            reconciled_session
+                .pointer("/startup_prompt/state")
+                .and_then(Value::as_str),
+            Some("failed"),
+            "readiness-timeout fallback failure must terminalize startup prompt tracking"
+        );
+        assert_eq!(
+            reconciled_session
+                .pointer("/startup_prompt/participant_id")
+                .and_then(Value::as_str),
+            reconciled_session
+                .get("active_session_handle_id")
+                .and_then(Value::as_str),
+            "terminalized startup prompt must remain pinned to the failed authoritative participant"
+        );
+        assert!(
+            reconciled_session
+                .get("attached_participant_id")
+                .is_none_or(Value::is_null),
+            "readiness-timeout reconciliation must clear attached ownership once the helper detaches: {reconciled_session}"
+        );
+        let stderr = stderr_text(&start_output);
+        assert!(
+            stderr.contains("startup prompt stream ended before terminal completion"),
+            "split bootstrap retry timeout stderr should match the terminal failed envelope message: {start_output:?}"
+        );
+    }
 }
 
 #[test]
