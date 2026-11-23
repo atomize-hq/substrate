@@ -10161,132 +10161,356 @@ fn public_turn_emits_explicit_failed_after_accepted_owner_drop() {
 #[test]
 #[serial]
 fn public_control_rejects_non_orchestration_session_selectors() {
-    let fixture = AgentControlFixture::new();
-    fixture.init_workspace();
-    fixture.write_runtime_inventory(false);
+    #[cfg(target_os = "linux")]
+    {
+        let fixture = AgentControlFixture::new_with_fake_codex(|dir| {
+            let path = write_fake_codex_script_with_finite_start(dir);
+            let source = fs::read_to_string(&path).expect("read selected fake codex");
+            let terminal = r#"printf '{"type":"turn.completed","thread_id":"thread-test","turn_id":"turn-%s"}\r\n' "$count""#;
+            assert_eq!(source.matches(terminal).count(), 1);
+            let mismatched_terminal =
+                terminal.replace(r#""turn_id":"turn-%s""#, r#""turn_id":"unbound-turn-%s""#);
+            fs::write(&path, source.replacen(terminal, &mismatched_terminal, 1))
+                .expect("withhold exact resumed terminal evidence");
+            path
+        });
+        fixture.init_workspace();
+        fixture.write_runtime_inventory(false);
+        admit_controlled_gateway_fixture(&fixture, true);
 
-    let ts = "2026-05-05T00:00:00Z";
-    write_parked_orchestration_session(&fixture, "codex", "sess_selector", "ash_live", ts);
-    write_runtime_participant(
-        &fixture,
-        "ash_live",
-        "codex",
-        "sess_selector",
-        "running",
-        false,
-        Some("uaa-live-1"),
-        None,
-        ts,
-    );
-    write_runtime_participant(
-        &fixture,
-        "ash_previous",
-        "codex",
-        "sess_selector",
-        "invalidated",
-        false,
-        Some("uaa-old-1"),
-        Some("ash_older"),
-        ts,
-    );
+        let start_output = fixture.run(&[
+            "agent",
+            "start",
+            "--backend",
+            "cli:codex-host",
+            "--prompt",
+            "selector lineage start",
+            "--json",
+        ]);
+        assert!(
+            start_output.status.success(),
+            "setup Start must establish current authority: {start_output:?}"
+        );
+        let start_records = parse_ndjson_output(&start_output);
+        let start = find_ndjson_record(&start_records, "completed");
+        let session_id = start["orchestration_session_id"]
+            .as_str()
+            .expect("Start session id");
+        let settled_start = fixture.load_hsa_authority(session_id);
+        assert_eq!(
+            settled_start
+                .pointer("/lifecycle_posture/kind")
+                .and_then(Value::as_str),
+            Some("ParkedResumable"),
+            "Start must settle real authority: {settled_start}"
+        );
+        let previous_participant = settled_start["active_authoritative_participant_id"]
+            .as_str()
+            .expect("Start participant");
+        let handle_ref = settled_start["internal_resume_handle_refs"]
+            .as_array()
+            .and_then(|refs| refs.last())
+            .expect("settled Start handle");
+        let handle = fixture.load_hsa_object(handle_ref);
+        assert_eq!(
+            handle.pointer("/state/kind").and_then(Value::as_str),
+            Some("Settled"),
+            "exact Start continuation must be settled: {handle}"
+        );
+        assert_eq!(
+            handle["orchestration_session_id"].as_str(),
+            Some(session_id)
+        );
+        assert_eq!(
+            handle["participant_id"].as_str(),
+            Some(previous_participant)
+        );
+        let native_session_id = handle["internal_uaa_session_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .expect("stored native continuation");
 
-    let active_handle_output =
-        fixture.run(&["agent", "reattach", "--session", "ash_live", "--json"]);
-    assert_eq!(
-        active_handle_output.status.code(),
-        Some(2),
-        "active participant selectors must fail closed: {active_handle_output:?}"
-    );
-    assert!(
-        stderr_text(&active_handle_output).contains("matched active_session_handle_id"),
-        "public control must explain active_session_handle_id rejection: {active_handle_output:?}"
-    );
+        let resume_output = fixture.run(&[
+            "agent",
+            "turn",
+            "--session",
+            session_id,
+            "--backend",
+            "cli:codex-host",
+            "--prompt",
+            "selector lineage successor",
+            "--json",
+        ]);
+        assert!(
+            !resume_output.status.success(),
+            "uncorrelated terminal must not settle ResumeOneTurn: {resume_output:?}"
+        );
+        let resume_records = parse_ndjson_output(&resume_output);
+        assert_eq!(
+            resume_records
+                .first()
+                .and_then(|record| record.get("kind"))
+                .and_then(Value::as_str),
+            Some("accepted"),
+            "ResumeOneTurn must accept the exact input: {resume_output:?}"
+        );
+        assert_eq!(
+            resume_records
+                .last()
+                .and_then(|record| record.get("kind"))
+                .and_then(Value::as_str),
+            Some("failed"),
+            "uncorrelated terminal must fail closed: {resume_output:?}"
+        );
+        let authority = fixture.load_hsa_authority(session_id);
+        assert_eq!(authority.pointer("/lifecycle_posture/kind").and_then(Value::as_str), Some("ActiveAttached"), "accepted unresolved successor must remain active: {authority}; output: {resume_output:?}");
+        let current_participant = authority["active_authoritative_participant_id"]
+            .as_str()
+            .expect("current successor participant");
+        assert_ne!(
+            current_participant, previous_participant,
+            "ResumeOneTurn must produce distinct current/historical identities: {authority}"
+        );
+        let lineage = authority["authoritative_participant_lineage"]
+            .as_array()
+            .expect("current HSA lineage");
+        assert!(
+            lineage
+                .iter()
+                .any(|id| id.as_str() == Some(current_participant))
+                && lineage
+                    .iter()
+                    .any(|id| id.as_str() == Some(previous_participant)),
+            "both tested participants must belong to the current HSA lineage: {authority}"
+        );
+        let root_path = fixture
+            .substrate_home
+            .join("authority-v1/state-root-v1.json");
+        let root = read_json_file(&root_path);
+        let successors = root["successor_transition_intent_map"]
+            .as_object()
+            .expect("HSA successors");
+        let resumes = successors
+            .values()
+            .filter(|intent| {
+                intent.pointer("/mode/kind").and_then(Value::as_str) == Some("ResumeOneTurn")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(resumes.len(), 1, "one exact ResumeOneTurn: {root}");
+        let resume = resumes[0];
+        assert_eq!(
+            resume["orchestration_session_id"].as_str(),
+            Some(session_id)
+        );
+        assert_eq!(
+            resume["target_authoritative_participant_id"].as_str(),
+            Some(current_participant)
+        );
+        assert_eq!(resume.get("resume_handle_ref"), Some(handle_ref));
+        assert_eq!(
+            resume
+                .pointer("/input_handoff/kind")
+                .and_then(Value::as_str),
+            Some("Accepted")
+        );
+        assert_eq!(
+            resume
+                .pointer("/state/value/post_turn/kind")
+                .and_then(Value::as_str),
+            Some("Pending")
+        );
+        let provider_args = fixture.read_fake_codex_args(2);
+        assert!(provider_args.iter().any(|arg| arg == "resume") && provider_args.iter().any(|arg| arg == native_session_id), "successor must consume the exact stored native continuation: {provider_args:?}; {handle}");
+        assert!(
+            !fixture.fake_codex_args_path(3).exists(),
+            "setup must submit exactly two provider inputs"
+        );
+        let root_before_denials =
+            fs::read(&root_path).expect("read current HSA before selector denials");
+        let namespace = root["session_namespace_map"]
+            .as_object()
+            .expect("current canonical namespace");
+        assert_eq!(
+            namespace
+                .get(session_id)
+                .and_then(|record| record.get("value")),
+            Some(&authority)
+        );
+        for (identity_kind, selector) in [
+            ("current participant", current_participant),
+            ("historical participant", previous_participant),
+            ("native session", native_session_id),
+        ] {
+            assert_ne!(
+                selector, session_id,
+                "{identity_kind} must differ from its canonical session: {authority}; {handle}"
+            );
+            assert!(
+                !namespace.contains_key(selector),
+                "{identity_kind} must have no canonical namespace entry: {root}"
+            );
+            for action in ["reattach", "turn"] {
+                let mut args = vec!["agent", action, "--session", selector, "--json"];
+                if action == "turn" {
+                    args.extend([
+                        "--backend",
+                        "cli:codex-host",
+                        "--prompt",
+                        "rejected selector",
+                    ]);
+                }
+                let output = fixture.run(&args);
+                // Current HSA exact lookup rejects subordinate identities before provider handoff.
+                // Reattach maps this refusal to a user error; Turn propagates it directly.
+                let (exit_code, expected_stderr) = if action == "reattach" {
+                    (2, "owner_unreachable: exact session namespace record is not current durable authority\n")
+                } else {
+                    (
+                        1,
+                        "exact session namespace record is not current durable authority\n",
+                    )
+                };
+                assert_eq!(output.status.code(), Some(exit_code), "{action} must reject known {identity_kind} {selector} for canonical session {session_id}: {output:?}; authority: {authority}; handle: {handle}");
+                assert!(
+                    output.stdout.is_empty(),
+                    "denied {action} must emit no acceptance for {identity_kind}: {output:?}"
+                );
+                assert_eq!(stderr_text(&output), expected_stderr, "{action} must reach exact missing-canonical-session refusal for known {identity_kind} {selector}: {output:?}; authority: {authority}; handle: {handle}");
+                assert_eq!(fs::read(&root_path).expect("read HSA after selector denial"), root_before_denials, "denied {action} for {identity_kind} must not mutate semantic authority or lineage: {output:?}");
+                assert!(!fixture.fake_codex_args_path(3).exists(), "denied {action} for {identity_kind} must not submit a third provider input: {output:?}");
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let fixture = AgentControlFixture::new();
+        fixture.init_workspace();
+        fixture.write_runtime_inventory(false);
 
-    let participant_output =
-        fixture.run(&["agent", "reattach", "--session", "ash_previous", "--json"]);
-    assert_eq!(
-        participant_output.status.code(),
-        Some(2),
-        "non-canonical participant selectors must fail closed: {participant_output:?}"
-    );
-    assert!(
-        stderr_text(&participant_output).contains("matched participant_id/session_handle_id"),
-        "public control must explain participant/session-handle rejection: {participant_output:?}"
-    );
+        let ts = "2026-05-05T00:00:00Z";
+        write_parked_orchestration_session(&fixture, "codex", "sess_selector", "ash_live", ts);
+        write_runtime_participant(
+            &fixture,
+            "ash_live",
+            "codex",
+            "sess_selector",
+            "running",
+            false,
+            Some("uaa-live-1"),
+            None,
+            ts,
+        );
+        write_runtime_participant(
+            &fixture,
+            "ash_previous",
+            "codex",
+            "sess_selector",
+            "invalidated",
+            false,
+            Some("uaa-old-1"),
+            Some("ash_older"),
+            ts,
+        );
 
-    let internal_output = fixture.run(&["agent", "reattach", "--session", "uaa-live-1", "--json"]);
-    assert_eq!(
-        internal_output.status.code(),
-        Some(2),
-        "internal uaa session ids must fail closed as public selectors: {internal_output:?}"
-    );
-    assert!(
-        stderr_text(&internal_output).contains("matched internal.uaa_session_id"),
-        "public control must explain internal.uaa_session_id rejection: {internal_output:?}"
-    );
+        let active_handle_output =
+            fixture.run(&["agent", "reattach", "--session", "ash_live", "--json"]);
+        assert_eq!(
+            active_handle_output.status.code(),
+            Some(2),
+            "active participant selectors must fail closed: {active_handle_output:?}"
+        );
+        assert!(
+            stderr_text(&active_handle_output).contains("matched active_session_handle_id"),
+            "public control must explain active_session_handle_id rejection: {active_handle_output:?}"
+        );
 
-    let turn_selector_output = fixture.run(&[
-        "agent",
-        "turn",
-        "--session",
-        "ash_live",
-        "--backend",
-        "cli:codex-host",
-        "--prompt",
-        "next",
-        "--json",
-    ]);
-    assert_eq!(
-        turn_selector_output.status.code(),
-        Some(2),
-        "public turn must reject non-canonical active handle selectors: {turn_selector_output:?}"
-    );
-    assert!(
-        stderr_text(&turn_selector_output).contains("matched active_session_handle_id"),
-        "public turn must explain active_session_handle_id rejection: {turn_selector_output:?}"
-    );
+        let participant_output =
+            fixture.run(&["agent", "reattach", "--session", "ash_previous", "--json"]);
+        assert_eq!(
+            participant_output.status.code(),
+            Some(2),
+            "non-canonical participant selectors must fail closed: {participant_output:?}"
+        );
+        assert!(
+            stderr_text(&participant_output).contains("matched participant_id/session_handle_id"),
+            "public control must explain participant/session-handle rejection: {participant_output:?}"
+        );
 
-    let turn_participant_output = fixture.run(&[
-        "agent",
-        "turn",
-        "--session",
-        "ash_previous",
-        "--backend",
-        "cli:codex-host",
-        "--prompt",
-        "next",
-        "--json",
-    ]);
-    assert_eq!(
-        turn_participant_output.status.code(),
-        Some(2),
-        "public turn must reject participant/session-handle selectors: {turn_participant_output:?}"
-    );
-    assert!(
-        stderr_text(&turn_participant_output).contains("matched participant_id/session_handle_id"),
-        "public turn must explain participant/session-handle rejection: {turn_participant_output:?}"
-    );
+        let internal_output =
+            fixture.run(&["agent", "reattach", "--session", "uaa-live-1", "--json"]);
+        assert_eq!(
+            internal_output.status.code(),
+            Some(2),
+            "internal uaa session ids must fail closed as public selectors: {internal_output:?}"
+        );
+        assert!(
+            stderr_text(&internal_output).contains("matched internal.uaa_session_id"),
+            "public control must explain internal.uaa_session_id rejection: {internal_output:?}"
+        );
 
-    let turn_internal_output = fixture.run(&[
-        "agent",
-        "turn",
-        "--session",
-        "uaa-live-1",
-        "--backend",
-        "cli:codex-host",
-        "--prompt",
-        "next",
-        "--json",
-    ]);
-    assert_eq!(
-        turn_internal_output.status.code(),
-        Some(2),
-        "public turn must reject internal uaa session selectors: {turn_internal_output:?}"
-    );
-    assert!(
-        stderr_text(&turn_internal_output).contains("matched internal.uaa_session_id"),
-        "public turn must explain internal uaa selector rejection: {turn_internal_output:?}"
-    );
+        let turn_selector_output = fixture.run(&[
+            "agent",
+            "turn",
+            "--session",
+            "ash_live",
+            "--backend",
+            "cli:codex-host",
+            "--prompt",
+            "next",
+            "--json",
+        ]);
+        assert_eq!(
+            turn_selector_output.status.code(),
+            Some(2),
+            "public turn must reject non-canonical active handle selectors: {turn_selector_output:?}"
+        );
+        assert!(
+            stderr_text(&turn_selector_output).contains("matched active_session_handle_id"),
+            "public turn must explain active_session_handle_id rejection: {turn_selector_output:?}"
+        );
+
+        let turn_participant_output = fixture.run(&[
+            "agent",
+            "turn",
+            "--session",
+            "ash_previous",
+            "--backend",
+            "cli:codex-host",
+            "--prompt",
+            "next",
+            "--json",
+        ]);
+        assert_eq!(
+            turn_participant_output.status.code(),
+            Some(2),
+            "public turn must reject participant/session-handle selectors: {turn_participant_output:?}"
+        );
+        assert!(
+            stderr_text(&turn_participant_output).contains("matched participant_id/session_handle_id"),
+            "public turn must explain participant/session-handle rejection: {turn_participant_output:?}"
+        );
+
+        let turn_internal_output = fixture.run(&[
+            "agent",
+            "turn",
+            "--session",
+            "uaa-live-1",
+            "--backend",
+            "cli:codex-host",
+            "--prompt",
+            "next",
+            "--json",
+        ]);
+        assert_eq!(
+            turn_internal_output.status.code(),
+            Some(2),
+            "public turn must reject internal uaa session selectors: {turn_internal_output:?}"
+        );
+        assert!(
+            stderr_text(&turn_internal_output).contains("matched internal.uaa_session_id"),
+            "public turn must explain internal uaa selector rejection: {turn_internal_output:?}"
+        );
+    }
 }
 
 #[test]
