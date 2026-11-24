@@ -10137,7 +10137,7 @@ raise SystemExit(17)",
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         if current_effects {
-            genuine_current_effects::run(start, workspace, held)?;
+            genuine_current_effects::run(start, workspace, held, &encoded)?;
             checkpoint("current-effects-complete", None)?;
             return Ok(());
         }
@@ -11058,10 +11058,86 @@ raise SystemExit(17)",
             Ok(())
         }
 
+        fn assert_toolbox_surfaces_during_world_turn(
+            carrier: &str,
+            active: &AcceptedTurn,
+            workspace: &Path,
+        ) -> Result<()> {
+            let session = active.selection.orchestration_session_id();
+            let (world_id, generation) = active
+                .selection
+                .current_world_binding()
+                .context("current Host authority omitted its World binding")?;
+            let target = &active.record.work_identity;
+            let AcceptedWorldWorkIdentityV1::RetainedTurn {
+                target_participant_id,
+                ..
+            } = target
+            else {
+                anyhow::bail!("Toolbox proof requires a retained turn");
+            };
+            let current = active
+                .selection
+                .held_authority()
+                .resolve_current_exact(session, None)?;
+            ensure!(
+                current.authority.lifecycle_posture == HostSessionPostureV1::ActiveAttached
+                    && current.caller.participant_id != *target_participant_id
+                    && current.caller.participant_id == active.record.caller_participant_id
+                    && active.record.world_id == world_id
+                    && active.record.world_generation == generation
+            );
+            let binding = discover_toolbox_episode_transport(session)?;
+            ensure!(binding.availability == PrivateTransportAvailabilityV1::Available);
+            ensure!(binding.binding.participant_id == current.caller.participant_id);
+            let endpoint = format!("unix://{}", binding.endpoint_path.display());
+            let root_path = Path::new("/home/fixture/.substrate/authority-v1/state-root-v1.json");
+            let native = workspace.join("world-observations/world-native.jsonl");
+            let before = (fs::read(root_path)?, fs::read(&native)?);
+            let read = |action| -> Result<serde_json::Value> {
+                let output = public_command(carrier, true, &["agent", "toolbox", action, "--json"])
+                    .output()?;
+                ensure!(
+                    output.status.success(),
+                    "Toolbox {action} failed: {output:?}"
+                );
+                Ok(serde_json::from_slice(&output.stdout)?)
+            };
+            let status = read("status")?;
+            let environment = read("env")?;
+            ensure!(
+                status["orchestrator"]["agent_id"] == current.caller.descriptor.agent_id
+                    && status["orchestrator"]["backend_id"] == current.caller.descriptor.backend_id
+                    && status["orchestrator"]["execution"]["scope"] == "host"
+                    && status["active_orchestration_session_id"] == session
+                    && status["active_world_binding"]["world_id"] == world_id
+                    && status["active_world_binding"]["world_generation"] == generation
+                    && status["eligibility"]["state"] == "allowed"
+                    && status["endpoint"] == endpoint
+                    && environment["SUBSTRATE_AGENT_TOOLBOX_ENDPOINT"] == endpoint
+            );
+            ensure!(!serde_json::to_string(&environment)?.contains(target_participant_id.as_str()));
+            ensure!(
+                terminal(active, 130)?.is_none(),
+                "retained native turn ended during Toolbox reads"
+            );
+            ensure!(before == (fs::read(root_path)?, fs::read(&native)?));
+            println!(
+                "CURRENT_LIVE_MEMBER_TOOLBOX {}",
+                serde_json::json!({"status":status,"environment":environment,
+                    "parent_participant_id":current.caller.participant_id,
+                    "retained_participant_id":target_participant_id,
+                    "world_id":world_id,"world_generation":generation,
+                    "authority_and_native_bytes_unchanged":true,"native_turn_still_active":true})
+            );
+            Ok(())
+        }
+
         pub(super) fn run(
             mut start: Command,
             workspace: &Path,
             held: Arc<config_projection::OrdinaryConfiguredAcceptedHomeAuthorityV1>,
+            carrier: &str,
         ) -> Result<()> {
             let verifier =
                 OrdinarySelectionAuthorityV1::from_ordinary_configured_accepted_home(held)?;
@@ -11221,6 +11297,7 @@ raise SystemExit(17)",
                         terminal(&active, 130)?.is_none(),
                         "active native had already terminated"
                     );
+                    assert_toolbox_surfaces_during_world_turn(carrier, &active, workspace)?;
                     // The owning helper must issue cancellation through its normal
                     // toolbox route. This separate observer cannot acquire its lease.
                     private_file(

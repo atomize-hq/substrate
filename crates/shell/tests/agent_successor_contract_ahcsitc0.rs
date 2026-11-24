@@ -4122,6 +4122,9 @@ fn agent_toolbox_surfaces_fall_back_to_flat_participant_when_canonical_root_is_i
     }
 }
 
+// Linux exercises this assertion during the native retained turn in
+// test_public_configured_world_current_effects_and_exact_retry.
+#[cfg(not(target_os = "linux"))]
 #[test]
 fn agent_toolbox_surfaces_stay_orchestrator_anchored_when_live_member_exists() {
     let fixture = AgentSuccessorFixture::new();
