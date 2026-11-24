@@ -20,10 +20,9 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use substrate_broker::Policy;
-use support::{
-    binary_path, ensure_substrate_built, persist_runtime_alert_for_substrate_home,
-    substrate_shell_driver,
-};
+#[cfg(not(target_os = "linux"))]
+use support::persist_runtime_alert_for_substrate_home;
+use support::{binary_path, ensure_substrate_built, substrate_shell_driver};
 #[cfg(target_os = "linux")]
 use support::{
     wait_for_min_member_dispatch_requests, wait_for_min_member_turn_submit_requests,
@@ -1875,6 +1874,7 @@ fn wait_for_single_active_session(
     );
 }
 
+#[cfg(not(target_os = "linux"))]
 fn wait_for_session_posture(
     fixture: &AgentControlFixture,
     orchestration_session_id: &str,
@@ -1895,6 +1895,7 @@ fn wait_for_session_posture(
     );
 }
 
+#[cfg(not(target_os = "linux"))]
 fn wait_for_detached_resume_eligible_participant(
     fixture: &AgentControlFixture,
     orchestration_session_id: &str,
@@ -9888,6 +9889,374 @@ fn case8_assert_original_start() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn detached_pending_inbox_normalizes_to_awaiting_attention() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    // Reuse the existing unit-owned source publisher. It accepts identities,
+    // creates its own home, and authenticates the real Start and successor.
+    let build = std::process::Command::new("cargo")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args([
+            "test",
+            "-p",
+            "shell",
+            "--lib",
+            "--no-run",
+            "--locked",
+            "--offline",
+            "--message-format=json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "existing source publisher build: {build:?}"
+    );
+    println!(
+        "CURRENT_DIRECT_HOST_INBOX_UNIT_BUILD {}",
+        json!({"status":build.status.code(),"stderr":stderr_text(&build)})
+    );
+    let executable = String::from_utf8(build.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find_map(|message| {
+            (message["reason"] == "compiler-artifact"
+                && message["target"]["kind"]
+                    .as_array()
+                    .is_some_and(|kinds| kinds.iter().any(|kind| kind == "lib"))
+                && message["profile"]["test"] == true)
+                .then(|| message["executable"].as_str().map(str::to_owned))
+                .flatten()
+        })
+        .expect("existing same-crate test executable");
+    use sha2::{Digest as _, Sha256};
+    let executable_hash = format!("{:x}", Sha256::digest(fs::read(&executable).unwrap()));
+    let mut fixture =
+        AgentControlFixture::new_with_fake_codex(write_fake_codex_script_with_finite_start);
+    // Leave only the publisher-owned home eligible for bootstrap discovery.
+    fs::rename(
+        &fixture.substrate_home,
+        fixture.substrate_home.with_file_name("unused"),
+    )
+    .expect("retire unused fixture home");
+    let (mut sender, receiver) = UnixStream::pair().unwrap();
+    let trigger = b"case8-owned-producer-v1";
+    let header = (trigger.len() as u32).to_be_bytes();
+    sender.write_all(&header[..1]).unwrap();
+    let input: OwnedFd = receiver.into();
+    let mut writer = std::process::Command::new(&executable)
+        .args(["execution::agent_runtime::obligation_ledger::direct_host_inbox::tests::case8_owned_materialized_producer", "--exact", "--nocapture", "--test-threads=1"])
+        .stdin(Stdio::from(input)).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().unwrap();
+    let stdout = writer.stdout.take().unwrap();
+    let stderr = writer.stderr.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stdout_reader = thread::spawn(move || {
+        let mut all = String::new();
+        for line in std::io::BufReader::new(stdout).lines() {
+            let line = line.unwrap();
+            all.push_str(&line);
+            all.push('\n');
+            let _ = tx.send(line);
+        }
+        all
+    });
+    let stderr_reader = thread::spawn(move || {
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut std::io::BufReader::new(stderr), &mut text).unwrap();
+        text
+    });
+    let marker = |key: &str| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let line = rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|error| panic!("owned publisher omitted {key}: {error}"));
+            if let Some((_, value)) = line.split_once(key) {
+                break value.to_string();
+            }
+        }
+    };
+    let mut session = None::<String>;
+    let observation = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        marker("CASE8_FRAME_FIRST_BYTE");
+        sender.write_all(&header[1..]).unwrap();
+        sender.write_all(trigger).unwrap();
+        let owned_home = PathBuf::from(marker("CASE8_OWN_HOME="));
+        assert_eq!(fs::canonicalize(&owned_home).unwrap(), owned_home);
+        assert_eq!(owned_home.file_name().unwrap(), "s");
+        assert_eq!(
+            owned_home.parent().unwrap().parent().unwrap(),
+            Path::new(&std::env::var_os("XDG_RUNTIME_DIR").unwrap())
+        );
+        assert_eq!(fs::metadata(&owned_home).unwrap().uid(), unsafe {
+            libc::geteuid()
+        });
+        fixture.substrate_home = owned_home;
+        fs::create_dir_all(fixture.substrate_home.join("shims")).unwrap();
+        fs::write(fixture.trace_path(), "").unwrap();
+        fixture.init_workspace();
+        fixture.write_runtime_inventory(false);
+        admit_controlled_gateway_fixture(&fixture, true);
+        let initial_prompt = "create genuine detached Host inbox source";
+        let start = fixture.run(&[
+            "agent",
+            "start",
+            "--backend",
+            "cli:codex-host",
+            "--prompt",
+            initial_prompt,
+            "--json",
+        ]);
+        assert!(
+            start.status.success(),
+            "genuine publisher-home Start: {start:?}"
+        );
+        let records = parse_ndjson_output(&start);
+        let completed = find_ndjson_record(&records, "completed");
+        let id = completed["orchestration_session_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        session = Some(id.clone());
+        let original_participant = completed["participant_id"].as_str().unwrap().to_string();
+        let parked = fixture.load_hsa_authority(&id);
+        assert_eq!(parked["lifecycle_posture"]["kind"], "ParkedResumable");
+        assert_eq!(
+            parked["active_authoritative_participant_id"],
+            original_participant
+        );
+        assert!(parked["world_binding"].is_null());
+        let root_path = fixture
+            .substrate_home
+            .join("authority-v1/state-root-v1.json");
+        let before_arrival = fs::read(&root_path).unwrap();
+        writeln!(
+            sender,
+            "{}",
+            json!({"session":id,"participant":original_participant})
+        )
+        .unwrap();
+        let receipt: Value = serde_json::from_str(&marker("CASE8_OWN_RECEIPT=")).unwrap();
+        assert_eq!(
+            fs::read(&root_path).unwrap(),
+            before_arrival,
+            "arrival cannot grant HSA posture authority"
+        );
+        let followup_prompt = "settle genuine pending local attention without replay";
+        let turn = fixture.run(&[
+            "agent",
+            "turn",
+            "--session",
+            &id,
+            "--backend",
+            "cli:codex-host",
+            "--prompt",
+            followup_prompt,
+            "--json",
+        ]);
+        println!(
+            "CURRENT_DIRECT_HOST_INBOX_TURN {}",
+            json!({"start":records,"receipt":receipt,"turn_status":turn.status.code(),"turn_stdout":String::from_utf8_lossy(&turn.stdout),"turn_stderr":stderr_text(&turn)})
+        );
+        assert!(turn.status.success(), "genuine attention Resume: {turn:?}");
+        let turn_records = parse_ndjson_output(&turn);
+        let turn_completed = find_ndjson_record(&turn_records, "completed");
+        assert_eq!(turn_completed["orchestration_session_id"], id);
+        assert_eq!(turn_completed["turn_outcome"], "success");
+        let attention = fixture.load_hsa_authority(&id);
+        assert_eq!(attention["lifecycle_posture"]["kind"], "AwaitingAttention");
+        let participant = attention["active_authoritative_participant_id"]
+            .as_str()
+            .unwrap();
+        assert_ne!(participant, original_participant);
+        assert_eq!(turn_completed["participant_id"], participant);
+        assert_eq!(
+            attention["authoritative_participant_lineage"],
+            json!([original_participant, participant])
+        );
+        assert!(!attention["internal_resume_handle_refs"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        let source_objects = attention["internal_resume_handle_refs"].as_array().unwrap().iter()
+            .map(|reference| json!({"reference":reference,"object":fixture.load_hsa_object(reference)})).collect::<Vec<_>>();
+        let before_reads = fs::read(&root_path).unwrap();
+        let before_state = case8_fixture_bytes(&fixture);
+        let provider_inputs = (1..=2)
+            .map(|n| {
+                (
+                    fs::read(fixture.fake_codex_args_path(n)).unwrap(),
+                    fs::read(fixture.fake_codex_stdin_path(n)).unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let start_input = fixture.read_fake_codex_stdin(1);
+        let resume_input = fixture.read_fake_codex_stdin(2);
+        assert_eq!(start_input.matches(initial_prompt).count(), 1);
+        assert_eq!(resume_input.matches(followup_prompt).count(), 1);
+        assert!(!start_input.contains(followup_prompt));
+        assert!(!resume_input.contains(initial_prompt));
+        let mut status_reads = Vec::new();
+        for _ in 0..2 {
+            let output = fixture.run(&["agent", "status", "--json"]);
+            assert!(
+                output.status.success(),
+                "current attention status: {output:?}"
+            );
+            let status = parse_json_output(&output);
+            println!("CURRENT_DIRECT_HOST_INBOX_STATUS {}", status);
+            status_reads.push(status);
+            assert_eq!(case8_fixture_bytes(&fixture), before_state);
+        }
+
+        let conflicting_root = fixture.substrate_home.join("obligation-ledger");
+        fs::create_dir(&conflicting_root).unwrap();
+        let conflicting_session = conflicting_root.join(&id);
+        fs::create_dir(&conflicting_session).unwrap();
+        let refused = fixture.run(&["agent", "status", "--json"]);
+        fs::remove_dir(&conflicting_session).unwrap();
+        fs::remove_dir(&conflicting_root).unwrap();
+        assert!(
+            !refused.status.success(),
+            "mixed authority must be refused: {refused:?}"
+        );
+        assert!(
+            refused.stdout.is_empty(),
+            "mixed authority must not emit a status report"
+        );
+        assert_eq!(case8_fixture_bytes(&fixture), before_state);
+        assert_eq!(
+            fs::read(&root_path).unwrap(),
+            before_reads,
+            "status must not change HSA authority"
+        );
+        for (invocation, (args, stdin)) in (1..=2).zip(&provider_inputs) {
+            assert_eq!(
+                fs::read(fixture.fake_codex_args_path(invocation)).unwrap(),
+                *args
+            );
+            assert_eq!(
+                fs::read(fixture.fake_codex_stdin_path(invocation)).unwrap(),
+                *stdin
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(
+                fixture
+                    .fake_codex
+                    .parent()
+                    .unwrap()
+                    .join("fake-codex.count")
+            )
+            .unwrap(),
+            "2"
+        );
+        assert!(!fixture.fake_codex_args_path(3).exists());
+        assert!(!canonical_orchestration_session_path(&fixture.substrate_home, &id).exists());
+        let root: Value = serde_json::from_slice(&before_reads).unwrap();
+        // The existing owner independently checks the materialized source and
+        // exact settled current successor, then retires its own temporary home.
+        writeln!(
+            sender,
+            "{}",
+            json!({"session":id,"participant":participant})
+        )
+        .unwrap();
+        let owner: Value = serde_json::from_str(&marker("CASE8_OWN_RESULT=")).unwrap();
+        assert_eq!(owner["materialized_pending_local_attention"], 1);
+        assert_eq!(owner["session"], id);
+        assert_eq!(owner["participant"], participant);
+        let proof = json!({"start":records,"parked":parked,"receipt":receipt,"turn":turn_records,"authority":attention,"root":root,"source_objects":source_objects,"status_reads":status_reads,"owner_materialized_result":owner,"provider_inputs":provider_inputs,"explicit_provider_input_count":2,"publisher_executable":executable,"publisher_sha256":executable_hash});
+        println!("CURRENT_DIRECT_HOST_INBOX_ATTENTION {}", proof);
+        proof
+    }));
+    if observation.is_err() {
+        if let Some(id) = &session {
+            let cleanup = fixture.run(&["agent", "stop", "--session", id, "--json"]);
+            eprintln!("CURRENT_DIRECT_HOST_INBOX_FAILURE_STOP {cleanup:?}");
+        }
+    }
+    drop(sender);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut forced = false;
+    let status = loop {
+        if let Some(status) = writer.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            forced = true;
+            writer
+                .kill()
+                .expect("terminate only directly owned publisher fallback");
+            break writer.wait().unwrap();
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    let _ = writer.wait().unwrap();
+    let stdout = stdout_reader.join().unwrap();
+    let stderr = stderr_reader.join().unwrap();
+    println!(
+        "CURRENT_DIRECT_HOST_INBOX_OWNER_CLOSEOUT {}",
+        json!({"status":status.code(),"forced_owned_child_cleanup":forced,"stdout":stdout,"stderr":stderr})
+    );
+    let proof = match observation {
+        Ok(proof) => proof,
+        Err(panic) => std::panic::resume_unwind(panic),
+    };
+    assert!(
+        status.success() && !forced,
+        "owned source publisher normal closeout: {stdout}\n{stderr}"
+    );
+    assert!(
+        !fixture.substrate_home.exists(),
+        "publisher must retire its own home"
+    );
+    assert_eq!(
+        executable_hash,
+        format!("{:x}", Sha256::digest(fs::read(&executable).unwrap()))
+    );
+    assert_eq!(
+        fs::read_to_string(
+            fixture
+                .fake_codex
+                .parent()
+                .unwrap()
+                .join("fake-codex.count")
+        )
+        .unwrap(),
+        "2"
+    );
+    assert!(!fixture.fake_codex_args_path(3).exists());
+    assert_eq!(proof["explicit_provider_input_count"], 2);
+    let session = &proof["owner_materialized_result"]["session"];
+    let participant = &proof["owner_materialized_result"]["participant"];
+    for status in proof["status_reads"].as_array().unwrap() {
+        let rows = status_sessions(status)
+            .iter()
+            .filter(|row| {
+                row["orchestration_session_id"] == *session && row["participant_id"] == *participant
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rows.len(),
+            1,
+            "one exact current participant projection: {status}"
+        );
+        let row = rows[0];
+        assert_eq!(row["source_kind"], "live_runtime");
+        assert_eq!(row["posture"], "awaiting_attention");
+        assert_eq!(row["pending_inbox_count"], 1);
+        assert!(row["attached_participant_id"].is_null());
+        assert_eq!(row["backend_id"], "cli:codex-host");
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
 #[test]
 #[serial]
 fn detached_pending_inbox_normalizes_to_awaiting_attention() {

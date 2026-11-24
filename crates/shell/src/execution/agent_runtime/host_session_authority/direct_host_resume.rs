@@ -1043,6 +1043,74 @@ pub(crate) fn verify_direct_host_resume_publication_binding_locked(
     tx.verify()?;
     Ok(cut)
 }
+/// Verify the committed completion for the current authority, including a
+/// carried cut whose original ledger publication belonged to an earlier turn.
+pub(crate) fn read_current_direct_host_attention_locked(
+    tx: &mut DirectHostInboxTransactionV1<'_, '_>,
+    root: &StateRootV3,
+    current: &DurableSessionAuthorityV1,
+    participant_id: &str,
+) -> Result<(DirectHostCanonicalAttentionCutV1, AgentDescriptorV1, String), BootstrapError> {
+    let mut matches = root
+        .successor_transition_intent_map
+        .values()
+        .filter_map(|intent| {
+            if intent.orchestration_session_id != current.orchestration_session_id
+                || intent.target_authoritative_participant_id != participant_id
+            {
+                return None;
+            }
+            let HostSessionTransitionIntentStateV3::Applied { post_turn, .. } = &intent.state
+            else {
+                return None;
+            };
+            let HostSessionPostTurnApplicationV2::Applied {
+                completion_ref,
+                authority_revision_after,
+                resulting_posture,
+                applied_at,
+                ..
+            } = post_turn.as_ref()
+            else {
+                return None;
+            };
+            (*authority_revision_after == current.authority_revision
+                && *resulting_posture == current.lifecycle_posture
+                && applied_at == &current.updated_at)
+                .then_some((intent, completion_ref.as_ref()))
+        });
+    let (intent, completion_ref) = matches
+        .next()
+        .ok_or_else(|| refusal("current direct-host attention has no exact settlement"))?;
+    if matches.next().is_some() {
+        return Err(refusal(
+            "current direct-host attention settlement is ambiguous",
+        ));
+    }
+    let authority_commitment = AuthorityObjectCommitmentV1::CanonicalSha256 {
+        digest_hex: canonical_sha256(&direct_host_authority_hash_input(current))
+            .map_err(|_| refusal("hash current direct-host attention authority"))?,
+    };
+    let journal = root
+        .successor_application_journal
+        .get(&intent.intent_id)
+        .and_then(|entry| entry.post_turn_application.as_ref())
+        .ok_or_else(|| refusal("current direct-host attention settlement journal is absent"))?;
+    if journal.authority_record_commitment != authority_commitment {
+        return Err(refusal(
+            "current direct-host attention authority does not match its settlement",
+        ));
+    }
+    let mut reader = |reference: &AuthorityObjectRefV1| tx.read_authority_object(reference);
+    let completion = verify_direct_host_completed_join(root, intent, completion_ref, &mut reader)?;
+    let cut = completion
+        .attention_cut
+        .ok_or_else(|| refusal("current direct-host attention lacks a settled cut"))?;
+    let descriptor: AgentDescriptorHashInputV1 =
+        direct_host_public_read(&mut reader, &intent.descriptor_ref)?;
+    Ok((cut, descriptor.descriptor, intent.run_id.clone()))
+}
+
 /// Identity of a native Resume exchange observed by the actual helper. This is
 /// evidence, not a producer capability; the entrypoint authenticates the plan,
 /// Accepted input, inherited guard, descriptor and persisted consumed handle.

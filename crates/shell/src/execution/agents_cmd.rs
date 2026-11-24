@@ -5212,6 +5212,58 @@ fn build_status_report<'a>(
         }
     }
 
+    #[cfg(target_os = "linux")]
+    if matches_scope(AgentExecutionScope::Host, args.scope)
+        && matches_role(Some(ORCHESTRATOR_ROLE), role_filter)
+    {
+        use crate::execution::agent_runtime::obligation_ledger::direct_host_inbox::read_direct_host_attention_status;
+
+        for current in read_direct_host_attention_status(&substrate_paths::substrate_home()?)? {
+            let identity = StatusIdentityKey {
+                orchestration_session_id: current.session_id.clone(),
+                agent_id: current.descriptor.agent_id.clone(),
+                execution_scope: "host",
+                participant_id: Some(current.participant_id.clone()),
+            };
+            let timestamp = DateTime::parse_from_rfc3339(current.settled_at.as_str())?.to_utc();
+            selected_session_projections.retain(|row| row.source.identity != identity);
+            selected_session_projections.push(SessionProjection {
+                last_event_ts: timestamp,
+                session: StatusSessionJson {
+                    orchestration_session_id: current.session_id,
+                    participant_id: Some(current.participant_id),
+                    agent_id: current.descriptor.agent_id.clone(),
+                    source_kind: "live_runtime",
+                    backend_id: current.descriptor.backend_id,
+                    client: current.descriptor.agent_id,
+                    router: PURE_AGENT_ROUTER.to_string(),
+                    protocol: current.descriptor.protocol,
+                    execution: ExecutionScopeJson { scope: "host" },
+                    role: Some(ORCHESTRATOR_ROLE.to_string()),
+                    posture: Some(
+                        orchestration_session_posture_label(
+                            OrchestrationSessionPosture::AwaitingAttention,
+                        )
+                        .to_string(),
+                    ),
+                    attached_participant_id: None,
+                    pending_inbox_count: Some(current.pending_count),
+                    last_event_at: current.settled_at.as_str().to_owned(),
+                    world_id: None,
+                    world_generation: None,
+                },
+                source: SessionProjectionSource {
+                    identity,
+                    run_id: Some(current.run_id),
+                    ts: timestamp,
+                    is_world_scoped: false,
+                    has_top_level_world_id: false,
+                    has_top_level_world_generation: false,
+                },
+            });
+        }
+    }
+
     let live_fallback_suppression_exact = selected_session_projections
         .iter()
         .map(session_fallback_suppression_key)

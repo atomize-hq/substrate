@@ -1765,6 +1765,92 @@ pub(crate) fn read_direct_host_inbox_session(
     })
 }
 
+pub(crate) struct DirectHostAttentionStatus {
+    pub(crate) session_id: String,
+    pub(crate) participant_id: String,
+    pub(crate) descriptor:
+        crate::execution::agent_runtime::host_session_authority::schema::AgentDescriptorV1,
+    pub(crate) pending_count: u64,
+    pub(crate) settled_at:
+        crate::execution::agent_runtime::host_session_authority::schema::TimestampV1,
+    pub(crate) run_id: String,
+}
+
+pub(crate) fn read_direct_host_attention_status(
+    home: &std::path::Path,
+) -> anyhow::Result<Vec<DirectHostAttentionStatus>> {
+    use crate::execution::agent_runtime::host_session_authority::{
+        direct_host_resume::read_current_direct_host_attention_locked,
+        schema::HostSessionPostureV1,
+        store::with_existing_direct_host_inbox_snapshot,
+        store_schema::{SessionNamespaceRecordV1, VersionedStateRoot},
+    };
+
+    // An ordinary compatibility home may have no DirectHost namespace. The
+    // presence check only selects the reader; all facts come from its snapshot.
+    match std::fs::symlink_metadata(home.join("direct-host-inbox-ledger-v1")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        other => {
+            other?;
+        }
+    }
+    Ok(with_existing_direct_host_inbox_snapshot(home, |tx| {
+        let Some(VersionedStateRoot::V3(root)) = tx.authority_root() else {
+            return Ok(Vec::new());
+        };
+        let root = root.clone();
+        let mut statuses = Vec::new();
+        for (session_id, entry) in &root.session_namespace_map {
+            let SessionNamespaceRecordV1::Authority(current) = entry else {
+                continue;
+            };
+            if current.world_binding.is_some()
+                || current.lifecycle_posture != HostSessionPostureV1::AwaitingAttention
+            {
+                continue;
+            }
+            let key = direct_host_session_key(session_id)?;
+            if read_inbox_pointer(tx, &key, "genesis.json")?.is_none() {
+                continue;
+            }
+            let participant_id = current
+                .active_authoritative_participant_id
+                .as_ref()
+                .ok_or_else(|| {
+                    BootstrapError::direct_host_inbox(
+                        "current direct-host attention has no participant",
+                    )
+                })?;
+            let (cut, descriptor, run_id) =
+                read_current_direct_host_attention_locked(tx, &root, current, participant_id)?;
+            let ledger = read_direct_host_enrolled_ledger_locked(tx, session_id)?;
+            let attention = direct_host_attention_entries(&ledger.head.records);
+            if cut.orchestration_session_id != *session_id
+                || cut.genesis_commitment != ledger.genesis_commitment
+                || cut.ledger_head_commitment != ledger.head_commitment
+                || cut.ledger_revision != ledger.head.ledger_revision
+                || cut.source_head_commitment != ledger.head.source_head_commitment
+                || cut.receipt_high_water != ledger.head.receipt_high_water
+                || cut.unresolved_attention != attention
+                || attention.is_empty()
+            {
+                return Err(BootstrapError::direct_host_inbox(
+                    "current direct-host attention cut does not match its ledger",
+                ));
+            }
+            statuses.push(DirectHostAttentionStatus {
+                session_id: session_id.clone(),
+                participant_id: participant_id.clone(),
+                descriptor,
+                pending_count: attention.len() as u64,
+                settled_at: current.updated_at.clone(),
+                run_id,
+            });
+        }
+        Ok(statuses)
+    })?)
+}
+
 /// Durable semantics are intentionally confined to pending local attention.
 /// Sender participant, router and review claims remain in unverified_request.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
