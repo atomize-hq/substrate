@@ -320,7 +320,7 @@ impl AgentControlFixture {
         );
         fs::write(
             self.substrate_home.join("agents/codex.yaml"),
-            cli_agent_file_v2_host_and_world("codex", &self.fake_codex, member_binary),
+            cli_agent_file_v3_host_and_world("codex", &self.fake_codex, member_binary),
         )
         .unwrap_or_else(|_| {
             panic!("write placement-aware codex agent file with explicit world binary")
@@ -11553,73 +11553,199 @@ fn public_turn_fail_closed_taxonomy_is_explicit_for_world_linkage_ambiguity_and_
 #[test]
 #[serial]
 fn world_member_bootstrap_fails_closed_with_remediation_when_codex_world_keeps_host_binary_truth() {
-    let fixture = AgentControlFixture::new();
+    let fixture = AgentControlFixture::new_with_fake_codex(|dir| {
+        let path = write_fake_codex_script_with_finite_start(dir);
+        let source = fs::read_to_string(&path).unwrap();
+        let terminal = source
+            .lines()
+            .find(|line| line.contains(r#""type":"turn.completed""#))
+            .unwrap();
+        assert_eq!(source.matches(terminal).count(), 1);
+        // The native Host owns this real Start. Ask through its actual Toolbox
+        // only after HSA registers its continuation, before native completion.
+        let probe = r#"set -e
+python3 - <<'PY'
+import json, os, pathlib, socket, time
+root_path = pathlib.Path(os.environ['SUBSTRATE_HOME']) / 'authority-v1/state-root-v1.json'
+endpoint = os.environ['SUBSTRATE_AGENT_TOOLBOX_ENDPOINT']
+assert endpoint.startswith('unix://')
+deadline = time.monotonic() + 20
+while True:
+    before = root_path.read_bytes()
+    root = json.loads(before)
+    transactions = list(root['start_transaction_map'].values())
+    if len(transactions) == 1 and transactions[0]['state']['kind'] == 'ContinuationRegistered':
+        break
+    assert time.monotonic() < deadline, 'genuine continuation registration did not arrive'
+    time.sleep(0.02)
+session = transactions[0]['orchestration_session_id']
+authority = root['session_namespace_map'][session]['value']
+assert authority['lifecycle_posture']['kind'] == 'ActiveAttached'
+request = {'version': 1, 'tool_name': 'spawn_world_worker',
+           'tool_call_id': 'current-world-host-binary-refusal',
+           'arguments': {'target_backend_id': 'cli:codex-world',
+                         'payload': {'prompt': 'must refuse host-local member binary before bootstrap'}}}
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+    client.settimeout(20)
+    client.connect(endpoint.removeprefix('unix://'))
+    client.sendall((json.dumps(request, separators=(',', ':')) + '\n').encode())
+    stream = client.makefile('r', encoding='utf-8')
+    events = []
+    while True:
+        line = stream.readline()
+        assert line, 'Toolbox closed without terminal response'
+        response = json.loads(line)
+        if response.get('frame_kind') == 'event':
+            events.append(response)
+            continue
+        break
+after = root_path.read_bytes()
+proof = {'session': session, 'endpoint': endpoint, 'request': request, 'events': events,
+         'response': response, 'before': root, 'after': json.loads(after), 'root_bytes_equal': before == after}
+(pathlib.Path('__SCRIPT_DIR__') / 'world-bootstrap-refusal.json').write_text(json.dumps(proof))
+PY
+"#.replace("__SCRIPT_DIR__", &dir.display().to_string());
+        fs::write(
+            &path,
+            source.replacen(terminal, &format!("{probe}{terminal}"), 1),
+        )
+        .unwrap();
+        path
+    });
     fixture.init_workspace();
     fixture.write_runtime_inventory_with_explicit_member_binary("codex-world", &fixture.fake_codex);
-
-    let socket_home = tempfile::Builder::new()
-        .prefix("sac-world-missing-runtime-")
-        .tempdir_in("/tmp")
-        .expect("socket tempdir");
-    let socket_path = socket_home.path().join("world.sock");
+    admit_controlled_gateway_fixture(&fixture, true);
+    let socket_path = fixture.fake_codex.parent().unwrap().join("world.sock");
     let server = ReplWorldAgentStub::start_with_member_dispatch_scripts(
         &socket_path,
         StreamBehavior::Normal,
-        vec![MemberDispatchStreamScript::ReadyAndHoldUntilCancel {
-            session_handle_id: "session-public-world-turn".to_string(),
-            exit_code_on_cancel: 130,
-        }],
+        vec![],
     );
     let records = server.records();
-    let mut repl = PtyRepl::spawn_with_world_socket(&fixture, &socket_path);
-    repl.wait_for_output("Substrate v", Duration::from_secs(6))
-        .expect("banner");
-    repl.wait_for_output("substrate>", Duration::from_secs(2))
-        .expect("prompt");
-
-    let host_runtime_launch_offset = repl_output_len(&repl);
-    repl.send_line("::cli:codex-host start retained host runtime");
-    wait_for_shell_owned_session_ready(
-        &fixture,
-        &repl,
-        host_runtime_launch_offset,
-        Duration::from_secs(5),
-    );
-
-    let world_turn_offset = repl_output_len(&repl);
-    repl.send_line("::cli:codex-world member targeted first turn");
-    wait_for_output_after(
-        &repl,
-        "substrate>",
-        world_turn_offset,
-        Duration::from_secs(5),
-    )
-    .expect("prompt after failed world bootstrap");
-
-    let output = repl_output_string(&repl);
-    let delta = &output[world_turn_offset..];
+    let prompt = "genuine World parent for member runtime refusal";
+    let output = fixture
+        .command()
+        .current_dir(&fixture.workspace_root)
+        .env("SUBSTRATE_WORLD_SOCKET", &socket_path)
+        .args([
+            "agent",
+            "start",
+            "--backend",
+            "cli:codex-world",
+            "--scope",
+            "world",
+            "--prompt",
+            prompt,
+            "--json",
+        ])
+        .output()
+        .unwrap();
     assert!(
-        delta.contains("not runtime-realizable in world scope"),
-        "world bootstrap failure must surface the world-scoped runtime classifier: {delta}"
+        output.status.success(),
+        "finite genuine Start must close normally: {output:?}"
     );
-    assert!(
-        delta.contains(CODEX_WORLD_GUEST_ENTRYPOINT),
-        "world bootstrap failure must name the guest entrypoint contract: {delta}"
+    let proof = read_json_file(
+        &fixture
+            .fake_codex
+            .parent()
+            .unwrap()
+            .join("world-bootstrap-refusal.json"),
     );
-    assert!(
-        delta.contains("substrate world deps current sync"),
-        "world bootstrap failure must point to world-deps remediation: {delta}"
-    );
-    assert!(
-        delta.contains("host-local truth"),
-        "world bootstrap failure must distinguish host truth from world truth: {delta}"
-    );
-
-    let guard = records.lock().expect("lock world-service records");
+    println!("CURRENT_WORLD_BOOTSTRAP_REFUSAL {}", proof);
+    let native_env = fixture.read_fake_codex_env(1);
     assert_eq!(
-        guard.member_dispatch_requests.len(),
-        0,
-        "world bootstrap must fail before any member dispatch reaches world-service: {guard:#?}"
+        native_env
+            .get("SUBSTRATE_AGENT_TOOLBOX_ENDPOINT_BOUND")
+            .map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        native_env
+            .get("SUBSTRATE_AGENT_TOOLBOX_ENDPOINT")
+            .map(String::as_str),
+        proof["endpoint"].as_str()
+    );
+    assert_eq!(proof["request"]["tool_name"], "spawn_world_worker");
+    assert_eq!(
+        proof["response"]["ok"], false,
+        "specific member bootstrap must be refused: {proof}"
+    );
+    let diagnostic = proof["response"].to_string();
+    for required in [
+        "not runtime-realizable in world scope",
+        CODEX_WORLD_GUEST_ENTRYPOINT,
+        "substrate world deps current sync",
+        "host-local truth",
+    ] {
+        assert!(
+            diagnostic.contains(required),
+            "missing current runtime remediation {required}: {diagnostic}"
+        );
+    }
+    assert_eq!(
+        proof["root_bytes_equal"], true,
+        "descriptor refusal must precede authority member admission: {proof}"
+    );
+    assert_eq!(proof["before"], proof["after"]);
+    let session = proof["session"].as_str().unwrap();
+    let authority = &proof["before"]["session_namespace_map"][session]["value"];
+    assert_eq!(authority["lifecycle_posture"]["kind"], "ActiveAttached");
+    assert_eq!(
+        authority["world_binding"],
+        json!({"world_id":"wld_stub_0001","world_generation":0})
+    );
+    assert_eq!(authority["retained_worker_refs"], json!([]));
+    let ndjson = parse_ndjson_output(&output);
+    let accepted = find_ndjson_record(&ndjson, "accepted");
+    let completed = find_ndjson_record(&ndjson, "completed");
+    assert_eq!(accepted["orchestration_session_id"], session);
+    assert_eq!(
+        accepted["participant_id"],
+        authority["active_authoritative_participant_id"]
+    );
+    assert_eq!(completed["orchestration_session_id"], session);
+    assert_eq!(completed["participant_id"], accepted["participant_id"]);
+    assert_eq!(completed["turn_outcome"], "success");
+    let contract = load_current_hsa_host_attach_contract(&fixture, session);
+    assert_eq!(contract["backend_id"], "cli:codex-host");
+    let settled = fixture.load_hsa_authority(session);
+    assert_eq!(settled["lifecycle_posture"]["kind"], "ParkedResumable");
+    assert_eq!(settled["world_binding"], authority["world_binding"]);
+    assert_eq!(settled["retained_worker_refs"], json!([]));
+    assert_eq!(
+        settled["authoritative_participant_lineage"],
+        json!([accepted["participant_id"]])
+    );
+    assert!(fixture.read_fake_codex_stdin(1).contains(prompt));
+    assert_eq!(
+        fs::read_to_string(
+            fixture
+                .fake_codex
+                .parent()
+                .unwrap()
+                .join("fake-codex.count")
+        )
+        .unwrap(),
+        "1"
+    );
+    assert!(!fixture.fake_codex_args_path(2).exists());
+    assert!(!canonical_orchestration_session_path(&fixture.substrate_home, session).exists());
+    let guard = records.lock().unwrap();
+    assert_eq!(guard.persistent_start_sessions.len(), 1);
+    let shared = guard.persistent_start_sessions[0]
+        .shared_world
+        .as_ref()
+        .unwrap();
+    assert_eq!(shared.orchestration_session_id, session);
+    assert!(
+        guard.member_dispatch_requests.is_empty()
+            && guard.member_turn_submit_requests.is_empty()
+            && guard.execute_cancel_requests.is_empty()
+            && guard.persistent_execs.is_empty()
+    );
+    println!(
+        "CURRENT_WORLD_BOOTSTRAP_CLOSEOUT {}",
+        json!({"accepted":accepted,"completed":completed,"settled":settled,"contract":contract,"shared_world_request":shared,"provider_input_count":1})
     );
 }
 
