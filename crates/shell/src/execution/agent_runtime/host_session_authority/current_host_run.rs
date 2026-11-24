@@ -197,7 +197,7 @@ impl AuthenticatedCurrentHostRunV1<'_> {
         }
     }
 
-    /// Compare only the captured selected public Start/Resume producer. No delivery permit.
+    /// Compare the selected Start/Resume producer or input-free Attach. No delivery permit.
     #[cfg(target_os = "linux")]
     pub(crate) fn verify_selected_helper_launch_v1(
         &self,
@@ -493,7 +493,48 @@ fn compare_selected_helper_launch_snapshot(
                 &intent.intent_id,
             )
         }
-        HostSessionTransitionModeV1::Attach => bail!("Attach comparison is outside this boundary"),
+        HostSessionTransitionModeV1::Attach => {
+            let intent = root
+                .successor_transition_intent_map
+                .get(&facts.intent_id)
+                .ok_or_else(|| anyhow!("current helper Attach absent"))?;
+            let supplied = supplied.ok_or_else(|| anyhow!("Applied Attach assertion absent"))?;
+            compare_helper_successor_intent(intent, supplied)?;
+            ensure!(
+                intent.caller.kind == HostSessionTransitionCallerKindV1::PublicCli
+                    && intent.caller.auto_attach_obligation_id.is_none()
+                    && intent.caller.auto_attach_claim_owner.is_none()
+                    && intent.resume_handle_ref.is_none()
+                    && intent.transition_input_ref.is_none()
+                    && intent.post_turn_disposition.is_none()
+                    && matches!(
+                        intent.input_handoff,
+                        HostSessionTransitionInputHandoffV1::NotApplicable
+                    )
+                    && helper.startup_prompt.is_none()
+                    && helper.host_attach_contract.is_none()
+                    && intent.source_authoritative_participant_id.is_some()
+                    && helper.participant.resumed_from_participant_id
+                        == intent.source_authoritative_participant_id,
+                "selected Attach contains input, legacy contract or substituted caller/source"
+            );
+            let native = helper_selected_attach_native_session(snapshot, intent)?;
+            ensure!(
+                helper.participant.internal_uaa_session_id.as_ref() == Some(&native),
+                "selected Attach native continuity mismatch"
+            );
+            (
+                OwnerHelperMode::Attach,
+                &intent.orchestration_session_id,
+                &intent.shell_trace_session_id,
+                &intent.workspace_binding,
+                intent.world_binding.as_ref(),
+                &intent.target_authoritative_participant_id,
+                &intent.run_id,
+                &intent.target_participant_lease_token_ref,
+                &intent.intent_id,
+            )
+        }
     };
     let descriptor: AgentDescriptorHashInputV1 =
         read_run_object(snapshot, &facts.descriptor_ref, None)?;
@@ -527,6 +568,9 @@ fn compare_selected_helper_launch_snapshot(
         lease_bytes == helper.participant.lease_token.as_bytes(),
         "helper lease mismatch"
     );
+    if mode == OwnerHelperMode::Attach {
+        return Ok(());
+    }
     let prompt = helper
         .startup_prompt
         .as_ref()
@@ -953,6 +997,97 @@ fn compare_helper_descriptor(
         "helper descriptor differs"
     );
     Ok(())
+}
+
+fn helper_selected_attach_native_session(
+    snapshot: &CurrentHostRunReadViewV1<'_, '_>,
+    intent: &HostSessionTransitionIntentV3,
+) -> Result<String> {
+    let VersionedStateRoot::V3(root) = snapshot.captured_root() else {
+        bail!("selected Attach requires current V3 history")
+    };
+    let HostSessionTransitionIntentStateV3::Applied {
+        authority_revision_before: Some(before),
+        ..
+    } = &intent.state
+    else {
+        bail!("selected Attach source revision absent")
+    };
+    let history = exact_v3_authority_history_with_reader(
+        root,
+        &intent.orchestration_session_id,
+        |reference| {
+            snapshot
+                .read_typed_object(
+                    &root.authority_store_id,
+                    root.root_revision,
+                    reference,
+                    None,
+                )
+                .map_err(|_| "selected Attach history object refused".to_string())
+        },
+    )
+    .map_err(|error| anyhow!("selected Attach history refused: {error}"))?;
+    let source = &history
+        .get(before)
+        .ok_or_else(|| anyhow!("selected Attach source absent"))?
+        .authority;
+    let owner = source
+        .active_authoritative_participant_id
+        .as_ref()
+        .ok_or_else(|| anyhow!("selected Attach source owner absent"))?;
+    ensure!(
+        intent.source_authoritative_participant_id.as_ref() == Some(owner),
+        "selected Attach source participant mismatch"
+    );
+    let descriptor: AgentDescriptorHashInputV1 =
+        read_run_object(snapshot, &intent.descriptor_ref, None)?;
+    let mut selected = None;
+    for reference in &source.internal_resume_handle_refs {
+        // Read every source reference without swallowing integrity failures. Only
+        // the unique handle owned by this exact source may restore continuity.
+        let (participant, native) = match reference.schema_version {
+            1 => {
+                let handle: ResumeHandleHashInputV1 = read_run_object(snapshot, reference, None)?;
+                (handle.participant_id, handle.internal_uaa_session_id)
+            }
+            2 | 3 => {
+                let handle = if reference.schema_version == 2 {
+                    super::start_continuity::DecodedStartContinuationHandleV1::V2(Box::new(
+                        read_run_object::<StartContinuationHandleHashInputV2>(
+                            snapshot, reference, None,
+                        )?,
+                    ))
+                } else {
+                    super::start_continuity::DecodedStartContinuationHandleV1::WorldV3(Box::new(
+                        read_run_object::<StartContinuationHandleHashInputV3>(
+                            snapshot, reference, None,
+                        )?,
+                    ))
+                };
+                // Registration is retained as history; only the settled handle
+                // can authorize continuity. Its typed read above is still mandatory.
+                if !matches!(handle.state, StartContinuationHandleStateV2::Settled { .. }) {
+                    continue;
+                }
+                (
+                    handle.participant_id.clone(),
+                    handle.internal_uaa_session_id.clone(),
+                )
+            }
+            _ => bail!("selected Attach source handle version unsupported"),
+        };
+        if &participant != owner {
+            continue;
+        }
+        verify_consumed_host_handle(snapshot, reference, source, &descriptor.descriptor)?;
+        ensure!(
+            selected.is_none() && !native.is_empty(),
+            "selected Attach native handle absent or ambiguous"
+        );
+        selected = Some(native);
+    }
+    selected.ok_or_else(|| anyhow!("selected Attach exact source handle absent"))
 }
 
 fn helper_resume_native_session(
@@ -3162,6 +3297,100 @@ mod tests {
                 "listener substituted"
             );
             std::fs::remove_file(path)?;
+        }
+        if original.world_binding.is_none() {
+            let current =
+                authority.resolve_current_exact(&original.orchestration_session_id, None)?;
+            let mut request = attach_successor_request(&current, "selected-attach-target");
+            request.caller.kind = HostSessionTransitionCallerKindV1::PublicCli;
+            let applied = apply_successor(authority, &request, 6);
+            let mut helper = start_helper.clone();
+            helper.mode = OwnerHelperMode::Attach;
+            helper.host_attach_contract = None;
+            helper.startup_prompt = None;
+            helper.participant = HiddenOwnerHelperParticipantPlan {
+                participant_id: applied.target_authoritative_participant_id.clone(),
+                lease_token: String::from_utf8(request.target_participant_lease_token.clone())?,
+                run_id: applied.run_id.clone(),
+                resumed_from_participant_id: applied.source_authoritative_participant_id.clone(),
+                internal_uaa_session_id: Some("uaa-session-start-1".into()),
+            };
+            let observed = authority.observe_current_host_gateway_run_v1(
+                &applied.orchestration_session_id,
+                &applied.target_authoritative_participant_id,
+                &helper.descriptor.backend_id,
+                &applied.run_id,
+            )?;
+            unchanged(home, || {
+                observed.current_run().verify_selected_helper_launch_v1(
+                    &helper,
+                    Some(&applied),
+                    selected,
+                )
+            })?;
+            let selected = std::sync::Arc::new(selected.refresh_original_selection()?);
+            unchanged(home, || {
+                crate::execution::agent_runtime::control::authenticate_ordinary_public_helper_run(
+                    &selected,
+                    &helper,
+                    Some(&applied),
+                )
+                .map(|_| ())
+            })?;
+            unchanged(home, || {
+                assert!(observed
+                    .current_run()
+                    .verify_helper_launch_v1(&helper, Some(&applied))
+                    .is_err())
+            });
+            for mutation in [
+                "prompt",
+                "contract",
+                "native",
+                "source",
+                "lease",
+                "descriptor",
+                "run",
+            ] {
+                let mut changed = helper.clone();
+                match mutation {
+                    "prompt" => changed.startup_prompt = start_helper.startup_prompt.clone(),
+                    "contract" => {
+                        changed.host_attach_contract = start_helper.host_attach_contract.clone()
+                    }
+                    "native" => {
+                        changed.participant.internal_uaa_session_id =
+                            Some("substituted-native".into())
+                    }
+                    "source" => {
+                        changed.participant.resumed_from_participant_id =
+                            Some("substituted-source".into())
+                    }
+                    "lease" => changed.participant.lease_token.push_str("-changed"),
+                    "descriptor" => changed.descriptor.backend_id.push_str("-changed"),
+                    "run" => changed.participant.run_id.push_str("-changed"),
+                    _ => unreachable!(),
+                }
+                unchanged(home, || {
+                    assert!(crate::execution::agent_runtime::control::authenticate_ordinary_public_helper_run(
+                    &selected, &changed, Some(&applied),
+                ).is_err(), "selected Attach must refuse {mutation} before effects")
+                });
+            }
+            let mut supplied = applied.clone();
+            supplied.issuer_request_id.push_str("-changed");
+            unchanged(home, || {
+                assert!(observed
+                    .current_run()
+                    .verify_selected_helper_launch_v1(&helper, Some(&supplied), &selected,)
+                    .is_err())
+            });
+            unchanged(home, || {
+                assert!(observed
+                    .current_run()
+                    .verify_selected_helper_launch_v1(&helper, None, &selected,)
+                    .is_err())
+            });
         }
         Ok(())
     }

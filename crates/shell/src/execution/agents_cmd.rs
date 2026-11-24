@@ -9,6 +9,8 @@ use crate::execution::agent_inventory::{
     AgentInventorySnapshotV3,
 };
 use crate::execution::agent_runtime::auto_attach::SessionAutoAttachClaim;
+#[cfg(all(target_os = "linux", test))]
+use crate::execution::agent_runtime::control::launch_authority_managed_successor_owner_helper;
 #[cfg(all(unix, not(target_os = "linux")))]
 use crate::execution::agent_runtime::control::run_hidden_owner_helper_startup_prompt_stream_with_action;
 #[cfg(not(target_os = "linux"))]
@@ -18,9 +20,9 @@ use crate::execution::agent_runtime::control::PersistedWorldBinding;
 #[cfg(target_os = "linux")]
 use crate::execution::agent_runtime::control::{
     acquire_authority_managed_successor_launch_permit, discover_toolbox_episode_transport,
-    launch_authority_managed_successor_owner_helper, load_authority_managed_successor_launch_plan,
-    wait_for_authority_managed_successor_completion, AuthorityManagedSuccessorLaunchPlanV1,
-    PrivateTransportAvailabilityV1, ResolvedRuntimeBackendKind, ResolvedRuntimeDescriptor,
+    load_authority_managed_successor_launch_plan, wait_for_authority_managed_successor_completion,
+    AuthorityManagedSuccessorLaunchPlanV1, PrivateTransportAvailabilityV1,
+    ResolvedRuntimeBackendKind, ResolvedRuntimeDescriptor,
 };
 use crate::execution::agent_runtime::control::{
     authoritative_host_toolbox_surface_enabled, load_hidden_owner_helper_launch_plan,
@@ -702,16 +704,16 @@ fn run_owner_helper(
         let transport_plan = crate::execution::agent_runtime::control::validate_ordinary_successor_helper_envelope(
             &crate::execution::agent_runtime::control::decode_ordinary_successor_helper_envelope(&envelope)?
         )?;
-        let startup_path = &transport_plan
+        let startup_reply = transport_plan
             .helper_plan
             .startup_prompt
             .as_ref()
-            .context("ordinary successor has no exact startup reply path")?
-            .stream_path;
-        let startup_reply =
-            crate::execution::agent_runtime::control::take_ordinary_successor_startup_stream_v1(
-                startup_path,
-            )?;
+            .map(|startup| {
+                crate::execution::agent_runtime::control::take_ordinary_successor_startup_stream_v1(
+                    &startup.stream_path,
+                )
+            })
+            .transpose()?;
         let (selection, successor) =
             crate::execution::agent_runtime::control::authenticate_ordinary_successor_helper(
                 &envelope,
@@ -1886,6 +1888,16 @@ fn run_turn(args: &AgentTurnArgs, cli: &Cli) -> Result<()> {
 
 #[cfg(target_os = "linux")]
 fn run_reattach(args: &AgentSessionControlArgs, cli: &Cli) -> Result<()> {
+    let carrier =
+        crate::execution::install_bootstrap::checked_install_bootstrap_context_from_projections()?;
+    let ordinary_source =
+        crate::execution::agent_runtime::control::recover_ordinary_public_selection(
+            &carrier,
+            &args.session,
+        )?;
+    crate::execution::agent_runtime::control::revalidate_ordinary_public_source_permission(
+        &ordinary_source,
+    )?;
     let store = AgentRuntimeStateStore::new()?;
     let mut public_successor_guard = acquire_public_successor_request_guard(
         &substrate_paths::substrate_home()?,
@@ -1903,6 +1915,7 @@ fn run_reattach(args: &AgentSessionControlArgs, cli: &Cli) -> Result<()> {
         &args.session,
         AttachLaunchIntent::Reattach,
         &public_successor_guard,
+        &ordinary_source,
     )?;
     let launch_permit =
         acquire_authority_managed_successor_launch_permit(&plan).map_err(runtime_start_error)?;
@@ -1924,26 +1937,30 @@ fn run_reattach(args: &AgentSessionControlArgs, cli: &Cli) -> Result<()> {
     } else {
         None
     };
-    let successor_launch = match launch_authority_managed_successor_owner_helper(
-        &plan,
-        launch_permit,
-        cli.world,
-        cli.no_world,
-    ) {
-        Ok(receipt) => receipt,
-        Err(err) => {
-            if let Err(release_err) = release_manual_reattach_auto_attach_claim(
-                &store,
-                &args.session,
-                claimed_auto_attach.as_ref(),
-            ) {
-                return Err(runtime_start_error(anyhow::anyhow!(
+    let applied_selection = Arc::new(ordinary_source.refresh_original_selection()?);
+    let successor_launch =
+        match crate::execution::agent_runtime::control::launch_ordinary_successor_owner_helper(
+            &applied_selection,
+            &carrier,
+            &plan,
+            launch_permit,
+            cli.world,
+            cli.no_world,
+        ) {
+            Ok(receipt) => receipt,
+            Err(err) => {
+                if let Err(release_err) = release_manual_reattach_auto_attach_claim(
+                    &store,
+                    &args.session,
+                    claimed_auto_attach.as_ref(),
+                ) {
+                    return Err(runtime_start_error(anyhow::anyhow!(
                     "manual reattach launch failed: {err}; additionally failed to release the session auto-attach claim: {release_err}"
                 )));
+                }
+                return Err(runtime_start_error(err));
             }
-            return Err(runtime_start_error(err));
-        }
-    };
+        };
     let receipt = &successor_launch.launch_receipt;
     if receipt.orchestration_session_id != args.session {
         anyhow::bail!(runtime_start_error(anyhow::anyhow!(
@@ -3176,12 +3193,16 @@ fn build_attach_launch_plan_with_public_coordination(
     orchestration_session_id: &str,
     intent: AttachLaunchIntent,
     coordination: &PublicSuccessorRequestGuardV1,
+    ordinary: &Arc<
+        crate::execution::agent_runtime::native_launch_context::AuthenticatedOrdinarySelectionV1,
+    >,
 ) -> Result<AuthorityManagedSuccessorLaunchPlanV1> {
     build_authority_managed_successor_launch_plan_with_stale_retry(
         orchestration_session_id,
         intent,
         None,
         Some(coordination),
+        Some(ordinary),
     )
 }
 
@@ -3191,16 +3212,18 @@ fn build_authority_managed_successor_launch_plan_with_stale_retry(
     launch_intent: AttachLaunchIntent,
     transition_input: Option<&str>,
     coordination: Option<&PublicSuccessorRequestGuardV1>,
+    ordinary: Option<&Arc<crate::execution::agent_runtime::native_launch_context::AuthenticatedOrdinarySelectionV1>>,
 ) -> Result<AuthorityManagedSuccessorLaunchPlanV1> {
     const ATTEMPTS: usize = 8;
     const RETRY_INTERVAL: Duration = Duration::from_millis(10);
 
     for attempt in 0..ATTEMPTS {
-        match build_authority_managed_successor_launch_plan(
+        match build_authority_managed_successor_launch_plan_with_ordinary_source(
             orchestration_session_id,
             launch_intent,
             transition_input,
             coordination,
+            ordinary,
         ) {
             Ok(plan) => return Ok(plan),
             Err(error)

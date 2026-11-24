@@ -1829,9 +1829,9 @@ pub(crate) fn authenticate_ordinary_public_helper_run(
 ) -> Result<super::native_launch_context::OrdinaryHostGatewayAdmissionV1> {
     if !matches!(
         plan.mode,
-        OwnerHelperMode::Start | OwnerHelperMode::ResumeOneTurn
+        OwnerHelperMode::Start | OwnerHelperMode::Attach | OwnerHelperMode::ResumeOneTurn
     ) {
-        anyhow::bail!("ordinary received public helper mode is outside Start/Resume");
+        anyhow::bail!("ordinary received public helper mode is outside Start/Attach/Resume");
     }
     selection.revalidate()?;
     let configured = selection.require_ordinary_configured_authority()?;
@@ -2215,29 +2215,34 @@ pub(crate) fn launch_ordinary_successor_owner_helper(
     admission.revalidate_before_effect()?;
     // Establish only the reply transport while the invoking CLI still owns its
     // exact listener. Child authentication remains before Accepted and delivery.
-    let startup = plan
+    command.env_remove(ORDINARY_SUCCESSOR_STARTUP_STREAM_FD_ENV);
+    let startup_stream = plan
         .helper_plan
         .startup_prompt
         .as_ref()
-        .context("ordinary successor has no exact startup reply transport")?;
-    let startup_stream = StdUnixStream::connect(&startup.stream_path)
-        .context("connect ordinary successor startup reply transport")?;
-    let startup_fd = startup_stream.as_raw_fd();
-    command.env(
-        ORDINARY_SUCCESSOR_STARTUP_STREAM_FD_ENV,
-        startup_fd.to_string(),
-    );
-    // SAFETY: this second child-only hook transfers the live connected socket;
-    // the parent copy remains CLOEXEC and is dropped after spawn.
-    unsafe {
-        command.pre_exec(move || {
-            let flags = libc::fcntl(startup_fd, libc::F_GETFD);
-            if flags < 0 || libc::fcntl(startup_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
-                return Err(io::Error::last_os_error());
+        .map(|startup| {
+            let stream = StdUnixStream::connect(&startup.stream_path)
+                .context("connect ordinary successor startup reply transport")?;
+            let startup_fd = stream.as_raw_fd();
+            command.env(
+                ORDINARY_SUCCESSOR_STARTUP_STREAM_FD_ENV,
+                startup_fd.to_string(),
+            );
+            // SAFETY: transfer only this live, parent-owned stream in the child.
+            unsafe {
+                command.pre_exec(move || {
+                    let flags = libc::fcntl(startup_fd, libc::F_GETFD);
+                    if flags < 0
+                        || libc::fcntl(startup_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0
+                    {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
             }
-            Ok(())
-        });
-    }
+            Ok::<_, anyhow::Error>(stream)
+        })
+        .transpose()?;
     let child = command.spawn().with_context(|| {
         format!(
             "failed to spawn authority-managed owner-helper for orchestration session {}",

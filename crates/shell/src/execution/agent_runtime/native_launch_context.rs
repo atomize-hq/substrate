@@ -2952,13 +2952,26 @@ mod tests {
         } else {
             None
         };
-        let policy = substrate_broker::Policy {
-            llm_secrets_env_allowed: vec![
-                SUBSTRATE_LLM_BACKEND_AUTH_CLI_CODEX_ACCESS_TOKEN.into(),
-                SUBSTRATE_LLM_BACKEND_AUTH_CLI_CODEX_ACCOUNT_ID.into(),
-            ],
-            ..substrate_broker::Policy::default()
-        };
+        let policy_path = fixture.home.join("policy.yaml");
+        let policy_bytes = b"id: selected-helper-component\nagents:\n  allowed_backends: [cli:codex-host, cli:codex-world]\nllm:\n  allowed_backends: [cli:codex-host]\n  constraints:\n    routers: [substrate_gateway]\n    providers: [openai]\n    protocols: [openai.responses]\n    auth_authorities: [codex_subscription]\n  secrets:\n    env_allowed: [SUBSTRATE_LLM_BACKEND_AUTH_CLI_CODEX_ACCESS_TOKEN, SUBSTRATE_LLM_BACKEND_AUTH_CLI_CODEX_ACCOUNT_ID]\n";
+        std::fs::write(&policy_path, policy_bytes)?;
+        std::fs::set_permissions(&policy_path, std::fs::Permissions::from_mode(0o600))?;
+        let bootstrap_home = authority.bootstrap_home();
+        let workspace = Path::new(
+            &original_context
+                .workspace_binding
+                .workspace_root
+                .physical_path,
+        );
+        let policy = crate::execution::policy_model::resolve_effective_policy_for_bootstrap_home(
+            workspace,
+            &bootstrap_home,
+        )?;
+        let policy_snapshot =
+            crate::execution::policy_snapshot::resolve_policy_snapshot_for_bootstrap_home(
+                workspace,
+                &bootstrap_home,
+            )?;
         let context = stage_native_start_context_from_ordinary_configured(
             Arc::clone(&configured),
             NativeStartContextInputsV1 {
@@ -3004,8 +3017,8 @@ mod tests {
                 descriptor,
                 policy: PolicyObjectHashInputV1 {
                     schema_version: 1,
-                    policy_revision: "p1".into(),
-                    canonical_policy_snapshot_sha256: "b".repeat(64),
+                    policy_revision: policy_snapshot.snapshot_hash.clone(),
+                    canonical_policy_snapshot_sha256: policy_snapshot.snapshot_hash.clone(),
                 },
                 capabilities: HostAttachCapabilitiesV1 {
                     session_resume: true,

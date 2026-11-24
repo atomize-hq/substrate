@@ -5724,6 +5724,223 @@ fn public_start_omitted_scope_prefers_workspace_defaults_before_global_defaults(
 #[cfg(target_os = "linux")]
 #[test]
 #[serial]
+fn public_reattach_control_only_uses_original_selection_without_provider_submission() {
+    let fixture = AgentControlFixture::new_with_fake_codex(
+        write_fake_codex_script_with_held_stop_transport_turn,
+    );
+    fixture.init_workspace();
+    fixture.write_runtime_inventory(false);
+    admit_controlled_gateway_fixture(&fixture, true);
+    let start = fixture.run(&[
+        "agent",
+        "start",
+        "--backend",
+        "cli:codex-host",
+        "--prompt",
+        "establish current control-only Attach",
+        "--json",
+    ]);
+    assert!(start.status.success(), "genuine Start: {start:?}");
+    let records = parse_ndjson_output(&start);
+    let completed = find_ndjson_record(&records, "completed");
+    let session = completed["orchestration_session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let parked = fixture.load_hsa_authority(&session);
+    assert_eq!(parked["lifecycle_posture"]["kind"], "ParkedResumable");
+    let source_handles = parked["internal_resume_handle_refs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|reference| fixture.load_hsa_object(reference))
+        .filter(|handle| handle["participant_id"] == parked["active_authoritative_participant_id"])
+        .collect::<Vec<_>>();
+    assert_eq!(
+        source_handles
+            .iter()
+            .filter(|handle| handle["state"]["kind"] == "Registered")
+            .count(),
+        1
+    );
+    assert_eq!(
+        source_handles
+            .iter()
+            .filter(|handle| handle["state"]["kind"] == "Settled")
+            .count(),
+        1
+    );
+    let provider_inputs = vec![(
+        fs::read(fixture.fake_codex_args_path(1)).unwrap(),
+        fs::read(fixture.fake_codex_stdin_path(1)).unwrap(),
+    )];
+    // Reuse the existing exact Stop guard; it never signals discovered helper PIDs.
+    let mut episode = CurrentHsaStopEpisode {
+        fixture,
+        session,
+        active: Value::Null,
+        active_root_revision: 0,
+        endpoint: PathBuf::new(),
+        original_identity: (0, 0),
+        backup: None,
+        injected_identity: None,
+        explicit_cleanup_complete: false,
+        provider_inputs,
+        turn: None,
+    };
+    let args = [
+        "agent",
+        "reattach",
+        "--session",
+        episode.session.as_str(),
+        "--json",
+    ];
+    let first = episode.fixture.spawn(&args);
+    let second = episode.fixture.spawn(&args);
+    let outputs = [
+        first.wait_with_output().unwrap(),
+        second.wait_with_output().unwrap(),
+    ];
+    let successes = outputs
+        .iter()
+        .filter(|output| output.status.success())
+        .collect::<Vec<_>>();
+    assert!(
+        !successes.is_empty(),
+        "one concurrent current Attach must succeed: {outputs:?}"
+    );
+    let response = parse_json_output(successes[0]);
+    assert_eq!(response["action"], "reattach");
+    assert_eq!(response["state"], "active");
+    let participant = response["participant_id"].as_str().unwrap();
+    for output in successes.iter().skip(1) {
+        assert_eq!(
+            parse_json_output(output)["participant_id"],
+            participant,
+            "concurrent retries join the exact target"
+        );
+    }
+    episode.active = episode.fixture.load_hsa_authority(&episode.session);
+    assert_eq!(
+        episode.active["lifecycle_posture"]["kind"],
+        "ActiveAttached"
+    );
+    assert_eq!(
+        episode.active["authority_revision"].as_u64(),
+        Some(parked["authority_revision"].as_u64().unwrap() + 1)
+    );
+    assert_eq!(
+        episode.active["active_authoritative_participant_id"],
+        participant
+    );
+    let root = episode.root();
+    episode.active_root_revision = root["root_revision"].as_u64().unwrap();
+    let attaches = root["successor_transition_intent_map"]
+        .as_object()
+        .unwrap()
+        .values()
+        .filter(|intent| intent["mode"]["kind"] == "Attach")
+        .collect::<Vec<_>>();
+    assert_eq!(attaches.len(), 1);
+    let attach = attaches[0];
+    assert_eq!(attach["state"]["kind"], "Applied");
+    assert_eq!(
+        attach["state"]["value"]["startup_ownership"]["kind"],
+        "Accepted"
+    );
+    assert_eq!(attach["input_handoff"]["kind"], "NotApplicable");
+    assert!(attach["transition_input_ref"].is_null());
+    assert!(attach["resume_handle_ref"].is_null());
+    assert_eq!(
+        attach["source_authoritative_participant_id"],
+        parked["active_authoritative_participant_id"]
+    );
+    assert_eq!(attach["target_authoritative_participant_id"], participant);
+    assert_eq!(
+        attach["authority_precondition"]["value"]["authority_revision"],
+        parked["authority_revision"]
+    );
+    assert_eq!(
+        attach["authority_precondition"]["value"]["authority_record_commitment"],
+        current_hsa_stop_authority_commitment(&parked)
+    );
+    episode.endpoint = current_hsa_stop_endpoint(&episode.fixture, &episode.active);
+    episode.assert_no_replay_or_legacy();
+    let prefix = episode
+        .fixture
+        .substrate_home
+        .join("runtime-control/durable-start/ordinary-successor-plans-v1")
+        .join(format!("{}-", attach["intent_id"].as_str().unwrap()))
+        .to_string_lossy()
+        .into_owned();
+    // Observational process count only; these IDs never authorize signaling.
+    let helpers = || {
+        let mut found = fs::read_dir("/proc")
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let pid = entry.file_name().to_str()?.parse::<u32>().ok()?;
+                let bytes = fs::read(entry.path().join("cmdline")).ok()?;
+                let args = bytes.split(|byte| *byte == 0).collect::<Vec<_>>();
+                args.windows(2)
+                    .find(|pair| {
+                        pair[0] == b"--plan-file" && pair[1].starts_with(prefix.as_bytes())
+                    })
+                    .map(|pair| (pid, pair[1].to_vec()))
+            })
+            .collect::<Vec<_>>();
+        found.sort();
+        found
+    };
+    let owner = helpers();
+    assert_eq!(owner.len(), 1, "exactly one current strict Attach helper");
+    let duplicate =
+        episode
+            .fixture
+            .run(&["agent", "reattach", "--session", &episode.session, "--json"]);
+    assert!(
+        duplicate.status.success(),
+        "exact Attach retry must join the applied result: {duplicate:?}"
+    );
+    assert_eq!(parse_json_output(&duplicate), response);
+    assert_eq!(episode.root(), root, "joined retry cannot mutate HSA state");
+    assert_eq!(
+        episode.fixture.load_hsa_authority(&episode.session),
+        episode.active
+    );
+    assert_eq!(
+        helpers(),
+        owner,
+        "joined retry cannot launch another helper"
+    );
+    episode.assert_no_replay_or_legacy();
+    let stop = episode
+        .fixture
+        .run(&["agent", "stop", "--session", &episode.session, "--json"]);
+    assert!(stop.status.success(), "exact current owner Stop: {stop:?}");
+    assert_eq!(parse_json_output(&stop)["state"], "terminal");
+    episode.assert_terminal();
+    let _ = episode.close_owner().expect("close exact Attach owner");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !helpers().is_empty() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        helpers().is_empty(),
+        "exact Attach helper must exit after qualified Stop"
+    );
+    assert_eq!(
+        episode.provider_inputs.len(),
+        1,
+        "Attach and Stop are control-only"
+    );
+    episode.assert_no_replay_or_legacy();
+    episode.explicit_cleanup_complete = true;
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
 fn public_reattach_applies_hsa_attach_and_preserves_auto_attach_bookkeeping() {
     let fixture = AgentControlFixture::new();
     fixture.init_workspace();
@@ -12730,6 +12947,8 @@ impl CurrentHsaStopEpisode {
     }
 
     fn assert_no_replay_or_legacy(&self) {
+        let expected = self.provider_inputs.len();
+        assert!(matches!(expected, 1 | 2), "explicit setup provider budget");
         assert_eq!(
             fs::read_to_string(
                 self.fixture
@@ -12739,9 +12958,8 @@ impl CurrentHsaStopEpisode {
                     .join("fake-codex.count")
             )
             .unwrap(),
-            "2"
+            expected.to_string()
         );
-        assert_eq!(self.provider_inputs.len(), 2);
         for (index, (args, stdin)) in self.provider_inputs.iter().enumerate() {
             let invocation = (index + 1) as u32;
             assert_eq!(
@@ -12753,8 +12971,14 @@ impl CurrentHsaStopEpisode {
                 stdin
             );
         }
-        assert!(!self.fixture.fake_codex_args_path(3).exists());
-        assert!(!self.fixture.fake_codex_stdin_path(3).exists());
+        assert!(!self
+            .fixture
+            .fake_codex_args_path((expected + 1) as u32)
+            .exists());
+        assert!(!self
+            .fixture
+            .fake_codex_stdin_path((expected + 1) as u32)
+            .exists());
         assert!(
             !canonical_orchestration_session_path(&self.fixture.substrate_home, &self.session)
                 .exists()

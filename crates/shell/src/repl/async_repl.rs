@@ -7159,14 +7159,14 @@ pub(crate) fn run_ordinary_hidden_owner_helper(
         crate::execution::agent_runtime::native_launch_context::AuthenticatedOrdinarySelectionV1,
     >,
     install_context: transport_api_types::InstallBootstrapContextCarrierV1,
-    startup_reply: std::os::unix::net::UnixStream,
+    startup_reply: Option<std::os::unix::net::UnixStream>,
 ) -> Result<i32> {
     run_ordinary_public_owner_helper(
         plan,
         Some(successor),
         selection,
         install_context,
-        Some(startup_reply),
+        startup_reply,
     )
 }
 
