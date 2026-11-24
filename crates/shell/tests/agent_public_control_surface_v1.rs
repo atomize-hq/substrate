@@ -461,6 +461,7 @@ impl AgentControlFixture {
         .expect("write version 2 codex agent file");
     }
 
+    #[cfg(not(target_os = "linux"))]
     fn write_runtime_inventory_with_unscoped_member(
         &self,
         global_scope: &str,
@@ -5642,82 +5643,159 @@ fn public_start_omitted_scope_uses_global_defaults_when_workspace_scope_is_unset
 #[test]
 #[serial]
 fn public_start_omitted_scope_prefers_workspace_defaults_before_global_defaults() {
-    let fixture = AgentControlFixture::new();
-    fixture.init_workspace();
-    fixture.write_runtime_inventory_with_unscoped_member("host", Some("world"));
-
     #[cfg(target_os = "linux")]
-    let output = {
-        let socket_home = tempfile::Builder::new()
-            .prefix("sac-omitted-world-")
-            .tempdir_in("/tmp")
-            .expect("socket tempdir");
-        let socket_path = socket_home.path().join("world.sock");
-        let _server = ReplWorldAgentStub::start_with_member_dispatch_scripts(
-            &socket_path,
-            StreamBehavior::Normal,
-            vec![MemberDispatchStreamScript::ReadyAndHoldUntilCancel {
-                session_handle_id: "session-omitted-world-start".to_string(),
-                exit_code_on_cancel: 130,
-            }],
+    {
+        let fixture =
+            AgentControlFixture::new_with_fake_codex(write_fake_codex_script_with_finite_start);
+        fixture.init_workspace();
+        // Opposing defaults make a global-first regression select World instead.
+        fixture.write_runtime_inventory_with_unscoped_orchestrator("world", Some("host"));
+        admit_controlled_gateway_fixture(&fixture, true);
+        let prompt = "workspace Host default takes precedence over global World";
+        // Omit backend as well: an explicit Host backend can fall back to Host
+        // even when the wrong default was chosen, masking a precedence bug.
+        let output = fixture.run(&["agent", "start", "--prompt", prompt, "--json"]);
+        assert!(
+            output.status.success(),
+            "workspace Host override: {output:?}"
         );
-        fixture
-            .command()
-            .current_dir(&fixture.workspace_root)
-            .env("SUBSTRATE_WORLD_SOCKET", &socket_path)
-            .args([
-                "agent",
-                "start",
-                "--backend",
-                "cli:claude_code-world",
-                "--prompt",
-                "hello from workspace world default",
-                "--json",
-            ])
-            .output()
-            .expect("run public world start with omitted scope")
-    };
-
-    #[cfg(not(target_os = "linux"))]
-    let output = fixture.run(&[
-        "agent",
-        "start",
-        "--backend",
-        "cli:claude_code-world",
-        "--prompt",
-        "hello from workspace world default",
-        "--json",
-    ]);
-
+        let records = parse_ndjson_output(&output);
+        let accepted = find_ndjson_record(&records, "accepted");
+        let completed = find_ndjson_record(&records, "completed");
+        println!("CURRENT_HSA_SCOPE_RECORDS {}", json!(records));
+        assert_eq!(accepted["scope"], "host");
+        assert_eq!(completed["backend_id"], "cli:codex-host");
+        assert_eq!(completed["turn_outcome"], "success");
+        let session = completed["orchestration_session_id"].as_str().unwrap();
+        assert_eq!(accepted["orchestration_session_id"], session);
+        assert_eq!(accepted["participant_id"], completed["participant_id"]);
+        let authority = fixture.load_hsa_authority(session);
+        assert_eq!(authority["lifecycle_posture"]["kind"], "ParkedResumable");
+        assert_eq!(
+            authority["active_authoritative_participant_id"],
+            completed["participant_id"]
+        );
+        assert!(authority["world_binding"].is_null());
+        let contract = load_current_hsa_host_attach_contract(&fixture, session);
+        assert_eq!(
+            contract.pointer("/attach_launch_knobs/requested_execution_scope/kind"),
+            Some(&json!("Host")),
+        );
+        let handles = authority["internal_resume_handle_refs"].as_array().unwrap();
+        let settled = handles
+            .iter()
+            .map(|reference| fixture.load_hsa_object(reference))
+            .filter(|handle| handle["state"]["kind"] == "Settled")
+            .collect::<Vec<_>>();
+        assert_eq!(settled.len(), 1);
+        assert_eq!(settled[0]["internal_uaa_session_id"], "thread-test");
+        let stdin = fixture.read_fake_codex_stdin(1);
+        assert!(stdin.contains(prompt));
+        assert!(fixture
+            .read_fake_codex_args(1)
+            .iter()
+            .any(|arg| arg == "exec"));
+        assert_eq!(
+            fs::read_to_string(
+                fixture
+                    .fake_codex
+                    .parent()
+                    .unwrap()
+                    .join("fake-codex.count")
+            )
+            .unwrap(),
+            "1"
+        );
+        assert!(!fixture.fake_codex_args_path(2).exists());
+        assert!(!canonical_orchestration_session_path(&fixture.substrate_home, session).exists());
+        println!(
+            "CURRENT_HSA_SCOPE_PRECEDENCE {}",
+            json!({
+                "global_scope": "world", "workspace_scope": "host", "records": records,
+                "authority": authority, "contract": contract, "settled_handle": settled[0],
+                "provider_input_count": 1,
+            })
+        );
+    }
     #[cfg(not(target_os = "linux"))]
     {
-        assert_eq!(
+        let fixture = AgentControlFixture::new();
+        fixture.init_workspace();
+        fixture.write_runtime_inventory_with_unscoped_member("host", Some("world"));
+
+        #[cfg(target_os = "linux")]
+        let output = {
+            let socket_home = tempfile::Builder::new()
+                .prefix("sac-omitted-world-")
+                .tempdir_in("/tmp")
+                .expect("socket tempdir");
+            let socket_path = socket_home.path().join("world.sock");
+            let _server = ReplWorldAgentStub::start_with_member_dispatch_scripts(
+                &socket_path,
+                StreamBehavior::Normal,
+                vec![MemberDispatchStreamScript::ReadyAndHoldUntilCancel {
+                    session_handle_id: "session-omitted-world-start".to_string(),
+                    exit_code_on_cancel: 130,
+                }],
+            );
+            fixture
+                .command()
+                .current_dir(&fixture.workspace_root)
+                .env("SUBSTRATE_WORLD_SOCKET", &socket_path)
+                .args([
+                    "agent",
+                    "start",
+                    "--backend",
+                    "cli:claude_code-world",
+                    "--prompt",
+                    "hello from workspace world default",
+                    "--json",
+                ])
+                .output()
+                .expect("run public world start with omitted scope")
+        };
+
+        #[cfg(not(target_os = "linux"))]
+        let output = fixture.run(&[
+            "agent",
+            "start",
+            "--backend",
+            "cli:claude_code-world",
+            "--prompt",
+            "hello from workspace world default",
+            "--json",
+        ]);
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(
             output.status.code(),
             Some(2),
             "workspace world default should resolve omitted scope to the Linux-first world path: {output:?}"
         );
-        let stderr = stderr_text(&output);
-        assert!(
-            stderr.contains("unsupported_platform_or_posture"),
-            "world-default omitted scope must keep the frozen classifier: {stderr}"
-        );
-        return;
-    }
+            let stderr = stderr_text(&output);
+            assert!(
+                stderr.contains("unsupported_platform_or_posture"),
+                "world-default omitted scope must keep the frozen classifier: {stderr}"
+            );
+            return;
+        }
 
-    #[cfg(target_os = "linux")]
-    {
-        assert!(
+        #[cfg(target_os = "linux")]
+        {
+            assert!(
             output.status.success(),
             "workspace world default should route omitted scope through the world-backed path: {output:?}"
         );
-        let records = parse_ndjson_output(&output);
-        let accepted = find_ndjson_record(&records, "accepted");
-        let start_json = find_ndjson_record(&records, "completed");
-        assert_eq!(accepted.get("scope").and_then(Value::as_str), Some("world"));
-        assert_eq!(
-            start_json.get("backend_id").and_then(Value::as_str),
-            Some("cli:claude_code-world")
-        );
+            let records = parse_ndjson_output(&output);
+            let accepted = find_ndjson_record(&records, "accepted");
+            let start_json = find_ndjson_record(&records, "completed");
+            assert_eq!(accepted.get("scope").and_then(Value::as_str), Some("world"));
+            assert_eq!(
+                start_json.get("backend_id").and_then(Value::as_str),
+                Some("cli:claude_code-world")
+            );
+        }
     }
 }
 
