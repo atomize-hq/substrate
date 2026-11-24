@@ -12173,202 +12173,1082 @@ fn public_stop_reaches_repl_owned_sessions_through_the_same_private_owner_plane(
     );
 }
 
+#[cfg(target_os = "linux")]
+fn current_hsa_stop_commitment(value: &Value) -> Value {
+    use sha2::{Digest as _, Sha256};
+
+    // CanonicalJsonV1 sorts object keys and uses only lowercase Unicode escapes
+    // for control characters. These contract projections contain no floats.
+    fn canonical(value: &Value) -> String {
+        match value {
+            Value::Object(object) => {
+                let sorted = object.iter().collect::<BTreeMap<_, _>>();
+                format!(
+                    "{{{}}}",
+                    sorted
+                        .into_iter()
+                        .map(|(key, value)| format!(
+                            "{}:{}",
+                            canonical(&json!(key)),
+                            canonical(value)
+                        ))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
+            }
+            Value::Array(values) => format!(
+                "[{}]",
+                values.iter().map(canonical).collect::<Vec<_>>().join(",")
+            ),
+            Value::String(string) => {
+                let mut encoded = String::from("\"");
+                for character in string.chars() {
+                    match character {
+                        '"' => encoded.push_str("\\\""),
+                        '\\' => encoded.push_str("\\\\"),
+                        character if character <= '\u{1f}' => {
+                            encoded.push_str(&format!("\\u00{:02x}", character as u32));
+                        }
+                        character => encoded.push(character),
+                    }
+                }
+                encoded.push('"');
+                encoded
+            }
+            _ => serde_json::to_string(value).expect("encode integral canonical projection"),
+        }
+    }
+    json!({"kind": "CanonicalSha256", "value": {"digest_hex": format!("{:x}", Sha256::digest(canonical(value).as_bytes()))}})
+}
+
+#[cfg(target_os = "linux")]
+fn current_hsa_stop_authority_commitment(authority: &Value) -> Value {
+    let fields = [
+        "schema_version",
+        "orchestration_session_id",
+        "shell_trace_session_id",
+        "authority_revision",
+        "origin",
+        "authoritative_participant_lineage",
+        "active_authoritative_participant_id",
+        "workspace_binding",
+        "world_binding",
+        "host_attach_contract_ref",
+        "retained_worker_refs",
+        "internal_resume_handle_refs",
+        "lifecycle_posture",
+        "current_policy_ref",
+        "current_policy_revision",
+    ];
+    let projection = fields
+        .into_iter()
+        .map(|key| {
+            (
+                key.to_string(),
+                authority
+                    .get(key)
+                    .expect("declared authority hash field")
+                    .clone(),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>();
+    current_hsa_stop_commitment(&Value::Object(projection))
+}
+
+#[cfg(target_os = "linux")]
+fn current_hsa_stop_endpoint(fixture: &AgentControlFixture, authority: &Value) -> PathBuf {
+    use sha2::{Digest as _, Sha256};
+
+    fn digest(domain: &str, parts: &[&[u8]]) -> String {
+        let mut hash = Sha256::new();
+        hash.update(domain.as_bytes());
+        for part in parts {
+            hash.update((part.len() as u64).to_be_bytes());
+            hash.update(part);
+        }
+        format!("{:x}", hash.finalize())
+    }
+    let store = authority["workspace_binding"]["authority_store_id"]
+        .as_str()
+        .expect("store id");
+    let session = authority["orchestration_session_id"]
+        .as_str()
+        .expect("session id");
+    let participant = authority["active_authoritative_participant_id"]
+        .as_str()
+        .expect("active participant");
+    let episode = format!(
+        "hee_{}",
+        &digest(
+            "substrate.host-execution-episode.identity.v1",
+            &[
+                store.as_bytes(),
+                session.as_bytes(),
+                participant.as_bytes(),
+                b"synthetic-or-recovered",
+                format!("durable-private-owner:{participant}").as_bytes()
+            ],
+        )[..32]
+    );
+    let home = fixture.substrate_home.as_os_str().as_encoded_bytes();
+    let uid = unsafe { libc::geteuid() };
+    let uid_bytes = uid.to_be_bytes();
+    let namespace = digest(
+        "substrate.host-execution-episode.private-store-path.v1",
+        &[home, &uid_bytes, store.as_bytes()],
+    );
+    let revision = authority["authority_revision"]
+        .as_u64()
+        .expect("authority revision")
+        .to_be_bytes();
+    let endpoint = digest(
+        "substrate.host-execution-episode.private-endpoint-path.v1",
+        &[
+            home,
+            &uid_bytes,
+            store.as_bytes(),
+            session.as_bytes(),
+            participant.as_bytes(),
+            episode.as_bytes(),
+            &revision,
+            b"stop",
+            b"stop",
+        ],
+    );
+    let name = format!("{}.stop.sock", &endpoint[..32]);
+    let preferred = fixture
+        .substrate_home
+        .join("run/host-episodes")
+        .join(format!("u{uid}"))
+        .join(&namespace[..16])
+        .join("stop")
+        .join(&name);
+    if preferred.as_os_str().len() <= PRIVATE_STOP_UNIX_PATH_MAX {
+        preferred
+    } else {
+        PathBuf::from(format!("/tmp/substrate-host-episodes-u{uid}"))
+            .join(&namespace[..16])
+            .join("stop")
+            .join(name)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn current_hsa_stop_request(intent: &Value) -> Value {
+    json!({"version": 2, "action": "stop", "hsa_stop": {
+        "schema_version": 1,
+        "authority_store_id": intent["authority_store_id"],
+        "bootstrap_home": intent["bootstrap_home"],
+        "orchestration_session_id": intent["orchestration_session_id"],
+        "intent_id": intent["intent_id"], "request_id": intent["request_id"],
+        "payload_commitment": intent["payload_commitment"],
+        "authority_revision": intent["authority_before"]["authority_revision"],
+        "authority_record_commitment": intent["authority_record_commitment_before"],
+        "authoritative_participant_id": intent["authoritative_participant_id"],
+    }})
+}
+
+#[cfg(target_os = "linux")]
+fn write_fake_codex_script_with_held_stop_transport_turn(dir: &Path) -> PathBuf {
+    // Reuse the existing active-Stop protocol fixture, adding input evidence and
+    // a finite first turn. Only the deliberate second provider input stays held.
+    let path = write_fake_codex_script_with_active_reattach_for_stop(dir);
+    let source = fs::read_to_string(&path).expect("read active Stop fixture");
+    assert_eq!(source.matches("cat >/dev/null\n").count(), 1);
+    assert_eq!(source.matches("\nelse\n").count(), 1);
+    let recording = format!(
+        "SCRIPT_DIR='{}'\nprintf '%s\\n' \"$@\" > \"$SCRIPT_DIR/fake-codex-$count.args\"\ncat > \"$SCRIPT_DIR/fake-codex-$count.stdin\"\n",
+        dir.display(),
+    );
+    fs::write(
+        &path,
+        source
+            .replacen("fake-codex-active-hsa-stop.count", "fake-codex.count", 1)
+            .replacen("cat >/dev/null\n", &recording, 1)
+            .replacen("\nelse\n", "\n  exit 0\nelse\n", 1),
+    )
+    .expect("write finite Start and held Stop Turn fixture");
+    path
+}
+
+#[cfg(target_os = "linux")]
+struct CurrentHsaStopEpisode {
+    fixture: AgentControlFixture,
+    session: String,
+    active: Value,
+    active_root_revision: u64,
+    endpoint: PathBuf,
+    original_identity: (u64, u64),
+    backup: Option<PathBuf>,
+    injected_identity: Option<(u64, u64)>,
+    explicit_cleanup_complete: bool,
+    provider_inputs: Vec<(Vec<u8>, Vec<u8>)>,
+    turn: Option<Child>,
+}
+
+#[cfg(target_os = "linux")]
+impl CurrentHsaStopEpisode {
+    fn new() -> Self {
+        let fixture = AgentControlFixture::new_with_fake_codex(
+            write_fake_codex_script_with_held_stop_transport_turn,
+        );
+        fixture.init_workspace();
+        fixture.write_runtime_inventory(false);
+        admit_controlled_gateway_fixture(&fixture, true);
+        let start = fixture.run(&[
+            "agent",
+            "start",
+            "--backend",
+            "cli:codex-host",
+            "--prompt",
+            "establish current HSA Stop transport",
+            "--json",
+        ]);
+        assert!(start.status.success(), "genuine finite Start: {start:?}");
+        let records = parse_ndjson_output(&start);
+        let completed = find_ndjson_record(&records, "completed");
+        let session = completed["orchestration_session_id"]
+            .as_str()
+            .expect("Start session")
+            .to_string();
+        let parked = fixture.load_hsa_authority(&session);
+        assert_eq!(parked["lifecycle_posture"]["kind"], "ParkedResumable");
+        let provider_inputs = vec![(
+            fs::read(fixture.fake_codex_args_path(1)).unwrap(),
+            fs::read(fixture.fake_codex_stdin_path(1)).unwrap(),
+        )];
+        let mut episode = Self {
+            fixture,
+            session,
+            active: Value::Null,
+            active_root_revision: 0,
+            endpoint: PathBuf::new(),
+            original_identity: (0, 0),
+            backup: None,
+            injected_identity: None,
+            explicit_cleanup_complete: false,
+            provider_inputs,
+            turn: None,
+        };
+        episode.turn = Some(episode.fixture.spawn(&[
+            "agent",
+            "turn",
+            "--session",
+            &episode.session,
+            "--backend",
+            "cli:codex-host",
+            "--prompt",
+            "hold this accepted Turn until exact Stop",
+            "--json",
+        ]));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let (root, intent) = loop {
+            episode.active = episode.fixture.load_hsa_authority(&episode.session);
+            let root = episode.root();
+            let intent = root["successor_transition_intent_map"]
+                .as_object()
+                .expect("successor map")
+                .values()
+                .find(|intent| intent["mode"]["kind"] == "ResumeOneTurn");
+            if let Some(intent) = intent {
+                if episode.active["lifecycle_posture"]["kind"] == "ActiveAttached"
+                    && intent["state"]["kind"] == "Applied"
+                    && intent["state"]["value"]["startup_ownership"]["kind"] == "NotApplicable"
+                    && intent["state"]["value"]["post_turn"]["kind"] == "Pending"
+                    && intent["input_handoff"]["kind"] == "Accepted"
+                    && episode.fixture.fake_codex_args_path(2).exists()
+                    && episode.fixture.fake_codex_stdin_path(2).exists()
+                {
+                    let intent = intent.clone();
+                    break (root, intent);
+                }
+            }
+            assert!(
+                episode.turn.as_mut().unwrap().try_wait().unwrap().is_none(),
+                "ordinary held Turn exited before current HSA/input acceptance"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "held Turn did not establish exact ActiveAttached: {root}"
+            );
+            thread::sleep(Duration::from_millis(25));
+        };
+        episode.provider_inputs.push((
+            fs::read(episode.fixture.fake_codex_args_path(2)).unwrap(),
+            fs::read(episode.fixture.fake_codex_stdin_path(2)).unwrap(),
+        ));
+        episode.active_root_revision = root["root_revision"]
+            .as_u64()
+            .expect("active root revision");
+        assert_eq!(
+            episode.active["authority_revision"].as_u64(),
+            Some(parked["authority_revision"].as_u64().unwrap() + 1)
+        );
+        assert_eq!(
+            episode.active["active_authoritative_participant_id"],
+            intent["target_authoritative_participant_id"]
+        );
+        assert_eq!(
+            episode.active["authoritative_participant_lineage"]
+                .as_array()
+                .unwrap()
+                .last(),
+            Some(&intent["target_authoritative_participant_id"])
+        );
+        assert_eq!(intent["input_handoff"]["value"]["run_id"], intent["run_id"]);
+        assert_eq!(
+            intent["input_handoff"]["value"]["input_ref"],
+            intent["transition_input_ref"]
+        );
+        assert_eq!(
+            intent["state"]["value"]["authority_revision_after"],
+            episode.active["authority_revision"]
+        );
+        assert_eq!(
+            intent["state"]["value"]["authority_record_commitment"],
+            current_hsa_stop_authority_commitment(&episode.active)
+        );
+        let contract = load_current_hsa_host_attach_contract(&episode.fixture, &episode.session);
+        assert_eq!(contract["backend_id"], "cli:codex-host");
+        assert_eq!(contract["descriptor_ref"], intent["descriptor_ref"]);
+        assert_eq!(
+            episode.active["workspace_binding"],
+            intent["workspace_binding"]
+        );
+        assert_eq!(
+            episode.active["host_attach_contract_ref"],
+            intent["host_attach_contract_ref"]
+        );
+        // Ordinary ResumeOneTurn owns its actor through the exact accepted input;
+        // the separate startup-ownership protocol applies only to Attach.
+        assert_eq!(
+            intent["state"]["value"]["startup_ownership"]["kind"],
+            "NotApplicable"
+        );
+        assert_eq!(
+            intent["state"]["value"]["post_turn"]["value"]["expected_run_id"],
+            intent["run_id"]
+        );
+        assert_eq!(
+            intent["state"]["value"]["post_turn"]["value"]["expected_authority_revision"],
+            episode.active["authority_revision"]
+        );
+        let input_ref = &intent["input_handoff"]["value"]["acceptance_ref"];
+        assert_eq!(input_ref["object_kind"]["kind"], "InputAcceptance");
+        let input = read_json_file(&episode.fixture.substrate_home.join(format!(
+            "authority-v1/objects/input-acceptance/v1/{}.obj",
+            input_ref["ref_id"].as_str().expect("input acceptance ref"),
+        )));
+        assert_eq!(current_hsa_stop_commitment(&input), input_ref["commitment"]);
+        assert_eq!(input["intent_id"], intent["intent_id"]);
+        assert_eq!(input["run_id"], intent["run_id"]);
+        assert_eq!(input["input_ref"], intent["transition_input_ref"]);
+        assert_eq!(
+            input["accepting_participant_id"],
+            episode.active["active_authoritative_participant_id"]
+        );
+        episode.endpoint = current_hsa_stop_endpoint(&episode.fixture, &episode.active);
+        assert!(
+            wait_for_path(&episode.endpoint, Duration::from_secs(10)),
+            "exact HSA-bound endpoint {}",
+            episode.endpoint.display()
+        );
+        use std::os::unix::fs::FileTypeExt as _;
+        let metadata = fs::symlink_metadata(&episode.endpoint).expect("owned HSA Stop socket");
+        assert!(metadata.file_type().is_socket());
+        assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
+        assert_eq!(metadata.mode() & 0o777, 0o600);
+        episode.original_identity = (metadata.dev(), metadata.ino());
+        println!(
+            "CURRENT_HSA_STOP_ACTIVE {}",
+            json!({
+                "authority": episode.active, "successor": intent,
+                "startup_ownership": intent["state"]["value"]["startup_ownership"], "input_acceptance": input,
+                "endpoint": episode.endpoint, "endpoint_uid": metadata.uid(),
+                "endpoint_mode": metadata.mode() & 0o777,
+                "endpoint_device": metadata.dev(), "endpoint_inode": metadata.ino(),
+                "provider_inputs": 2,
+            })
+        );
+
+        episode.assert_no_replay_or_legacy();
+        episode
+    }
+
+    fn root(&self) -> Value {
+        read_json_file(
+            &self
+                .fixture
+                .substrate_home
+                .join("authority-v1/state-root-v1.json"),
+        )
+    }
+
+    fn intent(&self) -> Value {
+        let root = self.root();
+        let transactions = root["stop_transaction_map"].as_object().expect("Stop map");
+        assert_eq!(transactions.len(), 1, "one Stop intent for this fixture");
+        let (key, intent) = transactions.iter().next().unwrap();
+        assert_eq!(Some(key.as_str()), intent["intent_id"].as_str());
+        assert_eq!(intent["orchestration_session_id"], self.session);
+        assert_eq!(intent["authority_before"], self.active);
+        assert_eq!(
+            intent["expected_root_revision"].as_u64(),
+            Some(self.active_root_revision)
+        );
+        assert_eq!(
+            intent["authoritative_lineage_commitment_before"],
+            current_hsa_stop_commitment(&json!({
+                "schema_version": 1, "orchestration_session_id": self.session,
+                "participant_ids": self.active["authoritative_participant_lineage"],
+            }))
+        );
+
+        assert_eq!(
+            intent["authoritative_participant_id"],
+            self.active["active_authoritative_participant_id"]
+        );
+        assert_eq!(intent["authority_store_id"], root["authority_store_id"]);
+        assert_eq!(intent["bootstrap_home"], root["bootstrap_home"]);
+        assert_eq!(
+            intent["authority_record_commitment_before"],
+            current_hsa_stop_authority_commitment(&self.active)
+        );
+        let payload = json!({
+            "schema_version": 1, "intent_id": intent["intent_id"], "request_id": intent["request_id"],
+            "authority_store_id": intent["authority_store_id"], "bootstrap_home": intent["bootstrap_home"],
+            "orchestration_session_id": intent["orchestration_session_id"], "shell_trace_session_id": intent["shell_trace_session_id"],
+            "caller": intent["caller"], "authority_revision": self.active["authority_revision"],
+            "authority_record_commitment": intent["authority_record_commitment_before"],
+            "authoritative_lineage_commitment": intent["authoritative_lineage_commitment_before"],
+            "authoritative_participant_id": intent["authoritative_participant_id"],
+            "authoritative_lineage": self.active["authoritative_participant_lineage"],
+            "lifecycle_posture": self.active["lifecycle_posture"], "issued_at": intent["issued_at"],
+        });
+        assert_eq!(
+            intent["payload_commitment"],
+            current_hsa_stop_commitment(&payload)
+        );
+        assert!(intent["intent_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty()));
+        assert!(intent["request_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty()));
+        intent.clone()
+    }
+
+    fn replace_endpoint(&mut self) -> UnixListener {
+        let backup = self.endpoint.with_extension("saved");
+        assert!(!backup.exists());
+        let metadata = fs::symlink_metadata(&self.endpoint).unwrap();
+        assert_eq!((metadata.dev(), metadata.ino()), self.original_identity);
+        fs::rename(&self.endpoint, &backup).expect("retain genuine owned Stop endpoint");
+        self.backup = Some(backup);
+        let listener =
+            UnixListener::bind(&self.endpoint).expect("bind exact test-local Stop fault");
+        fs::set_permissions(&self.endpoint, fs::Permissions::from_mode(0o600)).unwrap();
+        let metadata = fs::symlink_metadata(&self.endpoint).unwrap();
+        self.injected_identity = Some((metadata.dev(), metadata.ino()));
+        assert_eq!(
+            self.fixture.load_hsa_authority(&self.session),
+            self.active,
+            "endpoint fault cannot mutate authority"
+        );
+        listener
+    }
+
+    fn restore_endpoint(&mut self) -> std::io::Result<()> {
+        if let Some(backup) = self.backup.as_ref() {
+            if let Ok(metadata) = fs::symlink_metadata(&self.endpoint) {
+                if Some((metadata.dev(), metadata.ino())) != self.injected_identity {
+                    return Err(std::io::Error::other(
+                        "competing endpoint replaced test fault",
+                    ));
+                }
+                fs::remove_file(&self.endpoint)?;
+            }
+            let metadata = fs::symlink_metadata(backup)?;
+            if (metadata.dev(), metadata.ino()) != self.original_identity {
+                return Err(std::io::Error::other("genuine endpoint identity changed"));
+            }
+            fs::rename(backup, &self.endpoint)?;
+            self.backup = None;
+            self.injected_identity = None;
+        }
+        Ok(())
+    }
+
+    fn assert_terminal(&self) -> Value {
+        let intent = self.intent();
+        assert_eq!(intent["state"]["kind"], "Completed");
+        let state = &intent["state"]["value"];
+        let id = intent["intent_id"].as_str().unwrap();
+        assert_eq!(state["delivery_acceptance_id"], format!("{id}:delivery"));
+        assert_eq!(
+            state["delivery_accepted_by_participant_id"],
+            intent["authoritative_participant_id"]
+        );
+        assert!(state["delivery_accepted_at"].is_string());
+        assert_eq!(state["result_id"], format!("{id}:result"));
+        let terminal = self.fixture.load_hsa_authority(&self.session);
+        assert_eq!(terminal["lifecycle_posture"]["kind"], "Terminal");
+        assert_eq!(
+            terminal["authority_revision"].as_u64(),
+            Some(self.active["authority_revision"].as_u64().unwrap() + 1)
+        );
+        assert_eq!(
+            state["authority_revision_after"],
+            terminal["authority_revision"]
+        );
+        assert_eq!(
+            state["authority_record_commitment_after"],
+            current_hsa_stop_authority_commitment(&terminal)
+        );
+        let result = json!({
+            "schema_version": 1, "result_id": state["result_id"], "intent_id": intent["intent_id"],
+            "request_id": intent["request_id"], "payload_commitment": intent["payload_commitment"],
+            "authority_store_id": intent["authority_store_id"], "orchestration_session_id": self.session,
+            "authoritative_participant_id": intent["authoritative_participant_id"],
+            "delivery_acceptance_id": state["delivery_acceptance_id"],
+            "authority_revision_before": self.active["authority_revision"],
+            "authority_record_commitment_before": intent["authority_record_commitment_before"],
+            "authority_revision_after": state["authority_revision_after"],
+            "authority_record_commitment_after": state["authority_record_commitment_after"],
+            "resulting_posture": {"kind": "Terminal"}, "completed_at": state["completed_at"],
+        });
+        assert_eq!(
+            state["result_commitment"],
+            current_hsa_stop_commitment(&result)
+        );
+        println!(
+            "CURRENT_HSA_STOP_TERMINAL {}",
+            json!({"intent": intent, "authority": terminal})
+        );
+        self.assert_no_replay_or_legacy();
+        intent
+    }
+
+    fn assert_no_replay_or_legacy(&self) {
+        assert_eq!(
+            fs::read_to_string(
+                self.fixture
+                    .fake_codex
+                    .parent()
+                    .unwrap()
+                    .join("fake-codex.count")
+            )
+            .unwrap(),
+            "2"
+        );
+        assert_eq!(self.provider_inputs.len(), 2);
+        for (index, (args, stdin)) in self.provider_inputs.iter().enumerate() {
+            let invocation = (index + 1) as u32;
+            assert_eq!(
+                &fs::read(self.fixture.fake_codex_args_path(invocation)).unwrap(),
+                args
+            );
+            assert_eq!(
+                &fs::read(self.fixture.fake_codex_stdin_path(invocation)).unwrap(),
+                stdin
+            );
+        }
+        assert!(!self.fixture.fake_codex_args_path(3).exists());
+        assert!(!self.fixture.fake_codex_stdin_path(3).exists());
+        assert!(
+            !canonical_orchestration_session_path(&self.fixture.substrate_home, &self.session)
+                .exists()
+        );
+        if let Some(lineage) = self.active["authoritative_participant_lineage"].as_array() {
+            for participant in lineage {
+                assert!(!canonical_participant_manifest_path(
+                    &self.fixture.substrate_home,
+                    &self.session,
+                    participant.as_str().unwrap()
+                )
+                .exists());
+            }
+        }
+    }
+
+    fn reap_turn(&mut self) {
+        let Some(mut child) = self.turn.take() else {
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(25));
+        }
+        if child.try_wait().unwrap().is_none() {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("owned Turn child survived exact Stop cleanup");
+        }
+        let output = child
+            .wait_with_output()
+            .expect("collect stopped ordinary Turn");
+        assert!(
+            !output.status.success(),
+            "held provider must not complete after Stop: {output:?}"
+        );
+        let records = parse_ndjson_output(&output);
+        assert_eq!(
+            records.first().and_then(|record| record["kind"].as_str()),
+            Some("accepted")
+        );
+        assert!(
+            !records.iter().any(|record| record["kind"] == "completed"),
+            "Stop cannot fabricate provider completion: {records:?}"
+        );
+    }
+
+    fn close_owner(&mut self) -> std::io::Result<Option<Value>> {
+        use std::os::unix::net::UnixStream;
+        self.restore_endpoint()?;
+        if self.endpoint.as_os_str().is_empty() || !self.endpoint.exists() {
+            return Ok(None);
+        }
+        let root = self.root();
+        let intent = root["stop_transaction_map"]
+            .as_object()
+            .and_then(|map| {
+                map.values()
+                    .find(|intent| intent["orchestration_session_id"] == self.session)
+            })
+            .ok_or_else(|| std::io::Error::other("cleanup requires genuine issued Stop"))?;
+        let mut stream = UnixStream::connect(&self.endpoint)?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        writeln!(stream, "{}", current_hsa_stop_request(intent))?;
+        let mut line = String::new();
+        std::io::BufReader::new(stream).read_line(&mut line)?;
+        let response = serde_json::from_str(&line)?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.endpoint.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(25));
+        }
+        if self.endpoint.exists() {
+            return Err(std::io::Error::other(
+                "owned Stop episode endpoint survived exact cleanup",
+            ));
+        }
+        Ok(Some(response))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for CurrentHsaStopEpisode {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.fixture._temp.disable_cleanup(true);
+            // The maintained runtime preserves target/tests-tmp before retiring caches.
+            let evidence = support::common::shared_tmpdir()
+                .join(format!("hsa-stop-failure-{}.json", self.session));
+            let _ = fs::write(evidence, self.root().to_string());
+        }
+        if self.explicit_cleanup_complete {
+            return;
+        }
+        let _ = self.restore_endpoint();
+        let _ = self
+            .fixture
+            .run(&["agent", "stop", "--session", &self.session, "--json"]);
+        let _ = self.close_owner();
+        if let Some(mut child) = self.turn.take() {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while child.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(25));
+            }
+            if child.try_wait().ok().flatten().is_none() {
+                let _ = child.kill();
+            }
+            let _ = child.wait();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn capture_current_hsa_stop_ack_only(listener: UnixListener) -> thread::JoinHandle<Value> {
+    listener.set_nonblocking(true).unwrap();
+    thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(10))
+                }
+                Err(error) => panic!("bounded ACK-only Stop accept: {error}"),
+            }
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(stream.try_clone().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let request = serde_json::from_str(&line).expect("real v2 Stop request");
+        stream
+            .write_all(b"{\"version\":1,\"outcome\":\"accepted\"}\n")
+            .unwrap();
+        request
+    })
+}
+
 #[test]
 #[serial]
 fn public_stop_fails_closed_without_same_episode_terminal_proof_even_if_later_state_reads_stopped()
 {
-    let fixture = AgentControlFixture::new();
-    fixture.init_workspace();
-    fixture.write_runtime_inventory(false);
+    // Current HSA requires the exact durable closeout; an ACK is delivery only.
+    #[cfg(target_os = "linux")]
+    {
+        let mut episode = CurrentHsaStopEpisode::new();
+        let listener = episode.replace_endpoint();
+        let ack = capture_current_hsa_stop_ack_only(listener);
+        let failed =
+            episode
+                .fixture
+                .run(&["agent", "stop", "--session", &episode.session, "--json"]);
+        let captured = ack.join().expect("join bounded ACK-only Stop listener");
+        assert_eq!(
+            failed.status.code(),
+            Some(2),
+            "ACK without terminal proof must fail: {failed:?}"
+        );
+        assert!(stderr_text(&failed).contains(&format!("owner_unreachable: timed out waiting for authenticated HSA Stop closeout for orchestration session {}", episode.session)), "current HSA closeout failure: {failed:?}");
+        let issued = episode.intent();
+        assert_eq!(captured, current_hsa_stop_request(&issued));
+        assert_eq!(issued["state"]["kind"], "Issued");
+        assert!(issued["state"].get("value").is_none());
+        assert_eq!(
+            episode.fixture.load_hsa_authority(&episode.session),
+            episode.active
+        );
+        episode.assert_no_replay_or_legacy();
+        episode
+            .restore_endpoint()
+            .expect("restore genuine Stop owner for exact retry");
+        let retry =
+            episode
+                .fixture
+                .run(&["agent", "stop", "--session", &episode.session, "--json"]);
+        assert!(
+            retry.status.success(),
+            "restored owner must close the same Stop: {retry:?}"
+        );
+        assert_eq!(parse_json_output(&retry)["state"], "terminal");
+        let completed = episode.assert_terminal();
+        assert_eq!(
+            current_hsa_stop_request(&completed),
+            captured,
+            "retry must reuse every original delivery identity field"
+        );
+        let _ = episode
+            .close_owner()
+            .expect("reap exact restored Stop endpoint");
+        episode.reap_turn();
+        let status = episode.fixture.run(&["agent", "status", "--json"]);
+        assert!(status.status.success(), "later status: {status:?}");
+        let status_json = parse_json_output(&status);
+        let row = find_status_session_by_orchestration_session_id(
+            status_sessions(&status_json),
+            &episode.session,
+        );
+        assert_eq!(row["source_kind"], "trace_fallback");
+        assert!(
+            row["posture"].is_null(),
+            "trace-only Status cannot manufacture authority: {row}"
+        );
+        assert_eq!(
+            episode.fixture.load_hsa_authority(&episode.session)["lifecycle_posture"]["kind"],
+            "Terminal"
+        );
+        assert_eq!(
+            failed.status.code(),
+            Some(2),
+            "later Terminal must not rewrite earlier failed Output"
+        );
+        assert_eq!(episode.intent(), completed);
+        episode.assert_no_replay_or_legacy();
+        episode.explicit_cleanup_complete = true;
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let fixture = AgentControlFixture::new();
+        fixture.init_workspace();
+        fixture.write_runtime_inventory(false);
 
-    let orchestration_session_id = "sess_public_stop_missing_terminal_proof";
-    let participant_id = "ash_public_stop_missing_terminal_proof";
-    let ts = "2026-07-03T00:00:00Z";
+        let orchestration_session_id = "sess_public_stop_missing_terminal_proof";
+        let participant_id = "ash_public_stop_missing_terminal_proof";
+        let ts = "2026-07-03T00:00:00Z";
 
-    write_orchestration_session(
-        &fixture,
-        "codex",
-        orchestration_session_id,
-        Some(participant_id),
-        "active",
-        None,
-        None,
-        ts,
-    );
-    write_runtime_participant(
-        &fixture,
-        participant_id,
-        "codex",
-        orchestration_session_id,
-        "running",
-        true,
-        Some("uaa-public-stop-missing-terminal-proof"),
-        None,
-        ts,
-    );
+        write_orchestration_session(
+            &fixture,
+            "codex",
+            orchestration_session_id,
+            Some(participant_id),
+            "active",
+            None,
+            None,
+            ts,
+        );
+        write_runtime_participant(
+            &fixture,
+            participant_id,
+            "codex",
+            orchestration_session_id,
+            "running",
+            true,
+            Some("uaa-public-stop-missing-terminal-proof"),
+            None,
+            ts,
+        );
 
-    let transport_path = stop_transport_path(&fixture, orchestration_session_id, participant_id);
-    let _ = fs::remove_file(&transport_path);
-    assert!(
-        !transport_path.exists(),
-        "missing-terminal-proof fixture must not expose a private stop transport"
-    );
+        let transport_path =
+            stop_transport_path(&fixture, orchestration_session_id, participant_id);
+        let _ = fs::remove_file(&transport_path);
+        assert!(
+            !transport_path.exists(),
+            "missing-terminal-proof fixture must not expose a private stop transport"
+        );
 
-    let stop_output = fixture.run(&[
-        "agent",
-        "stop",
-        "--session",
-        orchestration_session_id,
-        "--json",
-    ]);
-    assert_eq!(
+        let stop_output = fixture.run(&[
+            "agent",
+            "stop",
+            "--session",
+            orchestration_session_id,
+            "--json",
+        ]);
+        assert_eq!(
         stop_output.status.code(),
         Some(2),
         "public stop must fail closed when the same stop episode cannot return terminal proof: {stop_output:?}"
     );
-    let stop_stderr = stderr_text(&stop_output);
-    assert!(
+        let stop_stderr = stderr_text(&stop_output);
+        assert!(
         stop_stderr.contains(
             "owner_unreachable: missing_transport: failed to connect to private stop transport",
         ),
         "public stop missing-transport failures must preserve the existing caller-visible shape: {stop_output:?}"
     );
-    assert!(
+        assert!(
         stop_stderr.contains("No such file or directory"),
         "public stop missing-transport failures must preserve the missing transport detail on the public surface: {stop_output:?}"
     );
-    assert!(
+        assert!(
         !stop_stderr.contains("Connection refused")
             && !stop_stderr.contains("timed out waiting for orchestration session")
             && !stop_stderr.contains("caller_not_authoritative"),
         "public stop missing-transport failures must stay textually distinct from recovery timeouts and stale-authority rejections: {stop_output:?}"
     );
 
-    write_orchestration_session(
-        &fixture,
-        "codex",
-        orchestration_session_id,
-        Some(participant_id),
-        "stopped",
-        None,
-        None,
-        "2026-07-03T00:01:00Z",
-    );
-    let status_output = fixture.run(&["agent", "status", "--json"]);
-    assert!(
+        write_orchestration_session(
+            &fixture,
+            "codex",
+            orchestration_session_id,
+            Some(participant_id),
+            "stopped",
+            None,
+            None,
+            "2026-07-03T00:01:00Z",
+        );
+        let status_output = fixture.run(&["agent", "status", "--json"]);
+        assert!(
         status_output.status.success(),
         "later public status should remain readable after the failed stop episode: {status_output:?}"
     );
-    let status_json = parse_json_output(&status_output);
-    let status_row = find_status_session_by_orchestration_session_id(
-        status_sessions(&status_json),
-        orchestration_session_id,
-    );
-    assert_eq!(
-        status_row.get("posture").and_then(Value::as_str),
-        Some("terminal"),
-        "later public status may surface a terminal view after the earlier failed stop episode"
-    );
-    assert!(
+        let status_json = parse_json_output(&status_output);
+        let status_row = find_status_session_by_orchestration_session_id(
+            status_sessions(&status_json),
+            orchestration_session_id,
+        );
+        assert_eq!(
+            status_row.get("posture").and_then(Value::as_str),
+            Some("terminal"),
+            "later public status may surface a terminal view after the earlier failed stop episode"
+        );
+        assert!(
         status_row
             .get("attached_participant_id")
             .is_some_and(Value::is_null),
         "later public status should expose the detached terminal view through the real public read surface: {status_row}"
     );
-    assert_eq!(
+        assert_eq!(
         stop_output.status.code(),
         Some(2),
         "later public status must not retroactively convert the earlier public stop result into success"
     );
+    }
 }
 
 #[cfg(unix)]
 #[test]
 #[serial]
 fn public_stop_refused_transport_stays_on_existing_connect_failure_surface() {
-    let fixture = AgentControlFixture::new();
-    fixture.init_workspace();
-    fixture.write_runtime_inventory(false);
+    // Historical identity retained: current HSA recovers an exact refused episode.
+    #[cfg(target_os = "linux")]
+    {
+        let mut episode = CurrentHsaStopEpisode::new();
+        let stale = episode.replace_endpoint();
+        drop(stale);
+        let refused = std::os::unix::net::UnixStream::connect(&episode.endpoint)
+            .expect_err("present injected socket must refuse connection");
+        assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+        let stop = episode
+            .fixture
+            .run(&["agent", "stop", "--session", &episode.session, "--json"]);
+        assert!(
+            stop.status.success(),
+            "current HSA exact recovery: {stop:?}"
+        );
+        let output = parse_json_output(&stop);
+        assert_eq!(output["state"], "terminal");
+        assert_eq!(output["orchestration_session_id"], episode.session);
+        assert_eq!(
+            output["participant_id"],
+            episode.active["active_authoritative_participant_id"]
+        );
+        let completed = episode.assert_terminal();
+        let response = episode
+            .close_owner()
+            .expect("restore and close genuine recovered Stop owner");
+        if let Some(response) = response {
+            assert_eq!(
+                response,
+                json!({"version": 1, "outcome": "already_terminal"})
+            );
+        }
+        assert!(
+            !episode.endpoint.exists(),
+            "exact owned endpoint must disappear after cleanup"
+        );
+        episode.reap_turn();
+        let retry =
+            episode
+                .fixture
+                .run(&["agent", "stop", "--session", &episode.session, "--json"]);
+        assert!(retry.status.success(), "terminal Stop retry: {retry:?}");
+        let status = episode.fixture.run(&["agent", "status", "--json"]);
+        assert!(
+            status.status.success(),
+            "terminal public status: {status:?}"
+        );
+        let status_json = parse_json_output(&status);
+        let row = find_status_session_by_orchestration_session_id(
+            status_sessions(&status_json),
+            &episode.session,
+        );
+        assert_eq!(row["source_kind"], "trace_fallback");
+        assert!(
+            row["posture"].is_null(),
+            "trace-only Status cannot manufacture authority: {row}"
+        );
+        assert_eq!(
+            episode.fixture.load_hsa_authority(&episode.session)["lifecycle_posture"]["kind"],
+            "Terminal"
+        );
+        assert_eq!(
+            episode.intent(),
+            completed,
+            "retry/status/cleanup must retain one exact result"
+        );
+        episode.assert_no_replay_or_legacy();
+        episode.explicit_cleanup_complete = true;
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let fixture = AgentControlFixture::new();
+        fixture.init_workspace();
+        fixture.write_runtime_inventory(false);
 
-    let orchestration_session_id = "sess_public_stop_refused_transport";
-    let participant_id = "ash_public_stop_refused_transport";
-    let ts = "2026-07-03T00:00:00Z";
+        let orchestration_session_id = "sess_public_stop_refused_transport";
+        let participant_id = "ash_public_stop_refused_transport";
+        let ts = "2026-07-03T00:00:00Z";
 
-    write_orchestration_session(
-        &fixture,
-        "codex",
-        orchestration_session_id,
-        Some(participant_id),
-        "active",
-        None,
-        None,
-        ts,
-    );
-    write_runtime_participant(
-        &fixture,
-        participant_id,
-        "codex",
-        orchestration_session_id,
-        "running",
-        true,
-        Some("uaa-public-stop-refused-transport"),
-        None,
-        ts,
-    );
+        write_orchestration_session(
+            &fixture,
+            "codex",
+            orchestration_session_id,
+            Some(participant_id),
+            "active",
+            None,
+            None,
+            ts,
+        );
+        write_runtime_participant(
+            &fixture,
+            participant_id,
+            "codex",
+            orchestration_session_id,
+            "running",
+            true,
+            Some("uaa-public-stop-refused-transport"),
+            None,
+            ts,
+        );
 
-    let transport_path = stop_transport_path(&fixture, orchestration_session_id, participant_id);
-    if let Some(parent) = transport_path.parent() {
-        fs::create_dir_all(parent).unwrap_or_else(|_| {
+        let transport_path =
+            stop_transport_path(&fixture, orchestration_session_id, participant_id);
+        if let Some(parent) = transport_path.parent() {
+            fs::create_dir_all(parent).unwrap_or_else(|_| {
+                panic!(
+                    "create refused-transport stop fixture parent {}",
+                    parent.display()
+                )
+            });
+        }
+        let _ = fs::remove_file(&transport_path);
+        let stale_listener = UnixListener::bind(&transport_path).unwrap_or_else(|_| {
             panic!(
-                "create refused-transport stop fixture parent {}",
-                parent.display()
+                "bind refused-transport stop fixture {}",
+                transport_path.display()
             )
         });
-    }
-    let _ = fs::remove_file(&transport_path);
-    let stale_listener = UnixListener::bind(&transport_path).unwrap_or_else(|_| {
-        panic!(
-            "bind refused-transport stop fixture {}",
-            transport_path.display()
-        )
-    });
-    drop(stale_listener);
-    assert!(
-        transport_path.exists(),
-        "refused-transport fixture must leave a stale private stop socket path behind"
-    );
+        drop(stale_listener);
+        assert!(
+            transport_path.exists(),
+            "refused-transport fixture must leave a stale private stop socket path behind"
+        );
 
-    let stop_output = fixture.run(&[
-        "agent",
-        "stop",
-        "--session",
-        orchestration_session_id,
-        "--json",
-    ]);
-    assert_eq!(
+        let stop_output = fixture.run(&[
+            "agent",
+            "stop",
+            "--session",
+            orchestration_session_id,
+            "--json",
+        ]);
+        assert_eq!(
         stop_output.status.code(),
         Some(2),
         "public stop must fail closed when the private stop transport path exists but has no live listener: {stop_output:?}"
     );
-    let stop_stderr = stderr_text(&stop_output);
-    assert!(
+        let stop_stderr = stderr_text(&stop_output);
+        assert!(
         stop_stderr.contains(
             "owner_unreachable: refused_transport: failed to connect to private stop transport",
         ),
         "public stop refused-transport failures must preserve the caller-visible connect-failure wording floor: {stop_output:?}"
     );
-    assert!(
+        assert!(
         stop_stderr.contains("Connection refused"),
         "public stop refused-transport failures must preserve the refused transport detail on the public surface: {stop_output:?}"
     );
-    assert!(
+        assert!(
         !stop_stderr.contains("No such file or directory"),
         "public stop refused-transport failures must stay textually distinct from missing transport: {stop_output:?}"
     );
-    assert!(
+        assert!(
         transport_path.exists(),
         "public stop refused-transport coverage must exercise a present stale socket path instead of the missing-transport fixture: {stop_output:?}"
     );
+    }
 }
 
 #[test]
