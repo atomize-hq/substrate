@@ -1217,6 +1217,7 @@ fn write_fake_codex_script_without_session_handle(dir: &Path) -> PathBuf {
     path
 }
 
+#[cfg(not(target_os = "linux"))]
 fn write_fake_codex_script_with_delayed_prompt_completion(dir: &Path) -> PathBuf {
     let path = dir.join("fake-codex-delayed-prompt-completion.sh");
     let count_path = dir.join("fake-codex-delayed-prompt-completion.count");
@@ -1922,6 +1923,7 @@ fn wait_for_detached_resume_eligible_participant(
     );
 }
 
+#[cfg(not(target_os = "linux"))]
 fn wait_for_successor_owner_pid(
     fixture: &AgentControlFixture,
     orchestration_session_id: &str,
@@ -2242,6 +2244,7 @@ fn write_active_orchestration_session(
     );
 }
 
+#[cfg(not(target_os = "linux"))]
 fn write_parked_orchestration_session(
     fixture: &AgentControlFixture,
     agent_id: &str,
@@ -10942,6 +10945,337 @@ fn public_start_survives_slow_startup_prompt_completion_after_bootstrap_readines
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn public_turn_emits_explicit_failed_after_accepted_owner_drop() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    const START: &str = "establish ordinary Host authority for owned loss";
+    const RESUME: &str = "hold the accepted provider while its owner is lost";
+    let fixture = AgentControlFixture::new_with_fake_codex(|dir| {
+        let path = write_fake_codex_script_with_held_stop_transport_turn(dir);
+        let body = fs::read_to_string(&path).unwrap();
+        let held = "while :; do sleep 1; done\n";
+        assert_eq!(body.matches(held).count(), 1);
+        fs::write(
+            &path,
+            body.replacen(
+                held,
+                concat!(
+                    "touch \"$SCRIPT_DIR/owned-loss.ready\"\n",
+                    "attempts=0\n",
+                    "while [ ! -f \"$SCRIPT_DIR/owned-loss.release\" ]; do\n",
+                    "  [ \"$attempts\" -lt 1200 ] || exit 74\n",
+                    "  attempts=$((attempts + 1))\n",
+                    "  sleep 0.05\n",
+                    "done\n",
+                    "touch \"$SCRIPT_DIR/owned-loss.released\"\n",
+                ),
+                1,
+            ),
+        )
+        .unwrap();
+        path
+    });
+    fixture.init_workspace();
+    fixture.write_runtime_inventory(false);
+    admit_controlled_gateway_fixture(&fixture, true);
+    let start = fixture.run(&[
+        "agent",
+        "start",
+        "--backend",
+        "cli:codex-host",
+        "--prompt",
+        START,
+        "--json",
+    ]);
+    assert!(start.status.success(), "genuine ordinary Start: {start:?}");
+    let start_records = parse_ndjson_output(&start);
+    let start_record = find_ndjson_record(&start_records, "completed");
+    let session = start_record["orchestration_session_id"].as_str().unwrap();
+    let parked = fixture.load_hsa_authority(session);
+    assert_eq!(parked["lifecycle_posture"]["kind"], "ParkedResumable");
+    assert!(parked["world_binding"].is_null());
+
+    let build = std::process::Command::new("cargo")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args([
+            "test",
+            "-p",
+            "shell",
+            "--lib",
+            "--no-run",
+            "--locked",
+            "--offline",
+            "--message-format=json",
+        ])
+        .output()
+        .expect("build same-crate launcher witness");
+    assert!(build.status.success(), "launcher witness build: {build:?}");
+    println!(
+        "CURRENT_OWNER_LOSS_WITNESS_BUILD {}",
+        json!({"stderr":stderr_text(&build)})
+    );
+    let executable = String::from_utf8(build.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find_map(|artifact| {
+            (artifact["reason"] == "compiler-artifact"
+                && artifact["target"]["name"] == "substrate_shell"
+                && artifact["profile"]["test"] == true)
+                .then(|| artifact["executable"].as_str().map(str::to_owned))
+                .flatten()
+        })
+        .expect("same-crate witness executable");
+
+    let dir = fixture.fake_codex.parent().unwrap();
+    let ready = dir.join("owned-loss.ready");
+    let release = dir.join("owned-loss.release");
+    let released = dir.join("owned-loss.released");
+    let root_path = fixture
+        .substrate_home
+        .join("authority-v1/state-root-v1.json");
+    let (mut trigger, witness_input) = UnixStream::pair().unwrap();
+    let witness_input: OwnedFd = witness_input.into();
+    let mut turn = std::process::Command::new(&executable)
+        .args([
+            "execution::agent_runtime::control::tests::test_ordinary_public_turn_with_owned_helper",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .current_dir(&fixture.workspace_root)
+        .env("HOME", &fixture.home)
+        .env("USERPROFILE", &fixture.home)
+        .env("SUBSTRATE_HOME", &fixture.substrate_home)
+        .env("SUBSTRATE_MANAGER_MANIFEST", manager_manifest_path())
+        .env("SHIM_TRACE_LOG", fixture.trace_path())
+        .env("SUBSTRATE_TEST_OWNER_LOSS_PREFIX", &fixture.substrate_home)
+        .env("SUBSTRATE_TEST_OWNER_LOSS_EXECUTABLE", binary_path())
+        .env("SUBSTRATE_TEST_OWNER_LOSS_SESSION", session)
+        .env("SUBSTRATE_TEST_OWNER_LOSS_PROMPT", RESUME)
+        .stdin(Stdio::from(witness_input))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn exact CLI witness");
+    let stdout = turn.stdout.take().unwrap();
+    let mut stderr = turn.stderr.take().unwrap();
+    let (send, receive) = mpsc::channel();
+    let output_reader = thread::spawn(move || {
+        let mut output = Vec::new();
+        for line in std::io::BufReader::new(stdout).lines() {
+            let line = line.unwrap();
+            if line.starts_with('{') {
+                let record = serde_json::from_str::<Value>(&line).expect("public record");
+                let _ = send.send(record);
+            }
+            output.push(line);
+        }
+        output
+    });
+    let error_reader = thread::spawn(move || {
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut stderr, &mut text).unwrap();
+        text
+    });
+
+    let observed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let accepted = receive
+            .recv_timeout(Duration::from_secs(20))
+            .expect("public acceptance");
+        assert_eq!(accepted["kind"], "accepted");
+        assert_eq!(accepted["action"], "turn");
+        assert_eq!(accepted["orchestration_session_id"], session);
+        assert_eq!(accepted["backend_id"], "cli:codex-host");
+        assert_eq!(accepted["scope"], "host");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "provider did not reach its nonterminal barrier"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!release.exists() && !released.exists());
+        let before = fs::read(&root_path).unwrap();
+        let root: Value = serde_json::from_slice(&before).unwrap();
+        let authority = &root["session_namespace_map"][session]["value"];
+        assert_eq!(authority["lifecycle_posture"]["kind"], "ActiveAttached");
+        assert_eq!(
+            authority["active_authoritative_participant_id"],
+            accepted["participant_id"]
+        );
+        let matching = root["successor_transition_intent_map"]
+            .as_object()
+            .unwrap()
+            .values()
+            .filter(|intent| {
+                intent["orchestration_session_id"] == session
+                    && intent["mode"]["kind"] == "ResumeOneTurn"
+            })
+            .collect::<Vec<_>>();
+        let [intent] = matching.as_slice() else {
+            panic!("expected one exact Resume intent")
+        };
+        assert_eq!(
+            intent["target_authoritative_participant_id"],
+            accepted["participant_id"]
+        );
+        assert_eq!(intent["state"]["kind"], "Applied");
+        assert_eq!(intent["state"]["value"]["post_turn"]["kind"], "Pending");
+        assert_eq!(
+            intent["state"]["value"]["authority_revision_after"],
+            authority["authority_revision"]
+        );
+        assert_eq!(
+            intent["state"]["value"]["authority_record_commitment"],
+            current_hsa_stop_authority_commitment(authority)
+        );
+        assert_eq!(intent["input_handoff"]["kind"], "Accepted");
+        assert_eq!(intent["input_handoff"]["value"]["run_id"], intent["run_id"]);
+        assert_eq!(
+            intent["input_handoff"]["value"]["input_ref"],
+            intent["transition_input_ref"]
+        );
+        let start_input = fixture.read_fake_codex_stdin(1);
+        let turn_input = fixture.read_fake_codex_stdin(2);
+        assert_eq!(start_input.matches(START).count(), 1);
+        assert_eq!(turn_input.matches(RESUME).count(), 1);
+        assert!(!start_input.contains(RESUME) && !turn_input.contains(START));
+
+        trigger
+            .write_all(b"!")
+            .expect("release only the owned helper fault");
+        let mut remaining = Vec::new();
+        let terminal_deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let item = receive
+                .recv_timeout(terminal_deadline.saturating_duration_since(Instant::now()))
+                .expect("bounded public terminal failure");
+            let failed = item["kind"] == "failed";
+            remaining.push(item);
+            if failed {
+                break;
+            }
+        }
+        let failure = remaining.last().unwrap();
+        assert_eq!(failure["error_code"], "owner_unreachable");
+        assert_eq!(failure["stage"], "bridge");
+        assert_eq!(
+            failure["message"],
+            "owner_unreachable: startup prompt stream ended after accepting the request"
+        );
+        assert_eq!(failure["terminal"], true);
+        assert_eq!(fs::read(&root_path).unwrap(), before);
+        assert!(
+            !released.exists(),
+            "provider release must follow public failure"
+        );
+        (accepted, remaining, before, start_input, turn_input)
+    }));
+    drop(trigger);
+
+    let deadline = Instant::now() + Duration::from_secs(35);
+    let mut forced_cleanup = false;
+    let witness_status = loop {
+        if let Some(status) = turn.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            forced_cleanup = true;
+            let _ = turn.kill();
+            break turn.wait().unwrap();
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    fs::write(&release, b"release fixture provider").unwrap();
+    let stdout = output_reader.join().unwrap();
+    let stderr = error_reader.join().unwrap();
+    println!(
+        "CURRENT_OWNER_LOSS_WITNESS_CLOSEOUT {}",
+        json!({
+            "status":witness_status.code(),"forced_cleanup":forced_cleanup,"stdout":stdout,"stderr":stderr
+        })
+    );
+    let (accepted, envelopes, before, start_input, turn_input) = match observed {
+        Ok(proof) => proof,
+        Err(panic) => std::panic::resume_unwind(panic),
+    };
+    assert!(witness_status.success() && !forced_cleanup);
+    assert!(stderr.contains("OWNED_RESUME_HELPER_REAPED"));
+    assert!(stderr.contains("OWNED_PUBLIC_TURN_EXIT=1"));
+    let all = stdout
+        .iter()
+        .filter(|line| line.starts_with('{'))
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(all.first(), Some(&accepted));
+    assert_eq!(&all[1..], envelopes);
+    assert_eq!(
+        all.iter()
+            .filter(|record| record["kind"] == "accepted")
+            .count(),
+        1
+    );
+    assert_eq!(
+        all.iter()
+            .filter(|record| record["kind"] == "failed")
+            .count(),
+        1
+    );
+    assert!(all.iter().all(|record| record["kind"] != "completed"));
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !released.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "provider did not survive independently to fixture release"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let retry = fixture.run(&[
+        "agent",
+        "turn",
+        "--session",
+        session,
+        "--backend",
+        "cli:codex-host",
+        "--prompt",
+        RESUME,
+        "--json",
+    ]);
+    assert_eq!(
+        retry.status.code(),
+        Some(2),
+        "accepted exact retry must refuse: {retry:?}"
+    );
+    assert!(
+        stderr_text(&retry).contains("submission_outcome_unknown"),
+        "{retry:?}"
+    );
+    assert_eq!(fs::read(&root_path).unwrap(), before);
+    assert_eq!(fixture.read_fake_codex_stdin(1), start_input);
+    assert_eq!(fixture.read_fake_codex_stdin(2), turn_input);
+    assert_eq!(
+        fs::read_to_string(dir.join("fake-codex.count")).unwrap(),
+        "2"
+    );
+    assert!(!fixture.fake_codex_args_path(3).exists());
+    println!(
+        "CURRENT_OWNER_LOSS_CAUSAL_PROOF {}",
+        json!({
+            "accepted":accepted,"envelopes":all,"root":serde_json::from_slice::<Value>(&before).unwrap(),
+            "owned_helper_reaped":true,"provider_ack_after_failure":true,"explicit_provider_count":2,
+            "retry_exit":retry.status.code(),"retry_stderr":stderr_text(&retry)
+        })
+    );
+}
+
+#[cfg(not(target_os = "linux"))]
 #[test]
 #[serial]
 fn public_turn_emits_explicit_failed_after_accepted_owner_drop() {

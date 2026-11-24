@@ -2123,6 +2123,18 @@ pub(crate) fn load_ordinary_successor_helper_envelope(path: &Path) -> Result<Vec
     Ok(bytes)
 }
 
+#[cfg(all(target_os = "linux", test))]
+struct OrdinaryOwnerLossWitness {
+    executable: PathBuf,
+    child: std::sync::mpsc::Sender<std::process::Child>,
+}
+
+#[cfg(all(target_os = "linux", test))]
+thread_local! {
+    static ORDINARY_OWNER_LOSS_WITNESS: std::cell::RefCell<Option<OrdinaryOwnerLossWitness>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn launch_ordinary_successor_owner_helper(
     selection: &Arc<super::native_launch_context::AuthenticatedOrdinarySelectionV1>,
@@ -2177,6 +2189,12 @@ pub(crate) fn launch_ordinary_successor_owner_helper(
     let exe = env::current_exe().context(
         "failed to resolve current substrate executable for authority-managed owner-helper launch",
     )?;
+    #[cfg(test)]
+    let exe = ORDINARY_OWNER_LOSS_WITNESS.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map_or(exe, |witness| witness.executable.clone())
+    });
     let mut command = Command::new(exe);
     command
         .arg("--install-bootstrap-context-v1")
@@ -2255,9 +2273,19 @@ pub(crate) fn launch_ordinary_successor_owner_helper(
         HostExecutionEpisodeObservationV1::Process(ProcessRefV1 { pid: child.id() }),
     )?;
 
+    let helper_pid = child.id();
+    #[cfg(test)]
+    if let Some(witness) = ORDINARY_OWNER_LOSS_WITNESS.with(|slot| slot.borrow_mut().take()) {
+        if let Err(error) = witness.child.send(child) {
+            let mut child = error.0;
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("owner-loss witness stopped before retaining the child");
+        }
+    }
     Ok(AuthorityManagedSuccessorLaunchReceiptV1 {
         launch_receipt: HiddenOwnerHelperLaunchReceipt {
-            helper_pid: child.id(),
+            helper_pid,
             orchestration_session_id: plan.helper_plan.session.orchestration_session_id.clone(),
             participant_id: plan.helper_plan.participant.participant_id.clone(),
             backend_id: plan.helper_plan.descriptor.backend_id.clone(),
@@ -10730,6 +10758,101 @@ mod tests {
                 Some("bootstrap_run")
             );
         });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_ordinary_public_turn_with_owned_helper() -> anyhow::Result<()> {
+        use clap::Parser as _;
+        use std::io::Read as _;
+        use std::os::fd::AsFd as _;
+        use std::os::unix::process::ExitStatusExt as _;
+        use std::time::Duration;
+
+        let Some(executable) = std::env::var_os("SUBSTRATE_TEST_OWNER_LOSS_EXECUTABLE") else {
+            return Ok(());
+        };
+        let prefix = std::env::var("SUBSTRATE_TEST_OWNER_LOSS_PREFIX")?;
+        let session = std::env::var("SUBSTRATE_TEST_OWNER_LOSS_SESSION")?;
+        let prompt = std::env::var("SUBSTRATE_TEST_OWNER_LOSS_PROMPT")?;
+        let executable = PathBuf::from(executable).canonicalize()?;
+        let cli = crate::Cli::try_parse_from([
+            "substrate",
+            "--install-prefix",
+            &prefix,
+            "agent",
+            "turn",
+            "--session",
+            &session,
+            "--backend",
+            "cli:codex-host",
+            "--prompt",
+            &prompt,
+            "--json",
+        ])?;
+        let Some(crate::execution::SubCommands::Agent(agent)) = &cli.sub else {
+            anyhow::bail!("expected the parsed agent turn command");
+        };
+        let install_context =
+            crate::execution::install_bootstrap::construct_unix_install_bootstrap_context(
+                cli.install_prefix.as_deref(),
+                &std::env::args_os().next().unwrap_or_default(),
+                &std::env::current_exe()?,
+                std::env::var_os("PATH").as_deref(),
+                &std::env::current_dir()?,
+            )?;
+        crate::execution::install_bootstrap::install_bootstrap_projections(&install_context)?;
+        let (send_child, receive_child) = std::sync::mpsc::channel::<std::process::Child>();
+        super::ORDINARY_OWNER_LOSS_WITNESS.with(|slot| {
+            assert!(slot
+                .replace(Some(super::OrdinaryOwnerLossWitness {
+                    executable,
+                    child: send_child,
+                }))
+                .is_none());
+        });
+        let owner = std::thread::spawn(move || -> anyhow::Result<()> {
+            let mut child = receive_child.recv_timeout(Duration::from_secs(30))?;
+            let trigger = (|| -> anyhow::Result<()> {
+                let stdin = std::io::stdin();
+                let mut poll = [nix::poll::PollFd::new(
+                    stdin.as_fd(),
+                    nix::poll::PollFlags::POLLIN,
+                )];
+                anyhow::ensure!(
+                    nix::poll::poll(&mut poll, 30_000_u16)? == 1,
+                    "owned fault trigger timed out"
+                );
+                let mut byte = [0];
+                stdin.lock().read_exact(&mut byte)?;
+                anyhow::ensure!(byte == [b'!'], "unexpected owned fault trigger");
+                anyhow::ensure!(
+                    child.try_wait()?.is_none(),
+                    "owned helper exited before fixture fault"
+                );
+                Ok(())
+            })();
+            let killed = child.kill();
+            let status = child.wait();
+            trigger?;
+            killed?;
+            anyhow::ensure!(
+                status?.signal() == Some(libc::SIGKILL),
+                "fixture did not independently stop the owned helper"
+            );
+            eprintln!("OWNED_RESUME_HELPER_REAPED");
+            Ok(())
+        });
+        // End the libtest progress line before the public NDJSON stream.
+        println!();
+        // The outer dispatcher calls process::exit; use its Agent handler so the
+        // test can join the worker and verify the owned child was reaped.
+        let code =
+            crate::execution::agents_cmd::handle_agent_command(agent, &cli, &install_context);
+        super::ORDINARY_OWNER_LOSS_WITNESS.with(|slot| slot.borrow_mut().take());
+        owner.join().expect("owned helper witness thread")?;
+        eprintln!("OWNED_PUBLIC_TURN_EXIT={code}");
+        Ok(())
     }
 
     #[cfg(unix)]
