@@ -2192,6 +2192,7 @@ fn write_obligation_record(fixture: &AgentControlFixture, spec: ObligationRecord
     );
 }
 
+#[cfg(not(target_os = "linux"))]
 fn write_active_orchestration_session(
     fixture: &AgentControlFixture,
     agent_id: &str,
@@ -10727,128 +10728,333 @@ fn public_help_text_keeps_exact_session_and_backend_selector_contract() {
 #[serial]
 fn public_turn_fail_closed_taxonomy_is_explicit_for_missing_backend_unknown_session_and_parent_slot_errors(
 ) {
-    let fixture = AgentControlFixture::new();
+    #[cfg(target_os = "linux")]
+    assert_linux_public_turn_refusal(LinuxPublicTurnRefusal::EmptyBackend);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let fixture = AgentControlFixture::new();
+        fixture.init_workspace();
+        fixture.write_runtime_inventory(true);
+
+        let ts = "2026-05-05T00:00:00Z";
+        write_active_orchestration_session(&fixture, "codex", "sess_host_only", "ash_live", ts);
+        write_runtime_participant(
+            &fixture,
+            "ash_live",
+            "codex",
+            "sess_host_only",
+            "running",
+            true,
+            Some("uaa-live-1"),
+            None,
+            ts,
+        );
+
+        let missing_backend_output = fixture.run(&[
+            "agent",
+            "turn",
+            "--session",
+            "sess_host_only",
+            "--backend",
+            "",
+            "--prompt",
+            "next",
+            "--json",
+        ]);
+        assert_eq!(
+            missing_backend_output.status.code(),
+            Some(2),
+            "public turn must fail closed when --backend is missing: {missing_backend_output:?}"
+        );
+        assert!(
+            stderr_text(&missing_backend_output).contains("missing_backend"),
+            "missing backend must stay classified explicitly: {missing_backend_output:?}"
+        );
+
+        let unknown_session_output = fixture.run(&[
+            "agent",
+            "turn",
+            "--session",
+            "sess_missing",
+            "--backend",
+            "cli:codex-host",
+            "--prompt",
+            "next",
+            "--json",
+        ]);
+        assert_eq!(
+            unknown_session_output.status.code(),
+            Some(2),
+            "unknown orchestration sessions must fail closed: {unknown_session_output:?}"
+        );
+        assert!(
+            stderr_text(&unknown_session_output).contains("unknown_session"),
+            "unknown orchestration sessions must keep the frozen classifier: {unknown_session_output:?}"
+        );
+
+        write_orchestration_session(
+            &fixture,
+            "codex",
+            "sess_stopped",
+            Some("ash_stopped"),
+            "stopped",
+            None,
+            None,
+            ts,
+        );
+        write_runtime_participant(
+            &fixture,
+            "ash_stopped",
+            "codex",
+            "sess_stopped",
+            "running",
+            true,
+            Some("uaa-live-stopped"),
+            None,
+            ts,
+        );
+        let missing_parent_output = fixture.run(&[
+            "agent",
+            "turn",
+            "--session",
+            "sess_stopped",
+            "--backend",
+            "cli:codex-host",
+            "--prompt",
+            "next",
+            "--json",
+        ]);
+        assert_eq!(
+            missing_parent_output.status.code(),
+            Some(2),
+            "inactive parents must fail closed for follow-up turns: {missing_parent_output:?}"
+        );
+        assert!(
+            stderr_text(&missing_parent_output).contains("missing_active_parent"),
+            "inactive parents must keep the missing_active_parent classifier: {missing_parent_output:?}"
+        );
+
+        let backend_not_in_session_output = fixture.run(&[
+            "agent",
+            "turn",
+            "--session",
+            "sess_host_only",
+            "--backend",
+            "cli:claude_code-world",
+            "--prompt",
+            "next",
+            "--json",
+        ]);
+        assert_eq!(
+            backend_not_in_session_output.status.code(),
+            Some(2),
+            "public turn must fail closed when the backend is not present in the orchestration session: {backend_not_in_session_output:?}"
+        );
+        assert!(
+            stderr_text(&backend_not_in_session_output).contains("backend_not_in_session"),
+            "backend-not-in-session must keep the frozen classifier: {backend_not_in_session_output:?}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug)]
+enum LinuxPublicTurnRefusal {
+    EmptyBackend,
+    UnknownSession,
+    TerminalParent,
+    BackendSlotMismatch,
+}
+
+#[cfg(target_os = "linux")]
+fn assert_linux_public_turn_refusal(refusal: LinuxPublicTurnRefusal) {
+    let fixture =
+        AgentControlFixture::new_with_fake_codex(write_fake_codex_script_with_finite_start);
     fixture.init_workspace();
     fixture.write_runtime_inventory(true);
-
-    let ts = "2026-05-05T00:00:00Z";
-    write_active_orchestration_session(&fixture, "codex", "sess_host_only", "ash_live", ts);
-    write_runtime_participant(
-        &fixture,
-        "ash_live",
-        "codex",
-        "sess_host_only",
-        "running",
-        true,
-        Some("uaa-live-1"),
-        None,
-        ts,
-    );
-
-    let missing_backend_output = fixture.run(&[
+    admit_controlled_gateway_fixture(&fixture, true);
+    let start_output = fixture.run(&[
         "agent",
-        "turn",
-        "--session",
-        "sess_host_only",
-        "--backend",
-        "",
-        "--prompt",
-        "next",
-        "--json",
-    ]);
-    assert_eq!(
-        missing_backend_output.status.code(),
-        Some(2),
-        "public turn must fail closed when --backend is missing: {missing_backend_output:?}"
-    );
-    assert!(
-        stderr_text(&missing_backend_output).contains("missing_backend"),
-        "missing backend must stay classified explicitly: {missing_backend_output:?}"
-    );
-
-    let unknown_session_output = fixture.run(&[
-        "agent",
-        "turn",
-        "--session",
-        "sess_missing",
+        "start",
         "--backend",
         "cli:codex-host",
+        "--scope",
+        "host",
         "--prompt",
-        "next",
+        "establish current Turn taxonomy",
         "--json",
     ]);
-    assert_eq!(
-        unknown_session_output.status.code(),
-        Some(2),
-        "unknown orchestration sessions must fail closed: {unknown_session_output:?}"
-    );
     assert!(
-        stderr_text(&unknown_session_output).contains("unknown_session"),
-        "unknown orchestration sessions must keep the frozen classifier: {unknown_session_output:?}"
+        start_output.status.success(),
+        "{refusal:?} setup Start must settle: {start_output:?}"
+    );
+    let records = parse_ndjson_output(&start_output);
+    let start = find_ndjson_record(&records, "completed");
+    let session_id = start["orchestration_session_id"]
+        .as_str()
+        .expect("Start session");
+    let started_authority = fixture.load_hsa_authority(session_id);
+    assert_eq!(
+        started_authority
+            .pointer("/lifecycle_posture/kind")
+            .and_then(Value::as_str),
+        Some("ParkedResumable")
+    );
+    let participant_id = started_authority["active_authoritative_participant_id"]
+        .as_str()
+        .expect("authoritative participant");
+    assert_eq!(start["participant_id"].as_str(), Some(participant_id));
+    assert_eq!(
+        started_authority["authoritative_participant_lineage"]
+            .as_array()
+            .and_then(|lineage| lineage.last())
+            .and_then(Value::as_str),
+        Some(participant_id)
+    );
+    let handle_ref = started_authority["internal_resume_handle_refs"]
+        .as_array()
+        .and_then(|refs| refs.last())
+        .expect("settled Start handle");
+    let handle = fixture.load_hsa_object(handle_ref);
+    assert_eq!(
+        handle.pointer("/state/kind").and_then(Value::as_str),
+        Some("Settled")
+    );
+    assert_eq!(
+        handle["orchestration_session_id"].as_str(),
+        Some(session_id)
+    );
+    assert_eq!(handle["participant_id"].as_str(), Some(participant_id));
+    assert_eq!(
+        handle["internal_uaa_session_id"].as_str(),
+        Some("thread-test")
     );
 
-    write_orchestration_session(
-        &fixture,
-        "codex",
-        "sess_stopped",
-        Some("ash_stopped"),
-        "stopped",
-        None,
-        None,
-        ts,
+    let terminal_parent = matches!(refusal, LinuxPublicTurnRefusal::TerminalParent);
+    if terminal_parent {
+        let stop_output = fixture.run(&["agent", "stop", "--session", session_id, "--json"]);
+        assert!(
+            stop_output.status.success(),
+            "genuine Stop must complete before terminal-parent Turn: {stop_output:?}"
+        );
+    }
+    let authority = fixture.load_hsa_authority(session_id);
+    assert_eq!(
+        authority
+            .pointer("/lifecycle_posture/kind")
+            .and_then(Value::as_str),
+        Some(if terminal_parent {
+            "Terminal"
+        } else {
+            "ParkedResumable"
+        })
     );
-    write_runtime_participant(
-        &fixture,
-        "ash_stopped",
-        "codex",
-        "sess_stopped",
-        "running",
-        true,
-        Some("uaa-live-stopped"),
-        None,
-        ts,
+    let root_path = fixture
+        .substrate_home
+        .join("authority-v1/state-root-v1.json");
+    let root_before = fs::read(&root_path).expect("read HSA before rejected Turn");
+    let root: Value = serde_json::from_slice(&root_before).expect("parse current HSA root");
+    assert!(!root["session_namespace_map"]
+        .as_object()
+        .expect("session namespace")
+        .contains_key("sess_missing"));
+    let count_path = fixture
+        .fake_codex
+        .parent()
+        .expect("fake codex parent")
+        .join("fake-codex.count");
+    let count_before = fs::read(&count_path).expect("read setup provider count");
+    assert_eq!(
+        count_before, b"1",
+        "only the deliberate setup Start may submit provider input"
     );
-    let missing_parent_output = fixture.run(&[
+    let args_before =
+        fs::read(fixture.fake_codex_args_path(1)).expect("read initial provider args");
+    let claude_count_path = fixture
+        .fake_claude
+        .parent()
+        .expect("fake Claude parent")
+        .join("fake-claude.count");
+    assert!(
+        !claude_count_path.exists(),
+        "setup must not invoke the other backend"
+    );
+    let (selected_session, backend, expected_exit, expected_stderr) = match refusal {
+        LinuxPublicTurnRefusal::EmptyBackend => (session_id, "", 2, format!("backend_not_in_session: orchestration session {session_id} has no exact backend slot for \n")),
+        LinuxPublicTurnRefusal::UnknownSession => ("sess_missing", "cli:codex-host", 1, "exact session namespace record is not current durable authority\n".to_string()),
+        LinuxPublicTurnRefusal::TerminalParent => (session_id, "cli:codex-host", 2, format!("owner_unreachable: orchestration session {session_id} backend cli:codex-host is terminal and cannot accept follow-up turns\n")),
+        LinuxPublicTurnRefusal::BackendSlotMismatch => (session_id, "cli:claude_code-world", 2, format!("backend_not_in_session: orchestration session {session_id} has no exact backend slot for cli:claude_code-world\n")),
+    };
+    let output = fixture.run(&[
         "agent",
         "turn",
         "--session",
-        "sess_stopped",
+        selected_session,
         "--backend",
-        "cli:codex-host",
+        backend,
         "--prompt",
         "next",
         "--json",
     ]);
     assert_eq!(
-        missing_parent_output.status.code(),
-        Some(2),
-        "inactive parents must fail closed for follow-up turns: {missing_parent_output:?}"
+        output.status.code(),
+        Some(expected_exit),
+        "{refusal:?} must refuse the exact invalid selection: {output:?}"
     );
     assert!(
-        stderr_text(&missing_parent_output).contains("missing_active_parent"),
-        "inactive parents must keep the missing_active_parent classifier: {missing_parent_output:?}"
+        output.stdout.is_empty(),
+        "{refusal:?} must emit no success output: {output:?}"
     );
+    assert_eq!(
+        stderr_text(&output),
+        expected_stderr,
+        "{refusal:?} must classify the intended boundary: {output:?}"
+    );
+    assert_eq!(
+        fs::read(&root_path).expect("read HSA after rejected Turn"),
+        root_before,
+        "{refusal:?} must preserve durable authority: {output:?}"
+    );
+    assert_eq!(fixture.load_hsa_authority(session_id), authority);
+    assert_eq!(fixture.load_hsa_object(handle_ref), handle);
+    assert_eq!(
+        fs::read(&count_path).expect("read provider count after rejected Turn"),
+        count_before
+    );
+    assert_eq!(
+        fs::read(fixture.fake_codex_args_path(1))
+            .expect("read initial provider args after rejected Turn"),
+        args_before
+    );
+    assert!(
+        !fixture.fake_codex_args_path(2).exists(),
+        "{refusal:?} must submit no additional provider input: {output:?}"
+    );
+    assert!(
+        !claude_count_path.exists(),
+        "{refusal:?} must not invoke a substituted backend"
+    );
+}
 
-    let backend_not_in_session_output = fixture.run(&[
-        "agent",
-        "turn",
-        "--session",
-        "sess_host_only",
-        "--backend",
-        "cli:claude_code-world",
-        "--prompt",
-        "next",
-        "--json",
-    ]);
-    assert_eq!(
-        backend_not_in_session_output.status.code(),
-        Some(2),
-        "public turn must fail closed when the backend is not present in the orchestration session: {backend_not_in_session_output:?}"
-    );
-    assert!(
-        stderr_text(&backend_not_in_session_output).contains("backend_not_in_session"),
-        "backend-not-in-session must keep the frozen classifier: {backend_not_in_session_output:?}"
-    );
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn public_turn_rejects_unknown_hsa_session_without_provider_submission() {
+    assert_linux_public_turn_refusal(LinuxPublicTurnRefusal::UnknownSession);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn public_turn_rejects_terminal_hsa_parent_without_provider_submission() {
+    assert_linux_public_turn_refusal(LinuxPublicTurnRefusal::TerminalParent);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn public_turn_rejects_backend_slot_mismatch_without_provider_submission() {
+    assert_linux_public_turn_refusal(LinuxPublicTurnRefusal::BackendSlotMismatch);
 }
 
 #[cfg(target_os = "linux")]
