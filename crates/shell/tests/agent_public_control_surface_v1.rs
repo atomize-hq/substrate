@@ -7329,103 +7329,259 @@ fn public_reattach_fails_closed_for_terminal_session_even_when_continuity_metada
 #[test]
 #[serial]
 fn public_fork_and_stop_fail_closed_when_persisted_attach_contract_disables_capabilities() {
-    let fixture = AgentControlFixture::new();
-    fixture.init_workspace();
-    fixture.write_runtime_inventory(false);
+    #[cfg(target_os = "linux")]
+    {
+        let fixture =
+            AgentControlFixture::new_with_fake_codex(write_fake_codex_script_with_finite_start);
+        fixture.init_workspace();
+        fixture.write_runtime_inventory(false);
+        admit_controlled_gateway_fixture(&fixture, true);
 
-    let ts = "2026-05-05T00:00:00Z";
-    let orchestration_session_id = "sess_capability_gated_public_control";
-    write_parked_orchestration_session(
-        &fixture,
-        "codex",
-        orchestration_session_id,
-        "ash_capability_gated_source",
-        ts,
-    );
-    write_runtime_participant(
-        &fixture,
-        "ash_capability_gated_source",
-        "codex",
-        orchestration_session_id,
-        "running",
-        false,
-        Some("uaa-capability-gated"),
-        None,
-        ts,
-    );
+        let start_output = fixture.run(&[
+            "agent",
+            "start",
+            "--backend",
+            "cli:codex-host",
+            "--scope",
+            "host",
+            "--disable-capability",
+            "session_fork",
+            "--disable-capability",
+            "session_stop",
+            "--prompt",
+            "establish persisted capability restrictions",
+            "--json",
+        ]);
+        assert!(
+            start_output.status.success(),
+            "setup Start must settle genuine current authority: {start_output:?}"
+        );
+        let records = parse_ndjson_output(&start_output);
+        let start = find_ndjson_record(&records, "completed");
+        let session_id = start["orchestration_session_id"]
+            .as_str()
+            .expect("Start session id");
+        let authority = fixture.load_hsa_authority(session_id);
+        assert_eq!(
+            authority
+                .pointer("/lifecycle_posture/kind")
+                .and_then(Value::as_str),
+            Some("ParkedResumable"),
+            "capability refusal requires otherwise valid settled authority: {authority}"
+        );
+        let participant_id = authority["active_authoritative_participant_id"]
+            .as_str()
+            .expect("current authoritative participant");
+        assert_eq!(start["participant_id"].as_str(), Some(participant_id));
+        assert_eq!(
+            authority["authoritative_participant_lineage"]
+                .as_array()
+                .and_then(|lineage| lineage.last())
+                .and_then(Value::as_str),
+            Some(participant_id)
+        );
+        let handle_ref = authority["internal_resume_handle_refs"]
+            .as_array()
+            .and_then(|refs| refs.last())
+            .expect("settled Start handle");
+        let handle = fixture.load_hsa_object(handle_ref);
+        assert_eq!(
+            handle.pointer("/state/kind").and_then(Value::as_str),
+            Some("Settled")
+        );
+        assert_eq!(
+            handle["orchestration_session_id"].as_str(),
+            Some(session_id)
+        );
+        assert_eq!(handle["participant_id"].as_str(), Some(participant_id));
+        assert_eq!(
+            handle["internal_uaa_session_id"].as_str(),
+            Some("thread-test")
+        );
+        let contract = load_current_hsa_host_attach_contract(&fixture, session_id);
+        assert_eq!(
+            contract
+                .pointer("/capabilities/session_fork")
+                .and_then(Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            contract
+                .pointer("/capabilities/session_stop")
+                .and_then(Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            contract
+                .pointer("/capabilities/session_resume")
+                .and_then(Value::as_bool),
+            Some(true)
+        );
 
-    let mut session = fixture.load_orchestration_session(orchestration_session_id);
-    session["host_attach_contract"]["capabilities"] = json!({
-        "session_resume": true,
-        "session_fork": false,
-        "session_stop": false,
-        "status_snapshot": true,
-        "event_stream": true
-    });
-    write_json_file(
-        &canonical_orchestration_session_path(&fixture.substrate_home, orchestration_session_id),
-        &session,
-    );
+        let root_path = fixture
+            .substrate_home
+            .join("authority-v1/state-root-v1.json");
+        let root_before = fs::read(&root_path).expect("read HSA before capability denials");
+        let count_path = fixture
+            .fake_codex
+            .parent()
+            .expect("fake codex parent")
+            .join("fake-codex.count");
+        let count_before =
+            fs::read(&count_path).expect("read provider count before capability denials");
+        assert_eq!(
+            count_before, b"1",
+            "setup must invoke only the initial provider"
+        );
+        let args_before =
+            fs::read(fixture.fake_codex_args_path(1)).expect("read initial provider arguments");
 
-    let fork_output = fixture.run(&[
-        "agent",
-        "fork",
-        "--session",
-        orchestration_session_id,
-        "--json",
-    ]);
-    assert!(
-        !fork_output.status.success(),
-        "public fork must fail closed when durable attach truth disables fork: {fork_output:?}"
-    );
-    let fork_stderr = String::from_utf8_lossy(&fork_output.stderr);
-    assert!(
-        fork_stderr.contains("durable host attach contract does not allow fork"),
-        "fork denial must explain the persisted attach capability gate: {fork_output:?}"
-    );
+        for (action, expected_stderr) in [
+            ("fork", "durable host attach contract does not allow fork\n"),
+            ("stop", "invalid or unauthorized HSA Stop issuance\n"),
+        ] {
+            let output = fixture.run(&["agent", action, "--session", session_id, "--json"]);
+            assert_eq!(
+                output.status.code(),
+                Some(2),
+                "{action} must refuse the persisted capability restriction: {output:?}"
+            );
+            assert!(
+                output.stdout.is_empty(),
+                "denied {action} must emit no success output: {output:?}"
+            );
+            assert_eq!(
+                stderr_text(&output),
+                expected_stderr,
+                "{action} must reach the persisted capability gate: {output:?}"
+            );
+            assert_eq!(fs::read(&root_path).expect("read HSA after capability denial"), root_before, "denied {action} must preserve authority, session namespace, successor allocations and stop transactions: {output:?}");
+            assert_eq!(fixture.load_hsa_authority(session_id), authority);
+            assert_eq!(
+                load_current_hsa_host_attach_contract(&fixture, session_id),
+                contract
+            );
+            assert_eq!(fixture.load_hsa_object(handle_ref), handle);
+            assert_eq!(
+                fs::read(&count_path).expect("read provider count after capability denial"),
+                count_before,
+                "denied {action} must not launch a provider"
+            );
+            assert_eq!(
+                fs::read(fixture.fake_codex_args_path(1))
+                    .expect("read initial provider arguments after denial"),
+                args_before
+            );
+            assert!(
+                !fixture.fake_codex_args_path(2).exists(),
+                "denied {action} must not submit a second provider input"
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let fixture = AgentControlFixture::new();
+        fixture.init_workspace();
+        fixture.write_runtime_inventory(false);
 
-    let stopped_session_id = "sess_capability_gated_public_stop";
-    write_parked_orchestration_session(
-        &fixture,
-        "codex",
-        stopped_session_id,
-        "ash_capability_gated_stop_source",
-        ts,
-    );
-    write_runtime_participant(
-        &fixture,
-        "ash_capability_gated_stop_source",
-        "codex",
-        stopped_session_id,
-        "running",
-        false,
-        Some("uaa-capability-gated-stop"),
-        None,
-        ts,
-    );
-    let mut stopped_session = fixture.load_orchestration_session(stopped_session_id);
-    stopped_session["host_attach_contract"]["capabilities"] = json!({
-        "session_resume": true,
-        "session_fork": true,
-        "session_stop": false,
-        "status_snapshot": true,
-        "event_stream": true
-    });
-    write_json_file(
-        &canonical_orchestration_session_path(&fixture.substrate_home, stopped_session_id),
-        &stopped_session,
-    );
+        let ts = "2026-05-05T00:00:00Z";
+        let orchestration_session_id = "sess_capability_gated_public_control";
+        write_parked_orchestration_session(
+            &fixture,
+            "codex",
+            orchestration_session_id,
+            "ash_capability_gated_source",
+            ts,
+        );
+        write_runtime_participant(
+            &fixture,
+            "ash_capability_gated_source",
+            "codex",
+            orchestration_session_id,
+            "running",
+            false,
+            Some("uaa-capability-gated"),
+            None,
+            ts,
+        );
 
-    let stop_output = fixture.run(&["agent", "stop", "--session", stopped_session_id, "--json"]);
-    assert!(
-        !stop_output.status.success(),
-        "public stop must fail closed when parked durable attach truth disables stop: {stop_output:?}"
-    );
-    let stop_stderr = String::from_utf8_lossy(&stop_output.stderr);
-    assert!(
-        stop_stderr.contains("durable host attach contract does not allow stop"),
-        "stop denial must explain the persisted attach capability gate: {stop_output:?}"
-    );
+        let mut session = fixture.load_orchestration_session(orchestration_session_id);
+        session["host_attach_contract"]["capabilities"] = json!({
+            "session_resume": true,
+            "session_fork": false,
+            "session_stop": false,
+            "status_snapshot": true,
+            "event_stream": true
+        });
+        write_json_file(
+            &canonical_orchestration_session_path(
+                &fixture.substrate_home,
+                orchestration_session_id,
+            ),
+            &session,
+        );
+
+        let fork_output = fixture.run(&[
+            "agent",
+            "fork",
+            "--session",
+            orchestration_session_id,
+            "--json",
+        ]);
+        assert!(
+            !fork_output.status.success(),
+            "public fork must fail closed when durable attach truth disables fork: {fork_output:?}"
+        );
+        let fork_stderr = String::from_utf8_lossy(&fork_output.stderr);
+        assert!(
+            fork_stderr.contains("durable host attach contract does not allow fork"),
+            "fork denial must explain the persisted attach capability gate: {fork_output:?}"
+        );
+
+        let stopped_session_id = "sess_capability_gated_public_stop";
+        write_parked_orchestration_session(
+            &fixture,
+            "codex",
+            stopped_session_id,
+            "ash_capability_gated_stop_source",
+            ts,
+        );
+        write_runtime_participant(
+            &fixture,
+            "ash_capability_gated_stop_source",
+            "codex",
+            stopped_session_id,
+            "running",
+            false,
+            Some("uaa-capability-gated-stop"),
+            None,
+            ts,
+        );
+        let mut stopped_session = fixture.load_orchestration_session(stopped_session_id);
+        stopped_session["host_attach_contract"]["capabilities"] = json!({
+            "session_resume": true,
+            "session_fork": true,
+            "session_stop": false,
+            "status_snapshot": true,
+            "event_stream": true
+        });
+        write_json_file(
+            &canonical_orchestration_session_path(&fixture.substrate_home, stopped_session_id),
+            &stopped_session,
+        );
+
+        let stop_output =
+            fixture.run(&["agent", "stop", "--session", stopped_session_id, "--json"]);
+        assert!(
+            !stop_output.status.success(),
+            "public stop must fail closed when parked durable attach truth disables stop: {stop_output:?}"
+        );
+        let stop_stderr = String::from_utf8_lossy(&stop_output.stderr);
+        assert!(
+            stop_stderr.contains("durable host attach contract does not allow stop"),
+            "stop denial must explain the persisted attach capability gate: {stop_output:?}"
+        );
+    }
 }
 
 #[test]
