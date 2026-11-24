@@ -2,6 +2,10 @@
 
 mod common;
 
+#[cfg(target_os = "linux")]
+#[path = "support/repl_world_service.rs"]
+mod repl_world_service;
+
 use common::substrate_shell_driver;
 use parking_lot::{ReentrantMutex, ReentrantMutexGuard};
 use serde_json::{json, Value};
@@ -2690,14 +2694,54 @@ fn toolbox_lane_fake_image(path: &Path) -> (u64, u64, String) {
 
 #[cfg(target_os = "linux")]
 fn toolbox_lane_selected_host(fixture: &AgentSuccessorFixture) -> ToolboxLaneLiveHost {
+    toolbox_lane_selected_parent(fixture, None)
+}
+
+// Reuse the owned native Start and cleanup guard for a requested World parent.
+#[cfg(target_os = "linux")]
+fn toolbox_lane_selected_parent(
+    fixture: &AgentSuccessorFixture,
+    world_socket: Option<&Path>,
+) -> ToolboxLaneLiveHost {
     use std::os::unix::fs::FileTypeExt;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    let dir = fixture.home.join("toolbox-lane-selected-host");
+    let world = world_socket.is_some();
+    let dir = fixture.home.join(if world {
+        "toolbox-lane-selected-world"
+    } else {
+        "toolbox-lane-selected-host"
+    });
     fs::create_dir(&dir).expect("create selected host fixture");
-    let fake = dir.join("fake-claude.sh");
-    fs::write(&fake, r##"#!/bin/sh
+    let fake = dir.join(if world {
+        "fake-codex.sh"
+    } else {
+        "fake-claude.sh"
+    });
+    let fake_body = if world {
+        r##"#!/bin/sh
+set -eu
+dir=${0%/*}
+count=0
+if [ -f "$dir/count" ]; then count=$(cat "$dir/count"); fi
+count=$((count + 1))
+printf '%s' "$count" > "$dir/count"
+printf '%s\n' "$@" > "$dir/args"
+cat > "$dir/stdin"
+endpoint=${SUBSTRATE_AGENT_TOOLBOX_ENDPOINT-}
+bound=0
+case "$endpoint" in unix://*) [ -S "${endpoint#unix://}" ] && bound=1 ;; esac
+printf '%s\n%s\n' "$endpoint" "$bound" > "$dir/endpoint"
+printf '%s\n' '{"type":"thread.started","thread_id":"thread-test"}' '{"type":"turn.started","thread_id":"thread-test","turn_id":"turn-1"}'
+: > "$dir/ready"
+n=0
+while [ ! -f "$dir/release" ] && [ "$n" -lt 300 ]; do sleep 0.1; n=$((n + 1)); done
+[ -f "$dir/release" ] || exit 92
+printf '%s\n' '{"type":"item.completed","thread_id":"thread-test","turn_id":"turn-1","item_id":"msg-1","status":"completed","item_type":"agent_message","content":{"text":"startup prompt success"}}' '{"type":"turn.completed","thread_id":"thread-test","turn_id":"turn-1"}'
+"##
+    } else {
+        r##"#!/bin/sh
 set -eu
 dir=${0%/*}
 endpoint=${SUBSTRATE_AGENT_TOOLBOX_ENDPOINT-}
@@ -2709,29 +2753,57 @@ n=0
 while [ ! -f "$dir/release" ] && [ "$n" -lt 300 ]; do sleep 0.1; n=$((n + 1)); done
 [ -f "$dir/release" ] || exit 92
 printf '%s\n' '{"type":"system","subtype":"init","session_id":"thread-test"}' '{"type":"assistant","session_id":"thread-test","message":{"content":[{"type":"text","text":"startup prompt success"}]}}' '{"type":"user","session_id":"thread-test","message":{"content":[{"type":"text","text":"ack"}]}}' '{"type":"result","subtype":"success","session_id":"thread-test","is_error":false}'
-"##).expect("write finite selected fake CLI");
+"##
+    };
+    fs::write(&fake, fake_body).expect("write finite selected fake CLI");
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o755))
         .expect("make fake CLI executable");
-    fixture.write_global_config_patch("agents:\n  enabled: true\n  hub:\n    orchestrator_agent_id: claude_code-host\n  toolbox:\n    enabled: true\n    bind:\n      transport: uds\n");
-    fixture.write_agent_file(
-        "claude_code-host.yaml",
-        &cli_agent_file_v3_with_session_contract(
-            "claude_code",
+    if world {
+        fixture.write_global_config_patch("agents:\n  enabled: true\n  hub:\n    orchestrator_agent_id: codex-host\n  toolbox:\n    enabled: true\n    bind:\n      transport: uds\n");
+        let host = cli_agent_file_v3_with_session_contract(
+            "codex",
             "host",
             true,
+            false,
             true,
-            true,
-            "claude_code",
+            "codex",
             SessionContractOptions {
-                binary: fake.to_str().expect("UTF-8 fixture path"),
+                binary: fake.to_str().unwrap(),
                 ..SessionContractOptions::default()
             },
-        ),
-    );
+        );
+        let guest = cli_agent_file_v3("codex", "world", true, false, true);
+        let mut agent: serde_yaml::Value = serde_yaml::from_str(&host).unwrap();
+        let guest: serde_yaml::Value = serde_yaml::from_str(&guest).unwrap();
+        agent["config"]["placements"]["world"] = guest["config"]["placements"]["world"].clone();
+        fixture.write_agent_file("codex.yaml", &serde_yaml::to_string(&agent).unwrap());
+    } else {
+        fixture.write_global_config_patch("agents:\n  enabled: true\n  hub:\n    orchestrator_agent_id: claude_code-host\n  toolbox:\n    enabled: true\n    bind:\n      transport: uds\n");
+        fixture.write_agent_file(
+            "claude_code-host.yaml",
+            &cli_agent_file_v3_with_session_contract(
+                "claude_code",
+                "host",
+                true,
+                true,
+                true,
+                "claude_code",
+                SessionContractOptions {
+                    binary: fake.to_str().expect("UTF-8 fixture path"),
+                    ..SessionContractOptions::default()
+                },
+            ),
+        );
+    }
     let template = "id: test-policy\nname: Test Policy\nworld_fs:\n  host_visible: true\n  fail_closed:\n    routing: true\n  write:\n    enabled: true\nnet_allowed: []\ncmd_allowed: []\ncmd_denied: []\ncmd_isolated: []\nrequire_approval: false\nallow_shell_operators: true\nlimits:\n  max_memory_mb: null\n  max_cpu_percent: null\n  max_runtime_ms: null\n  max_egress_bytes: null\nmetadata: {}\n";
     let mut workspace: serde_yaml::Value =
         serde_yaml::from_str(template).expect("parse workspace policy");
-    let mut global: serde_yaml::Value = serde_yaml::from_str(&format!("{template}agents:\n  allowed_backends: [cli:claude_code-host]\n  host_credentials:\n    read:\n      allowed_backends: [cli:claude_code-host]\nllm:\n  allowed_backends: [cli:claude_code-host]\n  constraints:\n    routers: [substrate_gateway]\n    providers: [anthropic]\n    protocols: [anthropic.messages]\n    auth_authorities: [anthropic_api_key]\n  secrets:\n    env_allowed: [ANTHROPIC_API_KEY]\n")).expect("parse global policy");
+    let mut global: serde_yaml::Value = if world {
+        serde_yaml::from_str(&format!("{template}agents:\n  allowed_backends: [cli:codex-host, cli:codex-world]\n  host_credentials:\n    read:\n      allowed_backends: [cli:codex-host, cli:codex-world]\nllm:\n  allowed_backends: [cli:codex-host, cli:codex-world]\n  constraints:\n    routers: [substrate_gateway]\n    providers: [openai]\n    protocols: [openai.responses]\n    auth_authorities: [codex_subscription]\n  secrets:\n    env_allowed: [SUBSTRATE_LLM_BACKEND_AUTH_CLI_CODEX_ACCESS_TOKEN, SUBSTRATE_LLM_BACKEND_AUTH_CLI_CODEX_ACCOUNT_ID]\n")).unwrap()
+    } else {
+        let global: serde_yaml::Value = serde_yaml::from_str(&format!("{template}agents:\n  allowed_backends: [cli:claude_code-host]\n  host_credentials:\n    read:\n      allowed_backends: [cli:claude_code-host]\nllm:\n  allowed_backends: [cli:claude_code-host]\n  constraints:\n    routers: [substrate_gateway]\n    providers: [anthropic]\n    protocols: [anthropic.messages]\n    auth_authorities: [anthropic_api_key]\n  secrets:\n    env_allowed: [ANTHROPIC_API_KEY]\n")).expect("parse global policy");
+        global
+    };
     for policy in [&mut workspace, &mut global] {
         assert_eq!(
             policy["world_fs"]["fail_closed"]["routing"].as_bool(),
@@ -2755,68 +2827,80 @@ printf '%s\n' '{"type":"system","subtype":"init","session_id":"thread-test"}' '{
     let stderr = dir.join("start.stderr");
     let fake_before = toolbox_lane_fake_image(&fake);
     eprintln!("TOOLBOX_LANE_FAKE_BEFORE path={fake:?} image={fake_before:?}");
-    let mut live = toolbox_lane_capture_cli(
-        fixture,
-        "agent start --backend cli:claude_code-host --prompt toolbox-lane --json",
-        || {
-            let child = Command::new(common::binary_path())
-                .arg("--install-prefix")
-                .arg(&fixture.substrate_home)
-                .env("HOME", &fixture.home)
-                .env("USERPROFILE", &fixture.home)
-                .env("SUBSTRATE_HOME", &fixture.substrate_home)
-                .env(
-                    "SUBSTRATE_WORLD_DEPS_GUEST_BIN_DIR",
-                    &fixture.world_deps_bin,
-                )
-                .env(
-                    "SUBSTRATE_MANAGER_MANIFEST",
-                    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                        .join("../../config/manager_hooks.yaml"),
-                )
-                .env("SHIM_TRACE_LOG", fixture.substrate_home.join("trace.jsonl"))
-                .env_remove("SHIM_ORIGINAL_PATH")
-                .env_remove("SUBSTRATE_WORLD")
-                .env_remove("SUBSTRATE_WORLD_ENABLED")
-                .env_remove("SUBSTRATE_WORLD_ID")
-                .env("SUBSTRATE_OVERRIDE_WORLD", "disabled")
-                .current_dir(&fixture.workspace_root)
-                .args([
-                    "agent",
-                    "start",
-                    "--backend",
-                    "cli:claude_code-host",
-                    "--prompt",
-                    "toolbox-lane",
-                    "--json",
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::from(
-                    fs::File::create(&stdout).expect("create Start stdout"),
-                ))
-                .stderr(Stdio::from(
-                    fs::File::create(&stderr).expect("create Start stderr"),
-                ))
-                .spawn()
-                .expect("spawn owned selected Start");
-            ToolboxLaneLiveHost {
-                child: Some(child),
-                reaped: None,
-                cleanup_started: false,
-                release: dir.join("release"),
-                stdout: stdout.clone(),
-                stderr: stderr.clone(),
-                session: String::new(),
-                authority: Value::Null,
-                root_bytes: Vec::new(),
-                root_store: String::new(),
-                root_revision: 0,
-                endpoint: String::new(),
-                global_policy,
-                workspace_policy,
-            }
-        },
-    );
+    let start_args: &[&str] = if world {
+        &[
+            "agent",
+            "start",
+            "--backend",
+            "cli:codex-world",
+            "--scope",
+            "world",
+            "--prompt",
+            "toolbox-lane",
+            "--json",
+        ]
+    } else {
+        &[
+            "agent",
+            "start",
+            "--backend",
+            "cli:claude_code-host",
+            "--prompt",
+            "toolbox-lane",
+            "--json",
+        ]
+    };
+    let label = start_args.join(" ");
+    let mut live = toolbox_lane_capture_cli(fixture, &label, || {
+        let child = Command::new(common::binary_path())
+            .arg("--install-prefix")
+            .arg(&fixture.substrate_home)
+            .env("HOME", &fixture.home)
+            .env("USERPROFILE", &fixture.home)
+            .env("SUBSTRATE_HOME", &fixture.substrate_home)
+            .env(
+                "SUBSTRATE_WORLD_DEPS_GUEST_BIN_DIR",
+                &fixture.world_deps_bin,
+            )
+            .env(
+                "SUBSTRATE_MANAGER_MANIFEST",
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/manager_hooks.yaml"),
+            )
+            .env("SHIM_TRACE_LOG", fixture.substrate_home.join("trace.jsonl"))
+            .env_remove("SHIM_ORIGINAL_PATH")
+            .env_remove("SUBSTRATE_WORLD")
+            .env_remove("SUBSTRATE_WORLD_ENABLED")
+            .env_remove("SUBSTRATE_WORLD_ID")
+            .env("SUBSTRATE_OVERRIDE_WORLD", "disabled")
+            .current_dir(&fixture.workspace_root)
+            .envs(world_socket.map(|socket| ("SUBSTRATE_WORLD_SOCKET", socket)))
+            .args(start_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(
+                fs::File::create(&stdout).expect("create Start stdout"),
+            ))
+            .stderr(Stdio::from(
+                fs::File::create(&stderr).expect("create Start stderr"),
+            ))
+            .spawn()
+            .expect("spawn owned selected Start");
+        ToolboxLaneLiveHost {
+            child: Some(child),
+            reaped: None,
+            cleanup_started: false,
+            release: dir.join("release"),
+            stdout: stdout.clone(),
+            stderr: stderr.clone(),
+            session: String::new(),
+            authority: Value::Null,
+            root_bytes: Vec::new(),
+            root_store: String::new(),
+            root_revision: 0,
+            endpoint: String::new(),
+            global_policy,
+            workspace_policy,
+        }
+    });
     let deadline = Instant::now() + Duration::from_secs(20);
     while !dir.join("ready").exists() {
         if let Some(status) = live
@@ -3525,47 +3609,220 @@ fn agent_toolbox_status_json_omits_active_world_binding_non_fatally_for_live_hos
 
 #[test]
 fn agent_toolbox_status_json_reports_active_world_binding_from_live_parent_session() {
-    let fixture = AgentSuccessorFixture::new();
-    fixture.init_workspace();
-    fixture.seed_inventory_for_toolbox_contracts("uds");
-    write_live_runtime_manifest(
-        &fixture,
-        "claude_code",
-        "0195f8f1-7a34-7b7f-9c4d-9a7c2f5d6fb3",
-        "ash_live_with_binding",
-        "2026-04-06T00:00:02Z",
-    );
-    write_active_orchestration_session_with_world_binding(
-        &fixture,
-        "claude_code",
-        "0195f8f1-7a34-7b7f-9c4d-9a7c2f5d6fb3",
-        Some("ash_live_with_binding"),
-        "2026-04-06T00:00:02Z",
-        "wld_active_0002",
-        7,
-    );
+    #[cfg(target_os = "linux")]
+    {
+        use repl_world_service::{ReplWorldAgentStub, StreamBehavior};
+        use sha2::{Digest as _, Sha256};
+        let mut fixture = ToolboxLaneFixture {
+            fixture: Some(AgentSuccessorFixture::new()),
+            preserve: true,
+        };
+        common::ensure_substrate_built();
+        toolbox_lane_capture_cli(&fixture, "workspace init --force", || {
+            fixture.init_workspace()
+        });
+        let socket_home = common::temp_dir("toolbox-world-");
+        let socket_path = socket_home.path().join("world.sock");
+        let server = ReplWorldAgentStub::start_with_member_dispatch_scripts(
+            &socket_path,
+            StreamBehavior::Normal,
+            vec![],
+        );
+        let service = server.records();
+        let mut live = toolbox_lane_selected_parent(&fixture, Some(&socket_path));
+        // Native readiness precedes the durable continuation registration.
+        // Capture the immutable read preimage after that owner-produced barrier.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let (root_bytes, root) = loop {
+            let bytes = fs::read(
+                fixture
+                    .substrate_home
+                    .join("authority-v1/state-root-v1.json"),
+            )
+            .expect("read current startup root");
+            let root: Value = serde_json::from_slice(&bytes).expect("parse current startup root");
+            let transactions = root["start_transaction_map"]
+                .as_object()
+                .expect("current Start transactions");
+            assert_eq!(transactions.len(), 1);
+            let transaction = transactions.values().next().unwrap();
+            assert_eq!(transaction["orchestration_session_id"], live.session);
+            if transaction["state"]["kind"] == "ContinuationRegistered" {
+                break (bytes, root);
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "native thread did not reach durable continuation registration: {root}"
+            );
+            assert!(
+                live.child
+                    .as_mut()
+                    .expect("owned active Start")
+                    .try_wait()
+                    .unwrap()
+                    .is_none(),
+                "Start exited before continuation registration"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        };
+        let authority = root["session_namespace_map"][live.session.as_str()]["value"].clone();
+        assert_eq!(root["authority_store_id"], live.root_store);
+        assert_eq!(
+            authority["active_authoritative_participant_id"],
+            live.authority["active_authoritative_participant_id"]
+        );
+        assert_eq!(authority["lifecycle_posture"]["kind"], "ActiveAttached");
+        assert_eq!(
+            authority["internal_resume_handle_refs"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        println!(
+            "TOOLBOX_CURRENT_WORLD_BARRIER {}",
+            json!({"initial_authority":live.authority,"registered_root":root})
+        );
+        live.authority = authority;
+        live.root_bytes = root_bytes;
+        live.root_revision = root["root_revision"].as_u64().unwrap();
+        let binding = json!({"world_id":"wld_stub_0001","world_generation":0});
+        assert_eq!(live.authority["world_binding"], binding);
+        toolbox_lane_assert_current_authority(&fixture, &live);
+        let dir = fixture.home.join("toolbox-lane-selected-world");
+        let args = fs::read(dir.join("args")).unwrap();
+        let stdin = fs::read(dir.join("stdin")).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("count")).unwrap(), "1");
+        let output = toolbox_lane_capture_cli(&fixture, "agent toolbox status --json", || {
+            fixture.run(&["agent", "toolbox", "status", "--json"])
+        });
+        assert!(
+            output.status.success(),
+            "current World parent toolbox status: {output:?}"
+        );
+        let status = parse_json_output(&output);
+        println!(
+            "TOOLBOX_CURRENT_WORLD_STATUS {}",
+            json!({"status":status,"authority":live.authority,
+            "session":live.session,"endpoint":live.endpoint,"root_revision":live.root_revision})
+        );
+        assert_eq!(status["active_world_binding"], binding);
+        assert_eq!(status["active_orchestration_session_id"], live.session);
+        assert_eq!(status["endpoint"], live.endpoint);
+        assert_eq!(status["eligibility"]["state"], "allowed");
+        assert_eq!(status["orchestrator"]["backend_id"], "cli:codex-host");
+        let observed_root: Value = serde_json::from_slice(
+            &fs::read(
+                fixture
+                    .substrate_home
+                    .join("authority-v1/state-root-v1.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        println!(
+            "TOOLBOX_CURRENT_WORLD_ROOTS {}",
+            json!({"before":root,"after":observed_root})
+        );
+        toolbox_lane_assert_current_authority(&fixture, &live);
+        assert_eq!(fs::read(dir.join("args")).unwrap(), args);
+        assert_eq!(fs::read(dir.join("stdin")).unwrap(), stdin);
+        assert_eq!(fs::read_to_string(dir.join("count")).unwrap(), "1");
+        let guard = service.lock().unwrap();
+        assert_eq!(guard.persistent_start_sessions.len(), 1);
+        let shared = guard.persistent_start_sessions[0]
+            .shared_world
+            .as_ref()
+            .unwrap();
+        assert_eq!(shared.orchestration_session_id, live.session);
+        assert!(matches!(
+            shared.action,
+            transport_api_types::SharedWorldOwnerAction::AttachOrCreate
+        ));
+        assert!(
+            guard.member_dispatch_requests.is_empty()
+                && guard.member_turn_submit_requests.is_empty()
+                && guard.execute_cancel_requests.is_empty()
+                && guard.persistent_execs.is_empty()
+        );
+        drop(guard);
+        println!(
+            "TOOLBOX_CURRENT_WORLD_PROOF {}",
+            json!({"status":status,"authority":live.authority,
+            "root_sha256":format!("{:x}", Sha256::digest(&live.root_bytes)),"root_unchanged":true,
+            "provider_input_count":1,"args_sha256":format!("{:x}", Sha256::digest(&args)),
+            "stdin_sha256":format!("{:x}", Sha256::digest(&stdin)),"service_start_count":1,"member_effect_count":0})
+        );
+        live.toolbox_lane_finish();
+        assert_eq!(fs::read_to_string(dir.join("count")).unwrap(), "1");
+        let root: Value = serde_json::from_slice(
+            &fs::read(
+                fixture
+                    .substrate_home
+                    .join("authority-v1/state-root-v1.json"),
+            )
+            .expect("read settled HSA root"),
+        )
+        .expect("parse settled HSA root");
+        assert_eq!(
+            root["session_namespace_map"][live.session.as_str()]["value"]["lifecycle_posture"]
+                ["kind"],
+            "ParkedResumable"
+        );
+        assert_eq!(
+            root["session_namespace_map"][live.session.as_str()]["value"]["world_binding"],
+            binding
+        );
+        println!(
+            "TOOLBOX_CURRENT_WORLD_CLEANUP {}",
+            json!({"owned_child_reaped":live.reaped.is_some(),"session":live.session,"world_binding":binding})
+        );
+        fixture.preserve = false;
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let fixture = AgentSuccessorFixture::new();
+        fixture.init_workspace();
+        fixture.seed_inventory_for_toolbox_contracts("uds");
+        write_live_runtime_manifest(
+            &fixture,
+            "claude_code",
+            "0195f8f1-7a34-7b7f-9c4d-9a7c2f5d6fb3",
+            "ash_live_with_binding",
+            "2026-04-06T00:00:02Z",
+        );
+        write_active_orchestration_session_with_world_binding(
+            &fixture,
+            "claude_code",
+            "0195f8f1-7a34-7b7f-9c4d-9a7c2f5d6fb3",
+            Some("ash_live_with_binding"),
+            "2026-04-06T00:00:02Z",
+            "wld_active_0002",
+            7,
+        );
 
-    let toolbox_output = fixture.run(&["agent", "toolbox", "status", "--json"]);
-    assert!(
+        let toolbox_output = fixture.run(&["agent", "toolbox", "status", "--json"]);
+        assert!(
         toolbox_output.status.success(),
         "toolbox status should surface the optional active binding proof without changing transport semantics: {toolbox_output:?}"
     );
 
-    let toolbox_json = parse_json_output(&toolbox_output);
-    assert_eq!(
+        let toolbox_json = parse_json_output(&toolbox_output);
+        assert_eq!(
         toolbox_json
             .pointer("/active_world_binding/world_id")
             .and_then(Value::as_str),
         Some("wld_active_0002"),
         "toolbox status must publish the active world_id proof from the authoritative parent session: {toolbox_json}"
     );
-    assert_eq!(
+        assert_eq!(
         toolbox_json
             .pointer("/active_world_binding/world_generation")
             .and_then(Value::as_u64),
         Some(7),
         "toolbox status must publish the active world_generation proof from the authoritative parent session: {toolbox_json}"
     );
+    }
 }
 
 #[test]
