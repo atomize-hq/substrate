@@ -11964,30 +11964,60 @@ fn public_world_retained_cancelled_snapshot_preserves_explicit_terminal_truth() 
 #[test]
 #[serial]
 fn public_root_start_world_scope_starts_attached_host_session_with_world_binding_truth() {
-    let fixture = AgentControlFixture::new();
-    fixture.init_workspace();
-    fixture.write_runtime_inventory_with_member_backend(Some("codex-world"));
-
     #[cfg(target_os = "linux")]
-    let output = {
-        let socket_home = tempfile::Builder::new()
-            .prefix("sac-world-start-")
-            .tempdir_in("/tmp")
-            .expect("socket tempdir");
-        let socket_path = socket_home.path().join("world.sock");
+    {
+        use std::os::unix::fs::{FileTypeExt as _, OpenOptionsExt as _};
+        let fixture = AgentControlFixture::new_with_fake_codex(|dir| {
+            let path = write_fake_codex_script_with_finite_start(dir);
+            let source = fs::read_to_string(&path).unwrap();
+            let terminal = source
+                .lines()
+                .find(|line| line.contains(r#""type":"turn.completed""#))
+                .unwrap();
+            assert_eq!(source.matches(terminal).count(), 1);
+            // Observe the real accepted Start before its native terminal fact.
+            // A finite fallback also drains the fixture if its observer fails.
+            let wait = format!("  attempts=0\n  while [ ! -f '{}' ]; do\n    attempts=$((attempts + 1))\n    [ \"$attempts\" -le 1500 ] || exit 74\n    sleep 0.02\n  done\n", dir.join("world-start.release").display());
+            fs::write(
+                &path,
+                source.replacen(terminal, &format!("{wait}{terminal}"), 1),
+            )
+            .unwrap();
+            path
+        });
+        fixture.init_workspace();
+        fixture.write_runtime_inventory_with_member_backend(Some("codex-world"));
+        admit_controlled_gateway_fixture(&fixture, true);
+        let socket_path = fixture.fake_codex.parent().unwrap().join("world.sock");
         let server = ReplWorldAgentStub::start_with_member_dispatch_scripts(
             &socket_path,
             StreamBehavior::Normal,
-            vec![MemberDispatchStreamScript::ReadyAndHoldUntilCancel {
-                session_handle_id: "session-public-world-start".to_string(),
-                exit_code_on_cancel: 130,
-            }],
+            vec![],
         );
-        let records = server.records();
-        let output = fixture
-            .command()
-            .current_dir(&fixture.workspace_root)
+        let service_records = server.records();
+        let prompt = "observe genuine active World Start ownership";
+        // Same invocation settings as the maintained fixture driver, with this
+        // exact controlled service socket and a directly owned public Child.
+        let mut child = std::process::Command::new(binary_path())
+            .arg("--install-prefix")
+            .arg(&fixture.substrate_home)
+            .env("HOME", &fixture.home)
+            .env("USERPROFILE", &fixture.home)
+            .env("SUBSTRATE_HOME", &fixture.substrate_home)
+            .env(
+                "SUBSTRATE_WORLD_DEPS_GUEST_BIN_DIR",
+                &fixture.fake_world_deps_bin,
+            )
+            .env("SUBSTRATE_MANAGER_MANIFEST", manager_manifest_path())
+            .env("SHIM_TRACE_LOG", fixture.trace_path())
+            .env("TMPDIR", support::common::shared_tmpdir())
+            .env_remove("SHIM_ORIGINAL_PATH")
+            .env_remove("SUBSTRATE_WORLD")
+            .env_remove("SUBSTRATE_WORLD_ENABLED")
+            .env_remove("SUBSTRATE_WORLD_ID")
+            .env("SUBSTRATE_OVERRIDE_WORLD", "disabled")
             .env("SUBSTRATE_WORLD_SOCKET", &socket_path)
+            .current_dir(&fixture.workspace_root)
             .args([
                 "agent",
                 "start",
@@ -11996,72 +12026,466 @@ fn public_root_start_world_scope_starts_attached_host_session_with_world_binding
                 "--scope",
                 "world",
                 "--prompt",
-                "hello",
+                prompt,
+                "--json",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let stdout_reader = thread::spawn(move || {
+            let mut records = Vec::new();
+            for line in std::io::BufReader::new(stdout).lines() {
+                let line = line.unwrap();
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let record: Value = serde_json::from_str(line.trim()).unwrap();
+                records.push(record.clone());
+                let _ = tx.send(record);
+            }
+            records
+        });
+        let stderr_reader = thread::spawn(move || {
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut std::io::BufReader::new(stderr), &mut text).unwrap();
+            text
+        });
+        let observation = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let accepted = rx
+                .recv_timeout(Duration::from_secs(15))
+                .expect("accepted before native completion");
+            assert_eq!(accepted["kind"], "accepted");
+            assert_eq!(accepted["backend_id"], "cli:codex-world");
+            assert_eq!(accepted["scope"], "world");
+            let session = accepted["orchestration_session_id"].as_str().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let active = loop {
+                let root = read_json_file(
+                    &fixture
+                        .substrate_home
+                        .join("authority-v1/state-root-v1.json"),
+                );
+                assert_eq!(root["schema_version"], 3);
+                let entry = &root["session_namespace_map"][session];
+                if entry["kind"] == "Authority"
+                    && entry["value"]["lifecycle_posture"]["kind"] == "ActiveAttached"
+                    && fixture.fake_codex_stdin_path(1).exists()
+                    && fixture.read_fake_codex_stdin(1).contains(prompt)
+                {
+                    break entry["value"].clone();
+                }
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "Start exited before active observation"
+                );
+                assert!(
+                    Instant::now() < deadline,
+                    "active HSA and real native input must be observed: {root}"
+                );
+                thread::sleep(Duration::from_millis(20));
+            };
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "Start must still await native completion"
+            );
+            assert_eq!(active["lifecycle_posture"]["kind"], "ActiveAttached");
+            assert_eq!(
+                active["active_authoritative_participant_id"],
+                accepted["participant_id"]
+            );
+            assert_eq!(
+                active["world_binding"],
+                json!({"world_id":"wld_stub_0001","world_generation":0})
+            );
+            assert_eq!(
+                active["authoritative_participant_lineage"],
+                json!([accepted["participant_id"]])
+            );
+            assert_eq!(active["retained_worker_refs"], json!([]));
+            let contract = load_current_hsa_host_attach_contract(&fixture, session);
+            assert_eq!(contract["backend_id"], "cli:codex-host");
+            assert_eq!(contract["execution_scope"]["kind"], "Host");
+            let env = fixture.read_fake_codex_env(1);
+            assert_eq!(
+                env.get("SUBSTRATE_AGENT_TOOLBOX_ENDPOINT_BOUND")
+                    .map(String::as_str),
+                Some("1")
+            );
+            let endpoint = env.get("SUBSTRATE_AGENT_TOOLBOX_ENDPOINT").unwrap();
+            let toolbox = endpoint.strip_prefix("unix://").unwrap();
+            assert!(fs::metadata(toolbox).unwrap().file_type().is_socket());
+            let initial_args = fixture.read_fake_codex_args(1);
+            assert!(initial_args.iter().any(|arg| arg == "exec"));
+            assert!(!initial_args.iter().any(|arg| arg == "resume"));
+            let provider_args = fs::read(fixture.fake_codex_args_path(1)).unwrap();
+            let provider_stdin = fs::read(fixture.fake_codex_stdin_path(1)).unwrap();
+            assert!(!fixture.fake_codex_args_path(2).exists());
+            assert!(
+                !canonical_orchestration_session_path(&fixture.substrate_home, session).exists()
+            );
+            let guard = service_records.lock().unwrap();
+            assert_eq!(guard.persistent_start_sessions.len(), 1);
+            let shared = guard.persistent_start_sessions[0]
+                .shared_world
+                .as_ref()
+                .unwrap();
+            assert_eq!(shared.orchestration_session_id, session);
+            assert!(matches!(
+                shared.action,
+                transport_api_types::SharedWorldOwnerAction::AttachOrCreate
+            ));
+            assert!(
+                guard.member_dispatch_requests.is_empty()
+                    && guard.member_turn_submit_requests.is_empty()
+                    && guard.execute_cancel_requests.is_empty()
+                    && guard.persistent_execs.is_empty()
+            );
+            let proof = json!({"accepted":accepted,"authority":active,"contract":contract,
+                "native_toolbox_endpoint":endpoint,"shared_world_request":shared,
+                "provider_args":provider_args,"provider_stdin":provider_stdin,"provider_input_count":1});
+            println!("CURRENT_HSA_WORLD_START_ACTIVE {}", proof);
+            proof
+        }));
+        // Always release and reap our command before propagating an observation
+        // assertion. Only this directly owned Child is eligible for fallback kill.
+        let release = fixture
+            .fake_codex
+            .parent()
+            .unwrap()
+            .join("world-start.release");
+        let released = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&release)
+            .map(drop);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut forced = false;
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                forced = true;
+                child
+                    .kill()
+                    .expect("terminate only owned public Child fallback");
+                break child.wait().unwrap();
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        let _ = child.wait().unwrap();
+        let records = stdout_reader.join().unwrap();
+        let stderr = stderr_reader.join().unwrap();
+        println!(
+            "CURRENT_HSA_WORLD_START_CLOSEOUT {}",
+            json!({"records":records,"stderr":stderr,
+            "status":status.code(),"forced_owned_child_cleanup":forced,"released":released.is_ok()})
+        );
+        let observed = match observation {
+            Ok(proof) => proof,
+            Err(panic) => std::panic::resume_unwind(panic),
+        };
+        assert!(
+            released.is_ok() && !forced && status.success(),
+            "normal finite closeout: {records:?}\n{stderr}"
+        );
+        let session = observed["accepted"]["orchestration_session_id"]
+            .as_str()
+            .unwrap();
+        let completed = find_ndjson_record(&records, "completed");
+        assert_eq!(records.first(), Some(&observed["accepted"]));
+        assert_eq!(records.last(), Some(completed));
+        assert_eq!(completed["backend_id"], "cli:codex-world");
+        assert_eq!(completed["orchestration_session_id"], session);
+        assert_eq!(
+            completed["participant_id"],
+            observed["accepted"]["participant_id"]
+        );
+        assert_eq!(completed["turn_outcome"], "success");
+        let settled = fixture.load_hsa_authority(session);
+        assert_eq!(settled["lifecycle_posture"]["kind"], "ParkedResumable");
+        assert_eq!(
+            settled["world_binding"],
+            observed["authority"]["world_binding"]
+        );
+        assert_eq!(
+            settled["active_authoritative_participant_id"],
+            observed["accepted"]["participant_id"]
+        );
+        let objects = settled["internal_resume_handle_refs"].as_array().unwrap().iter()
+            .map(|reference| json!({"reference":reference,"object":fixture.load_hsa_object(reference)}))
+            .collect::<Vec<_>>();
+        println!(
+            "CURRENT_HSA_WORLD_START_CONTINUATIONS {}",
+            json!({"authority":settled,"objects":objects})
+        );
+        // World settlement is V3; retain its World source and selected roles.
+        // The nested V2 continuation supplies shared exchange data only.
+        let world_objects = objects
+            .iter()
+            .filter(|entry| entry["reference"]["schema_version"] == 3)
+            .collect::<Vec<_>>();
+        assert_eq!(world_objects.len(), 1);
+        let reference = &world_objects[0]["reference"];
+        let world = &world_objects[0]["object"];
+        assert_eq!(world["schema_version"], 3);
+        assert_eq!(world["continuation"]["schema_version"], 2);
+        assert_eq!(world["continuation"]["state"]["kind"], "Settled");
+        assert_eq!(
+            world["continuation"]["internal_uaa_session_id"],
+            "thread-test"
+        );
+        assert_eq!(world["continuation"]["orchestration_session_id"], session);
+        assert_eq!(
+            world["continuation"]["participant_id"],
+            observed["accepted"]["participant_id"]
+        );
+        assert_eq!(world["world_binding"], settled["world_binding"]);
+        assert_eq!(world["native_selection"]["backend_id"], "cli:codex-host");
+        assert_eq!(
+            world["requested_selection"]["backend_id"],
+            "cli:codex-world"
+        );
+        assert_eq!(
+            world["work_attention_cut"]["orchestration_session_id"],
+            session
+        );
+        assert_eq!(
+            world["work_attention_cut"]["world_binding"],
+            settled["world_binding"]
+        );
+        assert_eq!(
+            world["work_attention_cut"]["authority_store_id"],
+            settled["workspace_binding"]["authority_store_id"]
+        );
+        let bytes = fs::read(
+            fixture
+                .substrate_home
+                .join("authority-v1/objects/resume-handle/v3")
+                .join(format!("{}.obj", reference["ref_id"].as_str().unwrap())),
+        )
+        .unwrap();
+        use sha2::Digest as _;
+        assert_eq!(
+            format!("{:x}", sha2::Sha256::digest(&bytes)),
+            reference["commitment"]["value"]["digest_hex"]
+        );
+        assert_eq!(
+            json!(fs::read(fixture.fake_codex_args_path(1)).unwrap()),
+            observed["provider_args"]
+        );
+        assert_eq!(
+            json!(fs::read(fixture.fake_codex_stdin_path(1)).unwrap()),
+            observed["provider_stdin"]
+        );
+        assert_eq!(
+            fs::read_to_string(
+                fixture
+                    .fake_codex
+                    .parent()
+                    .unwrap()
+                    .join("fake-codex.count")
+            )
+            .unwrap(),
+            "1"
+        );
+        assert!(!fixture.fake_codex_args_path(2).exists());
+        assert!(!canonical_orchestration_session_path(&fixture.substrate_home, session).exists());
+        assert_eq!(
+            settled["authoritative_participant_lineage"],
+            json!([observed["accepted"]["participant_id"]])
+        );
+        assert_eq!(settled["retained_worker_refs"], json!([]));
+        // Current public identity is the requested World slot. Its native Host
+        // implementation cannot be supplied as a substitute public selector.
+        let before_refusal = fs::read(
+            fixture
+                .substrate_home
+                .join("authority-v1/state-root-v1.json"),
+        )
+        .unwrap();
+        let refusal = fixture
+            .command()
+            .current_dir(&fixture.workspace_root)
+            .env("SUBSTRATE_WORLD_SOCKET", &socket_path)
+            .args([
+                "agent",
+                "turn",
+                "--session",
+                session,
+                "--backend",
+                "cli:codex-host",
+                "--prompt",
+                "reject native-role substitution",
                 "--json",
             ])
             .output()
-            .expect("run public world start");
-        let guard = records.lock().expect("lock world-service records");
+            .unwrap();
         assert_eq!(
-            guard.persistent_start_sessions.len(),
-            1,
-            "world-scoped root start must open exactly one shared-world session: {guard:#?}"
+            refusal.status.code(),
+            Some(2),
+            "wrong public slot: {refusal:?}"
+        );
+        assert!(refusal.stdout.is_empty());
+        let refusal_stderr = stderr_text(&refusal);
+        assert!(
+            refusal_stderr.starts_with("backend_not_in_session:"),
+            "{refusal_stderr}"
         );
         assert_eq!(
+            fs::read(
+                fixture
+                    .substrate_home
+                    .join("authority-v1/state-root-v1.json")
+            )
+            .unwrap(),
+            before_refusal
+        );
+        assert_eq!(
+            fs::read_to_string(
+                fixture
+                    .fake_codex
+                    .parent()
+                    .unwrap()
+                    .join("fake-codex.count")
+            )
+            .unwrap(),
+            "1"
+        );
+        assert_eq!(
+            json!(fs::read(fixture.fake_codex_args_path(1)).unwrap()),
+            observed["provider_args"]
+        );
+        assert_eq!(
+            json!(fs::read(fixture.fake_codex_stdin_path(1)).unwrap()),
+            observed["provider_stdin"]
+        );
+        assert!(!fixture.fake_codex_args_path(2).exists());
+        let guard = service_records.lock().unwrap();
+        assert_eq!(guard.persistent_start_sessions.len(), 1);
+        assert!(
+            guard.member_dispatch_requests.is_empty()
+                && guard.member_turn_submit_requests.is_empty()
+                && guard.execute_cancel_requests.is_empty()
+                && guard.persistent_execs.is_empty()
+        );
+        drop(guard);
+        println!(
+            "CURRENT_HSA_WORLD_START_SLOT_REFUSAL {}",
+            json!({"status":refusal.status.code(),
+            "stderr":refusal_stderr,"authority_unchanged":true,"provider_input_count":1})
+        );
+        println!(
+            "CURRENT_HSA_WORLD_START_SETTLED {}",
+            json!({"authority":settled,
+            "settled_handle":world,"resume_handle_ref":reference,"provider_input_count":1,"active_observation":observed})
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let fixture = AgentControlFixture::new();
+        fixture.init_workspace();
+        fixture.write_runtime_inventory_with_member_backend(Some("codex-world"));
+
+        #[cfg(target_os = "linux")]
+        let output = {
+            let socket_home = tempfile::Builder::new()
+                .prefix("sac-world-start-")
+                .tempdir_in("/tmp")
+                .expect("socket tempdir");
+            let socket_path = socket_home.path().join("world.sock");
+            let server = ReplWorldAgentStub::start_with_member_dispatch_scripts(
+                &socket_path,
+                StreamBehavior::Normal,
+                vec![MemberDispatchStreamScript::ReadyAndHoldUntilCancel {
+                    session_handle_id: "session-public-world-start".to_string(),
+                    exit_code_on_cancel: 130,
+                }],
+            );
+            let records = server.records();
+            let output = fixture
+                .command()
+                .current_dir(&fixture.workspace_root)
+                .env("SUBSTRATE_WORLD_SOCKET", &socket_path)
+                .args([
+                    "agent",
+                    "start",
+                    "--backend",
+                    "cli:codex-world",
+                    "--scope",
+                    "world",
+                    "--prompt",
+                    "hello",
+                    "--json",
+                ])
+                .output()
+                .expect("run public world start");
+            let guard = records.lock().expect("lock world-service records");
+            assert_eq!(
+                guard.persistent_start_sessions.len(),
+                1,
+                "world-scoped root start must open exactly one shared-world session: {guard:#?}"
+            );
+            assert_eq!(
             guard.member_dispatch_requests.len(),
             0,
             "world-scoped root start must not create a first world-member conversation: {guard:#?}"
         );
-        assert_eq!(
+            assert_eq!(
             guard.execute_cancel_requests.len(),
             0,
             "world-scoped root start must not bootstrap and cancel a temporary world member: {guard:#?}"
         );
-        drop(guard);
-        output
-    };
+            drop(guard);
+            output
+        };
 
-    #[cfg(not(target_os = "linux"))]
-    let output = fixture.run(&[
-        "agent",
-        "start",
-        "--backend",
-        "cli:codex-world",
-        "--scope",
-        "world",
-        "--prompt",
-        "hello",
-        "--json",
-    ]);
-    #[cfg(not(target_os = "linux"))]
-    {
-        assert_eq!(
-            output.status.code(),
-            Some(2),
-            "non-Linux world-scoped root start must fail closed: {output:?}"
-        );
-        let stderr = stderr_text(&output);
-        assert!(
-            stderr.contains("unsupported_platform_or_posture"),
-            "non-Linux world-scoped root start must keep the frozen classifier: {stderr}"
-        );
-        assert!(
-            stderr.contains("supported on Linux only"),
-            "non-Linux world-scoped root start must explain the Linux-first rollout: {stderr}"
-        );
-        return;
-    }
+        #[cfg(not(target_os = "linux"))]
+        let output = fixture.run(&[
+            "agent",
+            "start",
+            "--backend",
+            "cli:codex-world",
+            "--scope",
+            "world",
+            "--prompt",
+            "hello",
+            "--json",
+        ]);
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(
+                output.status.code(),
+                Some(2),
+                "non-Linux world-scoped root start must fail closed: {output:?}"
+            );
+            let stderr = stderr_text(&output);
+            assert!(
+                stderr.contains("unsupported_platform_or_posture"),
+                "non-Linux world-scoped root start must keep the frozen classifier: {stderr}"
+            );
+            assert!(
+                stderr.contains("supported on Linux only"),
+                "non-Linux world-scoped root start must explain the Linux-first rollout: {stderr}"
+            );
+            return;
+        }
 
-    #[cfg(target_os = "linux")]
-    {
-        assert!(
+        #[cfg(target_os = "linux")]
+        {
+            assert!(
             output.status.success(),
             "world-scoped root start must succeed through the host-first startup path: {output:?}"
         );
-        let start_records = parse_ndjson_output(&output);
-        let start_accepted = find_ndjson_record(&start_records, "accepted");
-        let start_json = find_ndjson_record(&start_records, "completed");
-        assert_eq!(
+            let start_records = parse_ndjson_output(&output);
+            let start_accepted = find_ndjson_record(&start_records, "accepted");
+            let start_json = find_ndjson_record(&start_records, "completed");
+            assert_eq!(
             start_records
                 .first()
                 .and_then(|record| record.get("kind"))
@@ -12069,204 +12493,207 @@ fn public_root_start_world_scope_starts_attached_host_session_with_world_binding
             Some("accepted"),
             "world-scoped root start must stream acceptance before completion: {start_records:?}"
         );
-        assert_eq!(
-            start_accepted.get("backend_id").and_then(Value::as_str),
-            Some("cli:codex-world")
-        );
-        assert_eq!(
-            start_accepted.get("scope").and_then(Value::as_str),
-            Some("world")
-        );
-        assert_eq!(
-            start_json.get("action").and_then(Value::as_str),
-            Some("start")
-        );
-        assert_eq!(
-            start_json.get("backend_id").and_then(Value::as_str),
-            Some("cli:codex-world")
-        );
-        assert_eq!(
-            start_json.get("turn_outcome").and_then(Value::as_str),
-            Some("success")
-        );
-        assert_eq!(
-            start_json.get("session_posture").and_then(Value::as_str),
-            Some("active")
-        );
-        assert_eq!(
-            start_json.get("state").and_then(Value::as_str),
-            Some("active")
-        );
-        assert_empty_warnings(start_json);
+            assert_eq!(
+                start_accepted.get("backend_id").and_then(Value::as_str),
+                Some("cli:codex-world")
+            );
+            assert_eq!(
+                start_accepted.get("scope").and_then(Value::as_str),
+                Some("world")
+            );
+            assert_eq!(
+                start_json.get("action").and_then(Value::as_str),
+                Some("start")
+            );
+            assert_eq!(
+                start_json.get("backend_id").and_then(Value::as_str),
+                Some("cli:codex-world")
+            );
+            assert_eq!(
+                start_json.get("turn_outcome").and_then(Value::as_str),
+                Some("success")
+            );
+            assert_eq!(
+                start_json.get("session_posture").and_then(Value::as_str),
+                Some("active")
+            );
+            assert_eq!(
+                start_json.get("state").and_then(Value::as_str),
+                Some("active")
+            );
+            assert_empty_warnings(start_json);
 
-        let orchestration_session_id = start_json["orchestration_session_id"]
-            .as_str()
-            .expect("start session id");
-        let participant_id = start_json["participant_id"]
-            .as_str()
-            .expect("start participant id");
-        let persisted_session = fixture.load_orchestration_session(orchestration_session_id);
-        assert_eq!(
-            persisted_session.get("state").and_then(Value::as_str),
-            Some("active")
-        );
-        assert_eq!(
-            persisted_session.get("posture").and_then(Value::as_str),
-            Some("active_attached")
-        );
-        assert_eq!(
-            persisted_session
-                .get("active_session_handle_id")
-                .and_then(Value::as_str),
-            Some(participant_id)
-        );
-        assert_eq!(
-            persisted_session
-                .get("attached_participant_id")
-                .and_then(Value::as_str),
-            Some(participant_id)
-        );
-        assert!(
-            persisted_session
-                .get("shell_owner_pid")
-                .and_then(Value::as_u64)
-                .is_some_and(|pid| pid > 0),
-            "world-scoped root start must persist a live host owner pid: {persisted_session}"
-        );
-        assert_eq!(
-            persisted_session
-                .pointer("/host_attach_contract/execution_scope")
-                .and_then(Value::as_str),
-            Some("host")
-        );
-        assert_eq!(
-            persisted_session
-                .pointer("/host_attach_contract/attach_launch_knobs/host_execution_client_start")
-                .and_then(Value::as_str),
-            Some("start_now")
-        );
-        assert_eq!(
-            persisted_session
-                .pointer("/host_attach_contract/continuity_uaa_session_id")
-                .and_then(Value::as_str),
-            Some("thread-test")
-        );
-        assert_eq!(
-            persisted_session
-                .pointer("/startup_prompt/state")
-                .and_then(Value::as_str),
-            Some("completed")
-        );
-        assert_eq!(
+            let orchestration_session_id = start_json["orchestration_session_id"]
+                .as_str()
+                .expect("start session id");
+            let participant_id = start_json["participant_id"]
+                .as_str()
+                .expect("start participant id");
+            let persisted_session = fixture.load_orchestration_session(orchestration_session_id);
+            assert_eq!(
+                persisted_session.get("state").and_then(Value::as_str),
+                Some("active")
+            );
+            assert_eq!(
+                persisted_session.get("posture").and_then(Value::as_str),
+                Some("active_attached")
+            );
+            assert_eq!(
+                persisted_session
+                    .get("active_session_handle_id")
+                    .and_then(Value::as_str),
+                Some(participant_id)
+            );
+            assert_eq!(
+                persisted_session
+                    .get("attached_participant_id")
+                    .and_then(Value::as_str),
+                Some(participant_id)
+            );
+            assert!(
+                persisted_session
+                    .get("shell_owner_pid")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|pid| pid > 0),
+                "world-scoped root start must persist a live host owner pid: {persisted_session}"
+            );
+            assert_eq!(
+                persisted_session
+                    .pointer("/host_attach_contract/execution_scope")
+                    .and_then(Value::as_str),
+                Some("host")
+            );
+            assert_eq!(
+                persisted_session
+                    .pointer(
+                        "/host_attach_contract/attach_launch_knobs/host_execution_client_start"
+                    )
+                    .and_then(Value::as_str),
+                Some("start_now")
+            );
+            assert_eq!(
+                persisted_session
+                    .pointer("/host_attach_contract/continuity_uaa_session_id")
+                    .and_then(Value::as_str),
+                Some("thread-test")
+            );
+            assert_eq!(
+                persisted_session
+                    .pointer("/startup_prompt/state")
+                    .and_then(Value::as_str),
+                Some("completed")
+            );
+            assert_eq!(
             persisted_session.get("world_id").and_then(Value::as_str),
             Some("wld_stub_0001"),
             "linux world-scoped root start must persist the authoritative world_id from the shared-world launch seam"
         );
-        assert_eq!(
+            assert_eq!(
             persisted_session.get("world_generation").and_then(Value::as_u64),
             Some(0),
             "linux world-scoped root start must persist the authoritative world_generation from the shared-world launch seam"
         );
-        let participant_files = {
-            let participants_dir = fixture
-                .substrate_home
-                .join("run/agent-hub/sessions")
-                .join(orchestration_session_id)
-                .join("participants");
-            fs::read_dir(&participants_dir)
-                .ok()
-                .map(|entries| {
-                    entries
-                        .filter_map(Result::ok)
-                        .filter(|entry| {
-                            entry.path().extension().and_then(|value| value.to_str())
-                                == Some("json")
-                        })
-                        .count()
-                })
-                .unwrap_or(0)
-        };
-        assert_eq!(
+            let participant_files = {
+                let participants_dir = fixture
+                    .substrate_home
+                    .join("run/agent-hub/sessions")
+                    .join(orchestration_session_id)
+                    .join("participants");
+                fs::read_dir(&participants_dir)
+                    .ok()
+                    .map(|entries| {
+                        entries
+                            .filter_map(Result::ok)
+                            .filter(|entry| {
+                                entry.path().extension().and_then(|value| value.to_str())
+                                    == Some("json")
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0)
+            };
+            assert_eq!(
             participant_files, 1,
             "linux world-scoped root start must persist exactly one host orchestrator participant"
         );
-        let participants =
-            session_participant_manifests(&fixture.substrate_home, orchestration_session_id);
-        assert_eq!(
-            participants.len(),
-            1,
-            "expected exactly one persisted host orchestrator manifest"
-        );
-        let participant = &participants[0];
-        assert_eq!(
-            participant.get("role").and_then(Value::as_str),
-            Some("orchestrator")
-        );
-        assert_eq!(
-            participant
-                .pointer("/execution/scope")
-                .and_then(Value::as_str),
-            Some("host")
-        );
-        assert_eq!(
-            participant.get("backend_id").and_then(Value::as_str),
-            Some("cli:codex-host")
-        );
-        assert_ne!(
-            participant.get("state").and_then(Value::as_str),
-            Some("stopped"),
-            "host-first root start must leave the retained orchestrator live"
-        );
-        assert_eq!(
-            participant
-                .pointer("/internal/uaa_session_id")
-                .and_then(Value::as_str),
-            Some("thread-test")
-        );
-        let start_args = fixture.read_fake_codex_args(1);
-        assert!(
+            let participants =
+                session_participant_manifests(&fixture.substrate_home, orchestration_session_id);
+            assert_eq!(
+                participants.len(),
+                1,
+                "expected exactly one persisted host orchestrator manifest"
+            );
+            let participant = &participants[0];
+            assert_eq!(
+                participant.get("role").and_then(Value::as_str),
+                Some("orchestrator")
+            );
+            assert_eq!(
+                participant
+                    .pointer("/execution/scope")
+                    .and_then(Value::as_str),
+                Some("host")
+            );
+            assert_eq!(
+                participant.get("backend_id").and_then(Value::as_str),
+                Some("cli:codex-host")
+            );
+            assert_ne!(
+                participant.get("state").and_then(Value::as_str),
+                Some("stopped"),
+                "host-first root start must leave the retained orchestrator live"
+            );
+            assert_eq!(
+                participant
+                    .pointer("/internal/uaa_session_id")
+                    .and_then(Value::as_str),
+                Some("thread-test")
+            );
+            let start_args = fixture.read_fake_codex_args(1);
+            assert!(
             start_args.iter().any(|arg| arg == "exec"),
             "world-scoped root start must still launch the host orchestrator through exec: {start_args:?}"
         );
-        assert!(
+            assert!(
             !start_args.iter().any(|arg| arg == "resume"),
             "world-scoped root start must not resume a pre-existing host session: {start_args:?}"
         );
-        let start_stdin = fixture.read_fake_codex_stdin(1);
-        assert!(
+            let start_stdin = fixture.read_fake_codex_stdin(1);
+            assert!(
             start_stdin.contains("hello"),
             "the inaugural prompt must ride the host orchestrator startup exec stdin payload: {start_stdin:?}"
         );
-        let turn_output = fixture
-            .command()
-            .current_dir(&fixture.workspace_root)
-            .args([
-                "agent",
-                "turn",
-                "--session",
-                orchestration_session_id,
-                "--backend",
-                "cli:codex-world",
-                "--prompt",
-                "next",
-                "--json",
-            ])
-            .output()
-            .expect("run pre-attach public world turn");
-        assert_eq!(
+            let turn_output = fixture
+                .command()
+                .current_dir(&fixture.workspace_root)
+                .args([
+                    "agent",
+                    "turn",
+                    "--session",
+                    orchestration_session_id,
+                    "--backend",
+                    "cli:codex-world",
+                    "--prompt",
+                    "next",
+                    "--json",
+                ])
+                .output()
+                .expect("run pre-attach public world turn");
+            assert_eq!(
             turn_output.status.code(),
             Some(2),
             "world follow-up must fail closed until the host allocates a world backend slot: {turn_output:?}"
         );
-        let turn_stderr = stderr_text(&turn_output);
-        assert!(
-            turn_stderr.contains("backend_not_in_session"),
-            "world follow-up must fail because no world member slot exists yet: {turn_stderr}"
-        );
-        assert!(
+            let turn_stderr = stderr_text(&turn_output);
+            assert!(
+                turn_stderr.contains("backend_not_in_session"),
+                "world follow-up must fail because no world member slot exists yet: {turn_stderr}"
+            );
+            assert!(
             !turn_stderr.contains("born_unattached"),
             "host-first world start must not report the old born_unattached posture: {turn_stderr}"
         );
+        }
     }
 }
 
