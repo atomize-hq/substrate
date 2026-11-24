@@ -608,6 +608,7 @@ impl AgentControlFixture {
         )
     }
 
+    #[cfg(not(target_os = "linux"))]
     fn load_obligation(&self, orchestration_session_id: &str, obligation_id: &str) -> Value {
         read_json_file(&canonical_obligation_path(
             &self.substrate_home,
@@ -1518,6 +1519,7 @@ fn canonical_participant_manifest_path(
         .join(format!("{participant_id}.json"))
 }
 
+#[cfg(not(target_os = "linux"))]
 fn canonical_obligation_path(
     substrate_home: &Path,
     orchestration_session_id: &str,
@@ -2148,6 +2150,7 @@ fn host_attach_contract_manifest(
     })
 }
 
+#[cfg(not(target_os = "linux"))]
 struct ObligationRecordSpec<'a> {
     orchestration_session_id: &'a str,
     obligation_id: &'a str,
@@ -2159,6 +2162,7 @@ struct ObligationRecordSpec<'a> {
     ts: &'a str,
 }
 
+#[cfg(not(target_os = "linux"))]
 fn write_obligation_record(fixture: &AgentControlFixture, spec: ObligationRecordSpec<'_>) {
     write_json_file(
         &canonical_obligation_path(
@@ -6019,249 +6023,312 @@ fn public_reattach_control_only_uses_original_selection_without_provider_submiss
 #[cfg(target_os = "linux")]
 #[test]
 #[serial]
-fn public_reattach_applies_hsa_attach_and_preserves_auto_attach_bookkeeping() {
-    let fixture = AgentControlFixture::new();
+fn public_reattach_preserves_current_hsa_transition_bookkeeping() {
+    // Manual DirectHost Attach preserves HSA transition bookkeeping. Its
+    // pending inbox belongs to authenticated Resume settlement; ordinary
+    // auto-attach refuses before claims and has separate contract coverage.
+    use std::os::unix::fs::FileTypeExt as _;
+
+    let fixture = AgentControlFixture::new_with_fake_codex(
+        write_fake_codex_script_with_held_stop_transport_turn,
+    );
     fixture.init_workspace();
     fixture.write_runtime_inventory(false);
-
-    let start_output = fixture.run(&[
+    admit_controlled_gateway_fixture(&fixture, true);
+    let start = fixture.run(&[
         "agent",
         "start",
         "--backend",
         "cli:codex-host",
         "--prompt",
-        "establish durable reattach continuity",
+        "establish current authoritative Attach bookkeeping",
         "--json",
     ]);
-    assert!(
-        start_output.status.success(),
-        "setup public Start must durably settle: {start_output:?}"
-    );
-    let start_records = parse_ndjson_output(&start_output);
-    let start = find_ndjson_record(&start_records, "completed");
-    let orchestration_session_id = start["orchestration_session_id"]
+    assert!(start.status.success(), "genuine settled Start: {start:?}");
+    let records = parse_ndjson_output(&start);
+    let completed = find_ndjson_record(&records, "completed");
+    let session = completed["orchestration_session_id"]
         .as_str()
-        .expect("Start session id")
+        .unwrap()
         .to_string();
-    let source_participant_id = start["participant_id"]
-        .as_str()
-        .expect("Start participant id")
-        .to_string();
-    let settled_start = fixture.load_hsa_authority(&orchestration_session_id);
-    assert_eq!(
-        settled_start
-            .pointer("/lifecycle_posture/kind")
-            .and_then(Value::as_str),
-        Some("ParkedResumable")
-    );
-
-    // Preserve the compatibility-only auto-attach projection around the HSA
-    // route without allowing it to authorize the Attach transition.
-    let ts = "2026-08-29T00:00:00Z";
-    write_parked_orchestration_session(
-        &fixture,
-        "codex",
-        &orchestration_session_id,
-        &source_participant_id,
-        ts,
-    );
-    write_runtime_participant(
-        &fixture,
-        &source_participant_id,
-        "codex",
-        &orchestration_session_id,
-        "running",
-        false,
-        Some("thread-test"),
-        None,
-        ts,
-    );
-    write_obligation_record(
-        &fixture,
-        ObligationRecordSpec {
-            orchestration_session_id: &orchestration_session_id,
-            obligation_id: "obl_claimed",
-            kind: "blocked",
-            attach_state: "claimed",
-            attach_attempt_count: 1,
-            attach_claim_owner: Some("router::local"),
-            attach_completion_reason: None,
-            ts,
-        },
-    );
-    write_obligation_record(
-        &fixture,
-        ObligationRecordSpec {
-            orchestration_session_id: &orchestration_session_id,
-            obligation_id: "obl_sibling",
-            kind: "follow_up_required",
-            attach_state: "eligible",
-            attach_attempt_count: 0,
-            attach_claim_owner: None,
-            attach_completion_reason: None,
-            ts,
-        },
-    );
-
-    let reattach_args = [
-        "agent",
-        "reattach",
-        "--session",
-        orchestration_session_id.as_str(),
-        "--json",
-    ];
-    let first_reattach = fixture.spawn(&reattach_args);
-    let second_reattach = fixture.spawn(&reattach_args);
-    let reattach_outputs = [
-        first_reattach
-            .wait_with_output()
-            .expect("wait for first concurrent public reattach"),
-        second_reattach
-            .wait_with_output()
-            .expect("wait for second concurrent public reattach"),
-    ];
-    let successful_reattach_outputs = reattach_outputs
-        .iter()
-        .filter(|output| output.status.success())
-        .collect::<Vec<_>>();
-    assert!(
-        !successful_reattach_outputs.is_empty(),
-        "one HSA-authorized concurrent public reattach must succeed: {reattach_outputs:?}"
-    );
-    let reattach = parse_json_output(successful_reattach_outputs[0]);
-    let target_participant_id = reattach["participant_id"]
-        .as_str()
-        .expect("Attach target participant")
-        .to_string();
-    for duplicate_success in successful_reattach_outputs.iter().skip(1) {
-        let duplicate = parse_json_output(duplicate_success);
-        assert_eq!(
-            duplicate.get("participant_id").and_then(Value::as_str),
-            Some(target_participant_id.as_str()),
-            "concurrent exact retry must join the same HSA Attach target"
-        );
-    }
-    assert_ne!(target_participant_id, source_participant_id);
-
-    let hsa_root = read_json_file(
+    let parked = fixture.load_hsa_authority(&session);
+    assert_eq!(parked["lifecycle_posture"]["kind"], "ParkedResumable");
+    let before = read_json_file(
         &fixture
             .substrate_home
             .join("authority-v1/state-root-v1.json"),
     );
-    let attach_intents = hsa_root
-        .get("successor_transition_intent_map")
-        .and_then(Value::as_object)
-        .expect("HSA successor map")
-        .values()
-        .filter(|intent| intent.pointer("/mode/kind").and_then(Value::as_str) == Some("Attach"))
-        .collect::<Vec<_>>();
-    assert_eq!(attach_intents.len(), 1, "exactly one HSA Attach intent");
-    let attach = attach_intents[0];
-    let attach_intent_id = attach
-        .get("intent_id")
-        .and_then(Value::as_str)
-        .expect("Attach intent id");
-    assert_eq!(
-        attach
-            .get("target_authoritative_participant_id")
-            .and_then(Value::as_str),
-        Some(target_participant_id.as_str())
-    );
-    assert_eq!(
-        attach
-            .pointer("/authority_precondition/value/authority_revision")
-            .and_then(Value::as_u64),
-        Some(3),
-        "Attach must consume the exact settled Start revision"
-    );
-    assert_eq!(
-        attach
-            .pointer("/state/value/startup_ownership/kind")
-            .and_then(Value::as_str),
-        Some("Accepted"),
-        "Attach success requires target actor ownership acceptance"
-    );
-    let current = fixture.load_hsa_authority(&orchestration_session_id);
-    assert_eq!(
-        current
-            .pointer("/lifecycle_posture/kind")
-            .and_then(Value::as_str),
-        Some("ActiveAttached")
-    );
-    assert_eq!(
-        current.get("authority_revision").and_then(Value::as_u64),
-        Some(4)
-    );
-    assert_eq!(
-        current
-            .get("active_authoritative_participant_id")
-            .and_then(Value::as_str),
-        Some(target_participant_id.as_str())
-    );
-
-    assert!(
-        !canonical_participant_manifest_path(
-            &fixture.substrate_home,
-            &orchestration_session_id,
-            &target_participant_id,
-        )
-        .exists(),
-        "HSA Attach must not persist target ownership through legacy StateStore authority writers"
-    );
-    assert!(
-        !fixture.fake_codex_args_path(2).exists(),
-        "control-only Attach must not submit a hidden provider prompt"
-    );
-    let successor_plan_path = fixture
-        .substrate_home
-        .join("runtime-control/durable-start/successor-plans")
-        .join(format!("{attach_intent_id}.json"));
-    let helper_pids = owner_helper_pids_for_plan(&successor_plan_path);
-    assert_eq!(
-        helper_pids.len(),
-        1,
-        "accepted Attach must retain exactly one helper episode for the exact plan"
-    );
-
-    for (obligation_id, expected_state) in
-        [("obl_claimed", "satisfied"), ("obl_sibling", "superseded")]
-    {
-        let obligation = fixture.load_obligation(&orchestration_session_id, obligation_id);
+    // Current HSA-only Attach preserves its actual Start records. Compatibility
+    // auto-attach obligations cannot be injected into this activated namespace.
+    let bookkeeping = |root: &Value| {
+        json!({
+            "start_transaction_map": root["start_transaction_map"],
+            "transition_intent_map": root["transition_intent_map"],
+            "issuer_request_index": root["issuer_request_index"],
+            "application_journal": root["application_journal"],
+        })
+    };
+    let original_bookkeeping = bookkeeping(&before);
+    for key in [
+        "start_transaction_map",
+        "transition_intent_map",
+        "issuer_request_index",
+        "application_journal",
+    ] {
         assert_eq!(
-            obligation.get("attach_state").and_then(Value::as_str),
-            Some(expected_state)
-        );
-        assert_eq!(
-            obligation
-                .get("attach_completion_reason")
-                .and_then(Value::as_str),
-            Some("session_attach_restored_by_manual_reattach")
+            original_bookkeeping[key].as_object().unwrap().len(),
+            1,
+            "bookkeeping must be produced by a nonempty real Start: {key}"
         );
     }
-
-    let duplicate = fixture.run(&[
+    let source_refs = parked["internal_resume_handle_refs"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let source_objects = source_refs
+        .iter()
+        .map(|reference| fixture.load_hsa_object(reference))
+        .collect::<Vec<_>>();
+    assert_eq!(source_objects.len(), 2);
+    assert_eq!(
+        source_objects
+            .iter()
+            .filter(|handle| handle["state"]["kind"] == "Registered")
+            .count(),
+        1
+    );
+    assert_eq!(
+        source_objects
+            .iter()
+            .filter(|handle| handle["state"]["kind"] == "Settled")
+            .count(),
+        1
+    );
+    println!(
+        "CURRENT_HSA_REATTACH_BOOKKEEPING_BEFORE {}",
+        json!({
+            "root":before,"authority":parked,"source_refs":source_refs,"source_objects":source_objects,
+        })
+    );
+    let provider_inputs = vec![(
+        fs::read(fixture.fake_codex_args_path(1)).unwrap(),
+        fs::read(fixture.fake_codex_stdin_path(1)).unwrap(),
+    )];
+    let mut episode = CurrentHsaStopEpisode {
+        fixture,
+        session,
+        active: Value::Null,
+        active_root_revision: 0,
+        endpoint: PathBuf::new(),
+        original_identity: (0, 0),
+        backup: None,
+        injected_identity: None,
+        explicit_cleanup_complete: false,
+        provider_inputs,
+        turn: None,
+    };
+    let args = [
         "agent",
         "reattach",
         "--session",
-        &orchestration_session_id,
+        episode.session.as_str(),
         "--json",
-    ]);
+    ];
+    let first = episode.fixture.spawn(&args);
+    let second = episode.fixture.spawn(&args);
+    let outputs = [
+        first.wait_with_output().unwrap(),
+        second.wait_with_output().unwrap(),
+    ];
+    let successes = outputs
+        .iter()
+        .filter(|output| output.status.success())
+        .collect::<Vec<_>>();
     assert!(
-        !duplicate.status.success(),
-        "current ActiveAttached HSA authority must reject duplicate Attach: {duplicate:?}"
+        !successes.is_empty(),
+        "one concurrent Attach must succeed: {outputs:?}"
     );
-    assert!(
-        !fixture.fake_codex_args_path(2).exists(),
-        "rejected duplicate Attach must not launch a provider"
+    let response = parse_json_output(successes[0]);
+    assert_eq!(response["action"], "reattach");
+    assert_eq!(response["state"], "active");
+    let target = response["participant_id"].as_str().unwrap();
+    assert_ne!(
+        response["participant_id"],
+        parked["active_authoritative_participant_id"]
+    );
+    for output in successes.iter().skip(1) {
+        assert_eq!(parse_json_output(output)["participant_id"], target);
+    }
+    episode.active = episode.fixture.load_hsa_authority(&episode.session);
+    assert_eq!(
+        episode.active["lifecycle_posture"]["kind"],
+        "ActiveAttached"
     );
     assert_eq!(
-        owner_helper_pids_for_plan(&successor_plan_path),
-        helper_pids,
-        "completed Attach retry must not spawn a second helper or reuse stale acceptance evidence"
+        episode.active["active_authoritative_participant_id"],
+        target
     );
-    for helper_pid in helper_pids {
-        terminate_pid(helper_pid);
+    assert_eq!(
+        episode.active["authority_revision"].as_u64(),
+        Some(parked["authority_revision"].as_u64().unwrap() + 1)
+    );
+    let root = episode.root();
+    episode.active_root_revision = root["root_revision"].as_u64().unwrap();
+    assert_eq!(
+        bookkeeping(&root),
+        original_bookkeeping,
+        "Attach preserves the original committed Start journals and request indices"
+    );
+    let intents = root["successor_transition_intent_map"].as_object().unwrap();
+    assert_eq!(
+        intents.len(),
+        1,
+        "one current Attach intent under concurrent calls"
+    );
+    let attach = intents.values().next().unwrap();
+    let intent = attach["intent_id"].as_str().unwrap();
+    assert_eq!(attach["mode"]["kind"], "Attach");
+    assert_eq!(attach["state"]["kind"], "Applied");
+    assert_eq!(
+        attach["state"]["value"]["startup_ownership"]["kind"],
+        "Accepted"
+    );
+    assert_eq!(attach["input_handoff"]["kind"], "NotApplicable");
+    assert!(attach["transition_input_ref"].is_null() && attach["resume_handle_ref"].is_null());
+    assert_eq!(
+        attach["source_authoritative_participant_id"],
+        parked["active_authoritative_participant_id"]
+    );
+    assert_eq!(attach["target_authoritative_participant_id"], target);
+    assert_eq!(
+        attach["authority_precondition"]["value"]["authority_revision"],
+        parked["authority_revision"]
+    );
+    assert_eq!(
+        attach["authority_precondition"]["value"]["authority_record_commitment"],
+        current_hsa_stop_authority_commitment(&parked)
+    );
+    let requests = root["successor_issuer_request_index"].as_object().unwrap();
+    assert_eq!(requests.len(), 1);
+    let request = requests.values().next().unwrap();
+    assert!(request["issuer_request_id"].as_str().is_some());
+    assert_eq!(request["payload_commitment"]["kind"], "CanonicalSha256");
+    assert_eq!(request["intent_id"], intent);
+    assert_eq!(request["orchestration_session_id"], episode.session);
+    assert_eq!(request["issuer_request_id"], attach["issuer_request_id"]);
+    assert_eq!(request["payload_commitment"], attach["payload_commitment"]);
+    let journals = root["successor_application_journal"].as_object().unwrap();
+    assert_eq!(journals.len(), 1);
+    let journal = &journals[intent];
+    assert_eq!(journal["intent_id"], intent);
+    assert_eq!(
+        journal["initial_application"]["authority_revision_before"],
+        parked["authority_revision"]
+    );
+    assert_eq!(
+        journal["initial_application"]["authority_revision_after"],
+        episode.active["authority_revision"]
+    );
+    assert_eq!(
+        journal["initial_application"]["authority_record_commitment"],
+        current_hsa_stop_authority_commitment(&episode.active)
+    );
+    assert!(
+        journal["initial_application"]["application_result_ref"]["ref_id"]
+            .as_str()
+            .is_some()
+    );
+    assert_eq!(
+        journal["initial_application"]["application_result_ref"],
+        attach["state"]["value"]["application_result_ref"]
+    );
+    assert_eq!(
+        source_refs
+            .iter()
+            .map(|reference| episode.fixture.load_hsa_object(reference))
+            .collect::<Vec<_>>(),
+        source_objects,
+        "Attach cannot rewrite the source's immutable Registered/Settled continuation objects"
+    );
+    episode.endpoint = current_hsa_stop_endpoint(&episode.fixture, &episode.active);
+    assert!(
+        fs::symlink_metadata(&episode.endpoint)
+            .unwrap()
+            .file_type()
+            .is_socket(),
+        "genuine accepted target owner must bind its exact current endpoint"
+    );
+    episode.assert_no_replay_or_legacy();
+    let obligations = episode
+        .fixture
+        .substrate_home
+        .join("run/agent-hub/sessions")
+        .join(&episode.session)
+        .join("obligations");
+    if obligations.exists() {
+        assert_eq!(
+            fs::read_dir(&obligations).unwrap().count(),
+            0,
+            "HSA-only Attach cannot publish legacy auto-attach bookkeeping"
+        );
     }
+    println!(
+        "CURRENT_HSA_REATTACH_BOOKKEEPING_APPLIED {}",
+        json!({
+            "response":response,"authority":episode.active,"root":root,
+            "source_bookkeeping_before":original_bookkeeping,"source_bookkeeping_after":bookkeeping(&root),
+            "successful_concurrent_calls":successes.len(),"provider_inputs":episode.provider_inputs.len(),
+        })
+    );
+    let duplicate =
+        episode
+            .fixture
+            .run(&["agent", "reattach", "--session", &episode.session, "--json"]);
+    assert!(
+        duplicate.status.success(),
+        "exact retry joins the committed Attach: {duplicate:?}"
+    );
+    assert_eq!(parse_json_output(&duplicate), response);
+    let joined = episode.root();
+    assert_eq!(
+        joined, root,
+        "exact joined retry must preserve full HSA bookkeeping"
+    );
+    episode.assert_no_replay_or_legacy();
+    println!(
+        "CURRENT_HSA_REATTACH_BOOKKEEPING_JOINED {}",
+        json!({"response":parse_json_output(&duplicate),"root":joined})
+    );
+    let stop = episode
+        .fixture
+        .run(&["agent", "stop", "--session", &episode.session, "--json"]);
+    assert!(
+        stop.status.success(),
+        "close current Attach through exact public Stop: {stop:?}"
+    );
+    assert_eq!(parse_json_output(&stop)["state"], "terminal");
+    let terminal = episode.assert_terminal();
+    let closeout = episode
+        .close_owner()
+        .expect("close exact owned Attach endpoint");
+    assert!(
+        !episode.endpoint.exists(),
+        "qualified Stop disposes the accepted owner endpoint"
+    );
+    assert_eq!(
+        bookkeeping(&episode.root()),
+        original_bookkeeping,
+        "terminal cleanup retains original Start bookkeeping"
+    );
+    episode.assert_no_replay_or_legacy();
+    println!(
+        "CURRENT_HSA_REATTACH_BOOKKEEPING_CLOSED {}",
+        json!({
+            "stop":parse_json_output(&stop),"terminal_intent":terminal,"closeout":closeout,
+            "root":episode.root(),"provider_inputs":episode.provider_inputs.len(),"endpoint_absent":!episode.endpoint.exists(),
+        })
+    );
+    episode.explicit_cleanup_complete = true;
 }
 
 #[cfg(target_os = "linux")]
