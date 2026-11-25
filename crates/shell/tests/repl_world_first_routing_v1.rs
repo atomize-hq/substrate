@@ -546,12 +546,89 @@ agents:
 }
 
 #[cfg(target_os = "linux")]
-fn write_member_runtime_policy(home_substrate: &Path, require_world: bool) {
-    write_member_runtime_policy_with_member_backend(
-        home_substrate,
-        require_world,
-        "cli:codex-world",
-    );
+fn update_fixture_policy(substrate_home: &Path, update: impl FnOnce(&mut serde_yaml::Value)) {
+    let path = substrate_home.join("policy.yaml");
+    let bytes = fs::read(&path).expect("read fixture policy");
+    let mut policy = serde_yaml::from_slice(&bytes).expect("parse fixture policy");
+    update(&mut policy);
+
+    let mut output =
+        tempfile::NamedTempFile::new_in(substrate_home).expect("create private fixture policy");
+    serde_yaml::to_writer(output.as_file_mut(), &policy).expect("write fixture policy");
+    output.persist(path).expect("publish fixture policy");
+}
+
+const CODEX_HOST_AND_WORLD: &[&str] = &["cli:codex-host", "cli:codex-world"];
+const CLAUDE_HOST_AND_CODEX_WORLD: &[&str] = &["cli:claude_code-host", "cli:codex-world"];
+const DUAL_HOST_AND_CODEX_WORLD: &[&str] =
+    &["cli:claude_code-host", "cli:codex-host", "cli:codex-world"];
+
+#[cfg(target_os = "linux")]
+fn admit_native_host_fixture(substrate_home: &Path, exact_backends: &[&str]) {
+    update_fixture_policy(substrate_home, |policy| {
+        policy["world_fs"]["fail_closed"]["routing"] = serde_yaml::Value::Bool(false);
+        let allowed_agents = policy["agents"]["allowed_backends"]
+            .as_sequence_mut()
+            .expect("fixture's exact agent allowlist");
+        for backend in exact_backends {
+            let value = serde_yaml::Value::from(*backend);
+            if !allowed_agents.contains(&value) {
+                allowed_agents.push(value);
+            }
+        }
+
+        let codex = exact_backends.iter().any(|id| id.starts_with("cli:codex-"));
+        let claude = exact_backends
+            .iter()
+            .any(|id| id.starts_with("cli:claude_code-"));
+        let mut providers = Vec::new();
+        let mut protocols = Vec::new();
+        let mut auth_authorities = Vec::new();
+        let mut secrets = Vec::new();
+        if codex {
+            providers.push("openai");
+            protocols.push("openai.responses");
+            auth_authorities.push("codex_subscription");
+            secrets.extend([
+                "SUBSTRATE_LLM_BACKEND_AUTH_CLI_CODEX_ACCESS_TOKEN",
+                "SUBSTRATE_LLM_BACKEND_AUTH_CLI_CODEX_ACCOUNT_ID",
+            ]);
+        }
+        if claude {
+            providers.push("anthropic");
+            protocols.push("anthropic.messages");
+            auth_authorities.push("anthropic_api_key");
+            secrets.push("ANTHROPIC_API_KEY");
+        }
+        assert!(policy.get("llm").is_none(), "unexpected fixture LLM policy");
+        policy["llm"] = serde_yaml::to_value(serde_json::json!({
+            "allowed_backends": exact_backends,
+            "constraints": {
+                "routers": ["substrate_gateway"],
+                "providers": providers,
+                "protocols": protocols,
+                "auth_authorities": auth_authorities,
+            },
+            "secrets": { "env_allowed": secrets },
+        }))
+        .expect("encode managed gateway fixture policy");
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn admit_native_host_fixture(_substrate_home: &Path, _exact_backends: &[&str]) {}
+
+// Removing this unused domain changes the World policy snapshot and preserves
+// the Host gateway grant during the restart checks.
+#[cfg(target_os = "linux")]
+const REPL_DRIFT_DOMAIN: &str = "fixture-policy-drift.invalid";
+
+#[cfg(target_os = "linux")]
+fn set_fixture_net_allowed(substrate_home: &Path, allowed_domains: &[&str]) {
+    update_fixture_policy(substrate_home, |policy| {
+        policy["net_allowed"] =
+            serde_yaml::to_value(allowed_domains).expect("encode fixture net allowlist");
+    });
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -3021,6 +3098,8 @@ fn c3_first_start_shared_world_attach_create_is_owner_bound() {
     let fake_codex = write_fake_codex_script(temp.path());
     write_orchestrator_runtime_world_config(&substrate_home, &fake_codex, "auto_restart");
 
+    admit_native_host_fixture(&substrate_home, CODEX_HOST_AND_WORLD);
+
     let sock_temp = short_socket_dir("sub-c3ws-owner-bound-");
     let sock = sock_temp.path().join("world.sock");
     let server = ReplWorldAgentStub::start(&sock, StreamBehavior::Normal);
@@ -3072,6 +3151,8 @@ fn c3_host_orchestrator_remains_dormant_until_first_targeted_turn() {
     let (fake_codex, invocation_count_path, captured_args_dir, captured_stdin_dir) =
         write_fake_codex_script_with_invocation_log_and_stdio_capture(temp.path());
     write_host_orchestrator_runtime_world_config(&substrate_home, &fake_codex, "auto_restart");
+
+    admit_native_host_fixture(&substrate_home, &["cli:codex-host"]);
 
     let sock_temp = short_socket_dir("sub-c3ws-host-dormant-target-");
     let sock = sock_temp.path().join("world.sock");
@@ -3229,6 +3310,8 @@ fn c3_first_targeted_world_turn_uses_initial_prompt_in_member_dispatch() {
         "auto_restart",
     );
 
+    admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
+
     let sock_temp = short_socket_dir("sub-c3ws-targeted-world-initial-prompt-");
     let sock = sock_temp.path().join("world.sock");
     let server = ReplWorldAgentStub::start_with_member_dispatch_scripts(
@@ -3314,6 +3397,8 @@ fn c3_first_world_backed_command_does_not_cold_launch_member_runtime() {
         &fake_member,
         "auto_restart",
     );
+
+    admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
 
     let sock_temp = short_socket_dir("sub-c3ws-lazy-member-");
     let sock = sock_temp.path().join("world.sock");
@@ -3487,6 +3572,8 @@ fn c3_targeted_world_turn_reuses_surviving_same_backend_fork_child_after_source_
             fork_commands_allowed: false,
         },
     );
+
+    admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
 
     let sock_temp = short_socket_dir("sub-c3ws-targeted-world-fork-child-submit-");
     let backend_sock = sock_temp.path().join("backend-world.sock");
@@ -3770,6 +3857,8 @@ fn c3_targeted_world_turn_uses_typed_submit_route_without_relaunching_member() {
         },
     );
 
+    admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
+
     let sock_temp = short_socket_dir("sub-c3ws-targeted-world-submit-");
     let sock = sock_temp.path().join("world.sock");
     let server = ReplWorldAgentStub::start_with_member_dispatch_scripts(
@@ -4013,6 +4102,8 @@ fn c3_internal_toolbox_rejects_raw_world_dispatch_requests_on_runtime_endpoint()
         },
     );
 
+    admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
+
     let sock_temp = short_socket_dir("sub-c3ws-toolbox-raw-dispatch-rejected-");
     let backend_sock = sock_temp.path().join("backend-world.sock");
     let mut server = Some(ReplWorldAgentStub::start_with_member_dispatch_scripts(
@@ -4116,6 +4207,8 @@ fn c3_internal_toolbox_run_world_task_streams_registered_task_run_id_before_term
             fork_commands_allowed: false,
         },
     );
+
+    admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
 
     let sock_temp = short_socket_dir("sub-c3ws-toolbox-run-world-task-");
     let backend_sock = sock_temp.path().join("backend-world.sock");
@@ -4336,6 +4429,8 @@ fn c3_internal_toolbox_run_world_task_ephemeral_cancel_uses_registered_task_run_
             fork_commands_allowed: false,
         },
     );
+
+    admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
 
     let sock_temp = short_socket_dir("sub-c3ws-toolbox-run-world-task-cancel-");
     let backend_sock = sock_temp.path().join("backend-world.sock");
@@ -4590,6 +4685,8 @@ fn c3_internal_toolbox_run_world_task_fast_completion_still_streams_registered_t
         },
     );
 
+    admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
+
     let sock_temp = short_socket_dir("sub-c3ws-toolbox-run-world-task-fast-");
     let backend_sock = sock_temp.path().join("backend-world.sock");
     let mut server = Some(ReplWorldAgentStub::start_with_member_dispatch_scripts(
@@ -4742,6 +4839,8 @@ fn c3_internal_toolbox_control_directive_routes_rendered_prompt_to_exact_retaine
             fork_commands_allowed: false,
         },
     );
+
+    admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
 
     let sock_temp = short_socket_dir("sub-c3ws-toolbox-control-directive-");
     let backend_sock = sock_temp.path().join("backend-world.sock");
@@ -4936,6 +5035,8 @@ fn c3_internal_toolbox_progress_ack_routes_seen_progress_without_durable_side_ef
             fork_commands_allowed: false,
         },
     );
+
+    admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
 
     let sock_temp = short_socket_dir("sub-c3ws-toolbox-progress-ack-");
     let backend_sock = sock_temp.path().join("backend-world.sock");
@@ -5135,6 +5236,8 @@ fn c3_internal_toolbox_progress_ack_fail_closed_for_control_and_fork_worker_even
             fork_commands_allowed: false,
         },
     );
+
+    admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
 
     let sock_temp = short_socket_dir("sub-c3ws-toolbox-progress-ack-fail-closed-");
     let backend_sock = sock_temp.path().join("backend-world.sock");
@@ -5389,6 +5492,8 @@ fn c3_internal_toolbox_control_ack_fail_closed_for_invalid_contexts_and_out_of_s
             fork_commands_allowed: false,
         },
     );
+
+    admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
 
     let sock_temp = short_socket_dir("sub-c3ws-toolbox-control-ack-fail-closed-");
     let backend_sock = sock_temp.path().join("backend-world.sock");
@@ -5687,6 +5792,8 @@ fn c3_internal_toolbox_fork_command_reuses_retained_fork_bootstrap_with_explicit
         },
     );
 
+    admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
+
     let sock_temp = short_socket_dir("sub-c3ws-toolbox-fork-command-success-");
     let backend_sock = sock_temp.path().join("backend-world.sock");
     let proxy_sock = sock_temp.path().join("world.sock");
@@ -5896,6 +6003,8 @@ fn c3_internal_toolbox_fork_command_rejects_live_retained_worker_cap_before_deli
             fork_commands_allowed: true,
         },
     );
+
+    admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
 
     let sock_temp = short_socket_dir("sub-c3ws-toolbox-fork-command-cap-deny-");
     let backend_sock = sock_temp.path().join("backend-world.sock");
@@ -6110,6 +6219,8 @@ fn c3_internal_toolbox_fork_command_fail_closed_before_child_registration() {
             fork_commands_allowed: true,
         },
     );
+
+    admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
 
     let sock_temp = short_socket_dir("sub-c3ws-toolbox-fork-command-fail-closed-");
     let backend_sock = sock_temp.path().join("backend-world.sock");
@@ -6328,6 +6439,8 @@ fn c3_internal_toolbox_stop_world_worker_rejects_stale_attached_host_owner_befor
             fork_commands_allowed: false,
         },
     );
+
+    admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
 
     let sock_temp = short_socket_dir("sub-c3ws-toolbox-stop-stale-attached-owner-");
     let sock = sock_temp.path().join("world.sock");
@@ -6580,6 +6693,8 @@ fn c3_internal_toolbox_stop_world_worker_treats_disappearing_private_stop_delive
         },
     );
 
+    admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
+
     let sock_temp = short_socket_dir("sub-c3ws-toolbox-stop-disappearing-private-delivery-");
     let sock = sock_temp.path().join("world.sock");
     let server = ReplWorldAgentStub::start_with_member_dispatch_scripts(
@@ -6795,6 +6910,8 @@ fn c3_internal_toolbox_stop_world_worker_keeps_refused_transport_text_distinct_f
         },
     );
 
+    admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
+
     let sock_temp = short_socket_dir("sub-c3ws-toolbox-stop-refused-private-delivery-");
     let sock = sock_temp.path().join("world.sock");
     let server = ReplWorldAgentStub::start_with_member_dispatch_scripts(
@@ -6987,6 +7104,8 @@ fn c3_internal_toolbox_stop_world_worker_keeps_caller_result_failed_when_later_s
             fork_commands_allowed: false,
         },
     );
+
+    admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
 
     let sock_temp = short_socket_dir("sub-c3ws-toolbox-stop-missing-terminal-proof-");
     let sock = sock_temp.path().join("world.sock");
@@ -7194,6 +7313,9 @@ fn c3_targeted_world_turn_relaunches_exact_backend_after_world_restart() {
         "auto_restart",
     );
 
+    admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
+    set_fixture_net_allowed(&substrate_home, &[REPL_DRIFT_DOMAIN]);
+
     let sock_temp = short_socket_dir("sub-c3ws-targeted-world-relaunch-");
     let sock = sock_temp.path().join("world.sock");
     let server = ReplWorldAgentStub::start_with_member_dispatch_scripts(
@@ -7239,7 +7361,7 @@ fn c3_targeted_world_turn_relaunches_exact_backend_after_world_restart() {
         .expect("member orchestrator_participant_id")
         .to_string();
 
-    write_member_runtime_policy(&substrate_home, false);
+    set_fixture_net_allowed(&substrate_home, &[]);
     std::thread::sleep(Duration::from_millis(25));
 
     repl.send_line("::cli:codex-world second");
@@ -7362,6 +7484,8 @@ fn c3_targeted_world_turn_preserves_aliased_exact_backend_identity() {
         "codex",
         "auto_restart",
     );
+
+    admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
 
     let sock_temp = short_socket_dir("sub-c3ws-targeted-world-alias-");
     let sock = sock_temp.path().join("world.sock");
@@ -7518,6 +7642,8 @@ fn c3_targeted_host_turn_resumes_active_orchestrator_backend() {
         "auto_restart",
     );
 
+    admit_native_host_fixture(&substrate_home, DUAL_HOST_AND_CODEX_WORLD);
+
     let sock_temp = short_socket_dir("sub-c3ws-targeted-host-active-resume-");
     let sock = sock_temp.path().join("world.sock");
     let server = ReplWorldAgentStub::start(&sock, StreamBehavior::Normal);
@@ -7581,6 +7707,8 @@ fn c3_targeted_host_turn_rejects_non_active_orchestrator_backend() {
         "auto_restart",
     );
 
+    admit_native_host_fixture(&substrate_home, DUAL_HOST_AND_CODEX_WORLD);
+
     let sock_temp = short_socket_dir("sub-c3ws-targeted-host-rejects-nonactive-");
     let sock = sock_temp.path().join("world.sock");
     let server = ReplWorldAgentStub::start(&sock, StreamBehavior::Normal);
@@ -7643,6 +7771,8 @@ fn c3_same_generation_world_command_reuses_live_member_runtime() {
         &fake_member,
         "auto_restart",
     );
+
+    admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
 
     let sock_temp = short_socket_dir("sub-c3ws-member-reuse-");
     let sock = sock_temp.path().join("world.sock");
@@ -7742,6 +7872,8 @@ fn c3_targeted_codex_world_turn_after_parked_host_mismatch_remains_fail_closed()
         &fake_member,
         "auto_restart",
     );
+
+    admit_native_host_fixture(&substrate_home, CODEX_HOST_AND_WORLD);
 
     let sock_temp = short_socket_dir("sub-c3ws-parked-host-targeted-world-mismatch-");
     let sock = sock_temp.path().join("world.sock");
@@ -7855,6 +7987,8 @@ fn c3_targeted_codex_host_turn_resumes_same_session_after_implicit_pty_on_parked
         &fake_member,
         "auto_restart",
     );
+
+    admit_native_host_fixture(&substrate_home, CODEX_HOST_AND_WORLD);
 
     let sock_temp = short_socket_dir("sub-c3ws-parked-host-resume-after-implicit-pty-");
     let sock = sock_temp.path().join("world.sock");
@@ -8028,6 +8162,8 @@ fn c3_startup_drift_before_first_command_retains_persisted_startup_context() {
 
     let parent_cwd = temp.path().to_string_lossy().into_owned();
 
+    admit_native_host_fixture(&substrate_home, CODEX_HOST_AND_WORLD);
+
     let sock_temp = short_socket_dir("sub-c3ws-startup-context-");
     let sock = sock_temp.path().join("world.sock");
     let server = ReplWorldAgentStub::start_with_first_ready_cwd_override(
@@ -8074,6 +8210,9 @@ fn c3_parent_binding_persists_before_world_restarted_publishes() {
     let fake_codex = write_fake_codex_script(temp.path());
     write_orchestrator_runtime_world_config(&substrate_home, &fake_codex, "auto_restart");
 
+    admit_native_host_fixture(&substrate_home, CODEX_HOST_AND_WORLD);
+    set_fixture_net_allowed(&substrate_home, &[REPL_DRIFT_DOMAIN]);
+
     let sock_temp = short_socket_dir("sub-c3ws-world-restarted-binding-");
     let sock = sock_temp.path().join("world.sock");
     let server = ReplWorldAgentStub::start(&sock, StreamBehavior::Normal);
@@ -8093,7 +8232,7 @@ fn c3_parent_binding_persists_before_world_restarted_publishes() {
     repl.wait_for_output("first", Duration::from_secs(3))
         .expect("first command output");
 
-    write_policy(&substrate_home, false);
+    set_fixture_net_allowed(&substrate_home, &[]);
     std::thread::sleep(Duration::from_millis(25));
 
     repl.send_line("echo second");
@@ -8167,6 +8306,9 @@ fn c3_fail_closed_drift_repersists_binding_before_world_restart_required_publish
     let fake_codex = write_fake_codex_script(temp.path());
     write_orchestrator_runtime_world_config(&substrate_home, &fake_codex, "fail_closed");
 
+    admit_native_host_fixture(&substrate_home, CODEX_HOST_AND_WORLD);
+    set_fixture_net_allowed(&substrate_home, &[REPL_DRIFT_DOMAIN]);
+
     let sock_temp = short_socket_dir("sub-c3ws-world-restart-required-binding-");
     let sock = sock_temp.path().join("world.sock");
     let server = ReplWorldAgentStub::start(&sock, StreamBehavior::Normal);
@@ -8186,7 +8328,7 @@ fn c3_fail_closed_drift_repersists_binding_before_world_restart_required_publish
     repl.wait_for_output("first", Duration::from_secs(3))
         .expect("first command output");
 
-    write_policy(&substrate_home, false);
+    set_fixture_net_allowed(&substrate_home, &[]);
     std::thread::sleep(Duration::from_millis(25));
 
     repl.send_line("echo second");
@@ -8251,6 +8393,9 @@ fn c3_world_restart_invalidates_stale_member_generation_before_publish() {
     let fake_codex = write_fake_codex_script(temp.path());
     write_orchestrator_runtime_world_config(&substrate_home, &fake_codex, "auto_restart");
 
+    admit_native_host_fixture(&substrate_home, CODEX_HOST_AND_WORLD);
+    set_fixture_net_allowed(&substrate_home, &[REPL_DRIFT_DOMAIN]);
+
     let sock_temp = short_socket_dir("sub-c3ws-world-restart-invalidates-stale-members-");
     let sock = sock_temp.path().join("world.sock");
     let server = ReplWorldAgentStub::start(&sock, StreamBehavior::Normal);
@@ -8295,7 +8440,7 @@ fn c3_world_restart_invalidates_stale_member_generation_before_publish() {
         );
     }
 
-    write_policy(&substrate_home, false);
+    set_fixture_net_allowed(&substrate_home, &[]);
     std::thread::sleep(Duration::from_millis(25));
 
     repl.send_line("echo second");
@@ -8364,6 +8509,9 @@ fn c3_world_restart_launches_live_member_replacement_on_new_generation() {
         "auto_restart",
     );
 
+    admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
+    set_fixture_net_allowed(&substrate_home, &[REPL_DRIFT_DOMAIN]);
+
     let sock_temp = short_socket_dir("sub-c3ws-live-member-replacement-");
     let sock = sock_temp.path().join("world.sock");
     let server = ReplWorldAgentStub::start_with_member_dispatch_scripts(
@@ -8410,7 +8558,7 @@ fn c3_world_restart_launches_live_member_replacement_on_new_generation() {
         .expect("member orchestrator_participant_id")
         .to_string();
 
-    write_member_runtime_policy(&substrate_home, false);
+    set_fixture_net_allowed(&substrate_home, &[]);
     std::thread::sleep(Duration::from_millis(25));
 
     repl.send_line("echo second");
@@ -8504,6 +8652,9 @@ fn c3_world_restart_failed_member_replacement_leaves_honest_absence() {
         "auto_restart",
     );
 
+    admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
+    set_fixture_net_allowed(&substrate_home, &[REPL_DRIFT_DOMAIN]);
+
     let sock_temp = short_socket_dir("sub-c3ws-failed-member-replacement-");
     let sock = sock_temp.path().join("world.sock");
     let server = ReplWorldAgentStub::start_with_member_dispatch_scripts(
@@ -8541,7 +8692,7 @@ fn c3_world_restart_failed_member_replacement_leaves_honest_absence() {
         .expect("first member participant_id")
         .to_string();
 
-    write_member_runtime_policy(&substrate_home, false);
+    set_fixture_net_allowed(&substrate_home, &[]);
     std::thread::sleep(Duration::from_millis(25));
 
     repl.send_line("echo second");
@@ -8617,6 +8768,9 @@ fn c3_world_restart_missing_member_replacement_leaves_absence() {
     let fake_codex = write_fake_codex_script(temp.path());
     write_orchestrator_runtime_world_config(&substrate_home, &fake_codex, "auto_restart");
 
+    admit_native_host_fixture(&substrate_home, CODEX_HOST_AND_WORLD);
+    set_fixture_net_allowed(&substrate_home, &[REPL_DRIFT_DOMAIN]);
+
     let sock_temp = short_socket_dir("sub-c3ws-world-restart-member-absence-");
     let sock = sock_temp.path().join("world.sock");
     let server = ReplWorldAgentStub::start(&sock, StreamBehavior::Normal);
@@ -8651,7 +8805,7 @@ fn c3_world_restart_missing_member_replacement_leaves_absence() {
         0,
     );
 
-    write_policy(&substrate_home, false);
+    set_fixture_net_allowed(&substrate_home, &[]);
     std::thread::sleep(Duration::from_millis(25));
 
     repl.send_line("echo second");
@@ -8700,6 +8854,9 @@ fn c3_world_restart_replacement_generation_becomes_only_live_generation() {
     let fake_codex = write_fake_codex_script(temp.path());
     write_orchestrator_runtime_world_config(&substrate_home, &fake_codex, "auto_restart");
 
+    admit_native_host_fixture(&substrate_home, CODEX_HOST_AND_WORLD);
+    set_fixture_net_allowed(&substrate_home, &[REPL_DRIFT_DOMAIN]);
+
     let sock_temp = short_socket_dir("sub-c3ws-world-restart-member-replacement-");
     let sock = sock_temp.path().join("world.sock");
     let server = ReplWorldAgentStub::start(&sock, StreamBehavior::Normal);
@@ -8736,7 +8893,7 @@ fn c3_world_restart_replacement_generation_becomes_only_live_generation() {
         0,
     );
 
-    write_policy(&substrate_home, false);
+    set_fixture_net_allowed(&substrate_home, &[]);
     std::thread::sleep(Duration::from_millis(25));
 
     repl.send_line("echo second");
@@ -8806,6 +8963,9 @@ fn c3_world_restart_keeps_same_agent_members_in_other_sessions_isolated() {
     let fake_codex = write_fake_codex_script(temp.path());
     write_orchestrator_runtime_world_config(&substrate_home, &fake_codex, "auto_restart");
 
+    admit_native_host_fixture(&substrate_home, CODEX_HOST_AND_WORLD);
+    set_fixture_net_allowed(&substrate_home, &[REPL_DRIFT_DOMAIN]);
+
     let sock_temp = short_socket_dir("sub-c3ws-cross-session-isolation-");
     let sock = sock_temp.path().join("world.sock");
     let server = ReplWorldAgentStub::start(&sock, StreamBehavior::Normal);
@@ -8860,7 +9020,7 @@ fn c3_world_restart_keeps_same_agent_members_in_other_sessions_isolated() {
         "fixture must start with an independently live same-agent member in the other session"
     );
 
-    write_policy(&substrate_home, false);
+    set_fixture_net_allowed(&substrate_home, &[]);
     std::thread::sleep(Duration::from_millis(25));
 
     repl.send_line("echo second");
@@ -8923,6 +9083,8 @@ fn c3_bootstrap_failure_after_attach_cleans_up_world_and_parent_session_state() 
     write_profile(&project);
     let fake_codex = write_fake_codex_script_without_session_handle(temp.path());
     write_orchestrator_runtime_world_config(&substrate_home, &fake_codex, "fail_closed");
+
+    admit_native_host_fixture(&substrate_home, CODEX_HOST_AND_WORLD);
 
     let sock_temp = short_socket_dir("sub-c3ws-startup-bootstrap-cleanup-");
     let sock = sock_temp.path().join("world.sock");
