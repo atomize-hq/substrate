@@ -1856,6 +1856,51 @@ fn single_repl_session_authority(root: &Value) -> (&str, &Value) {
 }
 
 #[cfg(target_os = "linux")]
+fn repl_world_bound_host_caller(
+    substrate_home: &Path,
+    orchestration_session_id: &str,
+    backend_id: &str,
+) -> (String, String, u64) {
+    let root = read_repl_authority_root(substrate_home);
+    let (session_id, authority) = single_repl_session_authority(&root);
+    assert_eq!(session_id, orchestration_session_id);
+    assert_eq!(authority["lifecycle_posture"]["kind"], "ActiveAttached");
+    let participant_id = authority["active_authoritative_participant_id"]
+        .as_str()
+        .expect("active authoritative Host participant");
+    assert_eq!(
+        authority["authoritative_participant_lineage"],
+        serde_json::json!([participant_id])
+    );
+    let transactions = root["start_transaction_map"]
+        .as_object()
+        .expect("HSA Start transactions");
+    assert_eq!(transactions.len(), 1, "one typed Host Start");
+    let transaction = transactions
+        .values()
+        .next()
+        .expect("Host Start transaction");
+    assert_eq!(transaction["state"]["kind"], "ContinuationRegistered");
+    assert_eq!(transaction["orchestration_session_id"], session_id);
+    assert_eq!(transaction["authoritative_participant_id"], participant_id);
+    assert_eq!(transaction["backend_id"], backend_id);
+    assert_eq!(transaction["public_scope"], "host");
+
+    let binding = &authority["world_binding"];
+    let world_id = binding["world_id"].as_str().expect("attached World ID");
+    let world_generation = binding["world_generation"]
+        .as_u64()
+        .expect("attached World generation");
+    assert_eq!(transaction["world_id"], world_id);
+    assert_eq!(transaction["world_generation"], world_generation);
+    (
+        participant_id.to_owned(),
+        world_id.to_owned(),
+        world_generation,
+    )
+}
+
+#[cfg(target_os = "linux")]
 fn load_single_orchestration_session_id(substrate_home: &Path) -> String {
     let root = read_repl_authority_root(substrate_home);
     single_repl_session_authority(&root).0.to_owned()
@@ -4389,32 +4434,11 @@ fn c3_internal_toolbox_run_world_task_streams_registered_task_run_id_before_term
         toolbox_path.display()
     );
 
-    let live_participants = authoritative_live_participant_manifests_for_session(
+    let (orchestrator_participant_id, world_id, world_generation) = repl_world_bound_host_caller(
         &substrate_home,
         &orchestration_session_id,
-    );
-    let orchestrator = authoritative_live_participant_manifest_for_backend(
-        &live_participants,
         "cli:claude_code-host",
     );
-    let orchestrator_participant_id = orchestrator
-        .get("participant_id")
-        .and_then(Value::as_str)
-        .expect("orchestrator participant_id")
-        .to_string();
-    let session = read_orchestration_session(&orchestration_session_path(
-        &substrate_home,
-        &orchestration_session_id,
-    ));
-    let world_id = session
-        .get("world_id")
-        .and_then(Value::as_str)
-        .expect("session world_id")
-        .to_string();
-    let world_generation = session
-        .get("world_generation")
-        .and_then(Value::as_u64)
-        .expect("session world_generation");
 
     let mut run_response_reader = start_internal_toolbox_world_dispatch_request(
         &toolbox_path,
@@ -4611,32 +4635,11 @@ fn c3_internal_toolbox_run_world_task_ephemeral_cancel_uses_registered_task_run_
         toolbox_path.display()
     );
 
-    let live_participants = authoritative_live_participant_manifests_for_session(
+    let (orchestrator_participant_id, world_id, world_generation) = repl_world_bound_host_caller(
         &substrate_home,
         &orchestration_session_id,
-    );
-    let orchestrator = authoritative_live_participant_manifest_for_backend(
-        &live_participants,
         "cli:claude_code-host",
     );
-    let orchestrator_participant_id = orchestrator
-        .get("participant_id")
-        .and_then(Value::as_str)
-        .expect("orchestrator participant_id")
-        .to_string();
-    let session = read_orchestration_session(&orchestration_session_path(
-        &substrate_home,
-        &orchestration_session_id,
-    ));
-    let world_id = session
-        .get("world_id")
-        .and_then(Value::as_str)
-        .expect("session world_id")
-        .to_string();
-    let world_generation = session
-        .get("world_generation")
-        .and_then(Value::as_u64)
-        .expect("session world_generation");
 
     let mut run_response_reader = start_internal_toolbox_world_dispatch_request(
         &toolbox_path,
@@ -4865,32 +4868,11 @@ fn c3_internal_toolbox_run_world_task_fast_completion_still_streams_registered_t
         toolbox_path.display()
     );
 
-    let live_participants = authoritative_live_participant_manifests_for_session(
+    let (orchestrator_participant_id, world_id, world_generation) = repl_world_bound_host_caller(
         &substrate_home,
         &orchestration_session_id,
-    );
-    let orchestrator = authoritative_live_participant_manifest_for_backend(
-        &live_participants,
         "cli:claude_code-host",
     );
-    let orchestrator_participant_id = orchestrator
-        .get("participant_id")
-        .and_then(Value::as_str)
-        .expect("orchestrator participant_id")
-        .to_string();
-    let session = read_orchestration_session(&orchestration_session_path(
-        &substrate_home,
-        &orchestration_session_id,
-    ));
-    let world_id = session
-        .get("world_id")
-        .and_then(Value::as_str)
-        .expect("session world_id")
-        .to_string();
-    let world_generation = session
-        .get("world_generation")
-        .and_then(Value::as_u64)
-        .expect("session world_generation");
 
     let mut run_response_reader = start_internal_toolbox_world_dispatch_request(
         &toolbox_path,
