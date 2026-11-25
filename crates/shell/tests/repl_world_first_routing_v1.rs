@@ -1820,7 +1820,33 @@ fn start_member_turn_intercept_proxy(
     )
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn read_repl_authority_root(substrate_home: &Path) -> Value {
+    let path = substrate_home.join("authority-v1/state-root-v1.json");
+    let bytes = fs::read(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    serde_json::from_slice(&bytes).expect("parse REPL HSA root")
+}
+
+#[cfg(target_os = "linux")]
+fn single_repl_session_authority(root: &Value) -> (&str, &Value) {
+    let namespace = root["session_namespace_map"]
+        .as_object()
+        .expect("HSA sessions");
+    assert_eq!(namespace.len(), 1, "one authoritative REPL session");
+    let (session_id, entry) = namespace.iter().next().expect("HSA session");
+    assert_eq!(entry["kind"], "Authority");
+    let authority = &entry["value"];
+    assert_eq!(authority["orchestration_session_id"], *session_id);
+    (session_id, authority)
+}
+
+#[cfg(target_os = "linux")]
+fn load_single_orchestration_session_id(substrate_home: &Path) -> String {
+    let root = read_repl_authority_root(substrate_home);
+    single_repl_session_authority(&root).0.to_owned()
+}
+
+#[cfg(target_os = "macos")]
 fn load_single_orchestration_session_id(substrate_home: &Path) -> String {
     let sessions_dir = sessions_dir(substrate_home);
     let mut canonical_entries = fs::read_dir(&sessions_dir)
@@ -2191,6 +2217,25 @@ fn assert_no_persisted_host_orchestrator_state_for_interval(
 ) {
     let deadline = Instant::now() + interval;
     while Instant::now() < deadline {
+        #[cfg(target_os = "linux")]
+        match fs::read(substrate_home.join("authority-v1/state-root-v1.json")) {
+            Ok(bytes) => {
+                let root: Value = serde_json::from_slice(&bytes).expect("parse dormant HSA root");
+                for key in ["session_namespace_map", "transition_intent_map"] {
+                    assert!(
+                        root[key].as_object().is_some_and(|map| map.is_empty()),
+                        "{key} must remain empty before the first targeted Host turn"
+                    );
+                }
+                assert!(
+                    root.get("start_transaction_map")
+                        .is_none_or(|value| value.as_object().is_some_and(|map| map.is_empty())),
+                    "Start transactions must remain absent before the first targeted Host turn"
+                );
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("read dormant HSA root: {error}"),
+        }
         assert!(
             !has_any_persisted_orchestration_session(substrate_home),
             "orchestration session must remain absent before the first targeted host turn"
@@ -3112,21 +3157,8 @@ fn c3_first_start_shared_world_attach_create_is_owner_bound() {
     repl.wait_for_prompt(Duration::from_secs(2))
         .expect("initial prompt");
     launch_host_runtime_via_targeted_turn(&mut repl, "cli:codex-host");
-    let authority_path = substrate_home.join("authority-v1/state-root-v1.json");
-    let root: Value =
-        serde_json::from_slice(&fs::read(&authority_path).expect("read current HSA root"))
-            .expect("parse current HSA root");
-    let namespace = root["session_namespace_map"]
-        .as_object()
-        .expect("HSA sessions");
-    assert_eq!(namespace.len(), 1, "one authoritative REPL session");
-    let (orchestration_session_id, entry) = namespace.iter().next().expect("HSA session");
-    assert_eq!(entry["kind"], "Authority");
-    let session = &entry["value"];
-    assert_eq!(
-        session["orchestration_session_id"],
-        *orchestration_session_id
-    );
+    let root = read_repl_authority_root(&substrate_home);
+    let (orchestration_session_id, session) = single_repl_session_authority(&root);
     assert_eq!(session["world_binding"]["world_id"], "wld_stub_0001");
     assert_eq!(session["world_binding"]["world_generation"], 0);
 
@@ -3140,7 +3172,7 @@ fn c3_first_start_shared_world_attach_create_is_owner_bound() {
         .expect("Host Start transaction");
     assert_eq!(
         transaction["orchestration_session_id"],
-        *orchestration_session_id
+        orchestration_session_id
     );
     assert_eq!(transaction["backend_id"], "cli:codex-host");
     assert_eq!(transaction["public_backend_id"], "cli:codex-host");
@@ -3165,13 +3197,10 @@ fn c3_first_start_shared_world_attach_create_is_owner_bound() {
         1,
         "lazy host launch must reuse the existing REPL-owned world session instead of creating a second shared-world start: {guard:#?}"
     );
-    let root: Value =
-        serde_json::from_slice(&fs::read(authority_path).expect("read persisted HSA root"))
-            .expect("parse persisted HSA root");
+    let root = read_repl_authority_root(&substrate_home);
     assert_eq!(
-        root["session_namespace_map"][orchestration_session_id]["value"]
-            ["orchestration_session_id"],
-        *orchestration_session_id
+        single_repl_session_authority(&root).0,
+        orchestration_session_id
     );
 }
 
@@ -3234,23 +3263,79 @@ fn c3_host_orchestrator_remains_dormant_until_first_targeted_turn() {
         1,
         "first explicit targeted turn should launch the retained host runtime exactly once"
     );
-    let orchestration_session_id = load_single_orchestration_session_id(&substrate_home);
-    let live_participants = authoritative_live_participant_manifests_for_session(
-        &substrate_home,
-        &orchestration_session_id,
-    );
-    let live_host = live_participants
-        .iter()
-        .filter(|manifest| manifest.get("role").and_then(Value::as_str) == Some("orchestrator"))
-        .filter(|manifest| {
-            manifest.pointer("/execution/scope").and_then(Value::as_str) == Some("host")
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        live_host.len(),
-        1,
-        "first targeted host turn must materialize exactly one authoritative-live host participant: {live_participants:?}"
-    );
+    #[cfg(target_os = "linux")]
+    {
+        let root = read_repl_authority_root(&substrate_home);
+        let (session_id, authority) = single_repl_session_authority(&root);
+        let participant_id = authority["active_authoritative_participant_id"]
+            .as_str()
+            .expect("one active authoritative Host participant");
+        assert_eq!(authority["lifecycle_posture"]["kind"], "ActiveAttached");
+        assert_eq!(
+            authority["authoritative_participant_lineage"],
+            serde_json::json!([participant_id])
+        );
+        assert!(authority["world_binding"].is_null());
+
+        let transactions = root["start_transaction_map"]
+            .as_object()
+            .expect("HSA Start transactions");
+        assert_eq!(
+            transactions.len(),
+            1,
+            "one typed Start for the first prompt"
+        );
+        let transaction = transactions
+            .values()
+            .next()
+            .expect("Host Start transaction");
+        assert_eq!(transaction["state"]["kind"], "ContinuationRegistered");
+        assert_eq!(transaction["orchestration_session_id"], session_id);
+        assert_eq!(transaction["authoritative_participant_id"], participant_id);
+        assert_eq!(transaction["backend_id"], "cli:codex-host");
+        assert_eq!(transaction["public_scope"], "host");
+
+        let intent_id = transaction["start_intent_id"]
+            .as_str()
+            .expect("Host Start intent");
+        let descriptor_ref = &root["transition_intent_map"][intent_id]["descriptor_ref"];
+        assert_eq!(descriptor_ref["object_kind"]["kind"], "AgentDescriptor");
+        assert_eq!(descriptor_ref["schema_version"], 1);
+        let descriptor_id = descriptor_ref["ref_id"]
+            .as_str()
+            .expect("Host descriptor ref");
+        let descriptor_path = substrate_home
+            .join("authority-v1/objects/agent-descriptor/v1")
+            .join(format!("{descriptor_id}.obj"));
+        let descriptor: Value =
+            serde_json::from_slice(&fs::read(descriptor_path).expect("read Host descriptor"))
+                .expect("parse Host descriptor");
+        assert_eq!(
+            descriptor["descriptor"]["backend_id"],
+            transaction["backend_id"]
+        );
+        assert_eq!(descriptor["descriptor"]["execution_scope"]["kind"], "Host");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let orchestration_session_id = load_single_orchestration_session_id(&substrate_home);
+        let live_participants = authoritative_live_participant_manifests_for_session(
+            &substrate_home,
+            &orchestration_session_id,
+        );
+        let live_host = live_participants
+            .iter()
+            .filter(|manifest| manifest.get("role").and_then(Value::as_str) == Some("orchestrator"))
+            .filter(|manifest| {
+                manifest.pointer("/execution/scope").and_then(Value::as_str) == Some("host")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            live_host.len(),
+            1,
+            "first targeted host turn must materialize exactly one authoritative-live host participant: {live_participants:?}"
+        );
+    }
     let first_args =
         fs::read_to_string(captured_args_dir.join("1.args")).expect("read first captured args");
     assert!(
