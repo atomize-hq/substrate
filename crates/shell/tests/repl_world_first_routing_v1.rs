@@ -9309,19 +9309,24 @@ fn c3_bootstrap_failure_after_attach_cleans_up_world_and_parent_session_state() 
         "expected bootstrap failure output after world attach; output:\n{out}"
     );
 
-    let session_count = fs::read_dir(sessions_dir(&substrate_home))
-        .ok()
-        .into_iter()
-        .flat_map(|entries| entries.filter_map(Result::ok))
-        .count();
-    if session_count == 0 {
-        return;
+    let root = read_repl_authority_root(&substrate_home);
+    let sessions = root["session_namespace_map"]
+        .as_object()
+        .expect("HSA sessions");
+    assert!(sessions.len() <= 1, "at most one failed REPL session");
+    if let Some((session_id, entry)) = sessions.iter().next() {
+        let session = &entry["value"];
+        assert_eq!(session["orchestration_session_id"], session_id.as_str());
+        match entry["kind"].as_str() {
+            Some("Authority") => assert_eq!(
+                session.get("world_binding"),
+                Some(&Value::Null),
+                "failed bootstrap left a World binding on parent {session_id}"
+            ),
+            Some("StartTombstone") => (),
+            kind => panic!("failed bootstrap left unresolved session {session_id}: {kind:?}"),
+        }
     }
-
-    let orchestration_session_id = load_single_orchestration_session_id(&substrate_home);
-    let session_path = orchestration_session_path(&substrate_home, &orchestration_session_id);
-    let persisted = read_orchestration_session(&session_path);
-    assert_session_world_binding(&persisted, None, None);
 }
 
 #[test]
