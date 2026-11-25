@@ -361,7 +361,11 @@ agents:
     .expect("write agent runtime policy");
     fs::write(
         home_substrate.join("agents/codex.yaml"),
-        runtime_agent_yaml_v2("codex", "host", fake_codex, "codex"),
+        runtime_agent_inventory_yaml(
+            "codex",
+            "codex",
+            &[("host", fake_codex), ("world", fake_codex)],
+        ),
     )
     .expect("write codex agent file");
 }
@@ -431,6 +435,9 @@ fn write_orchestrator_and_exact_world_member_runtime_world_config_with_toolbox(
     on_drift: &str,
     toolbox_enabled: bool,
 ) {
+    let member_logical_id = member_agent_id
+        .strip_suffix("-world")
+        .expect("exact World agent id must end in -world");
     fs::create_dir_all(home_substrate.join("agents")).expect("create agents dir");
     if member_runtime_family == "codex" {
         install_test_world_scoped_codex_runtime(home_substrate, fake_member);
@@ -472,16 +479,16 @@ agents:
     );
     fs::write(
         home_substrate.join("agents/claude_code.yaml"),
-        runtime_agent_yaml_v2("claude_code", "host", fake_orchestrator, "claude_code"),
+        runtime_agent_inventory_yaml("claude_code", "claude_code", &[("host", fake_orchestrator)]),
     )
     .expect("write claude_code agent file");
     fs::write(
-        if member_agent_id == "codex-world" {
-            home_substrate.join("agents/codex.yaml")
-        } else {
-            home_substrate.join(format!("agents/{member_agent_id}.yaml"))
-        },
-        runtime_agent_yaml_v2("codex", "world", fake_member, member_runtime_family),
+        home_substrate.join(format!("agents/{member_logical_id}.yaml")),
+        runtime_agent_inventory_yaml(
+            member_logical_id,
+            member_runtime_family,
+            &[("world", fake_member)],
+        ),
     )
     .unwrap_or_else(|_| panic!("write {member_agent_id} agent file"));
 }
@@ -521,12 +528,19 @@ agents:
     write_member_runtime_policy_with_member_backend(home_substrate, true, "cli:codex-host");
     fs::write(
         home_substrate.join("agents/claude_code.yaml"),
-        runtime_agent_yaml_v2("claude_code", "host", fake_orchestrator, "claude_code"),
+        runtime_agent_inventory_yaml("claude_code", "claude_code", &[("host", fake_orchestrator)]),
     )
     .expect("write claude_code agent file");
     fs::write(
         home_substrate.join("agents/codex.yaml"),
-        runtime_agent_yaml_v2("codex", "host", fake_secondary_host, "codex"),
+        runtime_agent_inventory_yaml(
+            "codex",
+            "codex",
+            &[
+                ("host", fake_secondary_host),
+                ("world", fake_secondary_host),
+            ],
+        ),
     )
     .expect("write codex agent file");
 }
@@ -682,21 +696,51 @@ fn write_member_runtime_policy_with_member_backend(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn runtime_agent_yaml_v2(
+fn runtime_agent_inventory_yaml(
     agent_id: &str,
-    placement: &str,
-    binary: &Path,
     runtime_family: &str,
+    placements: &[(&str, &Path)],
 ) -> String {
-    let binary_path = if placement == "world" && runtime_family == "codex" {
-        TEST_CODEX_WORLD_GUEST_ENTRYPOINT.to_string()
-    } else {
-        binary.display().to_string()
+    let selection = match runtime_family {
+        "codex" => {
+            r#"{harness: codex, provider: openai, connection_profile: "built_in:codex-subscription", model: codex-mini-latest}"#
+        }
+        "claude_code" => {
+            r#"{harness: claude_code, provider: anthropic, connection_profile: "built_in:claude-existing", model: claude-sonnet-4-5-20250929}"#
+        }
+        _ => panic!("unsupported fixture runtime family: {runtime_family}"),
     };
-    format!(
-        "version: 2\nid: {agent_id}\nconfig:\n  kind: cli\n  enabled: true\n  protocol: substrate.agent.session\n  placements:\n    {placement}:\n      enabled: true\n      cli:\n        runtime_family: {runtime_family}\n        binary: {}\n        mode: persistent\n      capabilities:\n        session_start: true\n        session_resume: true\n        session_fork: true\n        session_stop: true\n        status_snapshot: true\n        event_stream: true\n        llm: true\n        mcp_client: false\n",
-        binary_path
-    )
+    let mut yaml = format!(
+        "version: 3\nid: {agent_id}\nconfig:\n  kind: cli\n  enabled: true\n  protocol: substrate.agent.session\n  placements:\n"
+    );
+    for &(placement, binary) in placements {
+        let binary = if placement == "world" && runtime_family == "codex" {
+            Path::new(TEST_CODEX_WORLD_GUEST_ENTRYPOINT)
+        } else {
+            binary
+        };
+        yaml.push_str(&format!(
+            r#"    {placement}:
+      enabled: true
+      selection: {selection}
+      cli:
+        runtime_family: {runtime_family}
+        binary: {}
+        mode: persistent
+      capabilities:
+        session_start: true
+        session_resume: true
+        session_fork: true
+        session_stop: true
+        status_snapshot: true
+        event_stream: true
+        llm: true
+        mcp_client: false
+"#,
+            binary.display()
+        ));
+    }
+    yaml
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -826,7 +870,7 @@ agents:
     .expect("write agent runtime policy");
     fs::write(
         home_substrate.join("agents/codex.yaml"),
-        runtime_agent_yaml_v2("codex", "host", fake_codex, "codex"),
+        runtime_agent_inventory_yaml("codex", "codex", &[("host", fake_codex)]),
     )
     .expect("write codex agent file");
 }
@@ -2734,10 +2778,10 @@ agents:
     .expect("write policy.yaml");
     fs::write(
         home_substrate.join("agents/codex.yaml"),
-        format!(
-            "version: 2\nid: codex\nconfig:\n  kind: cli\n  enabled: true\n  protocol: substrate.agent.session\n  placements:\n    host:\n      enabled: true\n      cli:\n        runtime_family: codex\n        binary: {}\n        mode: persistent\n      capabilities:\n        session_start: true\n        session_resume: true\n        session_fork: true\n        session_stop: true\n        status_snapshot: true\n        event_stream: true\n        llm: true\n        mcp_client: false\n    world:\n      enabled: true\n      cli:\n        runtime_family: codex\n        binary: {}\n        mode: persistent\n      capabilities:\n        session_start: true\n        session_resume: true\n        session_fork: true\n        session_stop: true\n        status_snapshot: true\n        event_stream: true\n        llm: true\n        mcp_client: false\n",
-            fake_host.display(),
-            TEST_CODEX_WORLD_GUEST_ENTRYPOINT,
+        runtime_agent_inventory_yaml(
+            "codex",
+            "codex",
+            &[("host", fake_host), ("world", fake_member)],
         ),
     )
     .expect("write codex dual-placement agent file");
@@ -3126,7 +3170,7 @@ fn c3_world_mode_host_orchestrator_remains_dormant_until_first_targeted_turn() {
     write_profile(&project);
     let (fake_codex, invocation_count_path, _captured_args_dir, _captured_stdin_dir) =
         write_fake_codex_script_with_invocation_log_and_stdio_capture(temp.path());
-    write_host_orchestrator_runtime_world_config(&substrate_home, &fake_codex, "auto_restart");
+    write_orchestrator_runtime_world_config(&substrate_home, &fake_codex, "auto_restart");
 
     let sock_temp = short_socket_dir("sub-c3ws-world-host-dormant-target-");
     let sock = sock_temp.path().join("world.sock");
