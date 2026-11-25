@@ -7497,6 +7497,54 @@ fn event_to_public_prompt_envelope(event: SubmittedPromptStreamEvent) -> PublicP
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn render_public_world_turn_envelope(
+    json: bool,
+    envelope: &PublicPromptEnvelope,
+) -> Result<()> {
+    PublicPromptRenderer::new(json).world_lane_render_checked(envelope)
+}
+
+/// Render only fresh, journaled ordinary World stdio; this does not assert
+/// successful delivery or establish a terminal outcome.
+#[cfg(target_os = "linux")]
+pub(crate) fn world_lane_render_fresh_stdio_v1(
+    json: bool,
+    event: crate::execution::orchestrator_world_dispatch::WorldLaneFreshStdioV1,
+) -> Result<()> {
+    use crate::execution::orchestrator_world_dispatch::WorldLaneFreshStdioV1;
+    let event = match event {
+        WorldLaneFreshStdioV1::Stdout(text) => SubmittedPromptStreamEvent::Stdout(text),
+        WorldLaneFreshStdioV1::Stderr(text) => SubmittedPromptStreamEvent::Stderr(text),
+    };
+    PublicPromptRenderer::new(json)
+        .world_lane_render_checked(&event_to_public_prompt_envelope(event))
+}
+
+/// Present an already-authenticated World member terminal and current Active
+/// HSA posture. This formatter is not a source of completion authority.
+#[cfg(target_os = "linux")]
+pub(crate) fn world_lane_render_completed_turn_v1(
+    json: bool,
+    session: &str,
+    backend: &str,
+    participant: &str,
+    exit_code: i32,
+) -> Result<()> {
+    let envelope = PublicPromptEnvelope::Completed {
+        version: 1,
+        action: PublicPromptAction::Turn,
+        orchestration_session_id: session.to_owned(),
+        backend_id: backend.to_owned(),
+        participant_id: Some(participant.to_owned()),
+        turn_outcome: turn_outcome_label(exit_code).to_owned(),
+        session_posture: PublicSessionPosture::Active,
+        state: "active".to_owned(),
+        warnings: warning_for_exit_code(exit_code).into_iter().collect(),
+    };
+    PublicPromptRenderer::new(json).world_lane_render_checked(&envelope)
+}
+
 fn scope_label(scope: AgentExecutionScope) -> &'static str {
     match scope {
         AgentExecutionScope::Host => "host",
@@ -7906,6 +7954,68 @@ impl PromptRenderOutput for StandardPromptRenderOutput {
     }
 }
 
+// Observe errors without changing the existing renderer's formatting or its
+// legacy error behavior. Short writes remain valid and are retried by write_all.
+#[cfg(target_os = "linux")]
+struct WorldLaneCheckedPromptOutput<'a, O> {
+    output: &'a mut O,
+    error: Option<io::Error>,
+}
+
+#[cfg(target_os = "linux")]
+struct WorldLaneCheckedPromptWriter<'a> {
+    output: &'a mut dyn Write,
+    error: &'a mut Option<io::Error>,
+}
+
+#[cfg(target_os = "linux")]
+impl Write for WorldLaneCheckedPromptWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let result = self.output.write(bytes);
+        match &result {
+            Ok(0) if !bytes.is_empty() && self.error.is_none() => {
+                *self.error = Some(io::Error::from(io::ErrorKind::WriteZero));
+            }
+            Err(error) if error.kind() != io::ErrorKind::Interrupted && self.error.is_none() => {
+                *self.error = Some(io::Error::new(error.kind(), error.to_string()));
+            }
+            _ => {}
+        }
+        result
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let result = self.output.flush();
+        if let Err(error) = &result {
+            if self.error.is_none() {
+                *self.error = Some(io::Error::new(error.kind(), error.to_string()));
+            }
+        }
+        result
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl<O: PromptRenderOutput> PromptRenderOutput for WorldLaneCheckedPromptOutput<'_, O> {
+    fn with_stdout<T, F>(&mut self, render: F) -> T
+    where
+        F: FnOnce(&mut dyn Write) -> T,
+    {
+        let error = &mut self.error;
+        self.output
+            .with_stdout(|output| render(&mut WorldLaneCheckedPromptWriter { output, error }))
+    }
+
+    fn with_stderr<T, F>(&mut self, render: F) -> T
+    where
+        F: FnOnce(&mut dyn Write) -> T,
+    {
+        let error = &mut self.error;
+        self.output
+            .with_stderr(|output| render(&mut WorldLaneCheckedPromptWriter { output, error }))
+    }
+}
+
 #[cfg(all(unix, test))]
 #[derive(Default)]
 struct PromptRenderBuffer {
@@ -7983,6 +8093,28 @@ impl PublicPromptRenderer {
 
     fn render(&mut self, envelope: &PublicPromptEnvelope) -> Result<()> {
         self.render_with_output(envelope, &mut StandardPromptRenderOutput)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn world_lane_render_checked(&mut self, envelope: &PublicPromptEnvelope) -> Result<()> {
+        self.world_lane_render_checked_with_output(envelope, &mut StandardPromptRenderOutput)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn world_lane_render_checked_with_output<O: PromptRenderOutput>(
+        &mut self,
+        envelope: &PublicPromptEnvelope,
+        output: &mut O,
+    ) -> Result<()> {
+        let mut checked = WorldLaneCheckedPromptOutput {
+            output,
+            error: None,
+        };
+        let outcome = self.render_with_output(envelope, &mut checked);
+        if let Some(error) = checked.error {
+            return Err(error).context("failed to render fresh World output");
+        }
+        outcome
     }
 
     fn render_start_terminal_strict(&mut self, envelope: &PublicPromptEnvelope) -> Result<()> {

@@ -72,28 +72,31 @@ source = invoke_world_tool("spawn_world_worker", dict(
     target_backend_id="cli:codex-world",
     payload=dict(prompt="task20 current effects source turn 1")), "task20-current-effects-spawn")
 write_effects_receipt("public-world-source.json", source)
-participant = source.get("participant_id") or source.get("target_participant_id")
-assert participant
-completed = invoke_world_tool("continue_world_worker", dict(
-    participant_id=participant,
-    payload=dict(prompt="task20 current effects turn 2")), "task20-current-effects-completed")
-write_effects_receipt("current-effects-completed-receipt.json", completed)
-await_effects_actor("current-effects-restored")
-active = invoke_world_tool("continue_world_worker", dict(
-    participant_id=participant,
-    payload=dict(prompt="task20 current effects turn 3")), "task20-current-effects-active")
-write_effects_receipt("current-effects-active-receipt.json", active)
-await_effects_actor("current-effects-cancel-ready")
-# These exact identities came from this controller's actual accepted receipt.
-# The existing owning helper keeps its observer lease and performs normal Root
-# delivery; the test actor grants no cancellation authority.
-exact_target = dict(target_kind="accepted_retained_turn",
-                    acceptance_record_id=active["acceptance_record_id"],
-                    active_run_id=active["active_run_id"],
-                    message_id=active["message_id"],
-                    target_participant_id=active["target_participant_id"])
-cancelled = invoke_world_tool("cancel_world_work", dict(
-    exact_target=exact_target, payload={}), "task20-current-effects-cancel")
-write_effects_receipt("current-effects-cancel-receipt.json", cancelled)
-await_effects_actor("current-effects-finished")
-stage("world_tool_returned")
+if (root / "public-world-member-turn-probe").is_file():
+    await_effects_actor("public-world-member-turn-release")
+else:
+    participant = source.get("participant_id") or source.get("target_participant_id")
+    assert participant
+    completed = invoke_world_tool("continue_world_worker", dict(
+        participant_id=participant,
+        payload=dict(prompt="task20 current effects turn 2")), "task20-current-effects-completed")
+    write_effects_receipt("current-effects-completed-receipt.json", completed)
+    await_effects_actor("current-effects-restored")
+    active = invoke_world_tool("continue_world_worker", dict(
+        participant_id=participant,
+        payload=dict(prompt="task20 current effects turn 3")), "task20-current-effects-active")
+    write_effects_receipt("current-effects-active-receipt.json", active)
+    await_effects_actor("current-effects-cancel-ready")
+    # These exact identities came from this controller's actual accepted receipt.
+    # The existing owning helper keeps its observer lease and performs normal Root
+    # delivery; the test actor grants no cancellation authority.
+    exact_target = dict(target_kind="accepted_retained_turn",
+                        acceptance_record_id=active["acceptance_record_id"],
+                        active_run_id=active["active_run_id"],
+                        message_id=active["message_id"],
+                        target_participant_id=active["target_participant_id"])
+    cancelled = invoke_world_tool("cancel_world_work", dict(
+        exact_target=exact_target, payload={}), "task20-current-effects-cancel")
+    write_effects_receipt("current-effects-cancel-receipt.json", cancelled)
+    await_effects_actor("current-effects-finished")
+    stage("world_tool_returned")

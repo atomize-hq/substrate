@@ -3114,6 +3114,17 @@ pub(crate) struct OrdinaryBootstrapPopulationV1 {
 
 #[cfg(target_os = "linux")]
 impl OrdinaryBootstrapPopulationV1 {
+    /// Enumerate validated E2 facts for one session; these facts alone confer no authority.
+    pub(crate) fn world_lane_session_members<'a>(
+        &'a self,
+        session: &'a str,
+    ) -> impl Iterator<Item = &'a E2MemberLaunchActivationCarrierV1> + 'a {
+        self.members
+            .iter()
+            .filter(move |((member_session, _), _)| member_session == session)
+            .map(|(_, activation)| activation)
+    }
+
     pub(crate) fn member_for(
         &self,
         session: &str,

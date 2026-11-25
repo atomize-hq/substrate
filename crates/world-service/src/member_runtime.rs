@@ -6233,6 +6233,117 @@ fn normalized_world_worker_attention_required(data: Option<&serde_json::Value>) 
     )
 }
 
+// This only validates a display representation. It grants no source, owner,
+// target or terminal authority to the contents of the wrapper event.
+fn world_lane_decode_completed_display_v1(
+    wrapper_event: &AgentWrapperEvent,
+) -> Option<serde_json::Value> {
+    let data = wrapper_event.data.as_ref()?;
+    let object = data.as_object()?;
+    let facet = object.get("completed_agent_message");
+    let is_codex_reply = object.get("event_class").and_then(|v| v.as_str()) == Some("reply")
+        && wrapper_event.agent_kind.as_str() == "codex"
+        && wrapper_event.kind == AgentWrapperEventKind::TextOutput
+        && wrapper_event.channel.as_deref() == Some("assistant");
+    if facet.is_none() && !is_codex_reply {
+        return None;
+    }
+    let unavailable = || serde_json::json!({"world_lane_display_unavailable": true});
+    if object.len() != 2
+        || !is_codex_reply
+        || !serde_json::to_vec(data).is_ok_and(|bytes| bytes.len() <= 16_384)
+    {
+        return Some(unavailable());
+    }
+    let Some(facet) = facet.and_then(|v| v.as_object()) else {
+        return Some(unavailable());
+    };
+    if facet.len() == 3
+        && facet.get("schema_version").and_then(|v| v.as_u64()) == Some(1)
+        && facet.get("kind").and_then(|v| v.as_str()) == Some("completed_agent_message_unavailable")
+        && facet.get("reason").and_then(|v| v.as_str()) == Some("representation_limit")
+    {
+        return Some(unavailable());
+    }
+    let valid = facet.len() == 7
+        && facet.get("schema_version").and_then(|v| v.as_u64()) == Some(1)
+        && facet.get("kind").and_then(|v| v.as_str()) == Some("completed_agent_message")
+        && facet.get("id_origin").and_then(|v| v.as_str()) == Some("sdk_normalized")
+        && ["thread_id", "turn_id", "item_id"]
+            .iter()
+            .all(|name| facet.get(*name).and_then(|v| v.as_str()).is_some())
+        && facet.get("text").and_then(|v| v.as_str()) == wrapper_event.text.as_deref()
+        && wrapper_event.text.is_some();
+    if valid {
+        Some(serde_json::json!({"world_lane_completed_agent_message": facet}))
+    } else {
+        Some(unavailable())
+    }
+}
+
+#[cfg(test)]
+mod world_lane_completed_display_tests_v1 {
+    use super::*;
+
+    fn world_lane_wrapper(text: &str) -> AgentWrapperEvent {
+        AgentWrapperEvent {
+            agent_kind: agent_api::AgentWrapperKind::new("codex").unwrap(),
+            kind: AgentWrapperEventKind::TextOutput,
+            channel: Some("assistant".to_string()),
+            text: Some(text.to_string()),
+            message: None,
+            data: Some(
+                serde_json::json!({"event_class":"reply", "completed_agent_message": {
+                    "schema_version":1, "kind":"completed_agent_message", "id_origin":"sdk_normalized",
+                    "thread_id":"thread", "turn_id":"synthetic-turn-1", "item_id":"item", "text":text
+                }}),
+            ),
+        }
+    }
+
+    #[test]
+    fn world_lane_display_decoder_preserves_empty_and_rejects_conflicts() {
+        let mut event = world_lane_wrapper("");
+        let value = world_lane_decode_completed_display_v1(&event).unwrap();
+        assert_eq!(value["world_lane_completed_agent_message"]["text"], "");
+        event.text = Some("different".to_string());
+        assert_eq!(
+            world_lane_decode_completed_display_v1(&event).unwrap(),
+            serde_json::json!({"world_lane_display_unavailable":true})
+        );
+        event.data = Some(serde_json::json!({"event_class":"reply"}));
+        assert_eq!(
+            world_lane_decode_completed_display_v1(&event).unwrap(),
+            serde_json::json!({"world_lane_display_unavailable":true})
+        );
+        event.data = None;
+        assert!(world_lane_decode_completed_display_v1(&event).is_none());
+        event.data = Some(serde_json::json!({"event_class":"reply", "payload":{"message":"kept"}}));
+        let normalized = normalized_world_worker_event_payload(&event).unwrap();
+        assert_eq!(normalized["message"], "kept");
+        assert_eq!(normalized["world_lane_display_unavailable"], true);
+    }
+
+    #[test]
+    fn world_lane_display_decoder_refuses_extra_fields_and_sentinel_fallback() {
+        let mut event = world_lane_wrapper("original");
+        event.data.as_mut().unwrap()["extra"] = serde_json::json!(true);
+        assert_eq!(
+            world_lane_decode_completed_display_v1(&event).unwrap(),
+            serde_json::json!({"world_lane_display_unavailable":true})
+        );
+        event.data = Some(
+            serde_json::json!({"event_class":"reply", "completed_agent_message": {
+                "schema_version":1, "kind":"completed_agent_message_unavailable", "reason":"representation_limit"
+            }}),
+        );
+        assert_eq!(
+            world_lane_decode_completed_display_v1(&event).unwrap(),
+            serde_json::json!({"world_lane_display_unavailable":true})
+        );
+    }
+}
+
 fn normalized_world_worker_event_payload(
     wrapper_event: &AgentWrapperEvent,
 ) -> Result<serde_json::Value> {
@@ -6255,7 +6366,20 @@ fn normalized_world_worker_event_payload(
         }
     }
 
+    let display = world_lane_decode_completed_display_v1(wrapper_event);
+    if data
+        .and_then(|value| value.get("completed_agent_message"))
+        .is_some()
+    {
+        if let Some(display) = display.as_ref() {
+            return Ok(display.clone());
+        }
+    }
+
     let mut payload = normalized_world_worker_payload_object(data);
+    // Reserved display outputs are created only by the closed decoder above.
+    payload.remove("world_lane_completed_agent_message");
+    payload.remove("world_lane_display_unavailable");
     if !payload.contains_key("message") {
         if let Some(message) = normalized_world_worker_payload_message(data) {
             payload.insert("message".to_string(), serde_json::Value::String(message));
@@ -6315,6 +6439,16 @@ fn normalized_world_worker_event_payload(
     {
         anyhow::bail!(
             "unsupported_worker_event_shape: retained member emitted no supported typed payload"
+        );
+    }
+    if data
+        .and_then(|value| value.get("completed_agent_message"))
+        .is_none()
+        && display.is_some()
+    {
+        payload.insert(
+            "world_lane_display_unavailable".to_string(),
+            serde_json::Value::Bool(true),
         );
     }
     if payload.is_empty() {

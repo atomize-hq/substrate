@@ -156,11 +156,11 @@ Session goal:
 
 - [ ] Task 4.1: Extend one Linux public regression across the bootstrap-exits-then-resume seam
   - Acceptance: one shell/public regression proves that public follow-up against an already-created exact retained world-member participant succeeds after that retained worker has already exited bootstrap and entered parked/resumable posture; the regression must not rely solely on a held-open member runtime.
-  - Contract note: `public_turn_routes_linux_world_member_follow_up_through_typed_submit_path` is acceptable Packet 4 proof because it first creates the retained world member through the REPL/private path and then exercises public follow-up over that exact retained participant.
+  - The authenticated fixture creates the retained World member over the private controller path and exercises public follow-up over the same participant after native bootstrap exits.
   - Non-proof note: this mixed REPL/public regression is **not** proof of pure public root `substrate agent start --backend cli:codex-world --scope world` -> public `substrate agent turn --backend cli:codex-world`; Slice 30 keeps that root-start path host-first without eager world-member-slot allocation, as frozen by `public_root_start_world_scope_starts_attached_host_session_with_world_binding_truth`.
   - Verify:
     - `cargo test -p shell resolve_internal_continue_world_dispatch_target_returns_exact_retained_worker -- --nocapture`
-    - `cargo test -p shell public_turn_routes_linux_world_member_follow_up_through_typed_submit_path -- --nocapture`
+    - Run the [exact retained World Turn regression](#packet-4-authenticated-fixture-command).
   - Files:
     - [`crates/shell/tests/agent_public_control_surface_v1.rs`](../crates/shell/tests/agent_public_control_surface_v1.rs)
     - [`crates/shell/src/execution/orchestrator_world_dispatch.rs`](../crates/shell/src/execution/orchestrator_world_dispatch.rs) only if a narrow routing mismatch is uncovered
@@ -169,9 +169,53 @@ Session goal:
   - Acceptance: Packet 4 does **not** claim or prove that pure public root `substrate agent start --backend cli:codex-world --scope world` immediately enables public `substrate agent turn --backend cli:codex-world`; any future change to that host-first/public-root-start contract requires a higher-authority spec/plan update first, not a silent Packet 4 widening. The current packet remains limited to exact retained-member public follow-up truth once the slot already exists.
   - Verify:
     - `cargo test -p shell public_root_start_world_scope_starts_attached_host_session_with_world_binding_truth -- --nocapture`
-    - `cargo test -p shell public_turn_routes_linux_world_member_follow_up_through_typed_submit_path -- --nocapture`
+    - Run the [exact retained World Turn regression](#packet-4-authenticated-fixture-command).
   - Files:
     - [`crates/shell/tests/agent_public_control_surface_v1.rs`](../crates/shell/tests/agent_public_control_surface_v1.rs)
+
+### Packet 4 authenticated fixture command
+
+The [Milestone 1 source record](runtime-refactor/milestones/milestone-1-source-completion-2026-11-05.md)
+identifies the existing controller and retained evidence for this Linux
+fixture. On its authorized host, use the retained Packet 4 fixture and
+binding inputs under the runtime-refactor control worktree.
+
+```sh
+packet="$W/.codex/orchestration/aggregate-single-owner-20261123/iterations/27-current-public-retained-world-turn"
+checkout="$packet/candidate"
+artifacts="$packet/packet4-fixture-executables"
+attempt=packet4-local-check
+python3 "$packet/packet4-fixture-rebind.py" bind "$attempt" \
+  --worktree "$checkout" --source-freeze "$packet/packet4-source-freeze.json" \
+  --executable-digests "$packet/packet4-executable-digests.json" \
+  --actor "$artifacts/substrate_shell-5b0ce2b76df29ddf" \
+  --cli "$artifacts/substrate" --service "$artifacts/world-service" \
+  --gateway "$artifacts/substrate-gateway"
+python3 "$packet/$attempt/run.py" launch "$packet/$attempt/manifest-approved.json"
+python3 "$packet/packet4-fixture-rebind.py" unstage "$attempt"
+```
+
+Use a fresh attempt name on each run. The retained tool binds the exact
+checkout and executable digests to a new allocation. It preserves the
+existing controller, kernel wrapper, resource checks, and cleanup. The
+controller runs this exact libtest against the mounted source-exact binaries.
+
+```sh
+/fixture/actor execution::agents_cmd::public_configured_helper_tests::public_turn_routes_linux_world_member_follow_up_through_typed_submit_path --exact --ignored --nocapture --test-threads=1
+```
+
+For a later source revision, compile the actor with
+`cargo test -p shell --lib --no-run` and rebuild the normal release
+`substrate`, `world-service`, and `substrate-gateway` binaries from the exact
+candidate. Use the reviewed build source and executable digests as inputs to
+the same binding command. Keep the build output outside the fixture checkout’s
+staging target. Preserve the result and run the unstage command after the
+fixture closes.
+
+The fixture verifies that the native World bootstrap has exited, then checks
+the typed public Continue against the original parent and member. It also
+checks exact terminal observation, output ordering, and no native replay
+when a terminal turn's fresh output is unavailable.
 
 ### Packet 4 Checkpoint
 
@@ -204,7 +248,7 @@ Session goal:
     - `cargo test -p world-service find_submit_target_rejects_participant_id_drift_for_retained_slot -- --nocapture`
     - `cargo test -p world-service member_runtime -- --nocapture`
     - `cargo test -p shell resolve_internal_continue_world_dispatch_target_returns_exact_retained_worker -- --nocapture`
-    - `cargo test -p shell public_turn_routes_linux_world_member_follow_up_through_typed_submit_path -- --nocapture`
+    - Run the [exact retained World Turn regression](#packet-4-authenticated-fixture-command).
   - Files:
     - no planned source edits; validation only
 

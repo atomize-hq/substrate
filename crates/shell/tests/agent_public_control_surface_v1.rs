@@ -12522,7 +12522,8 @@ PY
 #[cfg(target_os = "linux")]
 #[test]
 #[serial]
-fn public_turn_routes_linux_world_member_follow_up_through_typed_submit_path() {
+#[ignore = "historical unbound protocol fixture; Packet 4 uses the authenticated Milestone 1 libtest"]
+fn legacy_unbound_world_turn_smoke() {
     // Packet 4 proof is intentionally mixed REPL/private + public:
     // the REPL path creates the exact retained world member first, then the
     // public control surface follows up on that same retained participant.

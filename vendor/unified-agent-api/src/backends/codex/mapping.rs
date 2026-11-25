@@ -113,6 +113,163 @@ fn tool_result_bytes(value: &Option<Value>) -> usize {
     serde_json::to_vec(value).map(|v| v.len()).unwrap_or(0)
 }
 
+// Display metadata is not an authority assertion. These IDs are the exact
+// already-normalized SDK values and may have been inherited or generated.
+fn world_lane_completed_message_facet_v1(
+    envelope: &codex::ItemEnvelope<codex::ItemSnapshot>,
+    text: &str,
+) -> Value {
+    let eligible = serde_json::json!({
+        "event_class": "reply",
+        "completed_agent_message": {
+            "schema_version": 1,
+            "kind": "completed_agent_message",
+            "id_origin": "sdk_normalized",
+            "thread_id": envelope.thread_id,
+            "turn_id": envelope.turn_id,
+            "item_id": envelope.item.item_id,
+            "text": text
+        }
+    });
+    if serde_json::to_vec(&eligible).is_ok_and(|bytes| bytes.len() <= 16_384) {
+        eligible
+    } else {
+        serde_json::json!({
+            "event_class": "reply",
+            "completed_agent_message": {
+                "schema_version": 1,
+                "kind": "completed_agent_message_unavailable",
+                "reason": "representation_limit"
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod world_lane_completed_message_tests_v1 {
+    use super::*;
+
+    fn world_lane_item(event_type: &str, item_type: &str, text: &str, turn: &str) -> ThreadEvent {
+        serde_json::from_value(serde_json::json!({
+            "type": event_type,
+            "thread_id": "thread-1",
+            "turn_id": turn,
+            "item_id": "item-1",
+            "item_type": item_type,
+            "content": {"text": text}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn world_lane_completed_message_preserves_empty_and_normalized_ids() {
+        for text in ["", "quoted \"text\"\n"] {
+            let mapped = map_thread_event(&world_lane_item(
+                "item.completed",
+                "agent_message",
+                text,
+                "synthetic-turn-1",
+            ));
+            assert_eq!(mapped.text.as_deref(), Some(text));
+            let data = mapped.data.unwrap();
+            assert_eq!(data["event_class"], "reply");
+            let facet = &data["completed_agent_message"];
+            assert_eq!(facet["id_origin"], "sdk_normalized");
+            assert_eq!(facet["turn_id"], "synthetic-turn-1");
+            assert_eq!(facet["text"], text);
+        }
+        for (event_type, item_type) in [
+            ("item.started", "agent_message"),
+            ("item.completed", "reasoning"),
+        ] {
+            assert!(
+                map_thread_event(&world_lane_item(event_type, item_type, "text", "turn-1"))
+                    .data
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn world_lane_oversize_facet_stays_unavailable_after_sdk_split() {
+        let text = "x".repeat(65_537);
+        let mapped = map_thread_event(&world_lane_item(
+            "item.completed",
+            "agent_message",
+            &text,
+            "turn-1",
+        ));
+        let expected = serde_json::json!({"event_class":"reply", "completed_agent_message": {
+            "schema_version":1, "kind":"completed_agent_message_unavailable", "reason":"representation_limit"
+        }});
+        assert_eq!(mapped.data.as_ref(), Some(&expected));
+        let chunks = crate::bounds::enforce_event_bounds(mapped);
+        assert_eq!(chunks.len(), 2);
+        assert!(chunks
+            .iter()
+            .all(|chunk| chunk.data.as_ref() == Some(&expected)));
+        assert_eq!(
+            chunks
+                .iter()
+                .map(|chunk| chunk.text.as_deref().unwrap())
+                .collect::<String>(),
+            text
+        );
+    }
+
+    #[test]
+    fn world_lane_facet_bound_counts_outer_envelope_and_escaping() {
+        let empty = map_thread_event(&world_lane_item(
+            "item.completed",
+            "agent_message",
+            "",
+            "turn-1",
+        ));
+        let overhead = serde_json::to_vec(empty.data.as_ref().unwrap())
+            .unwrap()
+            .len();
+        let at_limit = "x".repeat(16_384 - overhead);
+        let mapped = map_thread_event(&world_lane_item(
+            "item.completed",
+            "agent_message",
+            &at_limit,
+            "turn-1",
+        ));
+        assert_eq!(
+            serde_json::to_vec(mapped.data.as_ref().unwrap())
+                .unwrap()
+                .len(),
+            16_384
+        );
+        assert_eq!(
+            mapped.data.as_ref().unwrap()["completed_agent_message"]["text"],
+            at_limit
+        );
+        let too_large = format!("{at_limit}\n");
+        let mapped = map_thread_event(&world_lane_item(
+            "item.completed",
+            "agent_message",
+            &too_large,
+            "turn-1",
+        ));
+        assert_eq!(
+            mapped.data.unwrap()["completed_agent_message"]["kind"],
+            "completed_agent_message_unavailable"
+        );
+        let oversized_id = "i".repeat(16_384);
+        let mapped = map_thread_event(&world_lane_item(
+            "item.completed",
+            "agent_message",
+            "text",
+            &oversized_id,
+        ));
+        assert_eq!(
+            mapped.data.unwrap()["completed_agent_message"]["kind"],
+            "completed_agent_message_unavailable"
+        );
+    }
+}
+
 fn map_item_snapshot_event(
     envelope: &codex::ItemEnvelope<codex::ItemSnapshot>,
     phase: ToolPhase,
@@ -125,7 +282,16 @@ fn map_item_snapshot_event(
                 channel: Some("assistant".to_string()),
                 text: Some(content.text.clone()),
                 message: None,
-                data: None,
+                data: if matches!(phase, ToolPhase::Complete)
+                    && matches!(&envelope.item.payload, codex::ItemPayload::AgentMessage(_))
+                {
+                    Some(world_lane_completed_message_facet_v1(
+                        envelope,
+                        &content.text,
+                    ))
+                } else {
+                    None
+                },
             }
         }
         codex::ItemPayload::CommandExecution(state) => {

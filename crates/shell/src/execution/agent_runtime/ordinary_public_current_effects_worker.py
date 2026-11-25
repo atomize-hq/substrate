@@ -100,13 +100,23 @@ else:
     thread_id = args[args.index("resume") + 1]
     state = json.loads(history.read_text())
     assert thread_id == state["thread_id"] == "thread-task20-current-effects"
-    assert state["turns"] in (1, 2)
     original_inode = history.stat().st_ino
     state["turns"] += 1
-    assert ("task20 current effects turn %s" % state["turns"]) in prompt
+    probe = pathlib.Path("/home/fixture/workspace/public-world-member-turn-probe").is_file()
+    if probe:
+        cases = {
+            2: ("continue in world", "public_resume"),
+            3: ("world turn with missing display", "public_missing_display"),
+            4: ("continue again in world", "public_resume_after_missing_display"),
+        }
+        expected_prompt, kind = cases[state["turns"]]
+        assert prompt.count(expected_prompt) == 1
+    else:
+        assert state["turns"] in (2, 3)
+        assert ("task20 current effects turn %s" % state["turns"]) in prompt
+        kind = "resume_completed" if state["turns"] == 2 else "resume_active"
     history.write_text(json.dumps(state))
     assert history.stat().st_ino == original_inode
-    kind = "resume_completed" if state["turns"] == 2 else "resume_active"
 assert "--last" not in args and "--fork-session" not in args
 record_native_turn(kind, state["thread_id"], state["turns"], history)
 for event in (
@@ -121,6 +131,10 @@ if kind == "resume_active":
         time.sleep(1)
 output_path = pathlib.Path(args[args.index("--output-last-message") + 1])
 assert output_path.is_absolute() and output_path.parent == pathlib.Path(os.environ.get("TMPDIR", "/tmp"))
+response = "__MEMBER_TURN_SUBMIT_STUB__ continue in world" if kind == "public_resume" else "task20 current effects " + kind
 with output_path.open("x") as output:
-    output.write("task20 current effects " + kind)
+    output.write(response)
+if kind in ("public_resume", "public_resume_after_missing_display"):
+    print(json.dumps(dict(type="item.completed", item=dict(
+        type="agent_message", id="public-world-member-message", text=response))), flush=True)
 print(json.dumps(dict(type="turn.completed", thread_id=state["thread_id"], turn_id=kind)), flush=True)

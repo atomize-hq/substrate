@@ -7140,6 +7140,391 @@ fn decode_held_retained_admission_source(
     ))
 }
 
+/// A guarded observation only. A continuation must authenticate its own current
+/// authority, policy, account and target again before making any effect.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum WorldLanePublicTurnTargetObservationV1 {
+    Absent,
+    Unique { participant: String },
+    Ambiguous,
+    Detached,
+    Unknown { reason: String },
+}
+
+/// Classify the complete relevant population inside the original held read.
+/// Semantic or integrity uncertainty is never converted into an empty slot.
+#[cfg(target_os = "linux")]
+fn world_lane_resolve_admission_target_from_sources_v1(
+    snapshot: &super::host_session_authority::store::AcceptedWorkAuthorityPhysicalSnapshotV1,
+    admission: Option<&[u8]>,
+    keys: &[(String, Vec<u8>)],
+    world: &WorldBindingV1,
+    backend: &str,
+    start: &transport_api_types::OrdinaryStartSelectionCarrierV1,
+    facts: &super::host_session_authority::facade::OrdinarySelectionReadSourceV1<'_, '_>,
+) -> anyhow::Result<WorldLanePublicTurnTargetObservationV1> {
+    use super::dispatch_policy_commitment::{
+        decode_ordinary_bootstrap_population, decode_world_controller_e2_session_sources,
+        transport_policy_ref, DispatchPolicyCommitmentSubjectV1,
+    };
+    use transport_api_types::E2MemberLaunchKindV1;
+
+    let session = start.original_session_id.as_str();
+    let current = &facts.current;
+    anyhow::ensure!(
+        !session.is_empty()
+            && !backend.is_empty()
+            && start.authority_store_id == snapshot.authority_store_id()
+            && current.observation.authority_store_id == snapshot.authority_store_id()
+            && current.observation.root_revision == snapshot.hsa_root_revision_at_read()
+            && current.authority.orchestration_session_id == session
+            && current.authority.world_binding.as_ref() == Some(world),
+        "selected session, current authority or World source differs"
+    );
+    start.validate().map_err(anyhow::Error::msg)?;
+    let (sources, registry) =
+        decode_held_retained_admission_source(snapshot, admission, keys, session, world)
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let population =
+        decode_ordinary_bootstrap_population(snapshot.e2(), snapshot.authority_store_id())
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let (reservations, commitments) =
+        decode_world_controller_e2_session_sources(snapshot, session, world)
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let members = population
+        .world_lane_session_members(session)
+        .collect::<Vec<_>>();
+    let mut unknown = !sources.unclassified_hsa_retained_participant_ids.is_empty();
+
+    // Reservations remain as immutable history after publication. A selected
+    // reservation is covered only by its exact committed launch activation.
+    for reservation in reservations
+        .iter()
+        .filter(|row| row.target_backend_id == backend)
+    {
+        let covered = members.iter().any(|activation| {
+            activation.target_backend_id == backend
+                && activation.retained_participant_id == reservation.retained_participant_id
+                && activation.bootstrap_run_id == reservation.bootstrap_run_id
+                && activation.commitment_ref.commitment_id == reservation.proposed_commitment_id
+                && activation
+                    .reservation_ref
+                    .as_ref()
+                    .is_some_and(|reference| {
+                        reference.authority_store_id == reservation.authority_store_id
+                            && reference.reservation_id == reservation.reservation_id
+                            && reference.reservation_hash == reservation.reservation_hash
+                    })
+        });
+        if !covered {
+            unknown = true;
+        }
+    }
+    // Check both directions: a launch commitment or admitted Spawn not present
+    // in the complete cap population is not evidence of absence.
+    for commitment in commitments
+        .iter()
+        .filter(|row| row.target_backend_id == backend)
+    {
+        let participant = match &commitment.subject {
+            DispatchPolicyCommitmentSubjectV1::RetainedWorkerLaunch {
+                retained_participant_id,
+                ..
+            } => Some(retained_participant_id),
+            DispatchPolicyCommitmentSubjectV1::RetainedWorkerFork {
+                child_participant_id,
+                ..
+            } => Some(child_participant_id),
+            DispatchPolicyCommitmentSubjectV1::EphemeralWork { .. }
+            | DispatchPolicyCommitmentSubjectV1::RetainedWorkerTurn { .. } => None,
+        };
+        if let Some(participant) = participant {
+            if !members.iter().any(|activation| {
+                &activation.retained_participant_id == participant
+                    && activation.commitment_ref.commitment_id == commitment.commitment_id
+                    && activation.commitment_ref.exact_linkage_hash == commitment.exact_linkage_hash
+            }) {
+                unknown = true;
+            }
+        }
+    }
+    if let Some(registry) = &registry {
+        for record in registry
+            .records_by_session
+            .get(session)
+            .into_iter()
+            .flat_map(BTreeMap::values)
+            .filter(|record| record.backend_id == backend)
+        {
+            if !members.iter().any(|activation| {
+                activation.retained_participant_id == record.retained_participant_id
+                    && activation.target_backend_id == backend
+            }) {
+                unknown = true;
+            }
+        }
+    }
+    for participant in &sources.unresolved_admission_participant_ids {
+        let known_backend = members
+            .iter()
+            .find(|activation| activation.retained_participant_id == *participant)
+            .map(|activation| activation.target_backend_id.as_str())
+            .or_else(|| {
+                registry
+                    .as_ref()
+                    .and_then(|registry| registry.records_by_session.get(session))
+                    .and_then(|records| records.get(participant))
+                    .map(|record| record.backend_id.as_str())
+            });
+        if known_backend.is_none_or(|value| value == backend) {
+            unknown = true;
+        }
+    }
+
+    let root = VersionedStateRoot::decode(snapshot.hsa_state_root_bytes())
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    // Match the admission owner's validation projection for other sessions,
+    // retaining every selected-session request and its Stop dependencies. This
+    // copy is only an input to the existing denial gate, never authority.
+    let mut stop_validation_root = root.clone();
+    if let Some(registry) = &registry {
+        let mut matched_issuers = registry
+            .records_by_session
+            .values()
+            .flat_map(BTreeMap::values)
+            .map(|record| format!("retained-worker-registration:{}", record.issuer_request_id))
+            .collect::<BTreeSet<_>>();
+        if let Some(forks) = &registry.ordinary_forks_v1 {
+            matched_issuers.extend(
+                forks
+                    .validate_registry_joins(registry, &root)
+                    .map_err(|error| anyhow::anyhow!("{error}"))?,
+            );
+        }
+        let (requests, journals) = match &mut stop_validation_root {
+            VersionedStateRoot::V1(_) => {
+                anyhow::bail!("current HSA registration schema unsupported")
+            }
+            VersionedStateRoot::V2(root) => (
+                &mut root.retained_worker_registration_request_index,
+                &mut root.retained_worker_registration_journal,
+            ),
+            VersionedStateRoot::V3(root) => (
+                &mut root.retained_worker_registration_request_index,
+                &mut root.retained_worker_registration_journal,
+            ),
+        };
+        let unrelated_unmatched = requests
+            .values()
+            .filter(|request| {
+                request.orchestration_session_id != session
+                    && !matched_issuers.contains(&request.issuer_request_id)
+            })
+            .map(|request| request.registration_id.clone())
+            .collect::<BTreeSet<_>>();
+        requests.retain(|_, request| !unrelated_unmatched.contains(&request.registration_id));
+        journals.retain(|id, _| !unrelated_unmatched.contains(id));
+    }
+    // An HSA member reference without a unique registration and E2 owner is
+    // an unclassified possible member, never evidence of an absent backend.
+    let journal = match &root {
+        VersionedStateRoot::V1(_) => anyhow::bail!("current HSA registration schema unsupported"),
+        VersionedStateRoot::V2(root) => &root.retained_worker_registration_journal,
+        VersionedStateRoot::V3(root) => &root.retained_worker_registration_journal,
+    };
+    for reference in &current.authority.retained_worker_refs {
+        let mut registrations = journal.values().filter(|registration| {
+            registration.orchestration_session_id == session
+                && &registration.retained_worker_ref == reference
+        });
+        match (registrations.next(), registrations.next()) {
+            (Some(registration), None)
+                if members.iter().any(|activation| {
+                    activation.retained_participant_id == registration.retained_participant_id
+                }) => {}
+            _ => unknown = true,
+        }
+    }
+    let mut qualified = Vec::new();
+    for activation in members
+        .into_iter()
+        .filter(|activation| activation.target_backend_id == backend)
+    {
+        let candidate = (|| -> anyhow::Result<String> {
+            anyhow::ensure!(
+                activation.target_world.world_id == world.world_id
+                    && activation.target_world.world_generation == world.world_generation
+                    && activation.commitment_ref.authority_store_id
+                        == snapshot.authority_store_id()
+                    && activation.immutable_worker_cap_ref == activation.commitment_ref
+                    && activation.caller_backend_id == current.caller.descriptor.backend_id
+                    && current
+                        .authority
+                        .authoritative_participant_lineage
+                        .contains(&activation.caller_participant_id),
+                "activation owner, cap or World differs"
+            );
+            anyhow::ensure!(
+                !sources
+                    .retired_bootstraps
+                    .iter()
+                    .any(|retired| retired == activation),
+                "retired population requires authoritative terminal classification"
+            );
+            anyhow::ensure!(
+                sources
+                    .completed_bootstraps
+                    .iter()
+                    .any(|completed| completed == activation),
+                "native bootstrap is not complete for this activation"
+            );
+            let bytes = admission.ok_or_else(|| anyhow::anyhow!("admission source absent"))?;
+            let row = read_ordinary_retained_worker_from_sources_v1(
+                snapshot,
+                admission,
+                keys,
+                session,
+                world,
+                &activation.retained_participant_id,
+                start,
+            )
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+            match (&row, &activation.launch_kind) {
+                (
+                    OrdinaryRetainedWorkerReadV1::Spawn {
+                        record,
+                        native_bootstrap_completed: true,
+                        ..
+                    },
+                    E2MemberLaunchKindV1::FreshSpawn,
+                ) if matches!(
+                    record.state,
+                    RetainedWorkerAdmissionStateV1::Routable { .. }
+                ) => {}
+                (
+                    OrdinaryRetainedWorkerReadV1::Fork {
+                        record,
+                        registration: Some(registration),
+                        native_bootstrap_completed: true,
+                        ..
+                    },
+                    E2MemberLaunchKindV1::Fork,
+                ) if record.activation == *activation
+                    && record.registration.as_ref() == Some(registration) => {}
+                _ => anyhow::bail!(
+                    "retained owner is pending, interrupted, unadopted or unsupported"
+                ),
+            }
+            require_ordinary_retained_target_open_from_sources(
+                &stop_validation_root,
+                bytes,
+                keys,
+                session,
+                &activation.retained_participant_id,
+            )
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+            let registration = row
+                .inspection_registration()
+                .ok_or_else(|| anyhow::anyhow!("R0 registration absent"))?;
+            let graph = facts
+                .retained_target_graph(
+                    &registration.registration_id,
+                    &activation.retained_participant_id,
+                )
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            row.validate_inspected_graph(&graph)
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            anyhow::ensure!(
+                graph.current_authority_revision == current.authority.authority_revision
+                    && graph.descriptor.backend_id == backend
+                    && graph.resume_handle.backend_id == backend
+                    && graph.retained_worker.world_binding == *world
+                    && transport_policy_ref(&graph.retained_worker.policy_ref)
+                        == activation.parent_policy_ref
+                    && graph.current_policy.policy_revision == activation.parent_policy_revision,
+                "current R0 graph or immutable policy cap differs"
+            );
+            Ok(activation.retained_participant_id.clone())
+        })();
+        match candidate {
+            Ok(participant) => qualified.push(participant),
+            Err(_) => unknown = true,
+        }
+    }
+    if qualified.len() > 1 {
+        Ok(WorldLanePublicTurnTargetObservationV1::Ambiguous)
+    } else if unknown {
+        Ok(WorldLanePublicTurnTargetObservationV1::Unknown {
+            reason: "relevant admission population is incomplete, unsupported or stale".into(),
+        })
+    } else if let Some(participant) = qualified.pop() {
+        Ok(WorldLanePublicTurnTargetObservationV1::Unique { participant })
+    } else {
+        Ok(WorldLanePublicTurnTargetObservationV1::Absent)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl RetainedWorkerRuntime {
+    /// Resolve observation only; guarded continuation independently revalidates.
+    pub(crate) fn resolve_ordinary_public_turn_target_by_backend(
+        &self,
+        selection: &super::native_launch_context::AuthenticatedOrdinarySelectionV1,
+        backend: &str,
+    ) -> WorldLanePublicTurnTargetObservationV1 {
+        let observation = (|| -> anyhow::Result<WorldLanePublicTurnTargetObservationV1> {
+            let start =
+                crate::execution::orchestrator_world_dispatch::ordinary_start_selection_carrier(
+                    selection,
+                )?;
+            selection.with_ordinary_inspection_sources_v1(|context, facts| {
+                let current = &facts.current;
+                anyhow::ensure!(
+                    context.selections.native.placement
+                        == transport_api_types::AgentSelectionPlacementV1::Host
+                        && context.selections.requested.placement
+                            == transport_api_types::AgentSelectionPlacementV1::World
+                        && current.caller.descriptor.backend_id
+                            == context.selections.native.backend_id
+                        && current.caller.descriptor.agent_id
+                            == context.selections.native.realized_agent_id
+                        && current.caller.descriptor.execution_scope == AgentExecutionScopeV1::Host,
+                    "original selected roles or current Host caller differs"
+                );
+                let world = current
+                    .authority
+                    .world_binding
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("current World absent"))?;
+                anyhow::ensure!(
+                    context.original_world_binding.as_ref() == Some(world),
+                    "original World binding differs"
+                );
+                let target = facts
+                    .with_retained_sources(|snapshot, admission, keys, _| {
+                        world_lane_resolve_admission_target_from_sources_v1(
+                            snapshot, admission, keys, world, backend, &start, facts,
+                        )
+                    })
+                    .map_err(|error| anyhow::anyhow!("{error}"))??;
+                match target {
+                    WorldLanePublicTurnTargetObservationV1::Unique { .. }
+                        if current.authority.lifecycle_posture
+                            != HostSessionPostureV1::ActiveAttached =>
+                    {
+                        Ok(WorldLanePublicTurnTargetObservationV1::Detached)
+                    }
+                    _ => Ok(target),
+                }
+            })
+        })();
+        observation.unwrap_or_else(|error| WorldLanePublicTurnTargetObservationV1::Unknown {
+            reason: format!("ordinary public target source refused: {error:#}"),
+        })
+    }
+}
+
 /// Source facts only. Neither R0 registration nor checked bootstrap completion
 /// establishes current native liveness or logical retirement.
 #[cfg(target_os = "linux")]

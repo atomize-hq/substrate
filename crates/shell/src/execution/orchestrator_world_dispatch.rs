@@ -9824,6 +9824,236 @@ pub(crate) async fn spawn_prepared_world_worker(
     ))
 }
 
+/// Ordered, best-effort fresh output. It does not prove delivery or terminal truth.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum WorldLaneFreshStdioV1 {
+    Stdout(String),
+    Stderr(String),
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Default)]
+struct WorldLaneFreshStdioStateV1 {
+    observer_launched: std::sync::atomic::AtomicBool,
+    unavailable: std::sync::atomic::AtomicBool,
+    completed_display_observed: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub(crate) struct WorldLaneFreshStdioSinkV1 {
+    sender: tokio::sync::mpsc::Sender<WorldLaneFreshStdioV1>,
+    state: std::sync::Arc<WorldLaneFreshStdioStateV1>,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct WorldLaneFreshStdioReceiverV1 {
+    pub(crate) receiver: tokio::sync::mpsc::Receiver<WorldLaneFreshStdioV1>,
+    state: std::sync::Arc<WorldLaneFreshStdioStateV1>,
+}
+
+/// Create before awaiting the adapter, and drain concurrently while the
+/// retained observer remains alive after Start handoff.
+#[cfg(target_os = "linux")]
+pub(crate) fn world_lane_fresh_stdio_channel_v1(
+) -> (WorldLaneFreshStdioSinkV1, WorldLaneFreshStdioReceiverV1) {
+    let (sender, receiver) = tokio::sync::mpsc::channel(128);
+    let state = std::sync::Arc::new(WorldLaneFreshStdioStateV1::default());
+    (
+        WorldLaneFreshStdioSinkV1 {
+            sender,
+            state: std::sync::Arc::clone(&state),
+        },
+        WorldLaneFreshStdioReceiverV1 { receiver, state },
+    )
+}
+
+#[cfg(target_os = "linux")]
+impl WorldLaneFreshStdioReceiverV1 {
+    pub(crate) fn world_lane_observer_launched(&self) -> bool {
+        self.state
+            .observer_launched
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn world_lane_unavailable(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.state.unavailable.load(Ordering::SeqCst)
+            || (self.state.observer_launched.load(Ordering::SeqCst)
+                && !self.state.completed_display_observed.load(Ordering::SeqCst))
+    }
+
+    /// Record renderer failure without cancelling or resubmitting the turn.
+    pub(crate) fn world_lane_note_render_failure(&self) {
+        self.state
+            .unavailable
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl WorldLaneFreshStdioSinkV1 {
+    fn world_lane_emit_completed_text_v1(&self, text: String) {
+        use std::sync::atomic::Ordering;
+        self.state
+            .completed_display_observed
+            .store(true, Ordering::SeqCst);
+        if self.state.unavailable.load(Ordering::SeqCst) {
+            return;
+        }
+        if self
+            .sender
+            .try_send(WorldLaneFreshStdioV1::Stdout(text))
+            .is_err()
+        {
+            self.state.unavailable.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn world_lane_note_display_unavailable_v1(&self) {
+        self.state
+            .unavailable
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn world_lane_emit(&self, chunk_b64: &str, stderr: bool) {
+        use base64::Engine as _;
+        use std::sync::atomic::Ordering;
+        if self.state.unavailable.load(Ordering::SeqCst) {
+            return;
+        }
+        let decoded = match base64::engine::general_purpose::STANDARD.decode(chunk_b64.as_bytes()) {
+            Ok(decoded) => decoded,
+            Err(_) => {
+                self.state.unavailable.store(true, Ordering::SeqCst);
+                return;
+            }
+        };
+        let text = String::from_utf8_lossy(&decoded).to_string();
+        let event = if stderr {
+            WorldLaneFreshStdioV1::Stderr(text)
+        } else {
+            WorldLaneFreshStdioV1::Stdout(text)
+        };
+        if self.sender.try_send(event).is_err() {
+            self.state.unavailable.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq)]
+enum WorldLaneCompletedDisplayV1<'a> {
+    Absent,
+    Unavailable,
+    Text(&'a str),
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod world_lane_completed_display_tests_v1 {
+    use super::*;
+
+    #[test]
+    fn world_lane_completed_display_distinguishes_empty_missing_and_unavailable() {
+        let payload = serde_json::json!({"world_lane_completed_agent_message": {
+            "schema_version":1, "kind":"completed_agent_message", "id_origin":"sdk_normalized",
+            "thread_id":"thread", "turn_id":"synthetic-turn-1", "item_id":"item", "text":""
+        }});
+        assert_eq!(
+            world_lane_completed_display_v1(&payload),
+            WorldLaneCompletedDisplayV1::Text("")
+        );
+        assert_eq!(
+            world_lane_completed_display_v1(&serde_json::json!({})),
+            WorldLaneCompletedDisplayV1::Absent
+        );
+        assert_eq!(
+            world_lane_completed_display_v1(
+                &serde_json::json!({"world_lane_display_unavailable":true})
+            ),
+            WorldLaneCompletedDisplayV1::Unavailable
+        );
+        let mut malformed = payload;
+        malformed["world_lane_completed_agent_message"]["id_origin"] = serde_json::json!("native");
+        assert_eq!(
+            world_lane_completed_display_v1(&malformed),
+            WorldLaneCompletedDisplayV1::Unavailable
+        );
+    }
+
+    #[test]
+    fn world_lane_required_completed_observation_accepts_valid_empty_text() {
+        use std::sync::atomic::Ordering;
+        let (sink, mut output) = world_lane_fresh_stdio_channel_v1();
+        sink.state.observer_launched.store(true, Ordering::SeqCst);
+        assert!(output.world_lane_unavailable());
+        sink.world_lane_emit_completed_text_v1(String::new());
+        assert!(!output.world_lane_unavailable());
+        assert_eq!(
+            output.receiver.try_recv().unwrap(),
+            WorldLaneFreshStdioV1::Stdout(String::new())
+        );
+    }
+}
+
+// The validated outer worker event supplies work identity, not this payload.
+#[cfg(target_os = "linux")]
+fn world_lane_completed_display_v1(payload: &serde_json::Value) -> WorldLaneCompletedDisplayV1<'_> {
+    let Some(object) = payload.as_object() else {
+        return WorldLaneCompletedDisplayV1::Absent;
+    };
+    if object.contains_key("world_lane_display_unavailable") {
+        return WorldLaneCompletedDisplayV1::Unavailable;
+    }
+    let Some(facet) = object.get("world_lane_completed_agent_message") else {
+        return WorldLaneCompletedDisplayV1::Absent;
+    };
+    let Some(facet_object) = facet.as_object() else {
+        return WorldLaneCompletedDisplayV1::Unavailable;
+    };
+    let outer = serde_json::json!({"event_class":"reply", "completed_agent_message":facet});
+    let valid = object.len() == 1
+        && facet_object.len() == 7
+        && facet_object.get("schema_version").and_then(|v| v.as_u64()) == Some(1)
+        && facet_object.get("kind").and_then(|v| v.as_str()) == Some("completed_agent_message")
+        && facet_object.get("id_origin").and_then(|v| v.as_str()) == Some("sdk_normalized")
+        && ["thread_id", "turn_id", "item_id"]
+            .iter()
+            .all(|name| facet_object.get(*name).and_then(|v| v.as_str()).is_some())
+        && serde_json::to_vec(&outer).is_ok_and(|bytes| bytes.len() <= 16_384);
+    if valid {
+        if let Some(text) = facet_object.get("text").and_then(|v| v.as_str()) {
+            return WorldLaneCompletedDisplayV1::Text(text);
+        }
+    }
+    WorldLaneCompletedDisplayV1::Unavailable
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+enum WorldLaneOrdinaryContinuePolicyV1 {
+    Compatibility,
+    PublicFreshOnly,
+    PublicFreshStdio(WorldLaneFreshStdioSinkV1),
+}
+
+#[cfg(target_os = "linux")]
+impl WorldLaneOrdinaryContinuePolicyV1 {
+    fn world_lane_check_publication<T>(
+        &self,
+        fresh: Option<bool>,
+        publication: Result<T>,
+        is_unaccepted: impl FnOnce(&T) -> bool,
+    ) -> Result<T> {
+        let outcome = publication?;
+        if !matches!(self, Self::Compatibility) && is_unaccepted(&outcome) && fresh != Some(true) {
+            anyhow::bail!("submission_outcome_unknown: existing ordinary public proposal will not be resubmitted");
+        }
+        Ok(outcome)
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) async fn continue_ordinary_world_worker(
     store: &AgentRuntimeStateStore,
@@ -9832,6 +10062,182 @@ pub(crate) async fn continue_ordinary_world_worker(
     >,
     install_context: transport_api_types::InstallBootstrapContextCarrierV1,
     request: WorldDispatchRequestV1,
+) -> Result<WorldDispatchOutcomeV1> {
+    world_lane_continue_ordinary_world_worker_inner(
+        store,
+        selection,
+        install_context,
+        request,
+        WorldLaneOrdinaryContinuePolicyV1::Compatibility,
+    )
+    .await
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct WorldLanePublicMemberTurnObservationV1 {
+    pub(crate) receipt: ActiveRetainedTurnReceiptV1,
+    // Reopen this exact record through the held owner to observe terminal truth.
+    pub(crate) accepted: WorldWorkAcceptanceRecordV1,
+}
+
+/// The coordinator must pass the disposition returned by its still-held exact
+/// public request guard. This value alone conveys no selection or send authority.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WorldLanePublicTurnGuardDispositionV1 {
+    Created,
+    Joined,
+}
+
+/// Perform only a first B1-bound public submission, or observe its exact accepted retry.
+/// This returns authenticated observation, not proof of terminal completion or output delivery.
+#[cfg(target_os = "linux")]
+pub(crate) async fn continue_ordinary_public_member_turn(
+    store: &AgentRuntimeStateStore,
+    selection: std::sync::Arc<
+        crate::execution::agent_runtime::native_launch_context::AuthenticatedOrdinarySelectionV1,
+    >,
+    install_context: transport_api_types::InstallBootstrapContextCarrierV1,
+    request: WorldDispatchRequestV1,
+    guard_disposition: WorldLanePublicTurnGuardDispositionV1,
+    world_lane_stdio: Option<WorldLaneFreshStdioSinkV1>,
+) -> Result<WorldLanePublicMemberTurnObservationV1> {
+    use crate::execution::agent_runtime::state_store::{
+        authenticate_persisted_world_work_acceptance_by_dispatch_request,
+        WorldWorkAcceptanceByDispatchRequestV1,
+    };
+    let expected = request.clone().validate_ordinary_representation()?;
+    if expected.action != WorldDispatchActionV1::ContinueWorldWorker
+        || expected.mode != WorldDispatchModeV1::Retained
+        || !matches!(&expected.payload, WorldDispatchPayloadV1::WorkerContinue(_))
+    {
+        anyhow::bail!("ordinary public retained continuation requires exact Continue payload");
+    }
+
+    // Read the exact accepted request before any effect-oriented current
+    // submission. The held selection cut authenticates the original context
+    // and current caller without requiring the old transition to be Pending.
+    let historical = selection.with_ordinary_inspection_sources_v1(|context, facts| {
+        anyhow::ensure!(
+            context.orchestration_session_id == expected.orchestration_session_id
+                && context.selections.native.placement == transport_api_types::AgentSelectionPlacementV1::Host
+                && context.selections.requested.placement == transport_api_types::AgentSelectionPlacementV1::World
+                && context.selections.requested.backend_id == expected.target_backend_id
+                && facts.current.caller.participant_id == expected.caller_participant_id
+                && facts.current.caller.descriptor.backend_id == context.selections.native.backend_id
+                && facts.current.caller.descriptor.agent_id == context.selections.native.realized_agent_id
+                && facts.current.caller.descriptor.execution_scope == AuthorityAgentExecutionScopeV1::Host
+                && context.original_world_binding.as_ref().is_some_and(|world|
+                    world.world_id == expected.world_id && world.world_generation == expected.world_generation),
+            "ordinary public original selection, current caller or World differs from request"
+        );
+        facts.with_retained_sources(|snapshot, _, _, _| -> Result<_> {
+            let accepted = match authenticate_persisted_world_work_acceptance_by_dispatch_request(snapshot, &expected) {
+                Ok(WorldWorkAcceptanceByDispatchRequestV1::Accepted(witness)) => witness.record().clone(),
+                // Only the B1 fresh-only publication below may admit a send.
+                Ok(WorldWorkAcceptanceByDispatchRequestV1::NotAccepted) => return Ok(None),
+                Err(error) => anyhow::bail!("ordinary public B1 request authentication refused: {error:?}"),
+            };
+            anyhow::ensure!(
+                accepted.caller_participant_id == expected.caller_participant_id,
+                "ordinary public historical accepted caller differs from request"
+            );
+            let AcceptedWorldWorkIdentityV1::RetainedTurn { active_run_id, message_id, .. } = &accepted.work_identity else {
+                anyhow::bail!("ordinary public historical B1 family differs");
+            };
+            let key = DispatchPolicyCommitmentLookupKeyV1 {
+                authority_store_id: accepted.authority_store_id.clone(),
+                orchestration_session_id: accepted.orchestration_session_id.clone(),
+                request_id: accepted.request_id.clone(),
+                subject: DispatchPolicyCommitmentSubjectKeyV1::RetainedWorkerTurn {
+                    active_run_id: active_run_id.clone(),
+                    message_id: message_id.clone(),
+                },
+            };
+            let receipt = adapt_accepted_work_receipt_material_resolution_v1(
+                crate::execution::agent_runtime::dispatch_policy_commitment::resolve_accepted_work_receipt_material_from_snapshot(
+                    snapshot, &key, &accepted,
+                ),
+                &accepted.work_identity,
+            )?;
+            let AcceptedForegroundReceiptV1::Retained(receipt) = receipt else {
+                anyhow::bail!("ordinary public historical receipt family differs");
+            };
+            anyhow::ensure!(
+                receipt.orchestrator_participant_id == expected.caller_participant_id,
+                "ordinary public historical receipt caller differs from request"
+            );
+            Ok(Some((receipt, accepted)))
+        }).map_err(|error| anyhow::anyhow!("ordinary public source custody refused: {error}"))?
+    })?;
+    if let Some((receipt, accepted)) = historical {
+        return Ok(WorldLanePublicMemberTurnObservationV1 { receipt, accepted });
+    }
+
+    match guard_disposition {
+        WorldLanePublicTurnGuardDispositionV1::Created => {}
+        WorldLanePublicTurnGuardDispositionV1::Joined => {
+            anyhow::bail!("submission_outcome_unknown: joined public request has no authenticated accepted observation");
+        }
+    }
+    let outcome = world_lane_continue_ordinary_world_worker_inner(
+        store,
+        std::sync::Arc::clone(&selection),
+        install_context,
+        request,
+        match world_lane_stdio {
+            Some(sink) => WorldLaneOrdinaryContinuePolicyV1::PublicFreshStdio(sink),
+            None => WorldLaneOrdinaryContinuePolicyV1::PublicFreshOnly,
+        },
+    )
+    .await?;
+    let WorldDispatchOutcomeV1::AcceptedForeground(receipt) = outcome else {
+        anyhow::bail!("ordinary public Continue returned no accepted retained receipt");
+    };
+    let AcceptedForegroundReceiptV1::Retained(receipt) = *receipt else {
+        anyhow::bail!("ordinary public Continue returned a non-retained receipt");
+    };
+    let accepted = selection.with_ordinary_inspection_sources_v1(|_, facts| {
+        facts.with_retained_sources(|snapshot, _, _, _| -> Result<_> {
+            let witness = match authenticate_persisted_world_work_acceptance_by_dispatch_request(
+                snapshot,
+                &expected,
+            ).map_err(|error| anyhow::anyhow!("ordinary public B1 lookup refused: {error:?}"))? {
+                WorldWorkAcceptanceByDispatchRequestV1::Accepted(witness) => witness,
+                WorldWorkAcceptanceByDispatchRequestV1::NotAccepted => {
+                    anyhow::bail!("ordinary public accepted B1 record unavailable")
+                }
+            };
+            let record = witness.record();
+            anyhow::ensure!(record.acceptance_record_id == receipt.acceptance_record_id
+                && record.request_id == receipt.request_id
+                && record.orchestration_session_id == receipt.orchestration_session_id
+                && record.caller_participant_id == receipt.orchestrator_participant_id
+                && record.runtime_acceptance == receipt.runtime_acceptance
+                && record.target_backend_id == receipt.target_backend_id
+                && record.world_id == receipt.world_id
+                && record.world_generation == receipt.world_generation
+                && matches!(&record.work_identity, AcceptedWorldWorkIdentityV1::RetainedTurn {
+                    active_run_id, message_id, target_participant_id,
+                } if active_run_id == &receipt.active_run_id
+                    && message_id == &receipt.message_id
+                    && target_participant_id == &receipt.target_participant_id),
+                "ordinary public accepted receipt identity differs from B1");
+            Ok(record.clone())
+        }).map_err(|error| anyhow::anyhow!("ordinary public source custody refused: {error}"))?
+    })?;
+    Ok(WorldLanePublicMemberTurnObservationV1 { receipt, accepted })
+}
+
+#[cfg(target_os = "linux")]
+async fn world_lane_continue_ordinary_world_worker_inner(
+    store: &AgentRuntimeStateStore,
+    selection: std::sync::Arc<
+        crate::execution::agent_runtime::native_launch_context::AuthenticatedOrdinarySelectionV1,
+    >,
+    install_context: transport_api_types::InstallBootstrapContextCarrierV1,
+    request: WorldDispatchRequestV1,
+    world_lane_policy: WorldLaneOrdinaryContinuePolicyV1,
 ) -> Result<WorldDispatchOutcomeV1> {
     let selection = authenticate_refreshed_ordinary_world_dispatch(&selection)?;
     selection.require_ordinary_configured_authority()?;
@@ -10011,13 +10417,15 @@ pub(crate) async fn continue_ordinary_world_worker(
     inputs.revalidate()?;
     let current_inputs = authenticate_ordinary_world_dispatch(&inputs.selection, &request)?;
     resolve_ordinary_world_dispatch_contract(&current_inputs, &request, "continue_world_worker")?;
-    let outcome = registry
+    let mut world_lane_fresh_proposal = None;
+    let publication = registry
         .receipt_registry
         .prepare_authenticated_ordinary_retained_turn_acceptance_proposal(
             &current_inputs.selection,
             &request.orchestration_session_id,
             &request.request_id,
             |allocation| {
+                world_lane_fresh_proposal = Some(allocation.existing_proposal.is_none());
                 if let Some(existing) = allocation.existing_proposal.as_ref() {
                     let WorldWorkSubmissionIdentityV1::RetainedTurn {
                         validated_dispatch_request,
@@ -10075,7 +10483,14 @@ pub(crate) async fn continue_ordinary_world_worker(
                     created_at: allocation.created_at,
                 })
             },
-        )?;
+        );
+    // The builder's freshness is usable only after the owner publication above
+    // succeeds. An existing unaccepted proposal may already have been sent.
+    let outcome = world_lane_policy.world_lane_check_publication(
+        world_lane_fresh_proposal,
+        publication,
+        |outcome| matches!(outcome, WorldWorkProposalReservationOutcomeV1::Proposed(_)),
+    )?;
     // Current permission is independent from the immutable B1 correlation,
     // proposal and policy bytes retained above. No authority read occurs in B1.
     let post_inputs = authenticate_ordinary_world_dispatch(&inputs.selection, &request)?;
@@ -10196,6 +10611,10 @@ pub(crate) async fn continue_ordinary_world_worker(
         reason: e2.reason,
         retained_worker_cap_ref: Some(cap_ref),
     };
+    let world_lane_stdio = match world_lane_policy {
+        WorldLaneOrdinaryContinuePolicyV1::PublicFreshStdio(sink) => Some(sink),
+        _ => None,
+    };
     let receipt = launch_ordinary_retained_turn_supervision_and_handoff_receipt(
         std::sync::Arc::clone(&inputs.selection),
         install_context,
@@ -10207,6 +10626,7 @@ pub(crate) async fn continue_ordinary_world_worker(
         registry.execution_supervisor.clone(),
         proposal,
         publication,
+        world_lane_stdio,
     )
     .await?;
     Ok(WorldDispatchOutcomeV1::AcceptedForeground(Box::new(
@@ -10278,6 +10698,7 @@ async fn execute_ordinary_continue_world_worker_stream_for_turn_kind_impl(
     )>,
     store: Option<&AgentRuntimeStateStore>,
     e2_publication: Option<E2AcceptedWorkPublicationContextV1>,
+    world_lane_stdio: Option<WorldLaneFreshStdioSinkV1>,
     mut receipt_tx: Option<
         oneshot::Sender<std::result::Result<ActiveRetainedTurnReceiptV1, String>>,
     >,
@@ -10330,6 +10751,7 @@ async fn execute_ordinary_continue_world_worker_stream_for_turn_kind_impl(
     let mut surfaced_worker_event = None::<ContinueWorldWorkerEventV1>;
     let retained_execution_supervisor =
         acceptance.map(|(_, execution_supervisor, _)| execution_supervisor);
+    let world_lane_has_e2_publication = e2_publication.is_some();
     let mut publish_and_handoff = |
         accepted: &WorldWorkAcceptanceRecordV1,
         claim: &crate::execution::agent_runtime::world_work_execution_supervisor::WorldWorkExecutionClaimV1,
@@ -10638,6 +11060,29 @@ async fn execute_ordinary_continue_world_worker_stream_for_turn_kind_impl(
                                 continue;
                             }
                         }
+                        if world_lane_has_e2_publication
+                            && acceptance.is_some()
+                            && active_claim.is_some()
+                            && store.is_some()
+                        {
+                            if let Some(sink) = world_lane_stdio.as_ref() {
+                                match world_lane_completed_display_v1(&classified_event.payload) {
+                                    WorldLaneCompletedDisplayV1::Absent => {}
+                                    WorldLaneCompletedDisplayV1::Unavailable => {
+                                        sink.world_lane_note_display_unavailable_v1()
+                                    }
+                                    WorldLaneCompletedDisplayV1::Text(text)
+                                        if classified_event.event_class
+                                            == ContinueWorldWorkerEventClassV1::Reply =>
+                                    {
+                                        sink.world_lane_emit_completed_text_v1(text.to_string())
+                                    }
+                                    WorldLaneCompletedDisplayV1::Text(_) => {
+                                        sink.world_lane_note_display_unavailable_v1()
+                                    }
+                                }
+                            }
+                        }
                         let preserve_existing_live_event =
                             surfaced_worker_event.as_ref().is_some_and(|existing| {
                                 continue_world_worker_event_persists_live_obligation(
@@ -10688,11 +11133,26 @@ async fn execute_ordinary_continue_world_worker_stream_for_turn_kind_impl(
                         stream_error = Some(message);
                     }
                 }
-                ExecuteStreamFrame::Stdout { .. } | ExecuteStreamFrame::Stderr { .. } => {
+                ExecuteStreamFrame::Stdout { ref chunk_b64, .. }
+                | ExecuteStreamFrame::Stderr { ref chunk_b64, .. } => {
                     if active_span_id.is_none() {
                         anyhow::bail!(
                             "continue_world_worker stream emitted output before Start acknowledgement"
                         );
+                    }
+                    // The active claim follows successful Start publication;
+                    // the canonical frame append above excluded exact replay.
+                    if world_lane_has_e2_publication
+                        && acceptance.is_some()
+                        && active_claim.is_some()
+                        && store.is_some()
+                    {
+                        if let Some(sink) = world_lane_stdio.as_ref() {
+                            sink.world_lane_emit(
+                                chunk_b64,
+                                matches!(&frame, ExecuteStreamFrame::Stderr { .. }),
+                            );
+                        }
                     }
                 }
             }
@@ -10767,7 +11227,13 @@ async fn launch_ordinary_retained_turn_supervision_and_handoff_receipt(
     execution_supervisor: WorldWorkExecutionSupervisor,
     acceptance_proposal: WorldWorkAcceptanceProposalV1,
     e2_publication: E2AcceptedWorkPublicationContextV1,
+    world_lane_stdio: Option<WorldLaneFreshStdioSinkV1>,
 ) -> Result<ActiveRetainedTurnReceiptV1> {
+    if let Some(sink) = world_lane_stdio.as_ref() {
+        sink.state
+            .observer_launched
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
     let (receipt_tx, receipt_rx) = oneshot::channel();
     let supervisor_for_failure = execution_supervisor.clone();
     let proposal_for_failure = acceptance_proposal.clone();
@@ -10785,6 +11251,7 @@ async fn launch_ordinary_retained_turn_supervision_and_handoff_receipt(
             )),
             Some(&store),
             Some(e2_publication),
+            world_lane_stdio,
             Some(receipt_tx),
         )
         .await;

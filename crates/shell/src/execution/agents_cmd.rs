@@ -1478,6 +1478,276 @@ fn join_committed_public_start_after_stream_error(
     }
 }
 
+#[cfg(target_os = "linux")]
+fn public_turn_backend_not_in_session(args: &AgentTurnArgs) -> anyhow::Error {
+    config_model::user_error(format!(
+        "backend_not_in_session: orchestration session {} has no exact backend slot for {}",
+        args.session, args.backend
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_public_world_turn_target(
+    args: &AgentTurnArgs,
+    selection: &crate::execution::agent_runtime::native_launch_context::AuthenticatedOrdinarySelectionV1,
+) -> Result<Option<String>> {
+    use crate::execution::agent_runtime::retained_worker_runtime::{
+        RetainedWorkerRuntime, WorldLanePublicTurnTargetObservationV1,
+    };
+    if selection.requested_selection().placement != AgentSelectionPlacementV1::World {
+        return Ok(None);
+    }
+    let error = match RetainedWorkerRuntime
+        .resolve_ordinary_public_turn_target_by_backend(selection, &args.backend)
+    {
+        WorldLanePublicTurnTargetObservationV1::Absent => return Ok(None),
+        WorldLanePublicTurnTargetObservationV1::Unique { participant } => {
+            return Ok(Some(participant));
+        }
+        WorldLanePublicTurnTargetObservationV1::Ambiguous => format!(
+            "ambiguous_backend_slot: orchestration session {} has multiple retained World members for backend {}",
+            args.session, args.backend
+        ),
+        WorldLanePublicTurnTargetObservationV1::Detached => format!(
+            "unsupported_platform_or_posture: reattach before continuing this World member: substrate agent reattach --session {}",
+            args.session
+        ),
+        WorldLanePublicTurnTargetObservationV1::Unknown { reason } => {
+            format!("stale_linkage: retained World target could not be authenticated: {reason}")
+        }
+    };
+    Err(config_model::user_error(error))
+}
+
+#[cfg(target_os = "linux")]
+fn run_public_world_member_turn(
+    args: &AgentTurnArgs,
+    prompt: &str,
+    selection: &Arc<
+        crate::execution::agent_runtime::native_launch_context::AuthenticatedOrdinarySelectionV1,
+    >,
+    guard: &mut PublicSuccessorRequestGuardV1,
+    target: &str,
+) -> Result<()> {
+    use crate::execution::agent_runtime::control::{
+        render_public_world_turn_envelope, revalidate_ordinary_public_source_permission,
+        world_lane_render_completed_turn_v1, world_lane_render_fresh_stdio_v1,
+        PublicPromptEnvelope,
+    };
+    use crate::execution::agent_runtime::dispatch_contract::{
+        WorkerContinuePayloadV1, WorldDispatchActionV1, WorldDispatchModeV1,
+        WorldDispatchPayloadV1, WorldDispatchRequestV1,
+    };
+    use crate::execution::orchestrator_world_dispatch::{
+        continue_ordinary_public_member_turn, world_lane_fresh_stdio_channel_v1,
+        WorldLanePublicTurnGuardDispositionV1,
+    };
+
+    revalidate_ordinary_public_source_permission(selection)?;
+    let request = selection
+        .with_ordinary_inspection_sources_v1(|context, facts| {
+            let world = facts
+                .current
+                .authority
+                .world_binding
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("current World binding unavailable"))?;
+            anyhow::ensure!(
+                context.orchestration_session_id == args.session
+                    && context.original_world_binding.as_ref() == Some(world)
+                    && context.selections.requested.placement == AgentSelectionPlacementV1::World
+                    && context.selections.requested.backend_id == args.backend,
+                "ordinary World selection changed"
+            );
+            if !guard.joined {
+                anyhow::ensure!(
+                    facts.current.authority.lifecycle_posture
+                        == HostSessionPostureV1::ActiveAttached,
+                    "current Host must be active to continue a World member"
+                );
+            }
+            Ok(WorldDispatchRequestV1 {
+                request_id: Some(guard.state.issuer_request_id.clone()),
+                idempotency_key: Some(guard.state.intent_id.clone()),
+                orchestration_session_id: Some(args.session.clone()),
+                caller_participant_id: Some(facts.current.caller.participant_id.clone()),
+                action: WorldDispatchActionV1::ContinueWorldWorker,
+                mode: WorldDispatchModeV1::Retained,
+                target_backend_id: Some(args.backend.clone()),
+                task_run_id: None,
+                target_participant_id: Some(target.to_owned()),
+                world_id: Some(world.world_id.clone()),
+                world_generation: Some(world.world_generation),
+                dispatch_policy_narrowing: None,
+                payload: WorldDispatchPayloadV1::WorkerContinue(WorkerContinuePayloadV1 {
+                    prompt: prompt.to_owned(),
+                    thread_id: None,
+                }),
+            })
+        })
+        .map_err(|error| config_model::user_error(format!("stale_linkage: {error}")))?;
+
+    let install =
+        crate::execution::install_bootstrap::checked_install_bootstrap_context_from_projections()?;
+    let store = AgentRuntimeStateStore::new()?;
+    let runtime = TokioRuntimeBuilder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let disposition = if guard.joined {
+        WorldLanePublicTurnGuardDispositionV1::Joined
+    } else {
+        WorldLanePublicTurnGuardDispositionV1::Created
+    };
+    let mut accepted_rendered = false;
+    let (result, error_code) = runtime.block_on(async {
+        let (sink, mut output) = world_lane_fresh_stdio_channel_v1();
+        let response = continue_ordinary_public_member_turn(
+            &store,
+            Arc::clone(selection),
+            install,
+            request,
+            disposition,
+            Some(sink),
+        )
+        .await;
+        if let Ok(observed) = &response {
+            let accepted = PublicPromptEnvelope::Accepted {
+                version: 1,
+                action: PublicPromptAction::Turn,
+                orchestration_session_id: observed.receipt.orchestration_session_id.clone(),
+                backend_id: observed.receipt.target_backend_id.clone(),
+                participant_id: Some(observed.receipt.target_participant_id.clone()),
+                scope: "world".to_owned(),
+            };
+            accepted_rendered = render_public_world_turn_envelope(args.json, &accepted).is_ok();
+            if !accepted_rendered {
+                output.world_lane_note_render_failure();
+            }
+        }
+        while let Some(event) = output.receiver.recv().await {
+            if accepted_rendered && world_lane_render_fresh_stdio_v1(args.json, event).is_err() {
+                output.world_lane_note_render_failure();
+            }
+        }
+        let joined = selection.join_issued_world_observers().await;
+        let result = response.and_then(|observed| {
+            joined?;
+            let latest = selection
+                .held_authority()
+                .observe_existing_ordinary_world_work_v1(&observed.accepted)
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            anyhow::ensure!(
+                latest.interruption.is_none(),
+                "authenticated World observation was interrupted"
+            );
+            let terminal = latest
+                .terminal
+                .ok_or_else(|| anyhow::anyhow!("World turn has no authenticated terminal"))?;
+            mark_public_world_turn_terminal(guard)?;
+            verify_public_world_turn_completion(selection, &observed.accepted, target)?;
+            Ok(terminal.exit_code)
+        });
+        match result {
+            Ok(exit)
+                if output.world_lane_unavailable() || !output.world_lane_observer_launched() =>
+            {
+                (
+                    Err(anyhow::anyhow!(
+                        "World turn reached terminal status {exit}; fresh output is unavailable"
+                    )),
+                    "output_unavailable",
+                )
+            }
+            result => (result, "submission_outcome_unknown"),
+        }
+    });
+
+    let exit_code = match result {
+        Ok(exit_code) => exit_code,
+        Err(error) if accepted_rendered => {
+            render_public_world_turn_envelope(
+                args.json,
+                &PublicPromptEnvelope::Failed {
+                    version: 1,
+                    terminal: true,
+                    stage: "turn".to_owned(),
+                    error_code: error_code.to_owned(),
+                    message: error.to_string(),
+                },
+            )
+            .map_err(|error| config_model::user_error(format!("output_unavailable: {error}")))?;
+            return Err(public_prompt_rendered_exit(1));
+        }
+        Err(error) => return Err(config_model::user_error(format!("{error_code}: {error}"))),
+    };
+    world_lane_render_completed_turn_v1(args.json, &args.session, &args.backend, target, exit_code)
+        .map_err(|error| config_model::user_error(format!("output_unavailable: {error}")))?;
+    acknowledge_public_successor_request(guard)?;
+    match exit_code {
+        0 => Ok(()),
+        130 => Err(public_prompt_rendered_exit(130)),
+        _ => Err(public_prompt_rendered_exit(1)),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn verify_public_world_turn_completion(
+    selection: &crate::execution::agent_runtime::native_launch_context::AuthenticatedOrdinarySelectionV1,
+    accepted: &crate::execution::agent_runtime::state_store::WorldWorkAcceptanceRecordV1,
+    target: &str,
+) -> Result<()> {
+    use crate::execution::agent_runtime::retained_worker_runtime::read_ordinary_retained_worker_from_sources_v1;
+    let start =
+        crate::execution::orchestrator_world_dispatch::ordinary_start_selection_carrier(selection)?;
+    selection.with_ordinary_inspection_sources_v1(|context, facts| {
+        let current = &facts.current;
+        let world = current
+            .authority
+            .world_binding
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("current World binding unavailable"))?;
+        anyhow::ensure!(
+            current.observation.authority_store_id == accepted.authority_store_id
+                && context.orchestration_session_id == accepted.orchestration_session_id
+                && context.selections.requested.backend_id == accepted.target_backend_id
+                && current.caller.participant_id == accepted.caller_participant_id
+                && current.caller.descriptor.backend_id == accepted.caller_backend_id
+                && current.authority.lifecycle_posture == HostSessionPostureV1::ActiveAttached
+                && world.world_id == accepted.world_id
+                && world.world_generation == accepted.world_generation,
+            "current HSA does not match accepted World work or Active posture"
+        );
+        facts
+            .with_retained_sources(|snapshot, admission, keys, _| -> Result<()> {
+                let row = read_ordinary_retained_worker_from_sources_v1(
+                    snapshot,
+                    admission,
+                    keys,
+                    &accepted.orchestration_session_id,
+                    world,
+                    target,
+                    &start,
+                )
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+                let registration = row
+                    .inspection_registration()
+                    .ok_or_else(|| anyhow::anyhow!("World retained registration unavailable"))?;
+                let graph = facts
+                    .retained_target_graph(&registration.registration_id, target)
+                    .map_err(|error| anyhow::anyhow!("{error}"))?;
+                row.validate_inspected_graph(&graph)
+                    .map_err(|error| anyhow::anyhow!("{error}"))?;
+                anyhow::ensure!(
+                    graph.descriptor.backend_id == accepted.target_backend_id
+                        && graph.retained_worker.world_binding == *world,
+                    "current retained target differs from accepted World work"
+                );
+                Ok(())
+            })
+            .map_err(|error| anyhow::anyhow!("retained source refused: {error}"))?
+    })
+}
+
 fn run_turn(args: &AgentTurnArgs, cli: &Cli) -> Result<()> {
     let prompt = load_public_prompt_source(&PublicPromptInput {
         prompt: args.prompt_source.prompt.clone(),
@@ -1499,20 +1769,36 @@ fn run_turn(args: &AgentTurnArgs, cli: &Cli) -> Result<()> {
     };
 
     #[cfg(target_os = "linux")]
-    let mut public_successor_guard = acquire_public_successor_request_guard(
-        &substrate_paths::substrate_home()?,
-        &args.session,
-        HostSessionTransitionModeV1::ResumeOneTurn,
-        &public_start_digest(
-            "substrate.public-successor-request.v1",
-            &[
-                args.session.as_bytes(),
-                args.backend.as_bytes(),
-                prompt.prompt_text.as_bytes(),
-            ],
-        ),
-    )
-    .map_err(runtime_start_error)?;
+    let mut public_successor_guard = {
+        if ordinary_source.requested_selection().backend_id != args.backend {
+            return Err(public_turn_backend_not_in_session(args));
+        }
+        let mut guard = acquire_public_successor_request_guard_with_target(
+            &substrate_paths::substrate_home()?,
+            &args.session,
+            HostSessionTransitionModeV1::ResumeOneTurn,
+            &public_start_digest(
+                "substrate.public-successor-request.v1",
+                &[
+                    args.session.as_bytes(),
+                    args.backend.as_bytes(),
+                    prompt.prompt_text.as_bytes(),
+                ],
+            ),
+            || resolve_public_world_turn_target(args, &ordinary_source),
+        )
+        .map_err(runtime_start_error)?;
+        if let Some(target) = guard.state.world_turn_target.clone() {
+            return run_public_world_member_turn(
+                args,
+                &prompt.prompt_text,
+                &ordinary_source,
+                &mut guard,
+                &target,
+            );
+        }
+        guard
+    };
 
     #[cfg(target_os = "linux")]
     let hsa_active_identity = {
@@ -1532,12 +1818,6 @@ fn run_turn(args: &AgentTurnArgs, cli: &Cli) -> Result<()> {
                     .resolve_current_exact(&args.session, None)
                     .map_err(|error| runtime_start_error(anyhow::anyhow!(error.to_string())))?;
                 let backend_id = current.caller.descriptor.backend_id.clone();
-                if ordinary_source.requested_selection().backend_id != args.backend {
-                    anyhow::bail!(config_model::user_error(format!(
-                        "backend_not_in_session: orchestration session {} has no exact backend slot for {}",
-                        args.session, args.backend
-                    )));
-                }
                 let captured_config = ordinary_source.captured_effective_config();
                 let current_policy =
                     crate::execution::policy_model::resolve_effective_policy_for_bootstrap_home(
@@ -3518,6 +3798,10 @@ struct PublicSuccessorRequestStateV1 {
     run_id: String,
     claim_id: String,
     claimant_attempt_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    world_turn_target: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    world_turn_terminal: bool,
     #[serde(default)]
     acknowledged: bool,
 }
@@ -3527,6 +3811,7 @@ struct PublicSuccessorRequestGuardV1 {
     _lock_file: File,
     state_root: PathBuf,
     state_path: PathBuf,
+    joined: bool,
     state: PublicSuccessorRequestStateV1,
 }
 
@@ -3536,6 +3821,23 @@ fn acquire_public_successor_request_guard(
     orchestration_session_id: &str,
     mode: HostSessionTransitionModeV1,
     request_commitment: &str,
+) -> Result<PublicSuccessorRequestGuardV1> {
+    acquire_public_successor_request_guard_with_target(
+        substrate_home,
+        orchestration_session_id,
+        mode,
+        request_commitment,
+        || Ok(None),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn acquire_public_successor_request_guard_with_target(
+    substrate_home: &Path,
+    orchestration_session_id: &str,
+    mode: HostSessionTransitionModeV1,
+    request_commitment: &str,
+    select_world_target: impl FnOnce() -> Result<Option<String>>,
 ) -> Result<PublicSuccessorRequestGuardV1> {
     match mode {
         HostSessionTransitionModeV1::Attach | HostSessionTransitionModeV1::ResumeOneTurn => {}
@@ -3602,6 +3904,10 @@ fn acquire_public_successor_request_guard(
             && !state.run_id.is_empty()
             && !state.claim_id.is_empty()
             && !state.claimant_attempt_id.is_empty()
+            && (!state.world_turn_terminal || state.world_turn_target.is_some())
+            && state.world_turn_target.as_ref().is_none_or(|target| {
+                state.mode == HostSessionTransitionModeV1::ResumeOneTurn && !target.is_empty()
+            })
     });
     if existing.is_some() && !existing_identity_is_well_formed {
         anyhow::bail!(
@@ -3614,7 +3920,11 @@ fn acquire_public_successor_request_guard(
                 && state.mode == mode
                 && state.orchestration_session_id == orchestration_session_id
         });
-    if existing.as_ref().is_some_and(|state| !state.acknowledged) && !existing_is_exact {
+    if existing
+        .as_ref()
+        .is_some_and(|state| !state.acknowledged && !state.world_turn_terminal)
+        && !existing_is_exact
+    {
         anyhow::bail!(
             "durable public successor request identity conflicts with the retry for {orchestration_session_id}"
         );
@@ -3634,16 +3944,48 @@ fn acquire_public_successor_request_guard(
             run_id: Uuid::now_v7().to_string(),
             claim_id: format!("claim_{}", Uuid::now_v7()),
             claimant_attempt_id: format!("attempt_{}", Uuid::now_v7()),
+            world_turn_target: select_world_target()?,
+            world_turn_terminal: false,
             acknowledged: false,
         }
     };
-    persist_public_successor_request_state(&root, &state_path, &state)?;
+    if !existing_is_exact || state.world_turn_target.is_none() {
+        persist_public_successor_request_state(&root, &state_path, &state)?;
+    }
     Ok(PublicSuccessorRequestGuardV1 {
         _lock_file: file,
         state_root: root,
         state_path,
+        joined: existing_is_exact,
         state,
     })
+}
+
+// Terminal settlement allows a different request to proceed. The original
+// request keeps its identity for exact observation and never repeats a send.
+#[cfg(target_os = "linux")]
+fn mark_public_world_turn_terminal(coordination: &mut PublicSuccessorRequestGuardV1) -> Result<()> {
+    let state = &mut coordination.state;
+    anyhow::ensure!(
+        state.world_turn_target.is_some(),
+        "World Turn target is absent"
+    );
+    if state.world_turn_terminal {
+        return Ok(());
+    }
+    let bytes = fs::read(&coordination.state_path)
+        .with_context(|| format!("failed to read {}", coordination.state_path.display()))?;
+    let persisted: PublicSuccessorRequestStateV1 = serde_json::from_slice(&bytes)?;
+    anyhow::ensure!(
+        &persisted == state,
+        "public successor request changed before World terminal settlement"
+    );
+    state.world_turn_terminal = true;
+    persist_public_successor_request_state(
+        &coordination.state_root,
+        &coordination.state_path,
+        state,
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -9905,6 +10247,7 @@ mod public_configured_helper_tests {
             failed_start,
             false,
             false,
+            false,
         )
     }
 
@@ -9915,7 +10258,9 @@ mod public_configured_helper_tests {
         failed_start: bool,
         world_work: bool,
         current_effects: bool,
+        public_member_turn: bool,
     ) -> Result<()> {
+        ensure!(!public_member_turn || current_effects);
         ensure!(!current_effects || world_work);
         ensure!(!world_work || (world && !claude && !issued_negative && !failed_start));
         ensure!(!failed_start || (!world && !claude && !issued_negative));
@@ -9951,6 +10296,12 @@ mod public_configured_helper_tests {
             .mode(0o700)
             .create(home.join("agents"))?;
         fs::create_dir(workspace)?;
+        if public_member_turn {
+            private_file(
+                &workspace.join("public-world-member-turn-probe"),
+                b"probe\n",
+            )?;
+        }
         let config = "agents:\n  enabled: true\n  defaults:\n    selection: {harness: codex, provider: openai, connection_profile: \"built_in:codex-subscription\", model: gpt-6-astra}\n  hub:\n    orchestrator_agent_id: codex-host\n";
         let config = if world_work {
             format!("{config}  toolbox:\n    enabled: true\n    bind:\n      transport: uds\n")
@@ -10136,6 +10487,11 @@ raise SystemExit(17)",
         start
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
+        if public_member_turn {
+            return genuine_current_effects::run_public_member_turn(
+                start, workspace, held, &encoded,
+            );
+        }
         if current_effects {
             genuine_current_effects::run(start, workspace, held, &encoded)?;
             checkpoint("current-effects-complete", None)?;
@@ -10888,7 +11244,9 @@ raise SystemExit(17)",
     #[test]
     #[ignore = "owned normal-service public controller/Spawn/Fork/child-Resume composition fixture"]
     fn test_public_configured_world_spawn_fork_and_child_resume() -> Result<()> {
-        configured_public_helper_fixture_with_world_work(true, false, false, false, true, false)
+        configured_public_helper_fixture_with_world_work(
+            true, false, false, false, true, false, false,
+        )
     }
 
     mod genuine_current_effects {
@@ -11056,6 +11414,448 @@ raise SystemExit(17)",
                 &serde_json::to_vec(frames)?,
             )?;
             Ok(())
+        }
+
+        fn wait_for_member_turn(
+            mut child: std::process::Child,
+        ) -> Result<(std::process::Output, bool)> {
+            use std::io::Read as _;
+            let mut stdout = child.stdout.take().context("member Turn stdout pipe")?;
+            let mut stderr = child.stderr.take().context("member Turn stderr pipe")?;
+            thread::scope(|scope| {
+                let output = scope.spawn(move || {
+                    let mut bytes = Vec::new();
+                    stdout.read_to_end(&mut bytes).map(|_| bytes)
+                });
+                let errors = scope.spawn(move || {
+                    let mut bytes = Vec::new();
+                    stderr.read_to_end(&mut bytes).map(|_| bytes)
+                });
+                let deadline = Instant::now() + Duration::from_secs(90);
+                let (status, timed_out) = loop {
+                    if let Some(status) = child.try_wait()? {
+                        break (status, false);
+                    }
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        break (child.wait()?, true);
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                };
+                Ok((
+                    std::process::Output {
+                        status,
+                        stdout: output
+                            .join()
+                            .map_err(|_| anyhow::anyhow!("member Turn stdout reader failed"))??,
+                        stderr: errors
+                            .join()
+                            .map_err(|_| anyhow::anyhow!("member Turn stderr reader failed"))??,
+                    },
+                    timed_out,
+                ))
+            })
+        }
+
+        fn invoke_public_member_turn(
+            carrier: &str,
+            session: &str,
+            prompt: &str,
+        ) -> Result<(std::process::Output, bool)> {
+            let mut command = public_command(
+                carrier,
+                true,
+                &[
+                    "agent",
+                    "turn",
+                    "--session",
+                    session,
+                    "--backend",
+                    "cli:codex-world",
+                    "--prompt",
+                    prompt,
+                    "--json",
+                ],
+            );
+            command
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            wait_for_member_turn(command.spawn()?)
+        }
+
+        pub(super) fn run_public_member_turn(
+            mut start: Command,
+            workspace: &Path,
+            held: Arc<config_projection::OrdinaryConfiguredAcceptedHomeAuthorityV1>,
+            carrier: &str,
+        ) -> Result<()> {
+            use crate::execution::agent_runtime::retained_worker_runtime::{
+                read_ordinary_retained_worker_from_sources_v1, OrdinaryRetainedWorkerReadV1,
+                RetainedWorkerAdmissionStateV1,
+            };
+            use crate::execution::agent_runtime::tool_invocation_contract::HostToolSpawnWorldWorkerReceiptV1;
+            const PROMPT: &str = "continue in world";
+            const RESPONSE: &str = "__MEMBER_TURN_SUBMIT_STUB__ continue in world";
+            let verifier =
+                OrdinarySelectionAuthorityV1::from_ordinary_configured_accepted_home(held)?;
+            let native = workspace.join("world-observations/world-native.jsonl");
+            let mut probed = None;
+            let mut observe = || -> Result<()> {
+                if probed.is_some() || !workspace.join("public-world-source.json.ready").is_file() {
+                    return Ok(());
+                }
+                let spawn: HostToolSpawnWorldWorkerReceiptV1 =
+                    serde_json::from_slice(&fs::read(workspace.join("public-world-source.json"))?)?;
+                let session = &spawn.orchestration_session_id;
+                let member = &spawn.participant_id;
+                let selection = verifier.authenticate(session)?;
+                let original = crate::execution::orchestrator_world_dispatch::ordinary_start_selection_carrier(&selection)?;
+                let ready =
+                    selection.with_ordinary_inspection_sources_v1(|_, facts| -> Result<bool> {
+                        let current = &facts.current;
+                        let world = current
+                            .authority
+                            .world_binding
+                            .as_ref()
+                            .context("World binding absent")?;
+                        ensure!(
+                            current.authority.lifecycle_posture
+                                == HostSessionPostureV1::ActiveAttached
+                                && current.caller.participant_id
+                                    == spawn.orchestrator_participant_id
+                                && world.world_id == spawn.world_id
+                                && world.world_generation == spawn.world_generation
+                        );
+                        facts.with_retained_sources(
+                            |snapshot, admission, keys, _| -> Result<bool> {
+                                let row = read_ordinary_retained_worker_from_sources_v1(
+                                    snapshot, admission, keys, session, world, member, &original,
+                                )?;
+                                let OrdinaryRetainedWorkerReadV1::Spawn {
+                                    ref record,
+                                    native_bootstrap_completed,
+                                    ..
+                                } = row
+                                else {
+                                    anyhow::bail!("expected actual Spawn admission");
+                                };
+                                ensure!(matches!(
+                                    record.state,
+                                    RetainedWorkerAdmissionStateV1::Routable { .. }
+                                ));
+                                let registration = row
+                                    .inspection_registration()
+                                    .context("R0 registration absent")?;
+                                let graph = facts
+                                    .retained_target_graph(&registration.registration_id, member)?;
+                                row.validate_inspected_graph(&graph)?;
+                                ensure!(graph.descriptor.backend_id == "cli:codex-world");
+                                Ok(native_bootstrap_completed)
+                            },
+                        )?
+                    })?;
+                if !ready {
+                    return Ok(());
+                }
+                let rows = || -> Result<Vec<serde_json::Value>> {
+                    Ok(fs::read_to_string(&native)?
+                        .lines()
+                        .map(serde_json::from_str)
+                        .collect::<std::result::Result<_, _>>()?)
+                };
+                let before = rows()?;
+                ensure!(before.len() == 1 && before[0]["kind"] == "start");
+                let pid = before[0]["pid"]
+                    .as_u64()
+                    .context("bootstrap native PID absent")?;
+                if Path::new(&format!("/proc/{pid}")).exists() {
+                    return Ok(());
+                }
+                let cut = || {
+                    selection.with_ordinary_inspection_sources_v1(|_, facts| -> Result<_> {
+                        let world = facts
+                            .current
+                            .authority
+                            .world_binding
+                            .as_ref()
+                            .context("World binding absent")?;
+                        facts.with_accepted_control_sources(|snapshot, _, verify| -> Result<_> {
+                            let cut = authenticate_ordinary_world_work_session_cut_v1(
+                                snapshot, session, world,
+                            )?;
+                            verify()
+                                .map_err(|error| anyhow::anyhow!("B1 source changed: {error:?}"))?;
+                            Ok((cut.proposals().to_vec(), cut.acceptances().to_vec()))
+                        })?
+                    })
+                };
+                let (before_proposals, before_receipts) = cut()?;
+                let before_host = native_entry_count(workspace)?;
+                ensure!(
+                    before_host == 1,
+                    "held Start must be the only Host native entry"
+                );
+                let trace = workspace.join("public-world-tool-frames.jsonl");
+                let before_tools = fs::read(&trace)?;
+                println!(
+                    "CURRENT_PUBLIC_WORLD_SETTLED {}",
+                    serde_json::json!({
+                        "session":session,"member":member,"parent":spawn.orchestrator_participant_id,
+                        "world":spawn.world_id,"generation":spawn.world_generation,"bootstrap_native":before[0],
+                        "native_bootstrap_completed":true,"native_bootstrap_exited":true
+                    })
+                );
+                let (output, timed_out) = invoke_public_member_turn(carrier, session, PROMPT)?;
+                let after = rows()?;
+                let (after_proposals, after_receipts) = cut()?;
+                let new_proposals = after_proposals
+                    .iter()
+                    .filter(|row| {
+                        !before_proposals
+                            .iter()
+                            .any(|prior| prior.request_id() == row.request_id())
+                    })
+                    .collect::<Vec<_>>();
+                let new_receipts = after_receipts
+                    .iter()
+                    .filter(|row| {
+                        !before_receipts
+                            .iter()
+                            .any(|prior| prior.acceptance_record_id == row.acceptance_record_id)
+                    })
+                    .collect::<Vec<_>>();
+                let stable_host = native_entry_count(workspace)? == before_host;
+                let stable_tools = fs::read(&trace)? == before_tools;
+                println!(
+                    "CURRENT_PUBLIC_WORLD_TURN_OBSERVATION {}",
+                    serde_json::json!({
+                        "exit":output.status.code(),"timed_out":timed_out,
+                        "stdout":String::from_utf8_lossy(&output.stdout),"stderr":String::from_utf8_lossy(&output.stderr),
+                        "native_rows":after,"new_proposals":new_proposals.len(),"new_acceptances":new_receipts.len(),
+                        "host_unchanged":stable_host,"toolbox_unchanged":stable_tools
+                    })
+                );
+                let proof = (|| -> Result<()> {
+                    ensure!(
+                        output.status.success() && !timed_out,
+                        "public member Turn did not succeed"
+                    );
+                    ensure!(
+                        stable_host && stable_tools,
+                        "public World Turn drove the Host or Toolbox route"
+                    );
+                    let [proposal] = new_proposals.as_slice() else {
+                        anyhow::bail!("expected one exact typed retained proposal");
+                    };
+                    let [accepted] = new_receipts.as_slice() else {
+                        anyhow::bail!("expected one exact typed retained acceptance");
+                    };
+                    let WorldWorkSubmissionIdentityV1::RetainedTurn {
+                        validated_dispatch_request: request,
+                        ..
+                    } = &proposal.submission_identity
+                    else {
+                        anyhow::bail!("public Turn did not issue a retained request");
+                    };
+                    let WorldDispatchPayloadV1::WorkerContinue(payload) = &request.payload else {
+                        anyhow::bail!("public Turn did not send typed Continue");
+                    };
+                    ensure!(
+                        payload.prompt == PROMPT
+                            && request.target_participant_id.as_deref() == Some(member)
+                            && request.target_backend_id == "cli:codex-world"
+                            && request.orchestration_session_id == *session
+                            && request.caller_participant_id == spawn.orchestrator_participant_id
+                            && request.world_id == spawn.world_id
+                            && request.world_generation == spawn.world_generation
+                            && request.request_id == accepted.request_id
+                    );
+                    let observation = selection
+                        .held_authority()
+                        .observe_existing_ordinary_world_work_v1(accepted)?;
+                    let terminal = observation
+                        .terminal
+                        .context("exact bounded terminal absent")?;
+                    ensure!(terminal.exit_code == 0 && observation.interruption.is_none());
+                    ensure!(matches!(
+                        observation
+                            .journal
+                            .last()
+                            .context("terminal frame absent")?
+                            .decode_for_c1(&observation.claim)?,
+                        ExecuteStreamFrame::Exit { exit: 0, .. }
+                    ));
+                    ensure!(
+                        after.len() == 2
+                            && after[0] == before[0]
+                            && after[1]["kind"] == "public_resume"
+                            && after[1]["turns"] == 2
+                    );
+                    for key in [
+                        "thread_id",
+                        "home_device",
+                        "home_inode",
+                        "state_device",
+                        "state_inode",
+                        "cgroup_target",
+                    ] {
+                        ensure!(
+                            after[0][key] == after[1][key],
+                            "native follow-up changed {key}"
+                        );
+                    }
+                    let envelopes: Vec<serde_json::Value> = std::str::from_utf8(&output.stdout)?
+                        .lines()
+                        .map(serde_json::from_str)
+                        .collect::<std::result::Result<_, _>>()?;
+                    let first = envelopes.first().context("public acceptance absent")?;
+                    let last = envelopes.last().context("public completion absent")?;
+                    ensure!(
+                        first["kind"] == "accepted"
+                            && first["action"] == "turn"
+                            && first["scope"] == "world"
+                    );
+                    ensure!(
+                        last["kind"] == "completed"
+                            && last["action"] == "turn"
+                            && last["session_posture"] == "active"
+                            && last["turn_outcome"] == "success"
+                    );
+                    for record in [first, last] {
+                        ensure!(
+                            record["orchestration_session_id"] == *session
+                                && record["backend_id"] == "cli:codex-world"
+                                && record["participant_id"] == *member
+                        );
+                    }
+                    ensure!(
+                        envelopes
+                            .iter()
+                            .filter(|record| record["kind"] == "event"
+                                && record["event_kind"] == "message"
+                                && record["data"]["text"] == RESPONSE)
+                            .count()
+                            == 1
+                    );
+                    let expect_output_unavailable = |output: &std::process::Output| -> Result<()> {
+                        let envelopes: Vec<serde_json::Value> =
+                            std::str::from_utf8(&output.stdout)?
+                                .lines()
+                                .map(serde_json::from_str)
+                                .collect::<std::result::Result<_, _>>()?;
+                        ensure!(
+                            output.status.code() == Some(1),
+                            "unexpected output-loss exit: {output:?}"
+                        );
+                        let [first, last] = envelopes.as_slice() else {
+                            anyhow::bail!("expected exact accepted/failed envelopes for output loss: {envelopes:?}");
+                        };
+                        ensure!(
+                            first["kind"] == "accepted"
+                                && first["participant_id"] == *member
+                                && first["orchestration_session_id"] == *session
+                                && last["kind"] == "failed"
+                                && last["terminal"] == true
+                                && last["error_code"] == "output_unavailable",
+                            "unexpected output-loss envelopes: {envelopes:?}"
+                        );
+                        Ok(())
+                    };
+                    let (unavailable, timed_out) = invoke_public_member_turn(
+                        carrier,
+                        session,
+                        "world turn with missing display",
+                    )?;
+                    ensure!(!timed_out);
+                    expect_output_unavailable(&unavailable)?;
+                    let native_before_retry = rows()?;
+                    let authority_before_retry = cut()?;
+                    ensure!(
+                        native_before_retry.len() == 3
+                            && native_before_retry[2]["kind"] == "public_missing_display"
+                    );
+                    let (retry, timed_out) = invoke_public_member_turn(
+                        carrier,
+                        session,
+                        "world turn with missing display",
+                    )?;
+                    ensure!(!timed_out);
+                    expect_output_unavailable(&retry)?;
+                    ensure!(
+                        rows()? == native_before_retry && cut()? == authority_before_retry,
+                        "exact retry changed authenticated B1 or native send population"
+                    );
+                    let (next, timed_out) =
+                        invoke_public_member_turn(carrier, session, "continue again in world")?;
+                    ensure!(
+                        !timed_out && next.status.success(),
+                        "later World Turn failed: {next:?}"
+                    );
+                    let final_rows = rows()?;
+                    let (final_proposals, final_acceptances) = cut()?;
+                    ensure!(final_rows.len() == 4 && final_rows[0..3] == native_before_retry);
+                    ensure!(final_rows[3]["kind"] == "public_resume_after_missing_display");
+                    ensure!(
+                        final_proposals.len() == before_proposals.len() + 3
+                            && final_acceptances.len() == before_receipts.len() + 3
+                    );
+                    for accepted in final_acceptances.iter().filter(|record| {
+                        !before_receipts
+                            .iter()
+                            .any(|prior| prior.acceptance_record_id == record.acceptance_record_id)
+                    }) {
+                        let observation = selection
+                            .held_authority()
+                            .observe_existing_ordinary_world_work_v1(accepted)?;
+                        ensure!(
+                            observation.interruption.is_none()
+                                && observation
+                                    .terminal
+                                    .is_some_and(|terminal| terminal.exit_code == 0)
+                        );
+                    }
+                    ensure!(
+                        native_entry_count(workspace)? == before_host
+                            && fs::read(&trace)? == before_tools
+                    );
+                    println!(
+                        "CURRENT_PUBLIC_WORLD_OUTPUT_LOSS {}",
+                        serde_json::json!({
+                            "exact_retry_no_effect":true,"next_prompt_exit":next.status.code(),
+                            "native_rows":final_rows,"new_proposals":final_proposals.len()-before_proposals.len(),
+                            "new_acceptances":final_acceptances.len()-before_receipts.len(),
+                            "auth_terminal_count":3,"host_unchanged":true,"toolbox_unchanged":true
+                        })
+                    );
+                    Ok(())
+                })();
+                private_file(
+                    &workspace.join("public-world-member-turn-release"),
+                    b"release\n",
+                )?;
+                probed = Some(proof);
+                Ok(())
+            };
+            let output = wait_public_command_with_budget(
+                start.spawn()?,
+                workspace,
+                1,
+                Duration::from_secs(220),
+                Some(&mut observe),
+            )?;
+            ensure!(
+                output.status.success(),
+                "original public Start failed: {output:?}"
+            );
+            checked_public_completion(
+                &output.stdout,
+                PublicPromptAction::Start,
+                "cli:codex-world",
+                "world",
+                None,
+            )?;
+            checkpoint("world-member-turn-probe-complete", None)?;
+            probed.context("public member Turn probe did not run")?
         }
 
         fn assert_toolbox_surfaces_during_world_turn(
@@ -11512,9 +12312,19 @@ raise SystemExit(17)",
     }
 
     #[test]
+    #[ignore = "owned real-service fixture for public World Turn after settled native Spawn"]
+    fn public_turn_routes_linux_world_member_follow_up_through_typed_submit_path() -> Result<()> {
+        configured_public_helper_fixture_with_world_work(
+            true, false, false, false, true, true, true,
+        )
+    }
+
+    #[test]
     #[ignore = "owned genuine Root/service revocation, exact replay and supported running-turn cancellation proof"]
     fn test_public_configured_world_current_effects_and_exact_retry() -> Result<()> {
-        configured_public_helper_fixture_with_world_work(true, false, false, false, true, true)
+        configured_public_helper_fixture_with_world_work(
+            true, false, false, false, true, true, false,
+        )
     }
     #[test]
     #[ignore = "requires exact candidate CLI/Claude SDK/service/gateway and synthetic API key in the reviewed fixture"]
