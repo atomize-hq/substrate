@@ -10234,6 +10234,13 @@ mod public_configured_helper_tests {
         })
     }
 
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum PublicConfiguredFixtureProbe {
+        None,
+        RetainedWorldTurn,
+        MissingWorldParent,
+    }
+
     fn configured_public_helper_fixture(
         world: bool,
         claude: bool,
@@ -10247,7 +10254,7 @@ mod public_configured_helper_tests {
             failed_start,
             false,
             false,
-            false,
+            PublicConfiguredFixtureProbe::None,
         )
     }
 
@@ -10258,9 +10265,12 @@ mod public_configured_helper_tests {
         failed_start: bool,
         world_work: bool,
         current_effects: bool,
-        public_member_turn: bool,
+        probe: PublicConfiguredFixtureProbe,
     ) -> Result<()> {
+        let public_member_turn = probe == PublicConfiguredFixtureProbe::RetainedWorldTurn;
         ensure!(!public_member_turn || current_effects);
+        ensure!(probe != PublicConfiguredFixtureProbe::MissingWorldParent || !world);
+
         ensure!(!current_effects || world_work);
         ensure!(!world_work || (world && !claude && !issued_negative && !failed_start));
         ensure!(!failed_start || (!world && !claude && !issued_negative));
@@ -10647,6 +10657,11 @@ raise SystemExit(17)",
         let session = session.as_str();
         let verifier = crate::execution::agent_runtime::native_launch_context::OrdinarySelectionAuthorityV1::from_ordinary_configured_accepted_home(held)?;
         let original = verifier.authenticate(session)?;
+        if probe == PublicConfiguredFixtureProbe::MissingWorldParent {
+            assert_missing_authoritative_world_parent(&original, &encoded, home, workspace)?;
+            checkpoint("complete", None)?;
+            return Ok(());
+        }
         let mut controller_participants = vec![original.current_participant_id().to_string()];
         ensure!(
             original.requested_selection().selection_origin
@@ -11235,6 +11250,122 @@ raise SystemExit(17)",
         configured_public_helper_fixture(false, false, false, false)
     }
 
+    fn assert_missing_authoritative_world_parent(
+        selection: &crate::execution::agent_runtime::native_launch_context::AuthenticatedOrdinarySelectionV1,
+        carrier: &str,
+        home: &Path,
+        workspace: &Path,
+    ) -> Result<()> {
+        let session = selection.orchestration_session_id();
+        let current = selection
+            .held_authority()
+            .resolve_current_exact(session, None)?;
+        ensure!(
+            selection.original_world_binding().is_none()
+                && selection.current_world_binding().is_none()
+                && current.authority.world_binding.is_none()
+                && current.authority.retained_worker_refs.is_empty()
+                && current.authority.lifecycle_posture == HostSessionPostureV1::ParkedResumable
+        );
+        let store = AgentRuntimeStateStore::new()?;
+        let root = home.join("authority-v1/state-root-v1.json");
+        let b1 = home.join("run/agent-hub/world-work-receipt-registry-v1.json");
+        let before = fs::read(&root)?;
+        ensure!(native_entry_count(workspace)? == 1 && !b1.exists());
+        let history_path = selection.with_ordinary_inspection_sources_v1(|context, _| {
+            Ok(Path::new(&context.native_home.physical_path).join("component-host-history"))
+        })?;
+        let history_snapshot = || -> Result<_> {
+            let metadata = fs::symlink_metadata(&history_path)?;
+            ensure!(metadata.is_file());
+            Ok((metadata.dev(), metadata.ino(), fs::read(&history_path)?))
+        };
+        let native_log_path = workspace.join("host-native.jsonl");
+        let native_log_before = fs::read(&native_log_path)?;
+        let native: serde_json::Value = serde_json::from_slice(&native_log_before)?;
+        let history_before = history_snapshot()?;
+        ensure!(
+            native["history_device"] == history_before.0
+                && native["history_inode"] == history_before.1
+                && native["history"].as_str().map(str::as_bytes)
+                    == Some(history_before.2.as_slice())
+        );
+        // Supply only an attempted World tuple to the production B1 resolver.
+        // The current no-World parent and its typed objects came from public Start.
+        let attempted_world = format!("wld_{}", Uuid::now_v7());
+        let attempted_member = format!("rwp_{}", Uuid::now_v7());
+        let refusal = match store.resolve_world_work_registry_authority(
+            session,
+            &current.caller.participant_id,
+            &attempted_world,
+            1,
+            Some((&attempted_member, "cli:codex-world")),
+        ) {
+            Ok(_) => anyhow::bail!("B1 admitted a World target under a no-World parent"),
+            Err(error) => error,
+        };
+        ensure!(refusal.to_string() == "B1 authority omits exact world binding");
+        let output = public_command(
+            carrier,
+            false,
+            &[
+                "agent",
+                "turn",
+                "--session",
+                session,
+                "--backend",
+                "cli:codex-world",
+                "--prompt",
+                "must not reach a World member",
+                "--json",
+            ],
+        )
+        .output()?;
+        ensure!(
+            output.status.code() == Some(2)
+                && output.stdout.is_empty()
+                && String::from_utf8_lossy(&output.stderr).starts_with("backend_not_in_session:"),
+            "public selector escaped the no-World parent: {output:?}"
+        );
+        ensure!(fs::read(&root)? == before && !b1.exists() && native_entry_count(workspace)? == 1);
+        let history_after = history_snapshot()?;
+        ensure!(
+            history_after == history_before && fs::read(&native_log_path)? == native_log_before,
+            "missing-binding refusal changed the native history or its witness"
+        );
+
+        println!(
+            "CURRENT_PUBLIC_WORLD_PARENT_MISSING {}",
+            serde_json::json!({
+                "session":session,"parent":current.caller.participant_id,
+                "posture":"parked_resumable","world_binding":null,"retained_references":0,
+                "public_exit":output.status.code(),"public_classifier":"backend_not_in_session",
+                "authority_refusal":refusal.to_string(),"authority_unchanged":true,
+                "native_entry_count":1,"world_receipt_registry_absent":true,
+                "history_unchanged":true,"history_device":history_before.0,
+                "history_inode":history_before.1,
+                "history_before_sha256":format!("{:x}", Sha256::digest(&history_before.2)),
+                "history_after_sha256":format!("{:x}", Sha256::digest(&history_after.2))
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the isolated normal-service World-parent authority fixture"]
+    fn agent_turn_world_member_fails_closed_when_authoritative_parent_binding_is_missing(
+    ) -> Result<()> {
+        configured_public_helper_fixture_with_world_work(
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            PublicConfiguredFixtureProbe::MissingWorldParent,
+        )
+    }
+
     #[test]
     #[ignore = "requires exact candidate CLI/service/gateway and private backend overlay in the reviewed fixture"]
     fn test_public_configured_world_start_and_two_resumes() -> Result<()> {
@@ -11245,7 +11376,13 @@ raise SystemExit(17)",
     #[ignore = "owned normal-service public controller/Spawn/Fork/child-Resume composition fixture"]
     fn test_public_configured_world_spawn_fork_and_child_resume() -> Result<()> {
         configured_public_helper_fixture_with_world_work(
-            true, false, false, false, true, false, false,
+            true,
+            false,
+            false,
+            false,
+            true,
+            false,
+            PublicConfiguredFixtureProbe::None,
         )
     }
 
@@ -12315,7 +12452,13 @@ raise SystemExit(17)",
     #[ignore = "owned real-service fixture for public World Turn after settled native Spawn"]
     fn public_turn_routes_linux_world_member_follow_up_through_typed_submit_path() -> Result<()> {
         configured_public_helper_fixture_with_world_work(
-            true, false, false, false, true, true, true,
+            true,
+            false,
+            false,
+            false,
+            true,
+            true,
+            PublicConfiguredFixtureProbe::RetainedWorldTurn,
         )
     }
 
@@ -12323,7 +12466,13 @@ raise SystemExit(17)",
     #[ignore = "owned genuine Root/service revocation, exact replay and supported running-turn cancellation proof"]
     fn test_public_configured_world_current_effects_and_exact_retry() -> Result<()> {
         configured_public_helper_fixture_with_world_work(
-            true, false, false, false, true, true, false,
+            true,
+            false,
+            false,
+            false,
+            true,
+            true,
+            PublicConfiguredFixtureProbe::None,
         )
     }
     #[test]

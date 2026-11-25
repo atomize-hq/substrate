@@ -4225,6 +4225,9 @@ fn agent_toolbox_surfaces_stay_orchestrator_anchored_when_live_member_exists() {
     );
 }
 
+// Linux exercises the current HSA and public selector through the isolated
+// agent_turn_world_member_fails_closed_when_authoritative_parent_binding_is_missing.
+#[cfg(not(target_os = "linux"))]
 #[test]
 fn agent_turn_world_member_fails_closed_when_authoritative_parent_binding_is_missing() {
     let fixture = AgentSuccessorFixture::new();
