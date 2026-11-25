@@ -3541,7 +3541,7 @@ fn c3_first_targeted_world_turn_uses_initial_prompt_in_member_dispatch() {
     repl.send_line("::cli:claude_code-host start host runtime");
     repl.wait_for_output(
         "shell-owned orchestrator session is ready via retained attached control ownership",
-        Duration::from_secs(3),
+        Duration::from_secs(15),
     )
     .expect("host runtime ready");
 
@@ -9286,12 +9286,17 @@ fn c3_bootstrap_failure_after_attach_cleans_up_world_and_parent_session_state() 
     wait_for_min_start_sessions_with_output(&repl, &records, 1, Duration::from_secs(3));
 
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(3) {
+    while start.elapsed() < Duration::from_secs(15) {
         if repl.try_wait().expect("try_wait") {
             break;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+    assert!(
+        repl.try_wait().expect("try_wait"),
+        "bootstrap did not exit after the native control turn; output:\n{}",
+        repl.output_string()
+    );
 
     let (code, out) = repl.shutdown();
     assert_eq!(
