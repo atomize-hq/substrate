@@ -10699,9 +10699,7 @@ async fn execute_ordinary_continue_world_worker_stream_for_turn_kind_impl(
     store: Option<&AgentRuntimeStateStore>,
     e2_publication: Option<E2AcceptedWorkPublicationContextV1>,
     world_lane_stdio: Option<WorldLaneFreshStdioSinkV1>,
-    mut receipt_tx: Option<
-        oneshot::Sender<std::result::Result<ActiveRetainedTurnReceiptV1, String>>,
-    >,
+    mut receipt_tx: Option<oneshot::Sender<Result<ActiveRetainedTurnReceiptV1>>>,
 ) -> Result<ContinueWorldWorkerStreamResult> {
     use http_body_util::BodyExt as _;
     use transport_api_types::ExecuteStreamFrame;
@@ -10738,8 +10736,18 @@ async fn execute_ordinary_continue_world_worker_stream_for_turn_kind_impl(
             transport_api_types::OrdinaryMemberTurnSubmitRequestV1::from_request(request.clone())
                 .map_err(anyhow::Error::msg)?,
         )
-        .await
-        .context("failed to submit continue_world_worker over world member turn seam")?;
+        .await;
+    if let Some(sender) = receipt_tx.take_if(|_| {
+        response.as_ref().is_err_and(|error| {
+            error.is::<transport_api_client::OrdinaryMemberTurnStaleLinkageV1>()
+        })
+    }) {
+        let _ = sender.send(Err(
+            transport_api_client::OrdinaryMemberTurnStaleLinkageV1.into()
+        ));
+    }
+    let response =
+        response.context("failed to submit continue_world_worker over world member turn seam")?;
 
     let mut body = std::pin::pin!(response.into_body());
     let mut buffer = Vec::new();
@@ -10793,7 +10801,7 @@ async fn execute_ordinary_continue_world_worker_stream_for_turn_kind_impl(
             }
             Err(error) => {
                 if let Some(receipt_tx) = receipt_tx.take() {
-                    let _ = receipt_tx.send(Err(error.to_string()));
+                    let _ = receipt_tx.send(Err(anyhow::Error::msg(error.to_string())));
                 }
                 return Err(error);
             }
@@ -11285,23 +11293,18 @@ async fn launch_ordinary_retained_turn_supervision_and_handoff_receipt(
         }
     });
     observer_owner.retain_issued_world_observer(observation);
-    receipt_rx
-        .await
-        .map_err(|_| {
-            let detail = supervisor_for_failure
-                .inspect_observation_by_acceptance_id(
-                    &proposal_for_failure
-                        .acceptance_context
-                        .proposed_acceptance_record_id,
-                )
-                .ok()
-                .flatten()
-                .map_or("before durable Start", |_| "after durable Start");
-            anyhow::anyhow!(
-                "continue_world_worker supervision ended {detail} before receipt handoff"
+    receipt_rx.await.map_err(|_| {
+        let detail = supervisor_for_failure
+            .inspect_observation_by_acceptance_id(
+                &proposal_for_failure
+                    .acceptance_context
+                    .proposed_acceptance_record_id,
             )
-        })?
-        .map_err(anyhow::Error::msg)
+            .ok()
+            .flatten()
+            .map_or("before durable Start", |_| "after durable Start");
+        anyhow::anyhow!("continue_world_worker supervision ended {detail} before receipt handoff")
+    })?
 }
 
 #[cfg(target_os = "linux")]

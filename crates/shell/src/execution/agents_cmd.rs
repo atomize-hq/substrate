@@ -1678,6 +1678,9 @@ fn run_public_world_member_turn(
             .map_err(|error| config_model::user_error(format!("output_unavailable: {error}")))?;
             return Err(public_prompt_rendered_exit(1));
         }
+        Err(error) if error.is::<transport_api_client::OrdinaryMemberTurnStaleLinkageV1>() => {
+            return Err(config_model::user_error(error.to_string()));
+        }
         Err(error) => return Err(config_model::user_error(format!("{error_code}: {error}"))),
     };
     world_lane_render_completed_turn_v1(args.json, &args.session, &args.backend, target, exit_code)
@@ -10240,6 +10243,7 @@ mod public_configured_helper_tests {
         RetainedWorldTurn,
         MissingWorldParent,
         MismatchedWorldParent,
+        WorldTaxonomy(PublicWorldTaxonomyCase),
     }
 
     fn configured_public_helper_fixture(
@@ -10272,6 +10276,7 @@ mod public_configured_helper_tests {
             probe,
             PublicConfiguredFixtureProbe::RetainedWorldTurn
                 | PublicConfiguredFixtureProbe::MismatchedWorldParent
+                | PublicConfiguredFixtureProbe::WorldTaxonomy(_)
         );
         ensure!(!public_member_turn || current_effects);
         ensure!(probe != PublicConfiguredFixtureProbe::MissingWorldParent || !world);
@@ -10316,6 +10321,11 @@ mod public_configured_helper_tests {
                 &workspace.join("public-world-member-turn-probe"),
                 b"probe\n",
             )?;
+        }
+        let ambiguous_world = probe
+            == PublicConfiguredFixtureProbe::WorldTaxonomy(PublicWorldTaxonomyCase::Ambiguous);
+        if ambiguous_world {
+            private_file(&workspace.join("public-world-taxonomy-ambiguous"), b"probe")?;
         }
         let config = "agents:\n  enabled: true\n  defaults:\n    selection: {harness: codex, provider: openai, connection_profile: \"built_in:codex-subscription\", model: gpt-6-astra}\n  hub:\n    orchestrator_agent_id: codex-host\n";
         let config = if world_work {
@@ -10434,7 +10444,7 @@ raise SystemExit(17)",
                 .create(workspace.join("world-observations"))?;
             private_file(
                 &workspace.join("world-native-source.py"),
-                if current_effects {
+                if current_effects && !ambiguous_world {
                     include_bytes!("agent_runtime/ordinary_public_current_effects_worker.py")
                         .as_slice()
                 } else {
@@ -10502,6 +10512,11 @@ raise SystemExit(17)",
         start
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
+        if let PublicConfiguredFixtureProbe::WorldTaxonomy(case) = probe {
+            return genuine_current_effects::run_public_world_taxonomy(
+                start, workspace, held, &encoded, case,
+            );
+        }
         if public_member_turn {
             return genuine_current_effects::run_public_member_turn(
                 start, workspace, held, &encoded, probe,
@@ -11625,6 +11640,387 @@ raise SystemExit(17)",
             wait_for_member_turn(command.spawn()?)
         }
 
+        pub(super) fn run_public_world_taxonomy(
+            mut start: Command,
+            workspace: &Path,
+            held: Arc<config_projection::OrdinaryConfiguredAcceptedHomeAuthorityV1>,
+            carrier: &str,
+            case: PublicWorldTaxonomyCase,
+        ) -> Result<()> {
+            use crate::execution::agent_runtime::retained_worker_runtime::{
+                read_ordinary_retained_worker_from_sources_v1, OrdinaryRetainedWorkerReadV1,
+                RetainedWorkerAdmissionStateV1,
+            };
+            use crate::execution::agent_runtime::tool_invocation_contract::{
+                HostToolForkWorldWorkerReceiptV1, HostToolSpawnWorldWorkerReceiptV1,
+            };
+
+            let verifier =
+                OrdinarySelectionAuthorityV1::from_ordinary_configured_accepted_home(held)?;
+            let native = workspace.join("world-observations/world-native.jsonl");
+            let mut settled = None;
+            let mut observed = None;
+            let source_ready = workspace.join("public-world-source.json.ready");
+            let fork_gate = workspace.join("public-world-taxonomy-source-settled");
+            let fork_ready = workspace.join("public-world-taxonomy-child.json.ready");
+            let settled_members = |source: &HostToolSpawnWorldWorkerReceiptV1,
+                                   fork: Option<&HostToolForkWorldWorkerReceiptV1>|
+             -> Result<bool> {
+                let session_id = &source.orchestration_session_id;
+                let selection = verifier.authenticate(session_id)?;
+                let start = crate::execution::orchestrator_world_dispatch::ordinary_start_selection_carrier(&selection)?;
+                selection.with_ordinary_inspection_sources_v1(|_, facts| -> Result<bool> {
+                    let current = &facts.current;
+                    let world = current
+                        .authority
+                        .world_binding
+                        .as_ref()
+                        .context("World binding absent")?;
+                    ensure!(
+                        current.authority.lifecycle_posture == HostSessionPostureV1::ActiveAttached
+                    );
+                    facts.with_retained_sources(|snapshot, admission, keys, _| -> Result<bool> {
+                        ensure!(
+                            current.caller.participant_id == source.orchestrator_participant_id
+                                && source.target_backend_id == "cli:codex-world"
+                                && source.action == WorldDispatchActionV1::SpawnWorldWorker
+                                && source.mode == WorldDispatchModeV1::Retained
+                                && world.world_id == source.world_id
+                                && world.world_generation == source.world_generation
+                        );
+                        if let Some(child) = fork {
+                            ensure!(
+                                child.orchestrator_participant_id
+                                    == source.orchestrator_participant_id
+                                    && child.orchestration_session_id == *session_id
+                                    && child.world_id == source.world_id
+                                    && child.world_generation == source.world_generation
+                                    && child.source_participant_id == source.participant_id
+                                    && child.participant_id != source.participant_id
+                                    && child.target_backend_id == source.target_backend_id
+                                    && child.action == WorldDispatchActionV1::ForkWorldWorker
+                                    && child.mode == WorldDispatchModeV1::Retained
+                            );
+                        }
+                        let members = std::iter::once((source.participant_id.as_str(), false))
+                            .chain(fork.map(|child| (child.participant_id.as_str(), true)));
+                        for (participant, is_fork) in members {
+                            let witness = read_ordinary_retained_worker_from_sources_v1(
+                                snapshot,
+                                admission,
+                                keys,
+                                session_id,
+                                world,
+                                participant,
+                                &start,
+                            )?;
+                            let completed = match &witness {
+                                OrdinaryRetainedWorkerReadV1::Spawn {
+                                    record,
+                                    native_bootstrap_completed,
+                                    ..
+                                } if !is_fork => {
+                                    if *native_bootstrap_completed {
+                                        ensure!(matches!(
+                                            record.state,
+                                            RetainedWorkerAdmissionStateV1::Routable { .. }
+                                        ));
+                                    }
+                                    *native_bootstrap_completed
+                                }
+                                OrdinaryRetainedWorkerReadV1::Fork {
+                                    record,
+                                    native_bootstrap_completed,
+                                    ..
+                                } if is_fork => {
+                                    ensure!(
+                                        record.activation.source_participant_id.as_deref()
+                                            == Some(source.participant_id.as_str())
+                                    );
+                                    *native_bootstrap_completed
+                                }
+                                _ => anyhow::bail!(
+                                    "retained worker differs from its authenticated launch lineage"
+                                ),
+                            };
+                            if !completed {
+                                return Ok(false);
+                            }
+                            let registration = witness
+                                .inspection_registration()
+                                .context("R0 registration absent")?;
+                            let graph = facts.retained_target_graph(
+                                &registration.registration_id,
+                                participant,
+                            )?;
+                            witness.validate_inspected_graph(&graph)?;
+                            ensure!(graph.descriptor.backend_id == "cli:codex-world");
+                        }
+                        Ok(true)
+                    })?
+                })
+            };
+            let attempt = |source: &HostToolSpawnWorldWorkerReceiptV1,
+                           fork: Option<&HostToolForkWorldWorkerReceiptV1>|
+             -> Result<()> {
+                let session = source.orchestration_session_id.as_str();
+                let selection = verifier.authenticate(session)?;
+                let expected_posture = if case == PublicWorldTaxonomyCase::Detached {
+                    HostSessionPostureV1::ParkedResumable
+                } else {
+                    HostSessionPostureV1::ActiveAttached
+                };
+                let current = selection
+                    .held_authority()
+                    .resolve_current_exact(session, None)?;
+                ensure!(current.authority.lifecycle_posture == expected_posture);
+                if case == PublicWorldTaxonomyCase::Stale {
+                    let recipes = crate::execution::orchestrator_world_dispatch::ordinary_current_effects_parent_recipes_for_test(&selection)?;
+                    private_file(
+                        &workspace.join("current-effects-parent-recipes.json"),
+                        &serde_json::to_vec(&recipes)?,
+                    )?;
+                    checkpoint("effects-backend-replace", None)?;
+                    proceed("effects-backend-replaced")?;
+                }
+                let cut = || {
+                    selection.with_ordinary_inspection_sources_v1(|_, facts| -> Result<_> {
+                        let world = facts
+                            .current
+                            .authority
+                            .world_binding
+                            .as_ref()
+                            .context("current World absent")?;
+                        facts.with_accepted_control_sources(|snapshot, _, verify| -> Result<_> {
+                            let cut = authenticate_ordinary_world_work_session_cut_v1(
+                                snapshot, session, world,
+                            )?;
+                            verify()
+                                .map_err(|error| anyhow::anyhow!("B1 cut changed: {error:?}"))?;
+                            Ok((cut.proposals().to_vec(), cut.acceptances().to_vec()))
+                        })?
+                    })
+                };
+                let root = Path::new("/home/fixture/.substrate/authority-v1/state-root-v1.json");
+                let trace = workspace.join("public-world-tool-frames.jsonl");
+                let root_before = fs::read(root)?;
+                let native_before = fs::read(&native)?;
+                let trace_before = fs::read(&trace)?;
+                let host_before = native_entry_count(workspace)?;
+                let b1_before = cut()?;
+                let prompt = "must fail closed before World submit";
+                let (output, timed_out) = invoke_public_member_turn(carrier, session, prompt)?;
+                let expected = match case {
+                    PublicWorldTaxonomyCase::Stale => "stale_linkage:",
+                    PublicWorldTaxonomyCase::Ambiguous => "ambiguous_backend_slot:",
+                    PublicWorldTaxonomyCase::Detached => "unsupported_platform_or_posture:",
+                };
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let root_unchanged = fs::read(root)? == root_before;
+                let native_unchanged = fs::read(&native)? == native_before;
+                let tools_unchanged = fs::read(trace)? == trace_before;
+                let host_unchanged = native_entry_count(workspace)? == host_before;
+                let b1_after = cut()?;
+                println!(
+                    "CURRENT_PUBLIC_WORLD_TAXONOMY {}",
+                    serde_json::json!({
+                        "session":session,"world":source.world_id,"generation":source.world_generation,
+                        "parent_posture":format!("{expected_posture:?}"), "expected":expected,
+                        "retained_targets":std::iter::once(source.participant_id.as_str())
+                            .chain(fork.map(|child| child.participant_id.as_str()))
+                            .collect::<Vec<_>>(),
+                        "exit":output.status.code(),"stdout":String::from_utf8_lossy(&output.stdout),
+                        "stderr":stderr,"timed_out":timed_out,
+                        "authority_unchanged":root_unchanged,"native_unchanged":native_unchanged,
+                        "toolbox_unchanged":tools_unchanged,"host_unchanged":host_unchanged,
+                        "new_proposals":b1_after.0.len().saturating_sub(b1_before.0.len()),
+                        "new_acceptances":b1_after.1.len().saturating_sub(b1_before.1.len())
+                    })
+                );
+                ensure!(
+                    output.status.code() == Some(2)
+                        && output.stdout.is_empty()
+                        && !timed_out
+                        && stderr.starts_with(expected),
+                    "public World taxonomy was not explicit: {output:?}"
+                );
+                if case == PublicWorldTaxonomyCase::Detached {
+                    ensure!(
+                        stderr.contains(&format!("substrate agent reattach --session {session}"))
+                    );
+                }
+                ensure!(
+                    root_unchanged
+                        && native_unchanged
+                        && tools_unchanged
+                        && host_unchanged
+                        && b1_before.1 == b1_after.1,
+                    "public World refusal changed source, acceptance or native delivery state"
+                );
+                if case != PublicWorldTaxonomyCase::Stale {
+                    ensure!(
+                        b1_before.0 == b1_after.0,
+                        "selector refusal recorded a proposal"
+                    );
+                    return Ok(());
+                }
+
+                // Only Root can reject the replaced physical World. The existing
+                // intake requires one exact B1 proposal before that check.
+                ensure!(
+                    b1_before.0.iter().all(|row| b1_after.0.contains(row))
+                        && b1_after.0.len() == b1_before.0.len() + 1
+                );
+                let proposal = b1_after
+                    .0
+                    .iter()
+                    .find(|row| !b1_before.0.contains(row))
+                    .context("unaccepted exact stale proposal absent")?;
+                let WorldWorkSubmissionIdentityV1::RetainedTurn {
+                    validated_dispatch_request: request,
+                    ..
+                } = &proposal.submission_identity
+                else {
+                    anyhow::bail!("stale proposal has another request family");
+                };
+                ensure!(
+                    request.action == WorldDispatchActionV1::ContinueWorldWorker
+                        && request.mode == WorldDispatchModeV1::Retained
+                        && request.orchestration_session_id == session
+                        && request.caller_participant_id == source.orchestrator_participant_id
+                        && request.target_participant_id.as_deref()
+                            == Some(source.participant_id.as_str())
+                        && request.target_backend_id == "cli:codex-world"
+                        && request.world_id == source.world_id
+                        && request.world_generation == source.world_generation
+                        && matches!(&request.payload, WorldDispatchPayloadV1::WorkerContinue(payload)
+                            if payload.prompt == prompt)
+                );
+                let (retry, retry_timed_out) = invoke_public_member_turn(carrier, session, prompt)?;
+                ensure!(
+                    retry.status.code() == Some(2)
+                        && retry.stdout.is_empty()
+                        && !retry_timed_out
+                        && String::from_utf8_lossy(&retry.stderr)
+                            .starts_with("submission_outcome_unknown:")
+                        && cut()? == b1_after
+                        && fs::read(root)? == root_before
+                        && fs::read(&native)? == native_before
+                        && fs::read(workspace.join("public-world-tool-frames.jsonl"))?
+                            == trace_before
+                        && native_entry_count(workspace)? == host_before,
+                    "exact stale retry did not remain observe-only: {retry:?}"
+                );
+                println!(
+                    "CURRENT_PUBLIC_WORLD_STALE_RETRY {}",
+                    serde_json::json!({
+                        "exact_unaccepted_proposals":1,"new_acceptances":0,
+                        "retry_exit":retry.status.code(),"retry_effects":0
+                    })
+                );
+                Ok(())
+            };
+            let mut progress = || -> Result<()> {
+                if settled.is_some() || !source_ready.is_file() {
+                    return Ok(());
+                }
+                let source: HostToolSpawnWorldWorkerReceiptV1 =
+                    serde_json::from_slice(&fs::read(workspace.join("public-world-source.json"))?)?;
+                let fork: Option<HostToolForkWorldWorkerReceiptV1> = if fork_ready.is_file() {
+                    Some(serde_json::from_slice(&fs::read(
+                        workspace.join("public-world-taxonomy-child.json"),
+                    )?)?)
+                } else {
+                    None
+                };
+                if case == PublicWorldTaxonomyCase::Ambiguous
+                    && fork_gate.is_file()
+                    && fork.is_none()
+                {
+                    return Ok(());
+                }
+                if !settled_members(&source, fork.as_ref())? {
+                    return Ok(());
+                }
+                let rows: Vec<serde_json::Value> = fs::read_to_string(&native)?
+                    .lines()
+                    .map(serde_json::from_str)
+                    .collect::<std::result::Result<_, _>>()?;
+                ensure!(
+                    rows.len() == 1 + usize::from(fork.is_some()) && rows[0]["kind"] == "start"
+                );
+                for row in &rows {
+                    let pid = row["pid"].as_u64().context("actual native PID absent")?;
+                    if Path::new(&format!("/proc/{pid}")).exists() {
+                        return Ok(());
+                    }
+                }
+                if case == PublicWorldTaxonomyCase::Ambiguous && fork.is_none() {
+                    private_file(
+                        &fork_gate,
+                        b"source settled
+",
+                    )?;
+                    return Ok(());
+                }
+                if let Some(child) = fork.as_ref() {
+                    ensure!(
+                        rows[1]["kind"] == "fork"
+                            && rows[0]["thread_id"] != rows[1]["thread_id"]
+                            && rows[0]["state_inode"] != rows[1]["state_inode"]
+                            && rows[0]["home_inode"] == rows[1]["home_inode"]
+                            && rows[0]["pid"] != rows[1]["pid"]
+                            && rows[0]["thread_id"] == rows[1]["source_thread"]
+                            && rows[0]["state_sha256"] == rows[1]["source_sha256"]
+                    );
+                    println!(
+                        "CURRENT_PUBLIC_WORLD_AMBIGUOUS_LINEAGE {}",
+                        serde_json::json!({
+                            "source":source.participant_id,"fork":child.participant_id,
+                            "world":source.world_id,"generation":source.world_generation,
+                            "native_bootstraps_exited":true,"distinct_native_threads":true,
+                            "distinct_history_records":true
+                        })
+                    );
+                }
+                if case != PublicWorldTaxonomyCase::Detached {
+                    observed = Some(attempt(&source, fork.as_ref()));
+                }
+                private_file(
+                    &workspace.join("public-world-member-turn-release"),
+                    b"release
+",
+                )?;
+                settled = Some((source, fork));
+                Ok(())
+            };
+            let output = wait_public_command_with_budget(
+                start.spawn()?,
+                workspace,
+                1,
+                Duration::from_secs(220),
+                Some(&mut progress),
+            )?;
+            ensure!(
+                output.status.success(),
+                "original World Start failed: {output:?}"
+            );
+            checked_public_completion(
+                &output.stdout,
+                PublicPromptAction::Start,
+                "cli:codex-world",
+                "world",
+                None,
+            )?;
+            let (source, fork) = settled.context("missing genuine settled fixture population")?;
+            let result = if case == PublicWorldTaxonomyCase::Detached {
+                attempt(&source, fork.as_ref())
+            } else {
+                observed.context("missing public World refusal observation")?
+            };
+            checkpoint("world-member-turn-probe-complete", None)?;
+            result
+        }
         pub(super) fn run_public_member_turn(
             mut start: Command,
             workspace: &Path,
@@ -12518,6 +12914,33 @@ raise SystemExit(17)",
         }
     }
 
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum PublicWorldTaxonomyCase {
+        Stale,
+        Ambiguous,
+        Detached,
+    }
+
+    #[test]
+    #[ignore = "requires the authenticated isolated Milestone 1 World fixture"]
+    fn public_turn_fail_closed_taxonomy_is_explicit_for_world_linkage_ambiguity_and_detached_rejection(
+    ) -> Result<()> {
+        let case = match std::env::var("TASK11_PUBLIC_WORLD_TAXONOMY")?.as_str() {
+            "stale" => PublicWorldTaxonomyCase::Stale,
+            "ambiguous" => PublicWorldTaxonomyCase::Ambiguous,
+            "detached" => PublicWorldTaxonomyCase::Detached,
+            _ => anyhow::bail!("invalid isolated World taxonomy scenario"),
+        };
+        configured_public_helper_fixture_with_world_work(
+            true,
+            false,
+            false,
+            false,
+            true,
+            true,
+            PublicConfiguredFixtureProbe::WorldTaxonomy(case),
+        )
+    }
     #[test]
     #[ignore = "owned real-service fixture for public World Turn after settled native Spawn"]
     fn public_turn_routes_linux_world_member_follow_up_through_typed_submit_path() -> Result<()> {

@@ -2115,6 +2115,12 @@ impl Drop for SessionWorld {
 #[cfg(target_os = "linux")]
 type CustodyFileIdentityV1 = (u64, u64, u32, u32, u64, i64, i64, i64, i64);
 
+/// Persisted World custody no longer matches the held producer's metadata.
+#[cfg(target_os = "linux")]
+#[derive(Debug, thiserror::Error)]
+#[error("custody metadata is stale or corrupt")]
+pub struct ExistingWorldCustodyMetadataMismatchV1;
+
 /// Sealed observation of one existing cached producer and its held physical metadata.
 /// It is never deserialized, persisted, or manufactured by a read.
 #[cfg(target_os = "linux")]
@@ -2191,7 +2197,7 @@ impl SessionWorld {
         let bytes = read_custody_bytes_v1(&metadata)?;
         let expected = serde_json::to_vec_pretty(&self.to_metadata()?)?;
         if bytes != expected {
-            anyhow::bail!("custody metadata is stale or corrupt");
+            return Err(ExistingWorldCustodyMetadataMismatchV1.into());
         }
         let revision = self
             .custody_revision

@@ -68,10 +68,19 @@ def await_effects_actor(name):
         time.sleep(0.01)
 
 stage("world_tool_begin")
+ambiguous = (root / "public-world-taxonomy-ambiguous").is_file()
+source_prompt = ("task20 native World source turn 1" if ambiguous
+                 else "task20 current effects source turn 1")
 source = invoke_world_tool("spawn_world_worker", dict(
     target_backend_id="cli:codex-world",
-    payload=dict(prompt="task20 current effects source turn 1")), "task20-current-effects-spawn")
+    payload=dict(prompt=source_prompt)), "task20-current-effects-spawn")
 write_effects_receipt("public-world-source.json", source)
+if ambiguous:
+    await_effects_actor("public-world-taxonomy-source-settled")
+    child = invoke_world_tool("fork_world_worker", dict(
+        participant_id=source["participant_id"],
+        payload=dict(prompt="task20 native World child turn 1")), "task20-current-effects-fork")
+    write_effects_receipt("public-world-taxonomy-child.json", child)
 if (root / "public-world-member-turn-probe").is_file():
     await_effects_actor("public-world-member-turn-release")
 else:

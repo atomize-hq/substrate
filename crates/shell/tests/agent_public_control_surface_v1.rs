@@ -12125,8 +12125,8 @@ fn public_turn_rejects_backend_slot_mismatch_without_provider_submission() {
 #[cfg(target_os = "linux")]
 #[test]
 #[serial]
-fn public_turn_fail_closed_taxonomy_is_explicit_for_world_linkage_ambiguity_and_detached_rejection()
-{
+#[ignore = "historical unbound fixture; Linux taxonomy runs through the authenticated Milestone 1 actor"]
+fn legacy_unbound_world_turn_refusal_taxonomy() {
     let fixture = AgentControlFixture::new();
     fixture.init_workspace();
     fixture.write_runtime_inventory(true);

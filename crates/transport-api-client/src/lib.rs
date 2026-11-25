@@ -23,6 +23,17 @@ pub mod transport;
 
 pub use transport::{build_connector, Connector, Transport, TransportMode};
 
+/// Root refused a retained member's checked World placement before launch.
+#[derive(Debug, thiserror::Error)]
+#[error("stale_linkage: the retained member's World placement no longer matches its authority")]
+pub struct OrdinaryMemberTurnStaleLinkageV1;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OrdinaryMemberTurnRefusal<'a> {
+    error: &'a str,
+}
+
 /// Client for communicating with world-service.
 pub struct AgentClient {
     transport: Transport,
@@ -561,6 +572,12 @@ impl AgentClient {
             .context("Failed to read error body")?
             .to_bytes();
 
+        if status == StatusCode::CONFLICT
+            && serde_json::from_slice::<OrdinaryMemberTurnRefusal<'_>>(&body_bytes)
+                .is_ok_and(|body| body.error == "stale_linkage")
+        {
+            return Err(OrdinaryMemberTurnStaleLinkageV1.into());
+        }
         Err(Self::map_http_error(status, &body_bytes))
     }
 

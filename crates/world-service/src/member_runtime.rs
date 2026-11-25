@@ -48,6 +48,18 @@ use crate::runtime_replay::{
 };
 use crate::service::RuntimeEventStreamProducer;
 
+#[cfg(target_os = "linux")]
+fn ordinary_turn_prelaunch_refusal(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<world::session::ExistingWorldCustodyMetadataMismatchV1>() {
+        return MemberTurnJoinError::FailedBeforeLaunch {
+            error_code: "stale_linkage".to_owned(),
+            http_status: StatusCode::CONFLICT.as_u16(),
+        }
+        .into();
+    }
+    error
+}
+
 const MEMBER_ROLE: &str = "member";
 const SESSION_HANDLE_SCHEMA_V1: &str = "agent_api.session.handle.v1";
 const CANCELLED_MESSAGE: &str = "cancelled";
@@ -2958,7 +2970,9 @@ impl MemberRuntimeManager {
         // This joins the actual received B1 request hash and independently
         // authenticated E2 cap under configured current authority. The route
         // and zero-capable decoder cannot select or manufacture admission.
-        let effect = bootstrap_effect.prepare_turn(&req)?;
+        let effect = bootstrap_effect
+            .prepare_turn(&req)
+            .map_err(ordinary_turn_prelaunch_refusal)?;
         let caller = authenticated_ordinary_turn_caller(active.as_ref(), &effect)?;
         validate_submit_turn_request(
             &req,
@@ -2968,7 +2982,9 @@ impl MemberRuntimeManager {
             },
         )?;
         self.validate_submit_target_slot(&req)?;
-        effect.revalidate_for_effect()?;
+        effect
+            .revalidate_for_effect()
+            .map_err(ordinary_turn_prelaunch_refusal)?;
         active
             .ordinary_native_history
             .as_ref()
