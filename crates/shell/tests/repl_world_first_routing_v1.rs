@@ -2398,14 +2398,37 @@ fn assert_world_member_absent_for_interval(
 ) {
     let deadline = Instant::now() + interval;
     while Instant::now() < deadline {
-        let members = authoritative_live_world_member_manifests_for_session(
-            substrate_home,
-            orchestration_session_id,
-        );
-        assert!(
+        #[cfg(target_os = "linux")]
+        {
+            let root = read_repl_authority_root(substrate_home);
+            let (session_id, authority) = single_repl_session_authority(&root);
+            assert_eq!(session_id, orchestration_session_id);
+            assert!(
+                authority["retained_worker_refs"]
+                    .as_array()
+                    .expect("authoritative retained workers")
+                    .is_empty(),
+                "ordinary World command must leave no retained worker"
+            );
+            assert!(
+                root["retained_worker_registration_journal"]
+                    .as_object()
+                    .expect("retained worker registrations")
+                    .is_empty(),
+                "ordinary World command must not register a retained worker"
+            );
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let members = authoritative_live_world_member_manifests_for_session(
+                substrate_home,
+                orchestration_session_id,
+            );
+            assert!(
             members.is_empty(),
             "world member must remain absent before the first world-backed command: {members:?}"
         );
+        }
         std::thread::sleep(Duration::from_millis(25));
     }
 }
@@ -3605,6 +3628,13 @@ fn c3_first_world_backed_command_does_not_cold_launch_member_runtime() {
     launch_host_runtime_via_targeted_turn(&mut repl, "cli:claude_code-host");
 
     let orchestration_session_id = load_single_orchestration_session_id(&substrate_home);
+    #[cfg(target_os = "linux")]
+    let (initial_participant, initial_world, initial_generation) = repl_world_bound_host_caller(
+        &substrate_home,
+        &orchestration_session_id,
+        "cli:claude_code-host",
+    );
+    #[cfg(target_os = "macos")]
     let initial_session = read_orchestration_session(&orchestration_session_path(
         &substrate_home,
         &orchestration_session_id,
@@ -3616,6 +3646,9 @@ fn c3_first_world_backed_command_does_not_cold_launch_member_runtime() {
     );
 
     repl.send_line("echo first");
+    #[cfg(target_os = "linux")]
+    wait_for_min_records(&records, 1, 1, Duration::from_secs(3));
+    #[cfg(target_os = "macos")]
     wait_for_min_records(&records, 0, 1, Duration::from_secs(3));
     repl.wait_for_output("first", Duration::from_secs(3))
         .expect("first command output");
@@ -3630,26 +3663,46 @@ fn c3_first_world_backed_command_does_not_cold_launch_member_runtime() {
         "first ordinary world-backed command must not promptlessly cold-launch a member runtime: {guard:#?}"
     );
     drop(guard);
-    let session_after_command = read_orchestration_session(&orchestration_session_path(
-        &substrate_home,
-        &orchestration_session_id,
-    ));
-    assert_eq!(
-        session_after_command
-            .get("world_id")
-            .and_then(Value::as_str),
-        initial_session.get("world_id").and_then(Value::as_str),
-        "ordinary world-backed commands must keep the authoritative world binding unchanged"
-    );
-    assert_eq!(
-        session_after_command
-            .get("active_session_handle_id")
-            .and_then(Value::as_str),
-        initial_session
-            .get("active_session_handle_id")
-            .and_then(Value::as_str),
-        "ordinary world-backed commands must preserve the host orchestrator seam"
-    );
+    #[cfg(target_os = "linux")]
+    {
+        let (participant, world, generation) = repl_world_bound_host_caller(
+            &substrate_home,
+            &orchestration_session_id,
+            "cli:claude_code-host",
+        );
+        assert_eq!(
+            (world, generation),
+            (initial_world, initial_generation),
+            "ordinary world-backed commands must keep the authoritative world binding unchanged"
+        );
+        assert_eq!(
+            participant, initial_participant,
+            "ordinary world-backed commands must preserve the host orchestrator seam"
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let session_after_command = read_orchestration_session(&orchestration_session_path(
+            &substrate_home,
+            &orchestration_session_id,
+        ));
+        assert_eq!(
+            session_after_command
+                .get("world_id")
+                .and_then(Value::as_str),
+            initial_session.get("world_id").and_then(Value::as_str),
+            "ordinary world-backed commands must keep the authoritative world binding unchanged"
+        );
+        assert_eq!(
+            session_after_command
+                .get("active_session_handle_id")
+                .and_then(Value::as_str),
+            initial_session
+                .get("active_session_handle_id")
+                .and_then(Value::as_str),
+            "ordinary world-backed commands must preserve the host orchestrator seam"
+        );
+    }
 
     repl.send_line("exit");
     let (_code, _out) = repl.shutdown_graceful(Duration::from_secs(3));
