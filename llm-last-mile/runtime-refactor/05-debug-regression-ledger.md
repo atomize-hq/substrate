@@ -39,6 +39,16 @@ Canonical content: [`a1-2-earlier-histories/evidence-regression.md#a11e-explicit
 
 Canonical content: [`a1-2-earlier-histories/evidence-regression.md#a12a-a12a-wb-and-a12a-s-recorded-result`](a1-2-earlier-histories/evidence-regression.md#a12a-a12a-wb-and-a12a-s-recorded-result).
 
+## Linux targeted REPL Host Start
+
+The authenticated Linux Cargo case
+`c3_first_start_shared_world_attach_create_is_owner_bound` verifies a single
+REPL-owned World start, a single typed Host continuation registered against the
+same World ID and generation, and the same persisted HSA session after REPL
+shutdown. It uses the real private Host gateway, a controlled native process and
+a simulated persistent World service. The recorded case covers initial Host
+registration and World binding. [A1.2a-WB and A1.2a-S](a1-2-earlier-histories/slice-and-task.md#corrected-a12-internal-dependency-split)
+
 ## B0 closeout evidence
 
 Canonical content: [`b1-b2-1/evidence-regression.md#b0-closeout-evidence`](b1-b2-1/evidence-regression.md#b0-closeout-evidence).

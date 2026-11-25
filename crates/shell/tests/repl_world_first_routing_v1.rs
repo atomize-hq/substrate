@@ -3112,10 +3112,52 @@ fn c3_first_start_shared_world_attach_create_is_owner_bound() {
     repl.wait_for_prompt(Duration::from_secs(2))
         .expect("initial prompt");
     launch_host_runtime_via_targeted_turn(&mut repl, "cli:codex-host");
+    let authority_path = substrate_home.join("authority-v1/state-root-v1.json");
+    let root: Value =
+        serde_json::from_slice(&fs::read(&authority_path).expect("read current HSA root"))
+            .expect("parse current HSA root");
+    let namespace = root["session_namespace_map"]
+        .as_object()
+        .expect("HSA sessions");
+    assert_eq!(namespace.len(), 1, "one authoritative REPL session");
+    let (orchestration_session_id, entry) = namespace.iter().next().expect("HSA session");
+    assert_eq!(entry["kind"], "Authority");
+    let session = &entry["value"];
+    assert_eq!(
+        session["orchestration_session_id"],
+        *orchestration_session_id
+    );
+    assert_eq!(session["world_binding"]["world_id"], "wld_stub_0001");
+    assert_eq!(session["world_binding"]["world_generation"], 0);
+
+    let transactions = root["start_transaction_map"]
+        .as_object()
+        .expect("HSA Start transactions");
+    assert_eq!(transactions.len(), 1, "one typed Start for the Host prompt");
+    let transaction = transactions
+        .values()
+        .next()
+        .expect("Host Start transaction");
+    assert_eq!(
+        transaction["orchestration_session_id"],
+        *orchestration_session_id
+    );
+    assert_eq!(transaction["backend_id"], "cli:codex-host");
+    assert_eq!(transaction["public_backend_id"], "cli:codex-host");
+    assert_eq!(transaction["public_scope"], "host");
+    assert_eq!(
+        transaction["world_id"],
+        session["world_binding"]["world_id"]
+    );
+    assert_eq!(
+        transaction["world_generation"],
+        session["world_binding"]["world_generation"]
+    );
+    assert_eq!(transaction["state"]["kind"], "ContinuationRegistered");
+
     repl.send_line("exit");
 
     let (_code, _out) = repl.shutdown_graceful(Duration::from_secs(2));
-    let orchestration_session_id = load_single_orchestration_session_id(&substrate_home);
 
     let guard = records.lock().expect("lock records");
     assert_eq!(
@@ -3123,15 +3165,13 @@ fn c3_first_start_shared_world_attach_create_is_owner_bound() {
         1,
         "lazy host launch must reuse the existing REPL-owned world session instead of creating a second shared-world start: {guard:#?}"
     );
-    let session = read_orchestration_session(&orchestration_session_path(
-        &substrate_home,
-        &orchestration_session_id,
-    ));
+    let root: Value =
+        serde_json::from_slice(&fs::read(authority_path).expect("read persisted HSA root"))
+            .expect("parse persisted HSA root");
     assert_eq!(
-        session
-            .get("orchestration_session_id")
-            .and_then(Value::as_str),
-        Some(orchestration_session_id.as_str())
+        root["session_namespace_map"][orchestration_session_id]["value"]
+            ["orchestration_session_id"],
+        *orchestration_session_id
     );
 }
 

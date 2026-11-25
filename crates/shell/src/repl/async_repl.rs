@@ -8670,8 +8670,7 @@ async fn start_host_orchestrator_runtime_with_prepared_prompt_and_toolbox_reques
     if repl_typed_start
         && (!durable_start
             || startup_context.ordinary_selection.is_none()
-            || descriptor.execution_scope != AgentExecutionScope::Host
-            || initial_world_binding.is_some())
+            || descriptor.execution_scope != AgentExecutionScope::Host)
     {
         return Err(RuntimeBootstrapFailure {
             exit_code: 1,
@@ -11549,9 +11548,7 @@ async fn dispatch_targeted_follow_up_turn(
                 .map_err(|failure| anyhow!("substrate: error: {}", failure.message))?;
                 let prepared_startup_context = prepared.startup_context.clone();
                 #[cfg(target_os = "linux")]
-                let repl_start = if initial_world_binding.is_none()
-                    && prepared_startup_context.ordinary_selection.is_some()
-                {
+                let repl_start = if prepared_startup_context.ordinary_selection.is_some() {
                     let RuntimeAuthorityContext::Bound(resolved) =
                         &prepared_startup_context.authority
                     else {
@@ -11588,6 +11585,8 @@ async fn dispatch_targeted_follow_up_turn(
                     );
                     let authority = reopen_bound_host_session_authority(resolved)
                         .map_err(|failure| anyhow!("substrate: error: {}", failure.message))?;
+                    // This transaction addresses the targeted Host turn. The
+                    // applied Start also carries the exact attached World.
                     ensure_start_transaction(
                         &authority,
                         resolved,
