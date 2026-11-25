@@ -8496,8 +8496,12 @@ fn c3_fail_closed_drift_repersists_binding_before_world_restart_required_publish
     repl.wait_for_prompt(Duration::from_secs(2))
         .expect("initial prompt");
     launch_host_runtime_via_targeted_turn(&mut repl, "cli:codex-host");
-    let orchestration_session_id = load_single_orchestration_session_id(&substrate_home);
-    let session_path = orchestration_session_path(&substrate_home, &orchestration_session_id);
+    let initial_root = read_repl_authority_root(&substrate_home);
+    let (orchestration_session_id, initial_authority) =
+        single_repl_session_authority(&initial_root);
+    let initial_binding = &initial_authority["world_binding"];
+    assert_eq!(initial_binding["world_id"], "wld_stub_0001");
+    assert_eq!(initial_binding["world_generation"], 0);
     repl.send_line("echo first");
     wait_for_min_records(&records, 1, 1, Duration::from_secs(3));
     repl.wait_for_output("first", Duration::from_secs(3))
@@ -8513,8 +8517,10 @@ fn c3_fail_closed_drift_repersists_binding_before_world_restart_required_publish
     )
     .expect("world_restart_required alert output");
 
-    let persisted = read_orchestration_session(&session_path);
-    assert_session_world_binding(&persisted, Some("wld_stub_0001"), Some(0));
+    let persisted_root = read_repl_authority_root(&substrate_home);
+    let (persisted_id, persisted) = single_repl_session_authority(&persisted_root);
+    assert_eq!(persisted_id, orchestration_session_id);
+    assert_eq!(&persisted["world_binding"], initial_binding);
 
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(3) {
@@ -8525,6 +8531,10 @@ fn c3_fail_closed_drift_repersists_binding_before_world_restart_required_publish
     }
     let (code, _out) = repl.shutdown();
     assert_eq!(code, 3, "expected fail-closed drift exit code 3");
+    let guard = records.lock().expect("lock records");
+    assert_eq!(guard.persistent_start_sessions.len(), 1);
+    assert_eq!(guard.persistent_execs.len(), 1);
+    drop(guard);
 
     let events = read_trace(&trace_path);
     let alerts = alert_rows_by_code(&events, "world_restart_required");
@@ -8536,7 +8546,7 @@ fn c3_fail_closed_drift_repersists_binding_before_world_restart_required_publish
     let alert = alerts[0];
     assert_eq!(
         alert.get("orchestration_session_id").and_then(Value::as_str),
-        Some(orchestration_session_id.as_str()),
+        Some(orchestration_session_id),
         "world_restart_required alert must retain the authoritative orchestration_session_id: {alert:?}"
     );
     assert_eq!(

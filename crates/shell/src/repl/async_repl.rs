@@ -20108,6 +20108,72 @@ struct WorldDriftRequest<'a> {
     reason: WorldRestartReason,
 }
 
+fn restart_required_world_binding(
+    startup_context: &RuntimeOrchestrationContext,
+    current_binding: &PersistedWorldBinding,
+    live_runtime_established: bool,
+) -> Result<(String, PersistedWorldBinding)> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = live_runtime_established;
+    #[cfg(target_os = "linux")]
+    if let (true, RuntimeAuthorityContext::Bound(held)) =
+        (live_runtime_established, &startup_context.authority)
+    {
+        let selection = startup_context
+            .ordinary_selection
+            .as_ref()
+            .context("live World drift is missing ordinary Host authority")?;
+        return selection.with_ordinary_inspection_sources_v1(|_, facts| {
+            let current = &facts.current;
+            anyhow::ensure!(
+                current.authority.orchestration_session_id
+                    == held.authority.orchestration_session_id
+                    && current.authority.origin == held.authority.origin
+                    && current.authority.workspace_binding == held.authority.workspace_binding
+                    && current.caller == held.caller
+                    && current.authority.lifecycle_posture == HostSessionPostureV1::ActiveAttached
+                    && current
+                        .authority
+                        .active_authoritative_participant_id
+                        .as_deref()
+                        == Some(current.caller.participant_id.as_str()),
+                "live World drift Host authority changed"
+            );
+            let binding = current
+                .authority
+                .world_binding
+                .as_ref()
+                .context("live World drift has no authoritative binding")?;
+            anyhow::ensure!(
+                binding.world_id == current_binding.world_id
+                    && binding.world_generation == current_binding.world_generation,
+                "live World drift authoritative binding changed"
+            );
+            Ok((
+                current.authority.orchestration_session_id.clone(),
+                current_binding.clone(),
+            ))
+        });
+    }
+
+    let snapshot = persist_world_binding_authority(
+        &startup_context.store,
+        &startup_context.orchestration_session,
+        Some(current_binding),
+    )?;
+    Ok((
+        snapshot.orchestration_session_id,
+        PersistedWorldBinding {
+            world_id: snapshot
+                .world_id
+                .unwrap_or_else(|| current_binding.world_id.clone()),
+            world_generation: snapshot
+                .world_generation
+                .unwrap_or(current_binding.world_generation),
+        },
+    ))
+}
+
 async fn handle_detected_world_drift(
     old_session: WorldSession,
     request: WorldDriftRequest<'_>,
@@ -20143,37 +20209,25 @@ async fn handle_detected_world_drift(
             .await
         }
         crate::execution::config_model::WorldRestartOnDriftMode::FailClosed => {
-            let persisted_snapshot = if let Some(startup_context) = startup_context {
-                let current_binding = PersistedWorldBinding {
-                    world_id: old_session.world_id.clone(),
-                    world_generation: old_session.world_generation,
-                };
-                Some(persist_world_binding_authority(
-                    &startup_context.store,
-                    &startup_context.orchestration_session,
-                    Some(&current_binding),
-                )?)
-            } else {
-                None
+            let binding = PersistedWorldBinding {
+                world_id: old_session.world_id.clone(),
+                world_generation: old_session.world_generation,
             };
-            let startup_orchestration_session_id =
-                startup_context.map(RuntimeOrchestrationContext::orchestration_session_id);
-            let orchestration_session_id = persisted_snapshot
-                .as_ref()
-                .map(|snapshot| snapshot.orchestration_session_id.as_str())
-                .or(startup_orchestration_session_id.as_deref());
-            let current_world_id = persisted_snapshot
-                .as_ref()
-                .and_then(|snapshot| snapshot.world_id.as_deref())
-                .unwrap_or(old_session.world_id.as_str());
-            let current_world_generation = persisted_snapshot
-                .as_ref()
-                .and_then(|snapshot| snapshot.world_generation)
-                .unwrap_or(old_session.world_generation);
+            let (orchestration_session_id, binding) = match startup_context {
+                Some(context) => {
+                    let (session_id, binding) = restart_required_world_binding(
+                        context,
+                        &binding,
+                        live_runtime_established,
+                    )?;
+                    (Some(session_id), binding)
+                }
+                None => (None, binding),
+            };
             if let Some(alert) = build_world_restart_required_alert(
-                orchestration_session_id,
-                current_world_id,
-                current_world_generation,
+                orchestration_session_id.as_deref(),
+                &binding.world_id,
+                binding.world_generation,
                 reason,
             ) {
                 telemetry.persist_agent_event(&alert);
@@ -20200,8 +20254,8 @@ async fn handle_detected_world_drift(
             Err(anyhow!(WorldRestartRequiredError::new(format!(
                 "substrate: error: world restart required before continuing ({}, world_id={}, generation={})",
                 reason.code(),
-                current_world_id,
-                current_world_generation,
+                binding.world_id,
+                binding.world_generation,
             ))))
         }
     }
