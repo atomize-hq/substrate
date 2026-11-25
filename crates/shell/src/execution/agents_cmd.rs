@@ -52,6 +52,8 @@ use crate::execution::agent_runtime::control::{
 };
 use crate::execution::agent_runtime::dispatch_contract::LiveToolSupportPosture;
 #[cfg(target_os = "linux")]
+use crate::execution::agent_runtime::host_session_authority::facade::AuthorityFacadeError;
+#[cfg(target_os = "linux")]
 use crate::execution::agent_runtime::host_session_authority::fork_successor::{
     AllocateForkSuccessorRequestV1, ForkSuccessorAllocationOutcomeV1,
 };
@@ -2177,7 +2179,20 @@ fn run_reattach(args: &AgentSessionControlArgs, cli: &Cli) -> Result<()> {
         crate::execution::agent_runtime::control::recover_ordinary_public_selection(
             &carrier,
             &args.session,
-        )?;
+        )
+        .map_err(|error| {
+            if error
+                .downcast_ref::<AuthorityFacadeError>()
+                .is_some_and(|lookup| {
+                    lookup.to_string()
+                        == "exact session namespace record is not current durable authority"
+                })
+            {
+                config_model::user_error(format!("owner_unreachable: {error}"))
+            } else {
+                error
+            }
+        })?;
     crate::execution::agent_runtime::control::revalidate_ordinary_public_source_permission(
         &ordinary_source,
     )?;
