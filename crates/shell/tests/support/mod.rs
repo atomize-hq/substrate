@@ -166,6 +166,19 @@ pub fn substrate_command_for_secure_home(fixture: &ShellEnvFixture) -> Command {
     cmd
 }
 
+pub fn write_world_deps_fixture_file(path: &Path, contents: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create fixture file parent");
+    }
+    fs::write(path, contents).expect("write fixture file");
+    if path.file_name().is_some_and(|name| name == "config.yaml") {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .expect("secure fixture config permissions");
+    }
+}
+
 pub fn path_str(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }

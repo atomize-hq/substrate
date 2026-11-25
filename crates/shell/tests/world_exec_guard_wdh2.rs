@@ -2,7 +2,7 @@
 
 mod support;
 
-use support::{substrate_command_for_home, AgentSocket, ShellEnvFixture, SocketResponse};
+use support::{substrate_command_for_secure_home, AgentSocket, ShellEnvFixture, SocketResponse};
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -21,7 +21,7 @@ fn write_executable(path: &Path, contents: &str) {
 
 #[test]
 fn explicit_host_toolchain_path_is_denied_with_exit_5_when_guard_enabled() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
 
     let blocked_bin = fixture.home().join(".cargo/bin/wdh2-blocked");
     write_executable(&blocked_bin, "#!/bin/sh\necho wdh2-should-not-run\n");
@@ -43,7 +43,7 @@ fn explicit_host_toolchain_path_is_denied_with_exit_5_when_guard_enabled() {
         },
     );
 
-    substrate_command_for_home(&fixture)
+    substrate_command_for_secure_home(&fixture)
         .env("SUBSTRATE_WORLD_SOCKET", &socket_path)
         .env("SUBSTRATE_SOCKET_ACTIVATION_OVERRIDE", "manual")
         .env("SUBSTRATE_OVERRIDE_POLICY_MODE", "enforce")

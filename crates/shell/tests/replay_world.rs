@@ -12,11 +12,11 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use substrate_trace::ExecutionOrigin;
-use support::{substrate_command_for_home, AgentSocket, ShellEnvFixture, SocketResponse};
+use support::{substrate_command_for_secure_home, AgentSocket, ShellEnvFixture, SocketResponse};
 use tempfile::{Builder, TempDir};
 
 fn trace_path(fixture: &ShellEnvFixture) -> PathBuf {
-    fixture.home().join("trace.jsonl")
+    fixture.home().join(".substrate/trace.jsonl")
 }
 
 struct TraceOptions {
@@ -44,7 +44,7 @@ fn write_trace_with_options(
     cwd: &Path,
     options: TraceOptions,
 ) -> PathBuf {
-    let trace = fixture.home().join("trace.jsonl");
+    let trace = trace_path(&fixture);
     let mut entry = json!({
         "ts": "2025-01-01T00:00:00Z",
         "event_type": "command_complete",
@@ -187,22 +187,14 @@ fn command_complete_entries(trace_path: &Path) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-fn find_command_span(entries: &[Value], needle: &str) -> Option<Value> {
-    entries
-        .iter()
-        .find(|event| {
-            event
-                .get("cmd")
-                .and_then(|value| value.as_str())
-                .map(|cmd| cmd.contains(needle))
-                .unwrap_or(false)
-                || event
-                    .get("command")
-                    .and_then(|value| value.as_str())
-                    .map(|cmd| cmd.contains(needle))
-                    .unwrap_or(false)
-        })
-        .cloned()
+fn find_command_span<'a>(entries: &'a [Value], needle: &str) -> Option<&'a Value> {
+    // Shell completion events use `command`. Replay spans also include `cmd`.
+    entries.iter().find(|event| {
+        event
+            .get("cmd")
+            .and_then(Value::as_str)
+            .is_some_and(|cmd| cmd.contains(needle))
+    })
 }
 
 fn configure_nft_stub(fixture: &ShellEnvFixture, script: &str) -> String {
@@ -308,7 +300,7 @@ fn replay_command_with_options(
     options: TraceOptions,
 ) -> assert_cmd::Command {
     let trace = write_trace_with_options(fixture, span_id, command, cwd, options);
-    let mut cmd = substrate_command_for_home(fixture);
+    let mut cmd = substrate_command_for_secure_home(fixture);
     let xdg_runtime = fixture.home().join("xdg-runtime");
     fs::create_dir_all(&xdg_runtime).expect("failed to create xdg runtime dir");
     cmd.arg("--replay")
@@ -348,19 +340,14 @@ fn copydiff_unavailable(stderr: &str) -> bool {
 
 #[test]
 fn host_commands_emit_replayable_spans() {
-    let fixture = ShellEnvFixture::new();
-    let trace = trace_path(&fixture);
-    if let Some(parent) = trace.parent() {
-        fs::create_dir_all(parent).expect("failed to create trace dir");
-    }
-    fs::write(&trace, "").expect("failed to reset trace file");
+    let fixture = ShellEnvFixture::new_secure();
+    let trace = fixture.home().join(".substrate/trace.jsonl");
 
     let workspace = fixture.home().join("host-span-workspace");
     fs::create_dir_all(&workspace).expect("failed to prepare workspace");
 
-    let mut no_world_cmd = substrate_command_for_home(&fixture);
+    let mut no_world_cmd = substrate_command_for_secure_home(&fixture);
     no_world_cmd
-        .env("SHIM_TRACE_LOG", &trace)
         .env("SUBSTRATE_WORLD", "enabled")
         .env("SUBSTRATE_WORLD_ENABLED", "1")
         .arg("--no-world")
@@ -370,11 +357,9 @@ fn host_commands_emit_replayable_spans() {
         .assert()
         .success();
 
-    let mut env_disable_cmd = substrate_command_for_home(&fixture);
+    let mut env_disable_cmd = substrate_command_for_secure_home(&fixture);
     env_disable_cmd
-        .env("SHIM_TRACE_LOG", &trace)
-        .env("SUBSTRATE_WORLD", "disabled")
-        .env("SUBSTRATE_WORLD_ENABLED", "0")
+        .env("SUBSTRATE_OVERRIDE_WORLD", "disabled")
         .env("SUBSTRATE_REPLAY_USE_WORLD", "disabled")
         .arg("-c")
         .arg("printf host-env-opt-out > host-env-opt-out.log")
@@ -390,31 +375,16 @@ fn host_commands_emit_replayable_spans() {
     );
 
     for marker in ["host-no-world", "host-env-opt-out"] {
-        let Some(span) = find_command_span(&entries, marker) else {
-            eprintln!(
-                "skipping host span assertions: missing span for {marker} in {:?}",
-                entries
-            );
-            return;
-        };
-        let Some(_span_id) = span.get("span_id").and_then(|value| value.as_str()) else {
-            eprintln!(
-                "skipping host span assertions: span_id missing for {marker}: {:?}",
-                span
-            );
-            return;
-        };
-
-        let Some(replay_ctx) = span
+        let span = find_command_span(&entries, marker)
+            .unwrap_or_else(|| panic!("missing host span for {marker} in {entries:?}"));
+        assert!(
+            span.get("span_id").and_then(Value::as_str).is_some(),
+            "span_id missing for {marker}: {span:?}"
+        );
+        let replay_ctx = span
             .get("replay_context")
-            .and_then(|value| value.as_object())
-        else {
-            eprintln!(
-                "skipping host span assertions: replay_context missing for {marker}: {:?}",
-                span
-            );
-            return;
-        };
+            .and_then(Value::as_object)
+            .unwrap_or_else(|| panic!("replay_context missing for {marker}: {span:?}"));
 
         assert_eq!(
             replay_ctx
@@ -436,7 +406,7 @@ fn host_commands_emit_replayable_spans() {
 
 #[test]
 fn replay_host_span_respects_env_opt_out_without_agent_probe() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let trace = trace_path(&fixture);
     if let Some(parent) = trace.parent() {
         fs::create_dir_all(parent).expect("failed to create trace dir");
@@ -446,7 +416,7 @@ fn replay_host_span_respects_env_opt_out_without_agent_probe() {
     let workspace = fixture.home().join("workspace-replay-host");
     fs::create_dir_all(&workspace).expect("failed to create replay workspace");
 
-    let mut record_cmd = substrate_command_for_home(&fixture);
+    let mut record_cmd = substrate_command_for_secure_home(&fixture);
     record_cmd
         .env("SHIM_TRACE_LOG", &trace)
         .env("SUBSTRATE_WORLD", "enabled")
@@ -459,30 +429,15 @@ fn replay_host_span_respects_env_opt_out_without_agent_probe() {
         .success();
 
     let entries = command_complete_entries(&trace);
-    let Some(span) = find_command_span(&entries, "host-replay") else {
-        eprintln!(
-            "skipping host replay env opt-out assertions: missing recorded span in {:?}",
-            entries
-        );
-        return;
-    };
-    let Some(span_id) = span.get("span_id").and_then(|value| value.as_str()) else {
-        eprintln!(
-            "skipping host replay env opt-out assertions: span_id missing: {:?}",
-            span
-        );
-        return;
-    };
-    let Some(replay_ctx) = span
+    let span = find_command_span(&entries, "host-replay").expect("recorded host span");
+    let span_id = span
+        .get("span_id")
+        .and_then(Value::as_str)
+        .expect("span_id");
+    let replay_ctx = span
         .get("replay_context")
-        .and_then(|value| value.as_object())
-    else {
-        eprintln!(
-            "skipping host replay env opt-out assertions: replay_context missing: {:?}",
-            span
-        );
-        return;
-    };
+        .and_then(Value::as_object)
+        .expect("recorded replay context");
     assert_eq!(
         replay_ctx
             .get("execution_origin")
@@ -506,7 +461,7 @@ fn replay_host_span_respects_env_opt_out_without_agent_probe() {
     fs::create_dir_all(&xdg_runtime).expect("failed to create xdg runtime dir");
     let missing_socket = fixture.home().join("missing-agent-host-replay.sock");
 
-    let assert = substrate_command_for_home(&fixture)
+    let assert = substrate_command_for_secure_home(&fixture)
         .env("SHIM_TRACE_LOG", &trace)
         .env("SUBSTRATE_REPLAY_VERBOSE", "1")
         .env("SUBSTRATE_REPLAY_USE_WORLD", "disabled")
@@ -580,7 +535,7 @@ fn replay_host_span_respects_env_opt_out_without_agent_probe() {
 
 #[test]
 fn replay_host_span_warns_once_when_forced_to_world() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let trace = trace_path(&fixture);
     if let Some(parent) = trace.parent() {
         fs::create_dir_all(parent).expect("failed to create trace dir");
@@ -590,7 +545,7 @@ fn replay_host_span_warns_once_when_forced_to_world() {
     let workspace = fixture.home().join("workspace-force-world");
     fs::create_dir_all(&workspace).expect("failed to create replay workspace");
 
-    let mut record_cmd = substrate_command_for_home(&fixture);
+    let mut record_cmd = substrate_command_for_secure_home(&fixture);
     record_cmd
         .env("SHIM_TRACE_LOG", &trace)
         .env("SUBSTRATE_WORLD", "enabled")
@@ -603,30 +558,15 @@ fn replay_host_span_warns_once_when_forced_to_world() {
         .success();
 
     let entries = command_complete_entries(&trace);
-    let Some(span) = find_command_span(&entries, "host-force-world") else {
-        eprintln!(
-            "skipping forced-world host replay assertions: missing recorded span in {:?}",
-            entries
-        );
-        return;
-    };
-    let Some(span_id) = span.get("span_id").and_then(|value| value.as_str()) else {
-        eprintln!(
-            "skipping forced-world host replay assertions: span_id missing: {:?}",
-            span
-        );
-        return;
-    };
-    let Some(replay_ctx) = span
+    let span = find_command_span(&entries, "host-force-world").expect("recorded host span");
+    let span_id = span
+        .get("span_id")
+        .and_then(Value::as_str)
+        .expect("span_id");
+    let replay_ctx = span
         .get("replay_context")
-        .and_then(|value| value.as_object())
-    else {
-        eprintln!(
-            "skipping forced-world host replay assertions: replay_context missing: {:?}",
-            span
-        );
-        return;
-    };
+        .and_then(Value::as_object)
+        .expect("recorded replay context");
     assert_eq!(
         replay_ctx
             .get("execution_origin")
@@ -661,7 +601,7 @@ fn replay_host_span_warns_once_when_forced_to_world() {
         },
     );
 
-    let assert = substrate_command_for_home(&fixture)
+    let assert = substrate_command_for_secure_home(&fixture)
         .env("SHIM_TRACE_LOG", &trace)
         .env("SUBSTRATE_REPLAY_VERBOSE", "1")
         .env("SUBSTRATE_WORLD", "enabled")
@@ -741,7 +681,7 @@ fn replay_host_span_warns_once_when_forced_to_world() {
 
 #[test]
 fn replay_warns_when_nft_unavailable() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let cwd = fixture.home().join("workspace");
     fs::create_dir_all(&cwd).expect("failed to create replay cwd");
     let span_id = "span-nft-missing";
@@ -778,7 +718,7 @@ fn replay_warns_when_nft_unavailable() {
 
 #[test]
 fn replay_keeps_standard_path_when_nft_succeeds() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let cwd = fixture.home().join("workspace-ok");
     fs::create_dir_all(&cwd).expect("failed to create replay cwd");
     let span_id = "span-nft-ok";
@@ -816,8 +756,6 @@ fn replay_keeps_standard_path_when_nft_succeeds() {
 #[test]
 fn replay_no_world_flag_reports_world_toggle() {
     let fixture = ShellEnvFixture::new_secure();
-    fs::set_permissions(fixture.home(), fs::Permissions::from_mode(0o700))
-        .expect("secure replay install prefix");
     let cwd = fixture.home().join("workspace-no-world-flag");
     fs::create_dir_all(&cwd).expect("failed to create replay cwd");
     let span_id = "span-no-world-flag";
@@ -831,7 +769,6 @@ fn replay_no_world_flag_reports_world_toggle() {
         &cwd,
         &path_override,
     );
-    cmd.arg("--install-prefix").arg(fixture.home());
     cmd.arg("--no-world");
     cmd.env("SUBSTRATE_WORLD_SOCKET", &missing_socket);
 
@@ -891,8 +828,6 @@ fn replay_no_world_flag_reports_world_toggle() {
 #[test]
 fn replay_env_override_reports_world_toggle() {
     let fixture = ShellEnvFixture::new_secure();
-    fs::set_permissions(fixture.home(), fs::Permissions::from_mode(0o700))
-        .expect("secure replay install prefix");
     let cwd = fixture.home().join("workspace-no-world-env");
     fs::create_dir_all(&cwd).expect("failed to create replay cwd");
     let span_id = "span-no-world-env";
@@ -908,8 +843,6 @@ fn replay_env_override_reports_world_toggle() {
     );
     cmd.env("SUBSTRATE_REPLAY_USE_WORLD", "disabled");
     cmd.env("SUBSTRATE_WORLD_SOCKET", &missing_socket);
-
-    cmd.arg("--install-prefix").arg(fixture.home());
 
     let assert = cmd.assert().success();
     let stderr = String::from_utf8_lossy(&assert.get_output().stderr);
@@ -967,8 +900,6 @@ fn replay_env_override_reports_world_toggle() {
 #[test]
 fn replay_defaults_to_recorded_host_origin() {
     let fixture = ShellEnvFixture::new_secure();
-    fs::set_permissions(fixture.home(), fs::Permissions::from_mode(0o700))
-        .expect("secure replay install prefix");
     let cwd = fixture.home().join("workspace-recorded-host");
     fs::create_dir_all(&cwd).expect("failed to create replay cwd");
     let span_id = "span-recorded-host-default";
@@ -985,8 +916,6 @@ fn replay_defaults_to_recorded_host_origin() {
             ..TraceOptions::default()
         },
     );
-
-    cmd.arg("--install-prefix").arg(fixture.home());
 
     let assert = cmd.assert().success();
     let output = assert.get_output();
@@ -1057,8 +986,6 @@ fn replay_defaults_to_recorded_host_origin() {
 #[test]
 fn replay_recorded_host_origin_uses_replay_context_label() {
     let fixture = ShellEnvFixture::new_secure();
-    fs::set_permissions(fixture.home(), fs::Permissions::from_mode(0o700))
-        .expect("secure replay install prefix");
     let cwd = fixture
         .home()
         .join("workspace-recorded-host-replay-context");
@@ -1082,8 +1009,6 @@ fn replay_recorded_host_origin_uses_replay_context_label() {
         },
     );
 
-    cmd.arg("--install-prefix").arg(fixture.home());
-
     let assert = cmd.assert().success();
     let stderr = String::from_utf8_lossy(&assert.get_output().stderr);
     assert!(
@@ -1099,8 +1024,6 @@ fn replay_recorded_host_origin_uses_replay_context_label() {
 #[test]
 fn replay_recorded_host_origin_attributes_override_env() {
     let fixture = ShellEnvFixture::new_secure();
-    fs::set_permissions(fixture.home(), fs::Permissions::from_mode(0o700))
-        .expect("secure replay install prefix");
     let cwd = fixture.home().join("workspace-recorded-host-override-env");
     fs::create_dir_all(&cwd).expect("failed to create replay cwd");
     let span_id = "span-recorded-host-override-env";
@@ -1118,8 +1041,6 @@ fn replay_recorded_host_origin_attributes_override_env() {
         },
     );
     cmd.env("SUBSTRATE_OVERRIDE_WORLD", "disabled");
-
-    cmd.arg("--install-prefix").arg(fixture.home());
 
     let assert = cmd.assert().success();
     let stderr = String::from_utf8_lossy(&assert.get_output().stderr);
@@ -1167,8 +1088,6 @@ fn replay_recorded_host_origin_attributes_override_env() {
 #[test]
 fn replay_recorded_host_origin_attributes_workspace_config() {
     let fixture = ShellEnvFixture::new_secure();
-    fs::set_permissions(fixture.home(), fs::Permissions::from_mode(0o700))
-        .expect("secure replay install prefix");
     let cwd = fixture
         .home()
         .join("workspace-recorded-host-workspace-config");
@@ -1189,8 +1108,6 @@ fn replay_recorded_host_origin_attributes_workspace_config() {
         },
     );
     cmd.env("SUBSTRATE_OVERRIDE_WORLD", "enabled");
-
-    cmd.arg("--install-prefix").arg(fixture.home());
 
     let assert = cmd.assert().success();
     let stderr = String::from_utf8_lossy(&assert.get_output().stderr);
@@ -1242,7 +1159,7 @@ fn replay_recorded_host_origin_attributes_workspace_config() {
 
 #[test]
 fn replay_recorded_host_origin_attributes_global_config() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     write_global_world_disabled(&fixture);
     let cwd = fixture.home().join("workspace-recorded-host-global-config");
     fs::create_dir_all(&cwd).expect("failed to create replay cwd");
@@ -1357,8 +1274,6 @@ fn replay_unknown_source_fallback_uses_published_contract() {
 #[test]
 fn replay_flip_world_to_host_reports_reason() {
     let fixture = ShellEnvFixture::new_secure();
-    fs::set_permissions(fixture.home(), fs::Permissions::from_mode(0o700))
-        .expect("secure replay install prefix");
     let cwd = fixture.home().join("workspace-flip-world");
     fs::create_dir_all(&cwd).expect("failed to create replay cwd");
     let span_id = "span-flip-world-to-host";
@@ -1375,9 +1290,7 @@ fn replay_flip_world_to_host_reports_reason() {
             ..TraceOptions::default()
         },
     );
-    cmd.arg("--flip-world")
-        .arg("--install-prefix")
-        .arg(fixture.home());
+    cmd.arg("--flip-world");
 
     let assert = cmd.assert().success();
     let output = assert.get_output();
@@ -1448,7 +1361,7 @@ fn replay_flip_world_to_host_reports_reason() {
 
 #[test]
 fn replay_flip_host_to_world_prefers_agent_and_reports_origin() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let socket_dir = tempfile::Builder::new()
         .prefix("substrate-agent-flip-")
         .tempdir_in("/tmp")
@@ -1580,7 +1493,7 @@ fn replay_flip_host_to_world_prefers_agent_and_reports_origin() {
 
 #[test]
 fn replay_prefers_agent_when_socket_healthy() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let socket_dir = Builder::new()
         .prefix("substrate-agent-")
         .tempdir_in("/tmp")
@@ -1725,7 +1638,7 @@ fn replay_prefers_agent_when_socket_healthy() {
 
 #[test]
 fn replay_emits_single_agent_warning_and_retries_copydiff_on_enospc() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let trace = trace_path(&fixture);
     let cwd = fixture.home().join("workspace-agent-missing");
     fs::create_dir_all(&cwd).expect("failed to create replay cwd");
@@ -1857,7 +1770,7 @@ fn replay_emits_single_agent_warning_and_retries_copydiff_on_enospc() {
 
 #[test]
 fn replay_agent_fallback_uses_caged_project_dir() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let anchor_root = fixture.home().join("caged-root");
     let cwd = anchor_root.join("workspace-caged");
     fs::create_dir_all(&cwd).expect("failed to create replay cwd");
@@ -1948,7 +1861,7 @@ fn replay_agent_fallback_uses_caged_project_dir() {
 #[test]
 #[serial]
 fn replay_retries_copydiff_roots_and_dedupes_warnings() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let trace = trace_path(&fixture);
     let cwd = fixture.home().join("workspace-copydiff-retries");
     fs::create_dir_all(&cwd).expect("failed to create replay cwd");
@@ -2103,7 +2016,7 @@ fn replay_retries_copydiff_roots_and_dedupes_warnings() {
 
 #[test]
 fn replay_logs_copydiff_override_root_and_telemetry() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let trace = trace_path(&fixture);
     let cwd = fixture.home().join("workspace-copydiff-override-with-env");
     fs::create_dir_all(&cwd).expect("failed to create replay cwd");

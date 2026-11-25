@@ -9,18 +9,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 #[cfg(unix)]
-use support::{substrate_command_for_home, AgentSocket, ShellEnvFixture, SocketResponse};
+use support::{
+    substrate_command_for_secure_home, write_world_deps_fixture_file as write_file, AgentSocket,
+    ShellEnvFixture, SocketResponse,
+};
 
 #[cfg(unix)]
 use tempfile::Builder;
-
-#[cfg(unix)]
-fn write_file(path: &Path, contents: &str) {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).expect("create parent dirs");
-    }
-    fs::write(path, contents).expect("write file");
-}
 
 #[cfg(unix)]
 fn normalize_output(raw: &[u8]) -> String {
@@ -298,7 +293,7 @@ fn world_deps_command(
     socket_path: &Path,
 ) -> assert_cmd::Command {
     let fake_world_bin = fake_world_bin_dir(fixture);
-    let mut cmd = substrate_command_for_home(fixture);
+    let mut cmd = substrate_command_for_secure_home(fixture);
     cmd.current_dir(ws_root)
         .env("SUBSTRATE_WORLD_SOCKET", socket_path)
         .env("SUBSTRATE_SOCKET_ACTIVATION_OVERRIDE", "manual")
@@ -309,7 +304,7 @@ fn world_deps_command(
 #[cfg(unix)]
 #[test]
 fn current_install_fails_early_for_unsatisfied_apt_and_never_mutates_or_runs_scripts() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(ws_root.join(".substrate")).expect("create workspace .substrate");
 
@@ -355,7 +350,7 @@ fn current_install_fails_early_for_unsatisfied_apt_and_never_mutates_or_runs_scr
 #[cfg(unix)]
 #[test]
 fn current_install_scopes_apt_checks_to_explicit_items_only() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(ws_root.join(".substrate")).expect("create workspace .substrate");
 
@@ -396,7 +391,7 @@ fn current_install_scopes_apt_checks_to_explicit_items_only() {
 #[cfg(unix)]
 #[test]
 fn current_install_scopes_pacman_checks_to_explicit_items_only() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(ws_root.join(".substrate")).expect("create workspace .substrate");
 
@@ -437,7 +432,7 @@ fn current_install_scopes_pacman_checks_to_explicit_items_only() {
 #[cfg(unix)]
 #[test]
 fn current_sync_fails_early_for_unsatisfied_pacman_requirements() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(ws_root.join(".substrate")).expect("create workspace .substrate");
 
@@ -487,7 +482,7 @@ fn current_sync_fails_early_for_unsatisfied_pacman_requirements() {
 #[cfg(unix)]
 #[test]
 fn current_sync_all_applies_fail_early_to_visible_apt_items() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(ws_root.join(".substrate")).expect("create workspace .substrate");
 
@@ -529,7 +524,7 @@ fn current_sync_all_applies_fail_early_to_visible_apt_items() {
 #[cfg(unix)]
 #[test]
 fn current_sync_dry_run_still_fails_early_and_prints_normalized_apt_requirements() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(ws_root.join(".substrate")).expect("create workspace .substrate");
 
@@ -577,7 +572,7 @@ fn current_sync_dry_run_still_fails_early_and_prints_normalized_apt_requirements
 #[cfg(unix)]
 #[test]
 fn current_install_verbose_fail_early_prints_normalized_requirements_to_stderr() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(ws_root.join(".substrate")).expect("create workspace .substrate");
 
@@ -623,7 +618,7 @@ fn current_install_verbose_fail_early_prints_normalized_requirements_to_stderr()
 #[cfg(target_os = "linux")]
 #[test]
 fn current_install_linux_remediation_mentions_host_os_non_mutation() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(ws_root.join(".substrate")).expect("create workspace .substrate");
 
@@ -677,7 +672,7 @@ fn current_install_conflicting_apt_pins_exits_2_before_world_execution() {
     let (_sock_tmp, socket_path, _socket, records) =
         start_world_socket_host_execute_record("substrate-wdap1-conflict-");
 
-    let mut cmd = support::substrate_command_for_secure_home(&fixture);
+    let mut cmd = substrate_command_for_secure_home(&fixture);
     cmd.current_dir(&ws_root)
         .env("SUBSTRATE_WORLD_SOCKET", &socket_path)
         .env("SUBSTRATE_SOCKET_ACTIVATION_OVERRIDE", "manual")
@@ -720,7 +715,7 @@ fn current_install_conflicting_apt_pins_exits_2_before_world_execution() {
 #[cfg(unix)]
 #[test]
 fn current_install_backend_unavailable_for_probe_exits_3_with_actionable_stderr() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(ws_root.join(".substrate")).expect("create workspace .substrate");
 

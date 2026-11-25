@@ -3,8 +3,8 @@
 mod support;
 
 use support::{
-    substrate_command_for_home, substrate_command_for_secure_home, AgentSocket, ShellEnvFixture,
-    SocketResponse,
+    substrate_command_for_secure_home, write_world_deps_fixture_file as write_file, AgentSocket,
+    ShellEnvFixture, SocketResponse,
 };
 
 use predicates::prelude::*;
@@ -12,13 +12,6 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use tempfile::Builder;
-
-fn write_file(path: &Path, contents: &str) {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).expect("create parent dirs");
-    }
-    fs::write(path, contents).expect("write file");
-}
 
 fn global_config_path(fixture: &ShellEnvFixture) -> PathBuf {
     fixture.home().join(".substrate/config.yaml")
@@ -76,7 +69,7 @@ fn json_items_by_name(
 
 #[test]
 fn test_current_list_applied_with_healthy_backend_exits_0_and_reports_world_status() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(&ws_root).expect("create ws root");
 
@@ -121,7 +114,7 @@ fn test_current_list_applied_with_healthy_backend_exits_0_and_reports_world_stat
     let prefix = world_bin.display().to_string();
     let new_path = format!("{prefix}:{GUEST_BASE_PATH}");
 
-    let output = substrate_command_for_home(&fixture)
+    let output = substrate_command_for_secure_home(&fixture)
         .current_dir(&ws_root)
         // WDH0 hardening overwrites PATH for world execution. Provide the test-owned "world deps"
         // bin directory via the contract env var instead.
@@ -160,7 +153,7 @@ fn test_current_list_applied_with_healthy_backend_exits_0_and_reports_world_stat
 
 #[test]
 fn test_current_list_applied_backend_unavailable_exits_3_with_actionable_remediation() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(&ws_root).expect("create ws root");
 
@@ -174,7 +167,7 @@ fn test_current_list_applied_backend_unavailable_exits_3_with_actionable_remedia
     );
     write_file(&workspace_config_path(&ws_root), "{}\n");
 
-    substrate_command_for_home(&fixture)
+    substrate_command_for_secure_home(&fixture)
         .current_dir(&ws_root)
         .env("SUBSTRATE_WORLD_SOCKET", ws_root.join("missing.sock"))
         .env("SUBSTRATE_SOCKET_ACTIVATION_OVERRIDE", "manual")
@@ -221,7 +214,7 @@ fn test_current_show_explain_unknown_item_exits_2_not_3_even_if_backend_unavaila
 
 #[test]
 fn test_current_show_explain_backend_unavailable_exits_3_for_known_item() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(&ws_root).expect("create ws root");
 
@@ -235,7 +228,7 @@ fn test_current_show_explain_backend_unavailable_exits_3_for_known_item() {
     );
     write_file(&workspace_config_path(&ws_root), "{}\n");
 
-    substrate_command_for_home(&fixture)
+    substrate_command_for_secure_home(&fixture)
         .current_dir(&ws_root)
         .env("SUBSTRATE_WORLD_SOCKET", ws_root.join("missing.sock"))
         .env("SUBSTRATE_SOCKET_ACTIVATION_OVERRIDE", "manual")

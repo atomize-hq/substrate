@@ -2,7 +2,10 @@
 
 mod support;
 
-use support::{substrate_command_for_home, AgentSocket, ShellEnvFixture, SocketResponse};
+use support::{
+    substrate_command_for_secure_home, write_world_deps_fixture_file as write_file, AgentSocket,
+    ShellEnvFixture, SocketResponse,
+};
 
 use predicates::prelude::*;
 use std::fs;
@@ -10,13 +13,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tempfile::Builder;
-
-fn write_file(path: &Path, contents: &str) {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).expect("create parent dirs");
-    }
-    fs::write(path, contents).expect("write file");
-}
 
 fn write_executable(dir: &Path, name: &str, contents: &str) {
     fs::create_dir_all(dir).expect("create bin dir");
@@ -122,7 +118,7 @@ fn recorded_cmds(records: &Arc<Mutex<Vec<serde_json::Value>>>) -> Vec<String> {
 
 #[test]
 fn test_current_list_applied_entrypoints_require_world_deps_wrapper_path_wdh1() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(ws_root.join(".substrate")).expect("create workspace .substrate");
 
@@ -150,7 +146,7 @@ fn test_current_list_applied_entrypoints_require_world_deps_wrapper_path_wdh1() 
     let (_sock_tmp, socket_path, _socket) =
         start_world_socket_host_execute("substrate-wdh1-present-");
 
-    let output_missing = substrate_command_for_home(&fixture)
+    let output_missing = substrate_command_for_secure_home(&fixture)
         .current_dir(&ws_root)
         .env("SUBSTRATE_WORLD_DEPS_GUEST_BIN_DIR", &world_bin)
         .env("SUBSTRATE_WORLD_SOCKET", &socket_path)
@@ -184,7 +180,7 @@ fn test_current_list_applied_entrypoints_require_world_deps_wrapper_path_wdh1() 
         "#!/bin/sh\nexec /usr/bin/uname \"$@\"\n",
     );
 
-    let output_present = substrate_command_for_home(&fixture)
+    let output_present = substrate_command_for_secure_home(&fixture)
         .current_dir(&ws_root)
         .env("SUBSTRATE_WORLD_DEPS_GUEST_BIN_DIR", &world_bin)
         .env("SUBSTRATE_WORLD_SOCKET", &socket_path)
@@ -215,7 +211,7 @@ fn test_current_list_applied_entrypoints_require_world_deps_wrapper_path_wdh1() 
 
 #[test]
 fn test_current_sync_fails_closed_on_entrypoint_collision_exit_5() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(ws_root.join(".substrate")).expect("create workspace .substrate");
 
@@ -259,7 +255,7 @@ fn test_current_sync_fails_closed_on_entrypoint_collision_exit_5() {
         0,
     );
 
-    substrate_command_for_home(&fixture)
+    substrate_command_for_secure_home(&fixture)
         .current_dir(&ws_root)
         .env("SUBSTRATE_WORLD_SOCKET", &socket_path)
         .env("SUBSTRATE_SOCKET_ACTIVATION_OVERRIDE", "manual")
@@ -282,7 +278,7 @@ fn test_current_sync_fails_closed_on_entrypoint_collision_exit_5() {
 
 #[test]
 fn test_current_sync_creates_apt_entrypoint_wrappers_wdh1() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(ws_root.join(".substrate")).expect("create workspace .substrate");
 
@@ -313,7 +309,7 @@ fn test_current_sync_creates_apt_entrypoint_wrappers_wdh1() {
         0,
     );
 
-    substrate_command_for_home(&fixture)
+    substrate_command_for_secure_home(&fixture)
         .current_dir(&ws_root)
         .env("SUBSTRATE_WORLD_SOCKET", &socket_path)
         .env("SUBSTRATE_SOCKET_ACTIVATION_OVERRIDE", "manual")

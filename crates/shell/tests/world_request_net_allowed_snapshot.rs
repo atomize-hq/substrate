@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-use support::{binary_path, ensure_substrate_built, temp_dir, AgentSocket, SocketResponse};
+use support::{
+    binary_path, ensure_substrate_built, temp_dir, AgentSocket, ShellEnvFixture, SocketResponse,
+};
 use tempfile::TempDir;
 
 fn manager_manifest_path() -> PathBuf {
@@ -25,6 +27,8 @@ fn substrate_base_command(
 ) -> Command {
     let mut cmd = Command::new(binary_path());
     cmd.current_dir(project)
+        .arg("--install-prefix")
+        .arg(substrate_home)
         .env("HOME", home)
         .env("USERPROFILE", home)
         .env("SUBSTRATE_HOME", substrate_home)
@@ -135,12 +139,11 @@ struct RoutingCase<'a> {
 
 fn run_routing_case(case: &RoutingCase<'_>) {
     let temp = temp_dir("substrate-net-allowed-nonpty-");
-    let home = temp.path().join("home");
+    let home_fixture = ShellEnvFixture::new_secure();
+    let home = home_fixture.home();
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
-    fs::create_dir_all(&home).expect("create home");
     fs::create_dir_all(&project).expect("create project");
-    fs::create_dir_all(&substrate_home).expect("create substrate home");
     fs::write(home.join(".substrate/trace.jsonl"), "").expect("seed trace");
     write_profile(&project);
     write_policy_with_net_allowed(&substrate_home, case.net_allowed_yaml);
@@ -160,7 +163,7 @@ fn run_routing_case(case: &RoutingCase<'_>) {
         },
     );
 
-    let out = substrate_base_command(&project, &home, &substrate_home, &sock)
+    let out = substrate_base_command(&project, home, &substrate_home, &sock)
         .arg("-c")
         .arg("echo __NET_ALLOWED_NONPTY__")
         .output()

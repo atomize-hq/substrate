@@ -11,6 +11,7 @@ use std::fs;
 use std::io::Write;
 #[cfg(target_os = "linux")]
 use std::io::{BufRead, BufReader, Read};
+use std::os::unix::fs::PermissionsExt;
 #[cfg(target_os = "linux")]
 use std::os::unix::net::UnixListener;
 #[cfg(target_os = "linux")]
@@ -23,7 +24,7 @@ use std::time::{Duration, Instant};
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use support::MemberDispatchStreamScript;
-use support::{binary_path, ensure_substrate_built, temp_dir, ReplWorldAgentStub, StreamBehavior};
+use support::{binary_path, ensure_substrate_built, ReplWorldAgentStub, StreamBehavior};
 use tempfile::TempDir;
 
 const TEST_CODEX_WORLD_GUEST_ENTRYPOINT: &str = "/var/lib/substrate/world-deps/bin/codex";
@@ -142,6 +143,18 @@ agents:
         on_drift,
     );
     fs::write(home_substrate.join("config.yaml"), config).expect("write config.yaml");
+}
+
+fn repl_fixture_dir(prefix: &str) -> TempDir {
+    let parent = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        .expect("REPL fixtures require XDG_RUNTIME_DIR or HOME");
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in(parent)
+        .expect("create secure REPL fixture directory")
 }
 
 fn short_socket_dir(prefix: &str) -> TempDir {
@@ -2303,7 +2316,7 @@ fn assert_world_network_payload(
 }
 
 fn run_repl_routing_case(case: &ReplRoutingCase<'_>) {
-    let temp = temp_dir("substrate-repl-net-allowed-");
+    let temp = repl_fixture_dir("substrate-repl-net-allowed-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -2448,6 +2461,10 @@ impl PtyRepl {
         } else {
             CommandBuilder::new(substrate_binary)
         };
+        fs::set_permissions(substrate_home, fs::Permissions::from_mode(0o700))
+            .expect("secure REPL fixture install prefix");
+        cmd.arg("--install-prefix");
+        cmd.arg(substrate_home);
         cmd.args(args);
         cmd.cwd(project_dir);
         cmd.env("HOME", home_dir);
@@ -2729,7 +2746,7 @@ agents:
 #[test]
 #[serial]
 fn c3_host_directive_is_gated_disabled_by_default() {
-    let temp = temp_dir("substrate-c3-host-gate-off-");
+    let temp = repl_fixture_dir("substrate-c3-host-gate-off-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -2767,7 +2784,7 @@ fn c3_host_directive_is_gated_disabled_by_default() {
 #[test]
 #[serial]
 fn c3_host_directive_executes_on_host_when_enabled() {
-    let temp = temp_dir("substrate-c3-host-gate-on-");
+    let temp = repl_fixture_dir("substrate-c3-host-gate-on-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -2813,11 +2830,10 @@ fn c3_host_directive_executes_on_host_when_enabled() {
 #[test]
 #[serial]
 fn c3_pty_directive_routes_to_persistent_session_when_world_enabled() {
-    let temp = temp_dir("substrate-c3-pty-world-");
+    let temp = repl_fixture_dir("substrate-c3-pty-world-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
-    fs::create_dir_all(&home).expect("create home");
     fs::create_dir_all(&project).expect("create project");
     fs::create_dir_all(&substrate_home).expect("create substrate home");
     fs::write(home.join(".substrate/trace.jsonl"), "").expect("seed trace");
@@ -2852,7 +2868,7 @@ fn c3_pty_directive_routes_to_persistent_session_when_world_enabled() {
 #[test]
 #[serial]
 fn c3_persistent_session_start_carries_canonical_net_allowed_snapshot() {
-    let temp = temp_dir("substrate-c3-net-allowed-pty-");
+    let temp = repl_fixture_dir("substrate-c3-net-allowed-pty-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -2949,7 +2965,7 @@ fn c3_persistent_session_start_obeys_net_allowed_routing_matrix() {
 #[test]
 #[serial]
 fn c3_first_start_shared_world_attach_create_is_owner_bound() {
-    let temp = temp_dir("substrate-c3-world-owner-bound-");
+    let temp = repl_fixture_dir("substrate-c3-world-owner-bound-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -3000,7 +3016,7 @@ fn c3_first_start_shared_world_attach_create_is_owner_bound() {
 #[test]
 #[serial]
 fn c3_host_orchestrator_remains_dormant_until_first_targeted_turn() {
-    let temp = temp_dir("substrate-c3-host-dormant-until-target-");
+    let temp = repl_fixture_dir("substrate-c3-host-dormant-until-target-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -3099,7 +3115,7 @@ fn c3_host_orchestrator_remains_dormant_until_first_targeted_turn() {
 #[test]
 #[serial]
 fn c3_world_mode_host_orchestrator_remains_dormant_until_first_targeted_turn() {
-    let temp = temp_dir("substrate-c3-world-host-dormant-target-");
+    let temp = repl_fixture_dir("substrate-c3-world-host-dormant-target-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -3151,7 +3167,7 @@ fn c3_world_mode_host_orchestrator_remains_dormant_until_first_targeted_turn() {
 #[test]
 #[serial]
 fn c3_first_targeted_world_turn_uses_initial_prompt_in_member_dispatch() {
-    let temp = temp_dir("substrate-c3-targeted-world-initial-prompt-");
+    let temp = repl_fixture_dir("substrate-c3-targeted-world-initial-prompt-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -3181,18 +3197,7 @@ fn c3_first_targeted_world_turn_uses_initial_prompt_in_member_dispatch() {
     );
     let records = server.records();
 
-    let mut repl = PtyRepl::spawn(
-        &project,
-        &home,
-        &substrate_home,
-        &sock,
-        &[],
-        &[
-            "--install-prefix",
-            substrate_home.to_str().expect("UTF-8 substrate home"),
-            "--world",
-        ],
-    );
+    let mut repl = PtyRepl::spawn(&project, &home, &substrate_home, &sock, &[], &["--world"]);
     repl.wait_for_output("Substrate v", Duration::from_secs(6))
         .expect("banner");
     repl.wait_for_prompt(Duration::from_secs(2))
@@ -3248,7 +3253,7 @@ fn c3_first_targeted_world_turn_uses_initial_prompt_in_member_dispatch() {
 #[test]
 #[serial]
 fn c3_first_world_backed_command_does_not_cold_launch_member_runtime() {
-    let temp = temp_dir("substrate-c3-first-world-command-no-member-bootstrap-");
+    let temp = repl_fixture_dir("substrate-c3-first-world-command-no-member-bootstrap-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -3340,7 +3345,7 @@ fn c3_first_world_backed_command_does_not_cold_launch_member_runtime() {
 #[test]
 #[serial]
 fn c3_targeted_turn_requires_exact_double_colon_grammar_before_shell_fallback() {
-    let temp = temp_dir("substrate-c3-targeted-turn-grammar-");
+    let temp = repl_fixture_dir("substrate-c3-targeted-turn-grammar-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -3402,7 +3407,7 @@ fn c3_targeted_turn_requires_exact_double_colon_grammar_before_shell_fallback() 
 #[test]
 #[serial]
 fn c3_targeted_world_turn_reuses_surviving_same_backend_fork_child_after_source_stop() {
-    let temp = temp_dir("substrate-c3-targeted-world-fork-child-submit-");
+    let temp = repl_fixture_dir("substrate-c3-targeted-world-fork-child-submit-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -3688,7 +3693,7 @@ fn c3_targeted_world_turn_reuses_surviving_same_backend_fork_child_after_source_
 #[test]
 #[serial]
 fn c3_targeted_world_turn_uses_typed_submit_route_without_relaunching_member() {
-    let temp = temp_dir("substrate-c3-targeted-world-submit-");
+    let temp = repl_fixture_dir("substrate-c3-targeted-world-submit-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -3931,7 +3936,7 @@ fn c3_targeted_world_turn_uses_typed_submit_route_without_relaunching_member() {
 #[test]
 #[serial]
 fn c3_internal_toolbox_rejects_raw_world_dispatch_requests_on_runtime_endpoint() {
-    let temp = temp_dir("substrate-c3-toolbox-raw-dispatch-rejected-");
+    let temp = repl_fixture_dir("substrate-c3-toolbox-raw-dispatch-rejected-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -4035,7 +4040,7 @@ fn c3_internal_toolbox_rejects_raw_world_dispatch_requests_on_runtime_endpoint()
 #[serial]
 fn c3_internal_toolbox_run_world_task_streams_registered_task_run_id_before_terminal_result_and_ephemeral_inspect_uses_it(
 ) {
-    let temp = temp_dir("substrate-c3-toolbox-run-world-task-");
+    let temp = repl_fixture_dir("substrate-c3-toolbox-run-world-task-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -4255,7 +4260,7 @@ fn c3_internal_toolbox_run_world_task_streams_registered_task_run_id_before_term
 #[serial]
 fn c3_internal_toolbox_run_world_task_ephemeral_cancel_uses_registered_task_run_id_and_execute_cancel_surface(
 ) {
-    let temp = temp_dir("substrate-c3-toolbox-run-world-task-cancel-");
+    let temp = repl_fixture_dir("substrate-c3-toolbox-run-world-task-cancel-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -4508,7 +4513,7 @@ fn c3_internal_toolbox_run_world_task_ephemeral_cancel_uses_registered_task_run_
 #[serial]
 fn c3_internal_toolbox_run_world_task_fast_completion_still_streams_registered_task_run_id_before_terminal_result(
 ) {
-    let temp = temp_dir("substrate-c3-toolbox-run-world-task-fast-");
+    let temp = repl_fixture_dir("substrate-c3-toolbox-run-world-task-fast-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -4661,7 +4666,7 @@ fn c3_internal_toolbox_run_world_task_fast_completion_still_streams_registered_t
 #[test]
 #[serial]
 fn c3_internal_toolbox_control_directive_routes_rendered_prompt_to_exact_retained_member() {
-    let temp = temp_dir("substrate-c3-toolbox-control-directive-");
+    let temp = repl_fixture_dir("substrate-c3-toolbox-control-directive-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -4855,7 +4860,7 @@ fn c3_internal_toolbox_control_directive_routes_rendered_prompt_to_exact_retaine
 #[test]
 #[serial]
 fn c3_internal_toolbox_progress_ack_routes_seen_progress_without_durable_side_effects() {
-    let temp = temp_dir("substrate-c3-toolbox-progress-ack-");
+    let temp = repl_fixture_dir("substrate-c3-toolbox-progress-ack-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -5054,7 +5059,7 @@ fn c3_internal_toolbox_progress_ack_routes_seen_progress_without_durable_side_ef
 #[test]
 #[serial]
 fn c3_internal_toolbox_progress_ack_fail_closed_for_control_and_fork_worker_events() {
-    let temp = temp_dir("substrate-c3-toolbox-progress-ack-fail-closed-");
+    let temp = repl_fixture_dir("substrate-c3-toolbox-progress-ack-fail-closed-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -5308,7 +5313,7 @@ fn c3_internal_toolbox_progress_ack_fail_closed_for_control_and_fork_worker_even
 #[serial]
 fn c3_internal_toolbox_control_ack_fail_closed_for_invalid_contexts_and_out_of_scope_worker_events()
 {
-    let temp = temp_dir("substrate-c3-toolbox-control-ack-fail-closed-");
+    let temp = repl_fixture_dir("substrate-c3-toolbox-control-ack-fail-closed-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -5605,7 +5610,7 @@ fn c3_internal_toolbox_control_ack_fail_closed_for_invalid_contexts_and_out_of_s
 #[test]
 #[serial]
 fn c3_internal_toolbox_fork_command_reuses_retained_fork_bootstrap_with_explicit_lineage() {
-    let temp = temp_dir("substrate-c3-toolbox-fork-command-success-");
+    let temp = repl_fixture_dir("substrate-c3-toolbox-fork-command-success-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -5674,11 +5679,7 @@ fn c3_internal_toolbox_fork_command_reuses_retained_fork_bootstrap_with_explicit
         &substrate_home,
         &proxy_sock,
         &[],
-        &[
-            "--install-prefix",
-            substrate_home.to_str().expect("UTF-8 substrate home"),
-            "--world",
-        ],
+        &["--world"],
     );
     repl.wait_for_output("Substrate v", Duration::from_secs(6))
         .expect("banner");
@@ -5819,7 +5820,7 @@ fn c3_internal_toolbox_fork_command_reuses_retained_fork_bootstrap_with_explicit
 #[test]
 #[serial]
 fn c3_internal_toolbox_fork_command_rejects_live_retained_worker_cap_before_delivery() {
-    let temp = temp_dir("substrate-c3-toolbox-fork-command-cap-deny-");
+    let temp = repl_fixture_dir("substrate-c3-toolbox-fork-command-cap-deny-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -6033,7 +6034,7 @@ fn c3_internal_toolbox_fork_command_rejects_live_retained_worker_cap_before_deli
 #[test]
 #[serial]
 fn c3_internal_toolbox_fork_command_fail_closed_before_child_registration() {
-    let temp = temp_dir("substrate-c3-toolbox-fork-command-fail-closed-");
+    let temp = repl_fixture_dir("substrate-c3-toolbox-fork-command-fail-closed-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -6251,7 +6252,7 @@ fn c3_internal_toolbox_fork_command_fail_closed_before_child_registration() {
 #[test]
 #[serial]
 fn c3_internal_toolbox_stop_world_worker_rejects_stale_attached_host_owner_before_delivery() {
-    let temp = temp_dir("substrate-c3-toolbox-stop-stale-attached-owner-");
+    let temp = repl_fixture_dir("substrate-c3-toolbox-stop-stale-attached-owner-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -6502,7 +6503,7 @@ fn c3_internal_toolbox_stop_world_worker_rejects_stale_attached_host_owner_befor
 #[serial]
 fn c3_internal_toolbox_stop_world_worker_treats_disappearing_private_stop_delivery_as_fail_closed()
 {
-    let temp = temp_dir("substrate-c3-toolbox-stop-disappearing-private-delivery-");
+    let temp = repl_fixture_dir("substrate-c3-toolbox-stop-disappearing-private-delivery-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -6717,7 +6718,7 @@ fn c3_internal_toolbox_stop_world_worker_treats_disappearing_private_stop_delive
 #[serial]
 fn c3_internal_toolbox_stop_world_worker_keeps_refused_transport_text_distinct_from_missing_transport(
 ) {
-    let temp = temp_dir("substrate-c3-toolbox-stop-refused-private-delivery-");
+    let temp = repl_fixture_dir("substrate-c3-toolbox-stop-refused-private-delivery-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -6906,7 +6907,7 @@ fn c3_internal_toolbox_stop_world_worker_keeps_refused_transport_text_distinct_f
 #[serial]
 fn c3_internal_toolbox_stop_world_worker_keeps_caller_result_failed_when_later_state_reads_stopped()
 {
-    let temp = temp_dir("substrate-c3-toolbox-stop-missing-terminal-proof-");
+    let temp = repl_fixture_dir("substrate-c3-toolbox-stop-missing-terminal-proof-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -7130,7 +7131,7 @@ fn c3_internal_toolbox_stop_world_worker_keeps_caller_result_failed_when_later_s
 #[test]
 #[serial]
 fn c3_targeted_world_turn_relaunches_exact_backend_after_world_restart() {
-    let temp = temp_dir("substrate-c3-targeted-world-relaunch-");
+    let temp = repl_fixture_dir("substrate-c3-targeted-world-relaunch-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -7299,7 +7300,7 @@ fn c3_targeted_world_turn_relaunches_exact_backend_after_world_restart() {
 #[test]
 #[serial]
 fn c3_targeted_world_turn_preserves_aliased_exact_backend_identity() {
-    let temp = temp_dir("substrate-c3-targeted-world-alias-");
+    let temp = repl_fixture_dir("substrate-c3-targeted-world-alias-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -7455,7 +7456,7 @@ fn c3_targeted_world_turn_preserves_aliased_exact_backend_identity() {
 #[test]
 #[serial]
 fn c3_targeted_host_turn_resumes_active_orchestrator_backend() {
-    let temp = temp_dir("substrate-c3-targeted-host-active-resume-");
+    let temp = repl_fixture_dir("substrate-c3-targeted-host-active-resume-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -7518,7 +7519,7 @@ fn c3_targeted_host_turn_resumes_active_orchestrator_backend() {
 #[test]
 #[serial]
 fn c3_targeted_host_turn_rejects_non_active_orchestrator_backend() {
-    let temp = temp_dir("substrate-c3-targeted-host-rejects-nonactive-");
+    let temp = repl_fixture_dir("substrate-c3-targeted-host-rejects-nonactive-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -7581,7 +7582,7 @@ fn c3_targeted_host_turn_rejects_non_active_orchestrator_backend() {
 #[test]
 #[serial]
 fn c3_same_generation_world_command_reuses_live_member_runtime() {
-    let temp = temp_dir("substrate-c3-same-generation-member-reuse-");
+    let temp = repl_fixture_dir("substrate-c3-same-generation-member-reuse-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -7678,7 +7679,7 @@ fn c3_same_generation_world_command_reuses_live_member_runtime() {
 #[test]
 #[serial]
 fn c3_targeted_codex_world_turn_after_parked_host_mismatch_remains_fail_closed() {
-    let temp = temp_dir("substrate-c3-parked-host-targeted-world-mismatch-");
+    let temp = repl_fixture_dir("substrate-c3-parked-host-targeted-world-mismatch-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -7791,7 +7792,7 @@ fn c3_targeted_codex_world_turn_after_parked_host_mismatch_remains_fail_closed()
 #[ignore = "Known parked-attached-ownership race on slower Linux hosts; being replaced by the runtime refactor"]
 #[serial]
 fn c3_targeted_codex_host_turn_resumes_same_session_after_implicit_pty_on_parked_authority() {
-    let temp = temp_dir("substrate-c3-parked-host-resume-after-implicit-pty-");
+    let temp = repl_fixture_dir("substrate-c3-parked-host-resume-after-implicit-pty-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -7967,7 +7968,7 @@ fn c3_targeted_codex_host_turn_resumes_same_session_after_implicit_pty_on_parked
 #[test]
 #[serial]
 fn c3_startup_drift_before_first_command_retains_persisted_startup_context() {
-    let temp = temp_dir("substrate-c3-startup-drift-context-");
+    let temp = repl_fixture_dir("substrate-c3-startup-drift-context-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let child = project.join("child");
@@ -8016,7 +8017,7 @@ fn c3_startup_drift_before_first_command_retains_persisted_startup_context() {
 #[test]
 #[serial]
 fn c3_parent_binding_persists_before_world_restarted_publishes() {
-    let temp = temp_dir("substrate-c3-world-restarted-binding-");
+    let temp = repl_fixture_dir("substrate-c3-world-restarted-binding-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -8109,7 +8110,7 @@ fn c3_parent_binding_persists_before_world_restarted_publishes() {
 #[test]
 #[serial]
 fn c3_fail_closed_drift_repersists_binding_before_world_restart_required_publishes() {
-    let temp = temp_dir("substrate-c3-world-restart-required-binding-");
+    let temp = repl_fixture_dir("substrate-c3-world-restart-required-binding-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -8193,7 +8194,7 @@ fn c3_fail_closed_drift_repersists_binding_before_world_restart_required_publish
 #[test]
 #[serial]
 fn c3_world_restart_invalidates_stale_member_generation_before_publish() {
-    let temp = temp_dir("substrate-c3-world-restart-invalidates-stale-members-");
+    let temp = repl_fixture_dir("substrate-c3-world-restart-invalidates-stale-members-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -8300,7 +8301,7 @@ fn c3_world_restart_invalidates_stale_member_generation_before_publish() {
 #[test]
 #[serial]
 fn c3_world_restart_launches_live_member_replacement_on_new_generation() {
-    let temp = temp_dir("substrate-c3-world-restart-live-member-replacement-");
+    let temp = repl_fixture_dir("substrate-c3-world-restart-live-member-replacement-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -8439,7 +8440,7 @@ fn c3_world_restart_launches_live_member_replacement_on_new_generation() {
 #[test]
 #[serial]
 fn c3_world_restart_failed_member_replacement_leaves_honest_absence() {
-    let temp = temp_dir("substrate-c3-world-restart-failed-member-replacement-");
+    let temp = repl_fixture_dir("substrate-c3-world-restart-failed-member-replacement-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -8559,7 +8560,7 @@ fn c3_world_restart_failed_member_replacement_leaves_honest_absence() {
 #[test]
 #[serial]
 fn c3_world_restart_missing_member_replacement_leaves_absence() {
-    let temp = temp_dir("substrate-c3-world-restart-member-absence-");
+    let temp = repl_fixture_dir("substrate-c3-world-restart-member-absence-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -8642,7 +8643,7 @@ fn c3_world_restart_missing_member_replacement_leaves_absence() {
 #[test]
 #[serial]
 fn c3_world_restart_replacement_generation_becomes_only_live_generation() {
-    let temp = temp_dir("substrate-c3-world-restart-member-replacement-");
+    let temp = repl_fixture_dir("substrate-c3-world-restart-member-replacement-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -8748,7 +8749,7 @@ fn c3_world_restart_replacement_generation_becomes_only_live_generation() {
 #[test]
 #[serial]
 fn c3_world_restart_keeps_same_agent_members_in_other_sessions_isolated() {
-    let temp = temp_dir("substrate-c3-world-restart-cross-session-isolation-");
+    let temp = repl_fixture_dir("substrate-c3-world-restart-cross-session-isolation-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -8867,7 +8868,7 @@ fn c3_world_restart_keeps_same_agent_members_in_other_sessions_isolated() {
 #[test]
 #[serial]
 fn c3_bootstrap_failure_after_attach_cleans_up_world_and_parent_session_state() {
-    let temp = temp_dir("substrate-c3-startup-bootstrap-cleanup-");
+    let temp = repl_fixture_dir("substrate-c3-startup-bootstrap-cleanup-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -8931,7 +8932,7 @@ fn c3_bootstrap_failure_after_attach_cleans_up_world_and_parent_session_state() 
 #[serial]
 fn c3_drift_restart_restarts_session_and_suppresses_world_restarted_agent_event_without_explicit_context(
 ) {
-    let temp = temp_dir("substrate-c3-drift-restart-");
+    let temp = repl_fixture_dir("substrate-c3-drift-restart-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -8997,7 +8998,7 @@ fn c3_drift_restart_restarts_session_and_suppresses_world_restarted_agent_event_
 #[test]
 #[serial]
 fn c3_startup_drift_restart_suppresses_world_restarted_agent_event_without_explicit_context() {
-    let temp = temp_dir("substrate-c3-startup-drift-restart-");
+    let temp = repl_fixture_dir("substrate-c3-startup-drift-restart-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let child = project.join("child");
@@ -9058,7 +9059,7 @@ fn c3_startup_drift_restart_suppresses_world_restarted_agent_event_without_expli
 #[test]
 #[serial]
 fn c3_drift_fail_closed_suppresses_world_restart_required_agent_event_without_explicit_context() {
-    let temp = temp_dir("substrate-c3-drift-fail-closed-");
+    let temp = repl_fixture_dir("substrate-c3-drift-fail-closed-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -9143,7 +9144,7 @@ fn c3_drift_fail_closed_suppresses_world_restart_required_agent_event_without_ex
 #[serial]
 fn c3_startup_drift_fail_closed_suppresses_world_restart_required_agent_event_without_explicit_context(
 ) {
-    let temp = temp_dir("substrate-c3-startup-drift-fail-closed-");
+    let temp = repl_fixture_dir("substrate-c3-startup-drift-fail-closed-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let child = project.join("child");
@@ -9216,7 +9217,7 @@ fn c3_startup_drift_fail_closed_suppresses_world_restart_required_agent_event_wi
 #[test]
 #[serial]
 fn c3_startup_fail_closed_when_persistent_session_cannot_reach_ready() {
-    let temp = temp_dir("substrate-c3-startup-fail-closed-");
+    let temp = repl_fixture_dir("substrate-c3-startup-fail-closed-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -9257,7 +9258,7 @@ fn c3_startup_fail_closed_when_persistent_session_cannot_reach_ready() {
 #[test]
 #[serial]
 fn c3_startup_surfaces_fatal_persistent_session_error_before_ready() {
-    let temp = temp_dir("substrate-c3-startup-fatal-");
+    let temp = repl_fixture_dir("substrate-c3-startup-fatal-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
@@ -9296,10 +9297,7 @@ fn c3_startup_surfaces_fatal_persistent_session_error_before_ready() {
 #[test]
 #[serial]
 fn c3_drift_restart_refreshes_anchor_env_for_new_cwd() {
-    let temp = tempfile::Builder::new()
-        .prefix("substrate-c3-anchor-drift-")
-        .tempdir_in("/tmp")
-        .expect("create anchor drift tempdir in /tmp");
+    let temp = repl_fixture_dir("substrate-c3-anchor-drift-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let child = project.join("child");
@@ -9414,7 +9412,7 @@ fn c3_drift_restart_refreshes_anchor_env_for_new_cwd() {
 #[test]
 #[serial]
 fn c3_drift_restart_refreshes_world_network_routing() {
-    let temp = temp_dir("substrate-c3-net-drift-");
+    let temp = repl_fixture_dir("substrate-c3-net-drift-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");

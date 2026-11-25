@@ -5,39 +5,47 @@ mod support;
 use assert_cmd::Command;
 use serde_json::Value;
 use std::fs;
+use std::os::unix::fs::symlink;
 use std::path::PathBuf;
-use support::temp_dir;
-use tempfile::TempDir;
+use support::{binary_path, ensure_substrate_built, ShellEnvFixture};
 
 struct VerifyFixture {
-    _temp: TempDir,
-    home: PathBuf,
-    substrate_home: PathBuf,
+    shell: ShellEnvFixture,
     fake_socket_path: PathBuf,
+    launcher: PathBuf,
 }
 
 impl VerifyFixture {
     fn new() -> Self {
-        let temp = temp_dir("substrate-world-verify-");
-        let home = temp.path().join("home");
-        let substrate_home = home.join(".substrate");
-        let fake_socket_path = temp.path().join("fake-world.sock");
-        fs::create_dir_all(&substrate_home).expect("failed to create fixture SUBSTRATE_HOME");
+        let shell = ShellEnvFixture::new_secure();
+        let fake_socket_path = shell.home().join("fake-world.sock");
+        let prefix = shell.home().join(".substrate");
+        let public_bin = prefix.join("bin");
+        let release_bin = prefix.join("versions/fixture/bin");
+        fs::create_dir_all(&public_bin).expect("create fixture public bin");
+        fs::create_dir_all(&release_bin).expect("create fixture release bin");
+        ensure_substrate_built();
+        fs::copy(binary_path(), release_bin.join("substrate"))
+            .expect("copy fixture release binary");
+        let launcher = public_bin.join("substrate");
+        symlink("../versions/fixture/bin/substrate", &launcher)
+            .expect("link fixture release binary");
         Self {
-            _temp: temp,
-            home,
-            substrate_home,
+            shell,
             fake_socket_path,
+            launcher,
         }
     }
 
     fn command(&self) -> Command {
-        let mut cmd = support::substrate_shell_driver();
-        cmd.arg("world")
+        // Verify invokes doctor through current_exe(), which needs the release witness.
+        let mut cmd = Command::new(&self.launcher);
+        cmd.current_dir(self.shell.home())
+            .env("HOME", self.shell.home())
+            .env("USERPROFILE", self.shell.home())
+            .arg("world")
             .arg("verify")
-            .env("HOME", &self.home)
-            .env("USERPROFILE", &self.home)
-            .env("SUBSTRATE_HOME", &self.substrate_home)
+            .env("SUBSTRATE_OVERRIDE_WORLD", "disabled")
             .env("SUBSTRATE_WORLD", "enabled")
             .env("SUBSTRATE_WORLD_ENABLED", "1")
             .env("SUBSTRATE_SOCKET_ACTIVATION_OVERRIDE", "manual")

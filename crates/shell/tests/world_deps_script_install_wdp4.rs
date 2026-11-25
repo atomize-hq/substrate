@@ -2,19 +2,15 @@
 
 mod support;
 
-use support::{substrate_command_for_home, AgentSocket, ShellEnvFixture, SocketResponse};
+use support::{
+    substrate_command_for_secure_home, write_world_deps_fixture_file as write_file, AgentSocket,
+    ShellEnvFixture, SocketResponse,
+};
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use tempfile::Builder;
-
-fn write_file(path: &Path, contents: &str) {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).expect("create parent dirs");
-    }
-    fs::write(path, contents).expect("write file");
-}
 
 fn chmod_x(path: &Path) {
     let mut perms = fs::metadata(path)
@@ -123,7 +119,7 @@ fn script_package_yaml(name: &str, entrypoints: &[&str], probe_command: Option<&
 
 #[test]
 fn test_current_install_script_creates_entrypoint_and_probe_command_runs_under_sh() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(&ws_root).expect("create ws root");
 
@@ -156,7 +152,7 @@ chmod +x "$bin/hello"
     fs::create_dir_all(&guest_bin).expect("create guest bin");
     let path_for_world = base_path_for_host_exec(&guest_bin);
 
-    substrate_command_for_home(&fixture)
+    substrate_command_for_secure_home(&fixture)
         .current_dir(&ws_root)
         .env("PATH", &path_for_world)
         .env("SUBSTRATE_WORLD_DEPS_GUEST_BIN_DIR", &guest_bin)
@@ -174,7 +170,7 @@ chmod +x "$bin/hello"
 
 #[test]
 fn test_current_sync_script_only_installs_entrypoints_detectable_via_probe_or_entrypoints() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(&ws_root).expect("create ws root");
 
@@ -228,7 +224,7 @@ chmod +x "$bin/ep_only"
     fs::create_dir_all(&guest_bin).expect("create guest bin");
     let path_for_world = base_path_for_host_exec(&guest_bin);
 
-    substrate_command_for_home(&fixture)
+    substrate_command_for_secure_home(&fixture)
         .current_dir(&ws_root)
         .env("PATH", &path_for_world)
         .env("SUBSTRATE_WORLD_DEPS_GUEST_BIN_DIR", &guest_bin)
@@ -247,7 +243,7 @@ chmod +x "$bin/ep_only"
         "expected ep_only installed under guest bin dir"
     );
 
-    let out = substrate_command_for_home(&fixture)
+    let out = substrate_command_for_secure_home(&fixture)
         .current_dir(&ws_root)
         .env("PATH", &path_for_world)
         .env("SUBSTRATE_WORLD_DEPS_GUEST_BIN_DIR", &guest_bin)
@@ -301,7 +297,7 @@ chmod +x "$bin/ep_only"
 
 #[test]
 fn test_current_sync_generates_sh_env_exec_wrapper_deterministic_and_invokable() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(&ws_root).expect("create ws root");
 
@@ -357,7 +353,7 @@ chmod +x "$bin/wrapped_real"
     let path_for_world = base_path_for_host_exec(&guest_bin);
 
     let run_sync = || {
-        substrate_command_for_home(&fixture)
+        substrate_command_for_secure_home(&fixture)
             .current_dir(&ws_root)
             .env("PATH", &path_for_world)
             .env("SUBSTRATE_WORLD_DEPS_GUEST_BIN_DIR", &guest_bin)
@@ -391,7 +387,7 @@ chmod +x "$bin/wrapped_real"
         "expected wrapper to exec wrapped_real, wrapper={wrapper_1:?}"
     );
 
-    let out_run = substrate_command_for_home(&fixture)
+    let out_run = substrate_command_for_secure_home(&fixture)
         .current_dir(&ws_root)
         .env("PATH", &path_for_world)
         .env("SUBSTRATE_WORLD_DEPS_GUEST_BIN_DIR", &guest_bin)
@@ -424,7 +420,7 @@ chmod +x "$bin/wrapped_real"
 
 #[test]
 fn test_generated_bash_source_exec_wrapper_missing_source_prints_actionable_stderr() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(&ws_root).expect("create ws root");
 
@@ -480,7 +476,7 @@ chmod +x "$bin/badbash_real"
     let (_sock_tmp, socket_path, _socket) = start_host_world_socket();
     let path_for_world = base_path_for_host_exec(&guest_bin);
 
-    let out_sync = substrate_command_for_home(&fixture)
+    let out_sync = substrate_command_for_secure_home(&fixture)
         .current_dir(&ws_root)
         .env("PATH", &path_for_world)
         .env("SUBSTRATE_WORLD_DEPS_GUEST_BIN_DIR", &guest_bin)
@@ -496,7 +492,7 @@ chmod +x "$bin/badbash_real"
         String::from_utf8_lossy(&out_sync.stderr)
     );
 
-    let out_run = substrate_command_for_home(&fixture)
+    let out_run = substrate_command_for_secure_home(&fixture)
         .current_dir(&ws_root)
         .env("PATH", &path_for_world)
         .env("SUBSTRATE_WORLD_DEPS_GUEST_BIN_DIR", &guest_bin)

@@ -4,21 +4,25 @@ mod support;
 
 use serde_json::Value;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use support::{get_substrate_binary, temp_dir};
-use support::{AgentSocket, SocketResponse};
+use support::{substrate_command_for_secure_home, AgentSocket, ShellEnvFixture, SocketResponse};
 use tempfile::Builder;
 
 fn setup_isolated_home(temp: &tempfile::TempDir) -> std::path::PathBuf {
     let home = temp.path().join("home");
     let substrate_home = home.join(".substrate");
     fs::create_dir_all(substrate_home.join("shims")).expect("create shims directory");
+    write_fixture_config(&substrate_home);
+    home
+}
+
+fn write_fixture_config(substrate_home: &Path) {
     fs::write(
         substrate_home.join("config.yaml"),
         "world:\n  enabled: true\n  anchor_mode: workspace\n  anchor_path: \"\"\n  caged: false\n\npolicy:\n  mode: observe\n\nsync:\n  auto_sync: false\n  direction: from_world\n  conflict_policy: prefer_host\n  exclude: []\n",
     )
     .expect("write default config");
-    home
 }
 
 fn read_trace(path: &std::path::Path) -> Vec<Value> {
@@ -150,17 +154,13 @@ fn world_doctor_json_includes_strategy_keys_per_adr_0004() {
 
 #[test]
 fn trace_command_complete_includes_world_fs_strategy_fields_and_enums() {
-    let temp = temp_dir("substrate-wo0-trace-strategy-");
-    let home = setup_isolated_home(&temp);
-    let trace_path = temp.path().join("trace.jsonl");
-    fs::write(&trace_path, "").expect("seed trace log");
+    let fixture = ShellEnvFixture::new_secure();
+    let substrate_home = fixture.home().join(".substrate");
+    write_fixture_config(&substrate_home);
+    let trace_path = substrate_home.join("trace.jsonl");
 
-    get_substrate_binary()
-        .current_dir(temp.path())
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
-        .env("SUBSTRATE_HOME", home.join(".substrate"))
-        .env("SHIM_TRACE_LOG", &trace_path)
+    substrate_command_for_secure_home(&fixture)
+        .env("SUBSTRATE_OVERRIDE_WORLD", "disabled")
         .env("SUBSTRATE_SOCKET_ACTIVATION_OVERRIDE", "manual")
         .arg("-c")
         .arg("echo wo0-trace-strategy")

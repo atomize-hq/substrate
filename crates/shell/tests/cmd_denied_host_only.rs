@@ -2,7 +2,7 @@
 
 mod support;
 
-use support::{substrate_command_for_home, AgentSocket, ShellEnvFixture, SocketResponse};
+use support::{substrate_command_for_secure_home, AgentSocket, ShellEnvFixture, SocketResponse};
 
 use assert_cmd::Command;
 use std::fs;
@@ -18,7 +18,7 @@ struct CmdDeniedHostOnlyFixture {
 
 impl CmdDeniedHostOnlyFixture {
     fn new() -> Self {
-        let shell = ShellEnvFixture::new();
+        let shell = ShellEnvFixture::new_secure();
         let socket_dir = Builder::new()
             .prefix("substrate-cmd-denied-sock-")
             .tempdir_in("/tmp")
@@ -97,7 +97,7 @@ metadata: {}
     }
 
     fn command(&self) -> Command {
-        let mut cmd = substrate_command_for_home(&self.shell);
+        let mut cmd = substrate_command_for_secure_home(&self.shell);
         cmd.current_dir(&self.project_dir)
             .env("SUBSTRATE_HOME", self.substrate_home())
             .env("SUBSTRATE_WORLD_SOCKET", self.socket_path())
