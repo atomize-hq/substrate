@@ -4289,6 +4289,9 @@ fn agent_turn_world_member_fails_closed_when_authoritative_parent_binding_is_mis
     );
 }
 
+// Linux exercises the exact R0-backed World binding with the normal service
+// in agent_turn_world_member_fails_closed_when_authoritative_parent_binding_mismatches_member.
+#[cfg(not(target_os = "linux"))]
 #[test]
 fn agent_turn_world_member_fails_closed_when_authoritative_parent_binding_mismatches_member() {
     let fixture = AgentSuccessorFixture::new();

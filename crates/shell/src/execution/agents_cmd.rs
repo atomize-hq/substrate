@@ -10239,6 +10239,7 @@ mod public_configured_helper_tests {
         None,
         RetainedWorldTurn,
         MissingWorldParent,
+        MismatchedWorldParent,
     }
 
     fn configured_public_helper_fixture(
@@ -10267,7 +10268,11 @@ mod public_configured_helper_tests {
         current_effects: bool,
         probe: PublicConfiguredFixtureProbe,
     ) -> Result<()> {
-        let public_member_turn = probe == PublicConfiguredFixtureProbe::RetainedWorldTurn;
+        let public_member_turn = matches!(
+            probe,
+            PublicConfiguredFixtureProbe::RetainedWorldTurn
+                | PublicConfiguredFixtureProbe::MismatchedWorldParent
+        );
         ensure!(!public_member_turn || current_effects);
         ensure!(probe != PublicConfiguredFixtureProbe::MissingWorldParent || !world);
 
@@ -10499,7 +10504,7 @@ raise SystemExit(17)",
             .stderr(std::process::Stdio::piped());
         if public_member_turn {
             return genuine_current_effects::run_public_member_turn(
-                start, workspace, held, &encoded,
+                start, workspace, held, &encoded, probe,
             );
         }
         if current_effects {
@@ -11625,6 +11630,7 @@ raise SystemExit(17)",
             workspace: &Path,
             held: Arc<config_projection::OrdinaryConfiguredAcceptedHomeAuthorityV1>,
             carrier: &str,
+            probe: PublicConfiguredFixtureProbe,
         ) -> Result<()> {
             use crate::execution::agent_runtime::retained_worker_runtime::{
                 read_ordinary_retained_worker_from_sources_v1, OrdinaryRetainedWorkerReadV1,
@@ -11742,6 +11748,70 @@ raise SystemExit(17)",
                         "native_bootstrap_completed":true,"native_bootstrap_exited":true
                     })
                 );
+                if probe == PublicConfiguredFixtureProbe::MismatchedWorldParent {
+                    let proof = (|| -> Result<()> {
+                        let state =
+                            Path::new("/home/fixture/.substrate/authority-v1/state-root-v1.json");
+                        let authority_before = fs::read(state)?;
+                        let store = AgentRuntimeStateStore::new()?;
+                        let target = Some((member.as_str(), "cli:codex-world"));
+                        let parent = &spawn.orchestrator_participant_id;
+                        store
+                            .resolve_world_work_registry_authority(
+                                session,
+                                parent,
+                                &spawn.world_id,
+                                spawn.world_generation,
+                                target,
+                            )
+                            .context("matching genuine World tuple was not accepted by B1")?;
+                        let other_id = format!("wld_{}", Uuid::now_v7());
+                        let next_generation = spawn
+                            .world_generation
+                            .checked_add(1)
+                            .context("fixture World generation cannot advance")?;
+                        for (world, generation) in [
+                            (other_id.as_str(), spawn.world_generation),
+                            (spawn.world_id.as_str(), next_generation),
+                        ] {
+                            let error = match store.resolve_world_work_registry_authority(
+                                session, parent, world, generation, target,
+                            ) {
+                                Ok(_) => anyhow::bail!(
+                                    "production B1 accepted a conflicting World tuple"
+                                ),
+                                Err(error) => error,
+                            };
+                            ensure!(error.to_string() == "B1 authority world binding mismatch");
+                        }
+                        ensure!(
+                            fs::read(state)? == authority_before
+                                && cut()? == (before_proposals.clone(), before_receipts.clone())
+                                && rows()? == before
+                                && native_entry_count(workspace)? == before_host
+                                && fs::read(&trace)? == before_tools,
+                            "mismatched World lookup changed authoritative or native state"
+                        );
+                        println!(
+                            "CURRENT_PUBLIC_WORLD_PARENT_MISMATCH {}",
+                            serde_json::json!({
+                                "session":session,"parent":parent,"target":member,"world":spawn.world_id,
+                                "generation":spawn.world_generation,"checked_r0_and_native_bootstrap":true,
+                                "matching_tuple_accepted":true,"wrong_id_refused":true,"wrong_generation_refused":true,
+                                "error":"B1 authority world binding mismatch","authority_bytes_unchanged":true,
+                                "new_proposals":0,"new_acceptances":0,"new_native_sends":0
+                            })
+                        );
+                        Ok(())
+                    })();
+                    private_file(
+                        &workspace.join("public-world-member-turn-release"),
+                        b"release
+",
+                    )?;
+                    probed = Some(proof);
+                    return Ok(());
+                }
                 let (output, timed_out) = invoke_public_member_turn(carrier, session, PROMPT)?;
                 let after = rows()?;
                 let (after_proposals, after_receipts) = cut()?;
@@ -12459,6 +12529,21 @@ raise SystemExit(17)",
             true,
             true,
             PublicConfiguredFixtureProbe::RetainedWorldTurn,
+        )
+    }
+
+    #[test]
+    #[ignore = "requires the isolated normal-service retained World-parent fixture"]
+    fn agent_turn_world_member_fails_closed_when_authoritative_parent_binding_mismatches_member(
+    ) -> Result<()> {
+        configured_public_helper_fixture_with_world_work(
+            true,
+            false,
+            false,
+            false,
+            true,
+            true,
+            PublicConfiguredFixtureProbe::MismatchedWorldParent,
         )
     }
 
