@@ -880,7 +880,14 @@ fn write_fake_codex_script_with_invocation_log_and_stdio_capture(
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn write_fake_claude_script(temp: &Path) -> PathBuf {
     let path = temp.join("fake-claude.sh");
-    let body = "#!/bin/sh\ntrap 'exit 0' INT TERM\nprintf '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"session-test\"}\\r\\n'\nwhile :; do sleep 1; done\n";
+    let body = r#"#!/bin/sh
+trap 'exit 0' INT TERM
+if [ -n "${SUBSTRATE_AGENT_TOOLBOX_ENDPOINT:-}" ]; then
+    printf '%s\n' "$SUBSTRATE_AGENT_TOOLBOX_ENDPOINT" > "${0%/*}/fake-claude-toolbox-endpoint"
+fi
+printf '{"type":"system","subtype":"init","session_id":"session-test"}\r\n'
+while :; do sleep 1; done
+"#;
     fs::write(&path, body).expect("write fake claude script");
     let mut perms = fs::metadata(&path)
         .expect("fake claude metadata")
@@ -1030,17 +1037,25 @@ fn toolbox_transport_path_for_home(
     substrate_home: &Path,
     orchestration_session_id: &str,
 ) -> PathBuf {
-    const PRIVATE_STOP_UNIX_PATH_MAX: usize = 100;
-    let preferred = substrate_home
-        .join("run")
-        .join("agent-toolbox")
-        .join(format!("{orchestration_session_id}.sock"));
-    if preferred.as_os_str().len() > PRIVATE_STOP_UNIX_PATH_MAX {
-        return PathBuf::from("/tmp")
-            .join("substrate-agent-toolbox")
-            .join(format!("{orchestration_session_id}.sock"));
-    }
-    preferred
+    let fixture_dir = substrate_home
+        .parent()
+        .and_then(Path::parent)
+        .expect("resolve fixture directory from Substrate home");
+    let endpoint = fs::read_to_string(fixture_dir.join("fake-claude-toolbox-endpoint"))
+        .unwrap_or_else(|err| {
+            panic!("read Toolbox endpoint advertised to Host runtime {orchestration_session_id}: {err}")
+        });
+    let path = PathBuf::from(
+        endpoint
+            .trim_end_matches('\n')
+            .strip_prefix("unix://")
+            .expect("Host runtime must advertise a Unix Toolbox endpoint"),
+    );
+    assert!(
+        path.is_absolute(),
+        "Toolbox socket path must be absolute: {path:?}"
+    );
+    path
 }
 
 #[cfg(target_os = "linux")]
