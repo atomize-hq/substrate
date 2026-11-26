@@ -1,10 +1,11 @@
 #![cfg(unix)]
 
 mod support;
+#[path = "support/world_deps.rs"]
+mod world_deps_fixture;
 
 use support::{
-    substrate_command_for_secure_home, write_world_deps_fixture_file as write_file, AgentSocket,
-    ShellEnvFixture, SocketResponse,
+    write_world_deps_fixture_file as write_file, AgentSocket, ShellEnvFixture, SocketResponse,
 };
 
 use predicates::prelude::*;
@@ -12,7 +13,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use tempfile::Builder;
+use world_deps_fixture::command as substrate_command_for_secure_home;
 
 fn write_executable(dir: &Path, name: &str, contents: &str) {
     fs::create_dir_all(dir).expect("create bin dir");
@@ -63,16 +64,10 @@ fn json_items_by_name(
 }
 
 fn start_world_socket_host_execute(prefix: &str) -> (tempfile::TempDir, PathBuf, AgentSocket) {
-    let sock_tmp = Builder::new()
-        .prefix(prefix)
-        .tempdir_in("/tmp")
-        .expect("socket tempdir");
-    let socket_path = sock_tmp.path().join("world.sock");
-    let socket = AgentSocket::start(
-        &socket_path,
+    world_deps_fixture::start_socket(
+        prefix,
         SocketResponse::CapabilitiesAndHostExecute { scopes: vec![] },
-    );
-    (sock_tmp, socket_path, socket)
+    )
 }
 
 fn start_world_socket_execute_record(
@@ -86,15 +81,9 @@ fn start_world_socket_execute_record(
     AgentSocket,
     Arc<Mutex<Vec<serde_json::Value>>>,
 ) {
-    let sock_tmp = Builder::new()
-        .prefix(prefix)
-        .tempdir_in("/tmp")
-        .expect("socket tempdir");
-    let socket_path = sock_tmp.path().join("world.sock");
-
     let records: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
-    let socket = AgentSocket::start(
-        &socket_path,
+    let (sock_tmp, socket_path, socket) = world_deps_fixture::start_socket(
+        prefix,
         SocketResponse::CapabilitiesAndExecuteRecord {
             stdout: stdout.to_string(),
             stderr: stderr.to_string(),
@@ -118,6 +107,11 @@ fn recorded_cmds(records: &Arc<Mutex<Vec<serde_json::Value>>>) -> Vec<String> {
 
 #[test]
 fn test_current_list_applied_entrypoints_require_world_deps_wrapper_path_wdh1() {
+    if world_deps_fixture::run_in_private_world(stringify!(
+        test_current_list_applied_entrypoints_require_world_deps_wrapper_path_wdh1
+    )) {
+        return;
+    }
     let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(ws_root.join(".substrate")).expect("create workspace .substrate");
@@ -141,7 +135,7 @@ fn test_current_list_applied_entrypoints_require_world_deps_wrapper_path_wdh1() 
         ),
     );
 
-    let world_bin = fixture.home().join("world-bin");
+    let world_bin = world_deps_fixture::guest_bin(fixture.home().join("world-bin"));
 
     let (_sock_tmp, socket_path, _socket) =
         start_world_socket_host_execute("substrate-wdh1-present-");
@@ -211,6 +205,11 @@ fn test_current_list_applied_entrypoints_require_world_deps_wrapper_path_wdh1() 
 
 #[test]
 fn test_current_sync_fails_closed_on_entrypoint_collision_exit_5() {
+    if world_deps_fixture::run_in_private_world(stringify!(
+        test_current_sync_fails_closed_on_entrypoint_collision_exit_5
+    )) {
+        return;
+    }
     let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(ws_root.join(".substrate")).expect("create workspace .substrate");
@@ -278,6 +277,11 @@ fn test_current_sync_fails_closed_on_entrypoint_collision_exit_5() {
 
 #[test]
 fn test_current_sync_creates_apt_entrypoint_wrappers_wdh1() {
+    if world_deps_fixture::run_in_private_world(stringify!(
+        test_current_sync_creates_apt_entrypoint_wrappers_wdh1
+    )) {
+        return;
+    }
     let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(ws_root.join(".substrate")).expect("create workspace .substrate");

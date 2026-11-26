@@ -1,17 +1,18 @@
 #![cfg(unix)]
 
 mod support;
+#[path = "support/world_deps.rs"]
+mod world_deps_fixture;
 
 use support::{
-    substrate_command_for_secure_home, write_world_deps_fixture_file as write_file, AgentSocket,
-    ShellEnvFixture, SocketResponse,
+    write_world_deps_fixture_file as write_file, AgentSocket, ShellEnvFixture, SocketResponse,
 };
 
 use predicates::prelude::*;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use tempfile::Builder;
+use world_deps_fixture::command as substrate_command_for_secure_home;
 
 fn workspace_root(fixture: &ShellEnvFixture) -> PathBuf {
     fixture.home().join("ws")
@@ -153,15 +154,9 @@ fn start_world_socket_execute_record(
     AgentSocket,
     Arc<Mutex<Vec<serde_json::Value>>>,
 ) {
-    let sock_tmp = Builder::new()
-        .prefix(prefix)
-        .tempdir_in("/tmp")
-        .expect("socket tempdir");
-    let socket_path = sock_tmp.path().join("world.sock");
-
     let records: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
-    let socket = AgentSocket::start(
-        &socket_path,
+    let (sock_tmp, socket_path, socket) = world_deps_fixture::start_socket(
+        prefix,
         SocketResponse::CapabilitiesAndExecuteRecord {
             stdout: stdout.to_string(),
             stderr: stderr.to_string(),
@@ -189,6 +184,11 @@ fn first_index_containing(cmds: &[String], needle: &str) -> Option<usize> {
 
 #[test]
 fn test_current_install_manual_exits_4_and_does_not_call_world_service() {
+    if world_deps_fixture::run_in_private_world(stringify!(
+        test_current_install_manual_exits_4_and_does_not_call_world_service
+    )) {
+        return;
+    }
     let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(ws_root.join(".substrate")).expect("create workspace .substrate");
@@ -219,6 +219,11 @@ fn test_current_install_manual_exits_4_and_does_not_call_world_service() {
 
 #[test]
 fn test_current_list_available_ignores_legacy_world_deps_paths() {
+    if world_deps_fixture::run_in_private_world(stringify!(
+        test_current_list_available_ignores_legacy_world_deps_paths
+    )) {
+        return;
+    }
     let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(ws_root.join(".substrate")).expect("create workspace .substrate");
@@ -282,6 +287,11 @@ fn test_current_list_available_ignores_legacy_world_deps_paths() {
 
 #[test]
 fn test_current_install_probes_apt_before_scripts_and_does_not_mutate_enabled_patches() {
+    if world_deps_fixture::run_in_private_world(stringify!(
+        test_current_install_probes_apt_before_scripts_and_does_not_mutate_enabled_patches
+    )) {
+        return;
+    }
     let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(ws_root.join(".substrate")).expect("create workspace .substrate");
@@ -346,6 +356,11 @@ fn test_current_install_probes_apt_before_scripts_and_does_not_mutate_enabled_pa
 
 #[test]
 fn test_current_sync_applies_effective_enabled_set_and_does_not_mutate_patches() {
+    if world_deps_fixture::run_in_private_world(stringify!(
+        test_current_sync_applies_effective_enabled_set_and_does_not_mutate_patches
+    )) {
+        return;
+    }
     let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(ws_root.join(".substrate")).expect("create workspace .substrate");
@@ -403,6 +418,11 @@ fn test_current_sync_applies_effective_enabled_set_and_does_not_mutate_patches()
 
 #[test]
 fn test_current_install_unsatisfied_apt_exits_4_with_provisioning_remediation() {
+    if world_deps_fixture::run_in_private_world(stringify!(
+        test_current_install_unsatisfied_apt_exits_4_with_provisioning_remediation
+    )) {
+        return;
+    }
     let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(ws_root.join(".substrate")).expect("create workspace .substrate");
@@ -450,6 +470,11 @@ fn test_current_install_unsatisfied_apt_exits_4_with_provisioning_remediation() 
 
 #[test]
 fn test_current_sync_preserves_enabled_order_for_script_packages() {
+    if world_deps_fixture::run_in_private_world(stringify!(
+        test_current_sync_preserves_enabled_order_for_script_packages
+    )) {
+        return;
+    }
     let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(ws_root.join(".substrate")).expect("create workspace .substrate");

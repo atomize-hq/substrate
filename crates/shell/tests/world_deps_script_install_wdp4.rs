@@ -1,16 +1,17 @@
 #![cfg(unix)]
 
 mod support;
+#[path = "support/world_deps.rs"]
+mod world_deps_fixture;
 
 use support::{
-    substrate_command_for_secure_home, write_world_deps_fixture_file as write_file, AgentSocket,
-    ShellEnvFixture, SocketResponse,
+    write_world_deps_fixture_file as write_file, AgentSocket, ShellEnvFixture, SocketResponse,
 };
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use tempfile::Builder;
+use world_deps_fixture::command as substrate_command_for_secure_home;
 
 fn chmod_x(path: &Path) {
     let mut perms = fs::metadata(path)
@@ -75,21 +76,14 @@ fn write_workspace_config(workspace_root: &Path, enabled: &[&str]) {
 }
 
 fn start_host_world_socket() -> (tempfile::TempDir, PathBuf, AgentSocket) {
-    // Keep the Unix socket path short to avoid `SUN_LEN` failures.
-    let sock_tmp = Builder::new()
-        .prefix("substrate-wdp4-")
-        .tempdir_in("/tmp")
-        .expect("socket tempdir");
-    let socket_path = sock_tmp.path().join("world.sock");
-    let socket = AgentSocket::start(
-        &socket_path,
+    world_deps_fixture::start_socket(
+        "substrate-wdp4-",
         SocketResponse::CapabilitiesAndHostExecute { scopes: vec![] },
-    );
-    (sock_tmp, socket_path, socket)
+    )
 }
 
 fn guest_bin_dir(fixture: &ShellEnvFixture) -> PathBuf {
-    fixture.home().join("world-deps-bin")
+    world_deps_fixture::guest_bin(fixture.home().join("world-deps-bin"))
 }
 
 fn base_path_for_host_exec(guest_bin: &Path) -> String {
@@ -119,6 +113,11 @@ fn script_package_yaml(name: &str, entrypoints: &[&str], probe_command: Option<&
 
 #[test]
 fn test_current_install_script_creates_entrypoint_and_probe_command_runs_under_sh() {
+    if world_deps_fixture::run_in_private_world(stringify!(
+        test_current_install_script_creates_entrypoint_and_probe_command_runs_under_sh
+    )) {
+        return;
+    }
     let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(&ws_root).expect("create ws root");
@@ -170,6 +169,11 @@ chmod +x "$bin/hello"
 
 #[test]
 fn test_current_sync_script_only_installs_entrypoints_detectable_via_probe_or_entrypoints() {
+    if world_deps_fixture::run_in_private_world(stringify!(
+        test_current_sync_script_only_installs_entrypoints_detectable_via_probe_or_entrypoints
+    )) {
+        return;
+    }
     let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(&ws_root).expect("create ws root");
@@ -297,6 +301,11 @@ chmod +x "$bin/ep_only"
 
 #[test]
 fn test_current_sync_generates_sh_env_exec_wrapper_deterministic_and_invokable() {
+    if world_deps_fixture::run_in_private_world(stringify!(
+        test_current_sync_generates_sh_env_exec_wrapper_deterministic_and_invokable
+    )) {
+        return;
+    }
     let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(&ws_root).expect("create ws root");
@@ -420,6 +429,11 @@ chmod +x "$bin/wrapped_real"
 
 #[test]
 fn test_generated_bash_source_exec_wrapper_missing_source_prints_actionable_stderr() {
+    if world_deps_fixture::run_in_private_world(stringify!(
+        test_generated_bash_source_exec_wrapper_missing_source_prints_actionable_stderr
+    )) {
+        return;
+    }
     let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(&ws_root).expect("create ws root");

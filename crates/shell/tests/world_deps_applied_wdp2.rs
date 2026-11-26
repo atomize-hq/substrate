@@ -1,17 +1,16 @@
 #![cfg(unix)]
 
 mod support;
+#[path = "support/world_deps.rs"]
+mod world_deps_fixture;
 
-use support::{
-    substrate_command_for_secure_home, write_world_deps_fixture_file as write_file, AgentSocket,
-    ShellEnvFixture, SocketResponse,
-};
+use support::{write_world_deps_fixture_file as write_file, ShellEnvFixture, SocketResponse};
 
 use predicates::prelude::*;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use tempfile::Builder;
+use world_deps_fixture::command as substrate_command_for_secure_home;
 
 fn global_config_path(fixture: &ShellEnvFixture) -> PathBuf {
     fixture.home().join(".substrate/config.yaml")
@@ -69,6 +68,11 @@ fn json_items_by_name(
 
 #[test]
 fn test_current_list_applied_with_healthy_backend_exits_0_and_reports_world_status() {
+    if world_deps_fixture::run_in_private_world(stringify!(
+        test_current_list_applied_with_healthy_backend_exits_0_and_reports_world_status
+    )) {
+        return;
+    }
     let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(&ws_root).expect("create ws root");
@@ -92,17 +96,11 @@ fn test_current_list_applied_with_healthy_backend_exits_0_and_reports_world_stat
         );
     }
 
-    let world_bin = fixture.home().join("world-bin");
+    let world_bin = world_deps_fixture::guest_bin(fixture.home().join("world-bin"));
     write_executable(&world_bin, "a", "#!/usr/bin/env bash\necho 1.0.0\n");
 
-    // Keep the Unix socket path short to avoid `SUN_LEN` failures.
-    let sock_tmp = Builder::new()
-        .prefix("substrate-wdp2-")
-        .tempdir_in("/tmp")
-        .expect("socket tempdir");
-    let socket_path = sock_tmp.path().join("world.sock");
-    let _socket = AgentSocket::start(
-        &socket_path,
+    let (_sock_tmp, socket_path, _socket) = world_deps_fixture::start_socket(
+        "substrate-wdp2-",
         SocketResponse::CapabilitiesAndHostExecute { scopes: vec![] },
     );
 
@@ -153,6 +151,11 @@ fn test_current_list_applied_with_healthy_backend_exits_0_and_reports_world_stat
 
 #[test]
 fn test_current_list_applied_backend_unavailable_exits_3_with_actionable_remediation() {
+    if world_deps_fixture::run_in_private_world(stringify!(
+        test_current_list_applied_backend_unavailable_exits_3_with_actionable_remediation
+    )) {
+        return;
+    }
     let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(&ws_root).expect("create ws root");
@@ -180,6 +183,11 @@ fn test_current_list_applied_backend_unavailable_exits_3_with_actionable_remedia
 
 #[test]
 fn test_current_show_explain_unknown_item_exits_2_not_3_even_if_backend_unavailable() {
+    if world_deps_fixture::run_in_private_world(stringify!(
+        test_current_show_explain_unknown_item_exits_2_not_3_even_if_backend_unavailable
+    )) {
+        return;
+    }
     let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(&ws_root).expect("create ws root");
@@ -214,6 +222,11 @@ fn test_current_show_explain_unknown_item_exits_2_not_3_even_if_backend_unavaila
 
 #[test]
 fn test_current_show_explain_backend_unavailable_exits_3_for_known_item() {
+    if world_deps_fixture::run_in_private_world(stringify!(
+        test_current_show_explain_backend_unavailable_exits_3_for_known_item
+    )) {
+        return;
+    }
     let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(&ws_root).expect("create ws root");

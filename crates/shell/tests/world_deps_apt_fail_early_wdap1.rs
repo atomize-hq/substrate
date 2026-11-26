@@ -1,4 +1,7 @@
 mod support;
+#[cfg(unix)]
+#[path = "support/world_deps.rs"]
+mod world_deps_fixture;
 
 #[cfg(unix)]
 use std::fs;
@@ -10,12 +13,11 @@ use std::sync::{Arc, Mutex};
 
 #[cfg(unix)]
 use support::{
-    substrate_command_for_secure_home, write_world_deps_fixture_file as write_file, AgentSocket,
-    ShellEnvFixture, SocketResponse,
+    write_world_deps_fixture_file as write_file, AgentSocket, ShellEnvFixture, SocketResponse,
 };
 
 #[cfg(unix)]
-use tempfile::Builder;
+use world_deps_fixture::command as substrate_command_for_secure_home;
 
 #[cfg(unix)]
 fn normalize_output(raw: &[u8]) -> String {
@@ -44,7 +46,7 @@ fn global_deps_dir(fixture: &ShellEnvFixture) -> PathBuf {
 
 #[cfg(unix)]
 fn fake_world_bin_dir(fixture: &ShellEnvFixture) -> PathBuf {
-    fixture.home().join("fake-world-bin")
+    world_deps_fixture::guest_bin(fixture.home().join("fake-world-bin"))
 }
 
 #[cfg(unix)]
@@ -232,15 +234,9 @@ fn start_world_socket_host_execute_record(
     AgentSocket,
     Arc<Mutex<Vec<serde_json::Value>>>,
 ) {
-    let sock_tmp = Builder::new()
-        .prefix(prefix)
-        .tempdir_in("/tmp")
-        .expect("socket tempdir");
-    let socket_path = sock_tmp.path().join("world.sock");
-
     let records: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
-    let socket = AgentSocket::start(
-        &socket_path,
+    let (sock_tmp, socket_path, socket) = world_deps_fixture::start_socket(
+        prefix,
         SocketResponse::CapabilitiesAndHostExecuteRecord {
             scopes: vec![],
             records: records.clone(),
@@ -304,6 +300,11 @@ fn world_deps_command(
 #[cfg(unix)]
 #[test]
 fn current_install_fails_early_for_unsatisfied_apt_and_never_mutates_or_runs_scripts() {
+    if world_deps_fixture::run_in_private_world(stringify!(
+        current_install_fails_early_for_unsatisfied_apt_and_never_mutates_or_runs_scripts
+    )) {
+        return;
+    }
     let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(ws_root.join(".substrate")).expect("create workspace .substrate");
@@ -350,6 +351,11 @@ fn current_install_fails_early_for_unsatisfied_apt_and_never_mutates_or_runs_scr
 #[cfg(unix)]
 #[test]
 fn current_install_scopes_apt_checks_to_explicit_items_only() {
+    if world_deps_fixture::run_in_private_world(stringify!(
+        current_install_scopes_apt_checks_to_explicit_items_only
+    )) {
+        return;
+    }
     let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(ws_root.join(".substrate")).expect("create workspace .substrate");
@@ -391,6 +397,11 @@ fn current_install_scopes_apt_checks_to_explicit_items_only() {
 #[cfg(unix)]
 #[test]
 fn current_install_scopes_pacman_checks_to_explicit_items_only() {
+    if world_deps_fixture::run_in_private_world(stringify!(
+        current_install_scopes_pacman_checks_to_explicit_items_only
+    )) {
+        return;
+    }
     let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(ws_root.join(".substrate")).expect("create workspace .substrate");
@@ -432,6 +443,11 @@ fn current_install_scopes_pacman_checks_to_explicit_items_only() {
 #[cfg(unix)]
 #[test]
 fn current_sync_fails_early_for_unsatisfied_pacman_requirements() {
+    if world_deps_fixture::run_in_private_world(stringify!(
+        current_sync_fails_early_for_unsatisfied_pacman_requirements
+    )) {
+        return;
+    }
     let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(ws_root.join(".substrate")).expect("create workspace .substrate");
@@ -482,6 +498,11 @@ fn current_sync_fails_early_for_unsatisfied_pacman_requirements() {
 #[cfg(unix)]
 #[test]
 fn current_sync_all_applies_fail_early_to_visible_apt_items() {
+    if world_deps_fixture::run_in_private_world(stringify!(
+        current_sync_all_applies_fail_early_to_visible_apt_items
+    )) {
+        return;
+    }
     let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(ws_root.join(".substrate")).expect("create workspace .substrate");
@@ -524,6 +545,11 @@ fn current_sync_all_applies_fail_early_to_visible_apt_items() {
 #[cfg(unix)]
 #[test]
 fn current_sync_dry_run_still_fails_early_and_prints_normalized_apt_requirements() {
+    if world_deps_fixture::run_in_private_world(stringify!(
+        current_sync_dry_run_still_fails_early_and_prints_normalized_apt_requirements
+    )) {
+        return;
+    }
     let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(ws_root.join(".substrate")).expect("create workspace .substrate");
@@ -572,6 +598,11 @@ fn current_sync_dry_run_still_fails_early_and_prints_normalized_apt_requirements
 #[cfg(unix)]
 #[test]
 fn current_install_verbose_fail_early_prints_normalized_requirements_to_stderr() {
+    if world_deps_fixture::run_in_private_world(stringify!(
+        current_install_verbose_fail_early_prints_normalized_requirements_to_stderr
+    )) {
+        return;
+    }
     let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(ws_root.join(".substrate")).expect("create workspace .substrate");
@@ -618,6 +649,11 @@ fn current_install_verbose_fail_early_prints_normalized_requirements_to_stderr()
 #[cfg(target_os = "linux")]
 #[test]
 fn current_install_linux_remediation_mentions_host_os_non_mutation() {
+    if world_deps_fixture::run_in_private_world(stringify!(
+        current_install_linux_remediation_mentions_host_os_non_mutation
+    )) {
+        return;
+    }
     let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(ws_root.join(".substrate")).expect("create workspace .substrate");
@@ -651,6 +687,11 @@ fn current_install_linux_remediation_mentions_host_os_non_mutation() {
 #[cfg(unix)]
 #[test]
 fn current_install_conflicting_apt_pins_exits_2_before_world_execution() {
+    if world_deps_fixture::run_in_private_world(stringify!(
+        current_install_conflicting_apt_pins_exits_2_before_world_execution
+    )) {
+        return;
+    }
     use std::os::unix::fs::PermissionsExt;
 
     let fixture = ShellEnvFixture::new_secure();
@@ -715,6 +756,11 @@ fn current_install_conflicting_apt_pins_exits_2_before_world_execution() {
 #[cfg(unix)]
 #[test]
 fn current_install_backend_unavailable_for_probe_exits_3_with_actionable_stderr() {
+    if world_deps_fixture::run_in_private_world(stringify!(
+        current_install_backend_unavailable_for_probe_exits_3_with_actionable_stderr
+    )) {
+        return;
+    }
     let fixture = ShellEnvFixture::new_secure();
     let ws_root = workspace_root(&fixture);
     fs::create_dir_all(ws_root.join(".substrate")).expect("create workspace .substrate");
