@@ -25466,24 +25466,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn runtime_agent_file(
-        agent_id: &str,
-        scope: &str,
-        runtime_family: &str,
-        binary: &Path,
-    ) -> String {
-        let binary_path = if scope == "world" && runtime_family == "codex" {
-            crate::execution::agent_runtime::validator::CODEX_WORLD_GUEST_ENTRYPOINT.to_string()
-        } else {
-            binary.display().to_string()
-        };
-        format!(
-            "version: 1\nid: {agent_id}\nconfig:\n  kind: cli\n  enabled: true\n  protocol: {PURE_AGENT_PROTOCOL}\n  execution:\n    scope: {scope}\n  cli:\n    runtime_family: {runtime_family}\n    binary: {}\n    mode: persistent\n  capabilities:\n    session_start: true\n    session_resume: true\n    session_fork: true\n    session_stop: true\n    status_snapshot: true\n    event_stream: true\n    llm: true\n    mcp_client: false\n",
-            binary_path
-        )
-    }
-
-    #[cfg(unix)]
     fn write_runtime_codex_inventory_v3(
         substrate_home: &Path,
         host_binary: &Path,
@@ -25524,25 +25506,6 @@ mod tests {
         fs::write(&path, inventory).expect("write V3 Codex agent file");
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))
             .expect("secure V3 Codex agent file");
-    }
-
-    #[cfg(unix)]
-    fn runtime_agent_file_host_and_world(
-        agent_id: &str,
-        runtime_family: &str,
-        host_binary: &Path,
-        world_binary: &Path,
-    ) -> String {
-        format!(
-            "version: 2\nid: {agent_id}\nconfig:\n  kind: cli\n  enabled: true\n  protocol: {PURE_AGENT_PROTOCOL}\n  placements:\n    host:\n      enabled: true\n      cli:\n        runtime_family: {runtime_family}\n        binary: {}\n        mode: persistent\n      capabilities:\n        session_start: true\n        session_resume: true\n        session_fork: true\n        session_stop: true\n        status_snapshot: true\n        event_stream: true\n        llm: true\n        mcp_client: false\n    world:\n      enabled: true\n      cli:\n        runtime_family: {runtime_family}\n        binary: {}\n        mode: persistent\n      capabilities:\n        session_start: true\n        session_resume: true\n        session_fork: true\n        session_stop: true\n        status_snapshot: true\n        event_stream: true\n        llm: true\n        mcp_client: false\n",
-            host_binary.display(),
-            if runtime_family == "codex" {
-                crate::execution::agent_runtime::validator::CODEX_WORLD_GUEST_ENTRYPOINT
-                    .to_string()
-            } else {
-                world_binary.display().to_string()
-            }
-        )
     }
 
     #[cfg(unix)]
@@ -29955,32 +29918,7 @@ mod tests {
             "agents:\n  allowed_backends:\n    - cli:codex-host\n    - cli:codex-world\n  world_dispatch:\n    enabled: true\n    allowed_backends:\n      - \"cli:codex-world\"\n    allowed_actions:\n      - \"spawn_world_worker\"\n    allowed_modes:\n      - \"retained\"\n    same_session_only: true\n    same_world_binding_only: true\n    allow_capability_narrowing: false\n    max_live_retained_workers: 8\n    max_concurrent_ephemeral: 8\n",
         )
         .expect("write policy");
-        let agents_dir = substrate_home.join("agents");
-        fs::create_dir_all(&agents_dir).expect("agents dir");
-        fs::write(
-            agents_dir.join("codex-host.yaml"),
-            runtime_agent_file("codex-host", "host", "codex", &fake_orchestrator),
-        )
-        .expect("write codex agent file");
-        fs::write(
-            agents_dir.join("codex.yaml"),
-            runtime_agent_file_host_and_world("codex", "codex", &fake_orchestrator, &fake_member),
-        )
-        .expect("write placement-aware codex agent file");
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&substrate_home, fs::Permissions::from_mode(0o700))
-            .expect("set private toolbox authority home mode");
-        fs::set_permissions(&agents_dir, fs::Permissions::from_mode(0o700))
-            .expect("set private toolbox inventory mode");
-        for trusted_file in [
-            substrate_home.join("config.yaml"),
-            substrate_home.join("policy.yaml"),
-            agents_dir.join("codex-host.yaml"),
-            agents_dir.join("codex.yaml"),
-        ] {
-            fs::set_permissions(&trusted_file, fs::Permissions::from_mode(0o600))
-                .expect("set private toolbox authority file mode");
-        }
+        write_runtime_codex_inventory_v3(&substrate_home, &fake_orchestrator, &["host", "world"]);
         let config = Arc::new(test_shell_config(&workspace_root, &substrate_home));
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
         rt.block_on(Box::pin(async {
@@ -30391,6 +30329,47 @@ mod tests {
             )
             .expect("reopen toolbox host-session authority");
 
+            let direct_terminal = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let record = RetainedWorkerRuntime
+                        .read_admission_record(
+                            &authority,
+                            &direct_spawn.orchestration_session_id,
+                            &direct_spawn.participant_id,
+                        )
+                        .expect("read direct retained admission")
+                        .expect("direct retained admission must exist");
+                    if matches!(
+                        record.state,
+                        crate::execution::agent_runtime::retained_worker_runtime::RetainedWorkerAdmissionStateV1::Terminal { .. }
+                    ) {
+                        break record;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("timed out waiting for direct Spawn terminal truth");
+            assert!(matches!(
+                direct_terminal.state,
+                crate::execution::agent_runtime::retained_worker_runtime::RetainedWorkerAdmissionStateV1::Terminal {
+                    exit_code: 0,
+                    ..
+                }
+            ));
+
+            let expect_pending_spawn = |outcome: WorldDispatchOutcomeV1, prompt: &str| {
+                let WorldDispatchOutcomeV1::SpawnWorldWorkerPendingAdmission(pending) = outcome else {
+                    panic!("a failed durable admission must return pending control, got {outcome:?}");
+                };
+                assert!(
+                    !serde_json::to_string(&pending)
+                        .expect("serialize pending admission")
+                        .contains(prompt),
+                    "failed Spawn response must not copy prompt bytes"
+                );
+                pending
+            };
             let contention_prompt = "exercise direct transport claim contention";
             let contention_request = WorldDispatchRequestV1 {
                 request_id: Some("req_direct_transport_claim_contention".to_string()),
@@ -30434,6 +30413,34 @@ mod tests {
             })
             .await
             .expect("first transport claimant must reach the production adapter");
+            // Reaching the mock transport precedes the first claimant's durable Start write.
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let record = RetainedWorkerRuntime
+                        .read_admission_record(
+                            &authority,
+                            &contention_proof.orchestration_session_id,
+                            &contention_proof.retained_participant_id,
+                        )
+                        .expect("read contention admission")
+                        .expect("contention admission exists");
+                    if matches!(
+                        record.state,
+                        crate::execution::agent_runtime::retained_worker_runtime::RetainedWorkerAdmissionStateV1::TransportClaimedNonterminal {
+                            transport_span_id: Some(ref span_id),
+                            stream_id: Some(ref stream_id),
+                            last_frame_sequence: Some(1),
+                            ..
+                        } if span_id == "spn_direct-transport-claimed_authority_spawn"
+                            && stream_id == "rts_direct-transport-claimed_authority_spawn"
+                    ) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("wait for the first claimant to record its exact Start frame");
             let snapshot_authority_files = |root: &Path| {
                 let authority_dir = root.join("authority-v1");
                 let mut pending = vec![authority_dir.clone()];
@@ -30470,16 +30477,27 @@ mod tests {
             )
             .await
             .expect("joined transport claimant must return a bounded result")
-            .expect_err("joined transport claimant must not invoke transport");
-            assert!(
-                joined_retry
-                    .to_string()
-                    .contains("retained_spawn_transport_claimed"),
-                "joined retry must report exact durable TransportClaimedNonterminal truth: {joined_retry:#}"
+            .expect("joined transport claimant must return pending admission control");
+            let joined_retry = expect_pending_spawn(joined_retry, contention_prompt);
+            assert_eq!(
+                joined_retry.exact_target,
+                WorldDispatchControlTargetV1::PendingRetainedAdmission {
+                    issuer_request_id: contention_request
+                        .request_id
+                        .clone()
+                        .expect("contention request ID"),
+                    target_participant_id: contention_proof.retained_participant_id.clone(),
+                }
+            );
+            assert_eq!(
+                joined_retry.pending_admission.admission_state,
+                "transport_claimed_nonterminal"
             );
             assert!(
-                !joined_retry.to_string().contains(contention_prompt),
-                "joined retry error must not copy Spawn prompt bytes"
+                joined_retry
+                    .startup_failure
+                    .contains("retained_spawn_transport_claimed"),
+                "joined retry must report exact durable TransportClaimedNonterminal truth: {joined_retry:#?}"
             );
             assert_eq!(
                 snapshot_authority_files(&substrate_home),
@@ -30539,11 +30557,8 @@ mod tests {
             .await
             .expect("first transport claimant must converge after interruption")
             .expect("first transport claimant task")
-            .expect_err("interrupted first transport claimant must fail closed");
-            assert!(
-                !first_contention.to_string().contains(contention_prompt),
-                "first claimant error must not copy Spawn prompt bytes"
-            );
+            .expect("interrupted first transport claimant must return pending admission control");
+            expect_pending_spawn(first_contention, contention_prompt);
             let contention_record = RetainedWorkerRuntime
                 .read_admission_record(
                     &authority,
@@ -30633,12 +30648,10 @@ mod tests {
                 },
             )
             .await
-            .expect_err("inexact direct Registered truth must fail closed");
-            assert!(
-                !invalid_registered_error
-                    .to_string()
-                    .contains("exercise direct invalid registration"),
-                "Spawn prompt bytes must not be copied into the returned protocol error"
+            .expect("inexact direct Registered truth must return pending admission control");
+            let invalid_registered = expect_pending_spawn(
+                invalid_registered_error,
+                "exercise direct invalid registration",
             );
             let invalid_registered_proof = observed_proofs
                 .lock()
@@ -30647,6 +30660,7 @@ mod tests {
                 .find(|(adapter, _)| adapter == "direct-invalid-registered")
                 .map(|(_, proof)| proof.clone())
                 .expect("invalid-Registered direct adapter must serialize the proof");
+            // Capture the exact post-refusal state before exercising the independent Toolbox cases.
             let invalid_registered_record = RetainedWorkerRuntime
                 .read_admission_record(
                     &authority,
@@ -30655,10 +30669,6 @@ mod tests {
                 )
                 .expect("read invalid-Registered admission")
                 .expect("invalid-Registered admission");
-            assert!(matches!(
-                invalid_registered_record.state,
-                crate::execution::agent_runtime::retained_worker_runtime::RetainedWorkerAdmissionStateV1::InterruptedNonterminal { .. }
-            ));
 
             let (toolbox_tx, mut toolbox_rx) = internal_toolbox_dispatch_request_channel();
             ensure_internal_toolbox_transport_registered(
@@ -30765,34 +30775,6 @@ mod tests {
                     .is_none(),
                 "direct authority-managed Spawn must not activate the legacy participant writer"
             );
-            let direct_terminal = tokio::time::timeout(Duration::from_secs(3), async {
-                loop {
-                    let record = RetainedWorkerRuntime
-                        .read_admission_record(
-                            &authority,
-                            &direct_proof.orchestration_session_id,
-                            &direct_proof.retained_participant_id,
-                        )
-                        .expect("read direct retained admission")
-                        .expect("direct retained admission must exist");
-                    if matches!(
-                        record.state,
-                        crate::execution::agent_runtime::retained_worker_runtime::RetainedWorkerAdmissionStateV1::Terminal { .. }
-                    ) {
-                        break record;
-                    }
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("timed out waiting for direct Spawn terminal truth");
-            assert!(matches!(
-                direct_terminal.state,
-                crate::execution::agent_runtime::retained_worker_runtime::RetainedWorkerAdmissionStateV1::Terminal {
-                    exit_code: 0,
-                    ..
-                }
-            ));
             let routable_admission = RetainedWorkerRuntime
                 .read_admission_record(
                     &authority,
@@ -30885,15 +30867,12 @@ mod tests {
                 .await
                 .expect("toolbox stream-open failure must remain bounded")
                 .expect("toolbox stream-open failure task")
-                .expect_err("toolbox stream-open failure must fail closed");
+                .expect("toolbox stream-open failure must return pending admission control");
+            let open_failure = expect_pending_spawn(open_failure, open_failure_prompt);
             assert!(
                 open_failure
-                    .to_string()
+                    .startup_failure
                     .contains("world-scoped retained member runtime stream launch failed")
-            );
-            assert!(
-                !open_failure.to_string().contains(open_failure_prompt),
-                "toolbox stream-open error must not copy Spawn prompt bytes"
             );
             let open_failure_proof = observed_proofs
                 .lock()
@@ -30961,13 +30940,8 @@ mod tests {
                     .await
                     .expect("non-Registered session handle must remain bounded")
                     .expect("non-Registered session-handle task")
-                    .expect_err(
-                        "authority-managed Spawn must not accept a non-Registered session handle",
-                    );
-            assert!(
-                !non_registered.to_string().contains(non_registered_prompt),
-                "non-Registered startup error must not copy Spawn prompt bytes"
-            );
+                    .expect("non-Registered Spawn must return pending admission control");
+            expect_pending_spawn(non_registered, non_registered_prompt);
             let non_registered_proof = observed_proofs
                 .lock()
                 .expect("observed proofs mutex")
@@ -31035,15 +31009,8 @@ mod tests {
                     .await
                     .expect("inexact Registered session handle must remain bounded")
                     .expect("inexact Registered session-handle task")
-                    .expect_err(
-                        "authority-managed Spawn must reject an inexact Registered session handle",
-                    );
-            assert!(
-                !inexact_registered
-                    .to_string()
-                    .contains(inexact_registered_prompt),
-                "inexact Registered startup error must not copy Spawn prompt bytes"
-            );
+                    .expect("inexact Registered Spawn must return pending admission control");
+            expect_pending_spawn(inexact_registered, inexact_registered_prompt);
             let inexact_registered_proof = observed_proofs
                 .lock()
                 .expect("observed proofs mutex")
@@ -31105,16 +31072,13 @@ mod tests {
                 .await
                 .expect("toolbox missing-Start handling must remain bounded while peer stays open")
                 .expect("toolbox missing-Start task")
-                .expect_err("toolbox missing-Start must fail closed");
+                .expect("toolbox missing-Start must return pending admission control");
+            let missing_start = expect_pending_spawn(missing_start, missing_start_prompt);
             assert!(
                 missing_start
-                    .to_string()
+                    .startup_failure
                     .contains("without a streamed execute span_id"),
-                "missing-Start failure changed unexpectedly: {missing_start:#}"
-            );
-            assert!(
-                !missing_start.to_string().contains(missing_start_prompt),
-                "toolbox missing-Start error must not copy Spawn prompt bytes"
+                "missing-Start failure changed unexpectedly: {missing_start:#?}"
             );
             let missing_start_proof = observed_proofs
                 .lock()
@@ -31167,6 +31131,14 @@ mod tests {
                 .await
                 .expect("timed out joining toolbox authority world server")
                 .expect("toolbox authority world server task");
+            assert!(
+                matches!(
+                    invalid_registered_record.state,
+                    crate::execution::agent_runtime::retained_worker_runtime::RetainedWorkerAdmissionStateV1::InterruptedNonterminal { .. }
+                ),
+                "inexact direct Registered must persist interruption, got {}",
+                invalid_registered.pending_admission.admission_state
+            );
         }));
     }
 
@@ -31197,18 +31169,7 @@ mod tests {
             "agents:\n  allowed_backends:\n    - cli:codex-host\n    - cli:codex-world\n  world_dispatch:\n    enabled: true\n    allowed_backends:\n      - \"cli:codex-world\"\n    allowed_actions:\n      - \"stop_world_worker\"\n    allowed_modes:\n      - \"retained\"\n    same_session_only: true\n    same_world_binding_only: true\n    allow_capability_narrowing: false\n    max_live_retained_workers: 8\n    max_concurrent_ephemeral: 8\n",
         )
         .expect("write policy");
-        let agents_dir = substrate_home.join("agents");
-        fs::create_dir_all(&agents_dir).expect("agents dir");
-        fs::write(
-            agents_dir.join("codex-host.yaml"),
-            runtime_agent_file("codex-host", "host", "codex", &fake_orchestrator),
-        )
-        .expect("write codex agent file");
-        fs::write(
-            agents_dir.join("codex.yaml"),
-            runtime_agent_file_host_and_world("codex", "codex", &fake_orchestrator, &fake_member),
-        )
-        .expect("write placement-aware codex agent file");
+        write_runtime_codex_inventory_v3(&substrate_home, &fake_orchestrator, &["host", "world"]);
 
         let config = Arc::new(test_shell_config(&workspace_root, &substrate_home));
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
@@ -32485,18 +32446,7 @@ mod tests {
             "agents:\n  allowed_backends:\n    - cli:codex-host\n    - cli:codex-world\n  world_dispatch:\n    enabled: true\n    allowed_backends:\n      - \"cli:codex-world\"\n    allowed_actions:\n      - \"fork_world_worker\"\n    allowed_modes:\n      - \"retained\"\n    same_session_only: true\n    same_world_binding_only: true\n    allow_capability_narrowing: false\n    max_live_retained_workers: 8\n    max_concurrent_ephemeral: 8\n",
         )
         .expect("write policy");
-        let agents_dir = substrate_home.join("agents");
-        fs::create_dir_all(&agents_dir).expect("agents dir");
-        fs::write(
-            agents_dir.join("codex-host.yaml"),
-            runtime_agent_file("codex-host", "host", "codex", &fake_orchestrator),
-        )
-        .expect("write codex agent file");
-        fs::write(
-            agents_dir.join("codex.yaml"),
-            runtime_agent_file_host_and_world("codex", "codex", &fake_orchestrator, &fake_member),
-        )
-        .expect("write placement-aware codex agent file");
+        write_runtime_codex_inventory_v3(&substrate_home, &fake_orchestrator, &["host", "world"]);
 
         let config = Arc::new(test_shell_config(&workspace_root, &substrate_home));
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
@@ -32718,18 +32668,7 @@ mod tests {
             "agents:\n  allowed_backends:\n    - cli:codex-host\n    - cli:codex-world\n  world_dispatch:\n    enabled: true\n    allowed_backends:\n      - \"cli:codex-world\"\n    allowed_actions:\n      - \"fork_world_worker\"\n      - \"stop_world_worker\"\n    allowed_modes:\n      - \"retained\"\n    same_session_only: true\n    same_world_binding_only: true\n    allow_capability_narrowing: false\n    max_live_retained_workers: 8\n    max_concurrent_ephemeral: 8\n",
         )
         .expect("write policy");
-        let agents_dir = substrate_home.join("agents");
-        fs::create_dir_all(&agents_dir).expect("agents dir");
-        fs::write(
-            agents_dir.join("codex-host.yaml"),
-            runtime_agent_file("codex-host", "host", "codex", &fake_orchestrator),
-        )
-        .expect("write codex agent file");
-        fs::write(
-            agents_dir.join("codex.yaml"),
-            runtime_agent_file_host_and_world("codex", "codex", &fake_orchestrator, &fake_member),
-        )
-        .expect("write placement-aware codex agent file");
+        write_runtime_codex_inventory_v3(&substrate_home, &fake_orchestrator, &["host", "world"]);
 
         let config = Arc::new(test_shell_config(&workspace_root, &substrate_home));
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
@@ -33713,18 +33652,7 @@ mod tests {
             "agents:\n  allowed_backends:\n    - cli:codex-host\n    - cli:codex-world\n  world_dispatch:\n    enabled: true\n    allowed_backends:\n      - \"cli:codex-world\"\n    allowed_actions:\n      - \"inspect_world_worker\"\n    allowed_modes:\n      - \"retained\"\n    same_session_only: true\n    same_world_binding_only: true\n    allow_capability_narrowing: false\n    max_live_retained_workers: 8\n    max_concurrent_ephemeral: 8\n",
         )
         .expect("write policy");
-        let agents_dir = substrate_home.join("agents");
-        fs::create_dir_all(&agents_dir).expect("agents dir");
-        fs::write(
-            agents_dir.join("codex.yaml"),
-            runtime_agent_file("codex", "host", "codex", &fake_orchestrator),
-        )
-        .expect("write codex agent file");
-        fs::write(
-            agents_dir.join("codex.yaml"),
-            runtime_agent_file_host_and_world("codex", "codex", &fake_orchestrator, &fake_member),
-        )
-        .expect("write placement-aware codex agent file");
+        write_runtime_codex_inventory_v3(&substrate_home, &fake_orchestrator, &["host", "world"]);
 
         let config = Arc::new(test_shell_config(&workspace_root, &substrate_home));
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
