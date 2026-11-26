@@ -20137,7 +20137,7 @@ mod tests {
             fs::Permissions::from_mode(0o600),
         )
         .unwrap();
-        write_runtime_inventory_entry(home.path(), "codex-world", AgentExecutionScope::World);
+        write_pending_admission_world_inventory(home.path());
         let workspace = tempdir().unwrap();
         activate_b_owned_dispatch_authority(
             home.path(),
@@ -20184,19 +20184,19 @@ mod tests {
             fs::File::open(workspace.path()).unwrap().as_fd(),
         )
         .unwrap();
-        // Diagnostic boundary, not the required successful E3/non-E3 routing
-        // test: the mandated first resolver cannot expose its effective view.
-        let error = config_model::resolve_e3_effective_config_source_v1(
+        let snapshot = config_model::resolve_e3_effective_config_source_v1(
             workspace.path(),
             &bootstrap_home,
             &workspace_identity,
         )
-        .err()
-        .expect("strict snapshot currently rejects absent workspace configuration");
-        assert_eq!(
-            error.to_string(),
-            "E3 requires a selected workspace configuration root"
-        );
+        .expect("classify a genuine absent workspace without initializing it");
+        assert!(!snapshot.effective_config().llm.enabled);
+        let error = config_model::extract_e3_effective_config_source_v1(
+            &prepared.b_owned_authority().unwrap().authority_store_id,
+            &snapshot,
+        )
+        .expect_err("strict E3 extraction requires a selected workspace configuration");
+        assert_eq!(error.to_string(), "E3 config source postures are malformed");
         assert!(!workspace.path().join(".substrate").exists());
     }
 
@@ -20241,7 +20241,7 @@ mod tests {
             fs::Permissions::from_mode(0o600),
         )
         .unwrap();
-        write_runtime_inventory_entry(home.path(), "codex-world", AgentExecutionScope::World);
+        write_pending_admission_world_inventory(home.path());
         let workspace = tempdir().unwrap();
         activate_b_owned_dispatch_authority(
             home.path(),
@@ -20339,6 +20339,7 @@ config:
       api: null
       capabilities:
         session_start: true
+      selection: {harness: codex, provider: openai, connection_profile: 'built_in:codex-subscription', model: codex}
       runtime_projection: null
     world:
       enabled: true
@@ -20356,8 +20357,8 @@ config:
         event_stream: true
         llm: true
         mcp_client: false
+      selection: {harness: codex, provider: openai, connection_profile: 'built_in:codex-subscription', model: codex}
       runtime_projection:
-        model: codex
         mcp_servers: []
         features: []
 "#,
@@ -20977,7 +20978,7 @@ config:
             &["spawn_world_worker"],
             &["retained"],
         );
-        write_runtime_inventory_entry(home.path(), "codex-world", AgentExecutionScope::World);
+        write_pending_admission_world_inventory(home.path());
         let workspace = tempdir().unwrap();
         activate_b_owned_dispatch_authority(
             home.path(),
@@ -21078,6 +21079,7 @@ config:
       api: null
       capabilities:
         session_start: true
+      selection: {harness: codex, provider: openai, connection_profile: 'built_in:codex-subscription', model: codex}
       runtime_projection: null
     world:
       enabled: true
@@ -21095,8 +21097,8 @@ config:
         event_stream: true
         llm: true
         mcp_client: false
+      selection: {harness: codex, provider: openai, connection_profile: 'built_in:codex-subscription', model: codex}
       runtime_projection:
-        model: codex
         mcp_servers: []
         features: []
 "#,
@@ -21458,34 +21460,6 @@ config:
             )
             .expect("publish routable E2 Spawn source fixture");
         (retained_participant_id, prepared.authority)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn write_runtime_inventory_entry(
-        substrate_home: &Path,
-        agent_id: &str,
-        scope: AgentExecutionScope,
-    ) {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let agents_dir = substrate_home.join("agents");
-        fs::create_dir_all(&agents_dir).expect("create agents dir");
-        fs::set_permissions(&agents_dir, fs::Permissions::from_mode(0o700))
-            .expect("secure agents dir");
-        let (scope, binary) = match scope {
-            AgentExecutionScope::Host => ("host", "/bin/sh"),
-            AgentExecutionScope::World => (
-                "world",
-                crate::execution::agent_runtime::validator::CODEX_WORLD_GUEST_ENTRYPOINT,
-            ),
-        };
-        let raw = format!(
-            "version: 1\nid: {agent_id}\nconfig:\n  kind: cli\n  enabled: true\n  protocol: {PURE_AGENT_PROTOCOL}\n  execution:\n    scope: {scope}\n  cli:\n    runtime_family: codex\n    binary: {binary}\n    mode: persistent\n  capabilities:\n    session_start: true\n    session_resume: true\n    session_fork: true\n    session_stop: true\n    status_snapshot: true\n    event_stream: true\n    llm: true\n    mcp_client: true\n"
-        );
-        let agent_path = agents_dir.join(format!("{agent_id}.yaml"));
-        fs::write(&agent_path, raw).expect("write agent file");
-        fs::set_permissions(agent_path, fs::Permissions::from_mode(0o600))
-            .expect("secure agent file");
     }
 
     #[cfg(target_os = "linux")]
@@ -23833,11 +23807,7 @@ config:
             &["run_world_task"],
             &["ephemeral"],
         );
-        write_runtime_inventory_entry(
-            substrate_home.path(),
-            "codex-world",
-            AgentExecutionScope::World,
-        );
+        write_pending_admission_world_inventory(substrate_home.path());
         let workspace_root = tempdir().expect("B2.2 race workspace");
         activate_b_owned_dispatch_authority(
             substrate_home.path(),
@@ -24106,11 +24076,7 @@ config:
             .expect("read B2.2 task policy")
             .replace("max_concurrent_ephemeral: 4", "max_concurrent_ephemeral: 1");
         fs::write(&policy_path, policy).expect("write B2.2 task concurrency policy");
-        write_runtime_inventory_entry(
-            substrate_home.path(),
-            "codex-world",
-            AgentExecutionScope::World,
-        );
+        write_pending_admission_world_inventory(substrate_home.path());
         let workspace_root = tempdir().expect("B2.2 task workspace");
         activate_b_owned_dispatch_authority(
             substrate_home.path(),
@@ -24310,11 +24276,7 @@ config:
             &["spawn_world_worker", "continue_world_worker"],
             &["retained"],
         );
-        write_runtime_inventory_entry(
-            substrate_home.path(),
-            "codex-world",
-            AgentExecutionScope::World,
-        );
+        write_pending_admission_world_inventory(substrate_home.path());
         let workspace_root = tempdir().expect("B2.2 retained workspace");
         activate_b_owned_dispatch_authority(
             substrate_home.path(),
@@ -24496,6 +24458,32 @@ config:
         .await;
         assert_eq!(terminal.exit_code, 0);
 
+        // The observer publishes terminal truth before materializing the obligation ledger.
+        let revision_cursor = substrate_home
+            .path()
+            .join("obligation-ledger/sess_dispatch/revision-cursor.json");
+        timeout(Duration::from_secs(3), async {
+            loop {
+                let state = store
+                    .load_obligation_ledger_state(
+                        "sess_dispatch",
+                        &preterminal.claim.acceptance_record_id,
+                    )
+                    .expect("load B2.2 retained obligation ledger state");
+                if state.is_some_and(|state| {
+                    state.terminal_event_id.as_deref()
+                        == Some(terminal.event_identity.event_id.as_str())
+                        && state.terminal_event_sequence
+                            == Some(terminal.event_identity.event_sequence)
+                }) && revision_cursor.is_file()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("wait for the retained observer to finish writing the obligation ledger");
         let _ = b2_2_wait_for_authority_quiescence(substrate_home.path()).await;
         fs::remove_dir_all(
             substrate_home
@@ -34132,11 +34120,7 @@ agents:
             ],
             &["retained"],
         );
-        write_runtime_inventory_entry(
-            substrate_home.path(),
-            "codex-world",
-            AgentExecutionScope::World,
-        );
+        write_pending_admission_world_inventory(substrate_home.path());
 
         let workspace_root = tempdir().expect("workspace root tempdir");
         activate_b_owned_dispatch_authority(
@@ -34948,11 +34932,7 @@ agents:
             ],
             &["retained", "ephemeral"],
         );
-        write_runtime_inventory_entry(
-            substrate_home.path(),
-            "codex-world",
-            AgentExecutionScope::World,
-        );
+        write_pending_admission_world_inventory(substrate_home.path());
         let workspace_root = tempdir().expect("workspace root tempdir");
         activate_b_owned_dispatch_authority(
             substrate_home.path(),
@@ -35451,11 +35431,7 @@ agents:
             ],
             &["retained"],
         );
-        write_runtime_inventory_entry(
-            substrate_home.path(),
-            "codex-world",
-            AgentExecutionScope::World,
-        );
+        write_pending_admission_world_inventory(substrate_home.path());
 
         let workspace_root = tempdir().expect("workspace root tempdir");
         activate_b_owned_dispatch_authority(
@@ -36740,11 +36716,7 @@ agents:
             &["run_world_task"],
             &["ephemeral"],
         );
-        write_runtime_inventory_entry(
-            substrate_home.path(),
-            "codex-world",
-            AgentExecutionScope::World,
-        );
+        write_pending_admission_world_inventory(substrate_home.path());
         let workspace_root = tempdir().expect("workspace root tempdir");
         activate_b_owned_dispatch_authority(
             substrate_home.path(),
@@ -38898,11 +38870,7 @@ agents:
             ],
             &["retained"],
         );
-        write_runtime_inventory_entry(
-            substrate_home.path(),
-            "codex-world",
-            AgentExecutionScope::World,
-        );
+        write_pending_admission_world_inventory(substrate_home.path());
 
         let workspace_root = tempdir().expect("workspace root tempdir");
         activate_b_owned_dispatch_authority(
@@ -43171,11 +43139,7 @@ agents:
             ],
             &["retained"],
         );
-        write_runtime_inventory_entry(
-            substrate_home.path(),
-            "codex-world",
-            AgentExecutionScope::World,
-        );
+        write_pending_admission_world_inventory(substrate_home.path());
         let workspace_root = tempdir().expect("workspace root tempdir");
         activate_b_owned_dispatch_authority(
             substrate_home.path(),
@@ -43613,11 +43577,7 @@ agents:
             &["spawn_world_worker"],
             &["retained"],
         );
-        write_runtime_inventory_entry(
-            substrate_home.path(),
-            "codex-world",
-            AgentExecutionScope::World,
-        );
+        write_pending_admission_world_inventory(substrate_home.path());
 
         let workspace_root = tempdir().expect("workspace root tempdir");
         activate_b_owned_dispatch_authority(
@@ -43709,11 +43669,7 @@ agents:
             &["spawn_world_worker"],
             &["retained"],
         );
-        write_runtime_inventory_entry(
-            substrate_home.path(),
-            "codex-world",
-            AgentExecutionScope::World,
-        );
+        write_pending_admission_world_inventory(substrate_home.path());
 
         let workspace_root = tempdir().expect("workspace root tempdir");
         activate_b_owned_dispatch_authority(
@@ -43784,11 +43740,7 @@ agents:
             &["spawn_world_worker"],
             &["retained"],
         );
-        write_runtime_inventory_entry(
-            substrate_home.path(),
-            "codex-world",
-            AgentExecutionScope::World,
-        );
+        write_pending_admission_world_inventory(substrate_home.path());
         let workspace_root = tempdir().expect("workspace root tempdir");
         activate_b_owned_dispatch_authority(
             substrate_home.path(),
@@ -43860,11 +43812,7 @@ agents:
             &["spawn_world_worker"],
             &["retained"],
         );
-        write_runtime_inventory_entry(
-            substrate_home.path(),
-            "codex-world",
-            AgentExecutionScope::World,
-        );
+        write_pending_admission_world_inventory(substrate_home.path());
         let workspace_root = tempdir().expect("workspace root tempdir");
         activate_b_owned_dispatch_authority(
             substrate_home.path(),
@@ -43881,7 +43829,13 @@ agents:
             "/poisoned/ambient/.codex",
         );
 
-        let error = dispatch_orchestrator_world_request(
+        let socket_home = tempdir().expect("socket tempdir");
+        let socket_path = socket_home.path().join("no-principal.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket_path)
+            .expect("bind no-principal transport sentinel");
+        listener.set_nonblocking(true).expect("set nonblocking");
+        let _socket_guard = EnvVarGuard::set_path("SUBSTRATE_WORLD_SOCKET", &socket_path);
+        let outcome = dispatch_orchestrator_world_request(
             &store,
             WorldDispatchRequestV1 {
                 request_id: Some("req_spawn".to_string()),
@@ -43902,12 +43856,25 @@ agents:
             },
         )
         .await
-        .expect_err("compatibility credential projection must fail closed");
-
+        .expect("project the durable admission after credential projection fails closed");
+        let WorldDispatchOutcomeV1::SpawnWorldWorkerPendingAdmission(pending) = outcome else {
+            panic!("credential projection without a principal must not succeed");
+        };
         assert_eq!(
-            error.to_string(),
+            pending.pending_admission.admission_state,
+            "interrupted_nonterminal"
+        );
+        assert_eq!(
+            pending.startup_failure,
             "retained_bootstrap_interrupted: failed to construct world member dispatch transport",
             "compatibility credential projection must fail during request construction"
+        );
+        assert_eq!(
+            listener
+                .accept()
+                .expect_err("no transport without a principal")
+                .kind(),
+            std::io::ErrorKind::WouldBlock
         );
     }
 
@@ -43929,17 +43896,21 @@ agents:
             &["spawn_world_worker"],
             &["retained"],
         );
-        write_runtime_inventory_entry(
-            substrate_home.path(),
-            "codex-world",
-            AgentExecutionScope::World,
-        );
+        write_pending_admission_world_inventory(substrate_home.path());
 
         let workspace_root = tempdir().expect("workspace root tempdir");
         let expected_execute_cwd = workspace_root.path().display().to_string();
         let expected_execute_cwd_for_server = expected_execute_cwd.clone();
+        activate_b_owned_dispatch_authority(
+            substrate_home.path(),
+            workspace_root.path(),
+            "sess_dispatch",
+            "orch_dispatch",
+            "cli:codex",
+            "world-17",
+            2,
+        );
         let store = AgentRuntimeStateStore::new().expect("state store");
-        persist_authoritative_continue_dispatch_state(&store, workspace_root.path(), "world-17", 2);
 
         let socket_home = tempdir().expect("socket tempdir");
         let socket_path = socket_home.path().join("spawn-world.sock");
@@ -44081,11 +44052,7 @@ agents:
             &["inspect_world_worker"],
             &["retained"],
         );
-        write_runtime_inventory_entry(
-            substrate_home.path(),
-            "codex-world",
-            AgentExecutionScope::World,
-        );
+        write_pending_admission_world_inventory(substrate_home.path());
         let workspace_root = tempdir().expect("workspace root tempdir");
         activate_b_owned_dispatch_authority(
             substrate_home.path(),
@@ -45796,11 +45763,7 @@ agents:
             &["fork_world_worker"],
             &["retained"],
         );
-        write_runtime_inventory_entry(
-            substrate_home.path(),
-            "codex-world",
-            AgentExecutionScope::World,
-        );
+        write_pending_admission_world_inventory(substrate_home.path());
 
         let workspace_root = tempdir().expect("workspace root tempdir");
         let store = AgentRuntimeStateStore::new().expect("state store");
@@ -46689,11 +46652,7 @@ agents:
             &["spawn_world_worker", "continue_world_worker"],
             &["retained"],
         );
-        write_runtime_inventory_entry(
-            substrate_home.path(),
-            "codex-world",
-            AgentExecutionScope::World,
-        );
+        write_pending_admission_world_inventory(substrate_home.path());
         let workspace_root = tempdir().expect("parked retained workspace");
         activate_b_owned_dispatch_authority(
             substrate_home.path(),
@@ -47036,11 +46995,7 @@ agents:
             &["spawn_world_worker", "continue_world_worker"],
             &["retained"],
         );
-        write_runtime_inventory_entry(
-            substrate_home.path(),
-            "codex-world",
-            AgentExecutionScope::World,
-        );
+        write_pending_admission_world_inventory(substrate_home.path());
         let workspace_root = tempdir().expect("failed retained workspace");
         activate_b_owned_dispatch_authority(
             substrate_home.path(),
@@ -47363,11 +47318,7 @@ agents:
             &["spawn_world_worker", "continue_world_worker"],
             &["retained"],
         );
-        write_runtime_inventory_entry(
-            substrate_home.path(),
-            "codex-world",
-            AgentExecutionScope::World,
-        );
+        write_pending_admission_world_inventory(substrate_home.path());
         let workspace_root = tempdir().expect("older retained workspace");
         activate_b_owned_dispatch_authority(
             substrate_home.path(),
