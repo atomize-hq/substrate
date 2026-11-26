@@ -292,6 +292,7 @@ fn wait_for_min_member_turn_submit_requests(
     );
 }
 
+#[cfg(target_os = "macos")]
 fn wait_for_min_execute_cancel_requests(
     records: &Arc<Mutex<support::ReplWorldAgentRecords>>,
     min_requests: usize,
@@ -3527,7 +3528,123 @@ fn c3_world_mode_host_orchestrator_remains_dormant_until_first_targeted_turn() {
     assert_start_sessions_have_no_shared_world_context(&guard, "world-mode dormant startup");
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn c3_first_targeted_world_turn_uses_initial_prompt_in_member_dispatch() {
+    use sha2::{Digest, Sha256};
+    use transport_api_types::RetainedBootstrapCompletionV1;
+
+    const HOST: &str = "cli:claude_code-host";
+    const MEMBER: &str = "cli:codex-world";
+    const NATIVE_SESSION: &str = "targeted-world-first-turn";
+    const PROMPT: &str = "first";
+
+    let temp = repl_fixture_dir("substrate-c3-targeted-world-initial-prompt-");
+    let home = temp.path().join("home");
+    let project = temp.path().join("project");
+    let substrate_home = home.join(".substrate");
+    let trace = substrate_home.join("trace.jsonl");
+    fs::create_dir_all(&project).expect("create project");
+    fs::create_dir_all(&substrate_home).expect("create substrate home");
+    fs::write(&trace, "").expect("seed trace");
+    write_profile(&project);
+    let host = write_fake_claude_script(temp.path());
+    let attempts = project.join("initial-member-attempts");
+    let member =
+        write_c3_terminal_retained_native_member(temp.path(), &attempts, NATIVE_SESSION, "");
+    write_orchestrator_and_world_member_runtime_world_config(
+        &substrate_home,
+        &host,
+        &member,
+        "auto_restart",
+    );
+    admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
+
+    let mut scoped = ScopedLiveTaskRepl(Some(PtyRepl::spawn(
+        &project,
+        &home,
+        &substrate_home,
+        Path::new("/run/substrate.sock"),
+        &[],
+        &["--world"],
+    )));
+    let repl = scoped.0.as_mut().expect("installed REPL");
+    launch_host_runtime_via_targeted_turn(repl, HOST);
+    let session = load_single_orchestration_session_id(&substrate_home);
+    let (_, world_id, generation) = repl_world_bound_host_caller(&substrate_home, &session, HOST);
+    assert!(
+        !attempts.exists(),
+        "Host startup must not launch the member"
+    );
+
+    let prompt_count = repl.output_string().matches("substrate> ").count();
+    repl.send_line(&format!("::{MEMBER} {PROMPT}"));
+    repl.wait_for_output(
+        "world-scoped member session is ready via retained attached control ownership",
+        Duration::from_secs(180),
+    )
+    .expect("first World turn registers a retained member");
+    wait_for_c3_terminal_member_prompt(repl, prompt_count);
+
+    let retained = read_repl_retained_reuse_state(&substrate_home, &session);
+    let origin = &retained["origin"];
+    assert_eq!(origin["operation"]["kind"], "spawn");
+    assert_eq!(origin["target_backend_id"], MEMBER);
+    let world = serde_json::json!({"world_id": world_id, "world_generation": generation});
+    assert_eq!(origin["world"], world);
+    assert_eq!(
+        origin["prompt_sha256"],
+        format!("{:x}", Sha256::digest(PROMPT))
+    );
+
+    let registration = &retained["registration"];
+    assert_eq!(registration["world_binding"], world);
+    let participant = registration["retained_participant_id"]
+        .as_str()
+        .expect("retained participant");
+    let attempt = fs::read_to_string(&attempts).expect("read first native invocation");
+    let columns: Vec<_> = attempt.trim_end().split('\t').collect();
+    assert_eq!(
+        columns.len(),
+        4,
+        "exactly one native invocation: {attempt:?}"
+    );
+    assert_eq!(
+        &columns[..3],
+        &["start", PROMPT, &format!("0::/substrate/{world_id}")]
+    );
+    let completion: RetainedBootstrapCompletionV1 =
+        serde_json::from_value(retained["completion"]["completion"].clone())
+            .expect("authenticated native completion");
+    completion.validate().expect("native and gateway closeout");
+    assert_eq!(completion.observation().native_session_id, NATIVE_SESSION);
+    assert_eq!(
+        completion.observation().activation.retained_participant_id,
+        participant
+    );
+
+    // The native first turn has finished. Exit still has to release its retained control endpoint.
+    let stop = private_stop_transport_path_for_home(&substrate_home, &session, participant);
+    wait_for_socket_path(&stop, Duration::from_secs(3));
+    let mut repl = scoped.0.take().expect("installed REPL");
+    repl.send_line("exit");
+    let (code, output) = repl.shutdown_graceful(Duration::from_secs(20));
+    assert_eq!(code, 0, "{output}");
+    assert!(
+        !stop.exists(),
+        "shutdown must release the exact member's stop transport"
+    );
+    assert!(
+        read_trace(&trace).iter().all(|row| {
+            row["participant_id"] != participant
+                || row["data"]["code"] != "member_runtime_invalidated"
+        }),
+        "shutdown must close the exact member without invalidating it: {output}"
+    );
+}
+
+#[cfg(target_os = "macos")]
 #[test]
 #[serial]
 fn c3_first_targeted_world_turn_uses_initial_prompt_in_member_dispatch() {
