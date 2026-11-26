@@ -279,15 +279,24 @@ impl OrdinaryForkRegistryV1 {
         Vec<(OrdinaryForkRecordV1, RetainedWorkerAdmissionRegistrationV1)>,
         RetainedWorkerRuntimeError,
     > {
-        let root = preserved_start_root_view(root)?;
+        let preserved = preserved_start_root_view(root)?;
         self.body
             .records_by_session
             .values()
             .flat_map(BTreeMap::values)
-            .filter_map(|record| match fork_registration(record, &root) {
-                Ok(Some(registration)) => Some(Ok((record.clone(), registration))),
-                Ok(None) => None,
-                Err(error) => Some(Err(error)),
+            .filter_map(|record| {
+                #[cfg(target_os = "linux")]
+                if root.is_physically_superseded_repl_world(
+                    &record.activation.orchestration_session_id,
+                    &activation_world(&record.activation),
+                ) {
+                    return None;
+                }
+                match fork_registration(record, &preserved) {
+                    Ok(Some(registration)) => Some(Ok((record.clone(), registration))),
+                    Ok(None) => None,
+                    Err(error) => Some(Err(error)),
+                }
             })
             .collect()
     }
@@ -409,6 +418,7 @@ impl OrdinaryForkRegistryV1 {
     #[cfg(target_os = "linux")]
     pub(super) fn world_controller_bootstraps(
         &self,
+        root: &VersionedStateRoot,
         session: &str,
         world: &WorldBindingV1,
     ) -> Result<(Vec<E2MemberLaunchActivationCarrierV1>, Vec<String>), RetainedWorkerRuntimeError>
@@ -423,10 +433,8 @@ impl OrdinaryForkRegistryV1 {
             .flat_map(BTreeMap::values)
         {
             let a = &record.activation;
-            if a.target_world.world_id != world.world_id
-                || a.target_world.world_generation != world.world_generation
-            {
-                return Err(conflict());
+            if !retained_binding_in_current_world(root, session, world, &activation_world(a))? {
+                continue;
             }
             if record.completion.is_some() && record.registration.is_some() {
                 completed.push(a.clone());

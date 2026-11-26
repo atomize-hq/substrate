@@ -128,6 +128,7 @@ impl StateRootV3 {
                     authority_revision_before,
                     authority_revision_after,
                     authority_record_commitment,
+                    startup_ownership,
                     post_turn,
                     ..
                 } = &intent.state
@@ -148,7 +149,11 @@ impl StateRootV3 {
                             != *authority_revision_after
                         || journal.initial_application.authority_record_commitment
                             != *authority_record_commitment
-                        || intent.mode != HostSessionTransitionModeV1::ResumeOneTurn
+                        || !matches!(
+                            intent.mode,
+                            HostSessionTransitionModeV1::Attach
+                                | HostSessionTransitionModeV1::ResumeOneTurn
+                        )
                         || intent.world_binding != current.world_binding
                     {
                         return Err(fail());
@@ -162,6 +167,40 @@ impl StateRootV3 {
                         return Err(fail());
                     }
                     candidates.push(("initial", intent.intent_id.clone(), next));
+                }
+                if let Some(terminal) = &journal.startup_terminal_application {
+                    if terminal.authority_revision_before == latest.authority.authority_revision
+                        && !completed.contains(&intent.intent_id)
+                    {
+                        if !initial.contains(&intent.intent_id)
+                            || intent.mode != HostSessionTransitionModeV1::Attach
+                            || terminal.authority_revision_after != next_revision
+                            || terminal.authority_record_commitment_before
+                                != latest.authority_record_commitment
+                            || terminal.applied_at.as_str() < latest.authority.updated_at.as_str()
+                            || !matches!(
+                                startup_ownership.as_ref(),
+                                HostSessionStartupOwnershipApplicationV1::TerminalReconciled {
+                                    authority_revision_before,
+                                    authority_revision_after,
+                                    resulting_posture,
+                                    ..
+                                } if *authority_revision_before == terminal.authority_revision_before
+                                    && *authority_revision_after == terminal.authority_revision_after
+                                    && *resulting_posture == terminal.resulting_posture
+                            )
+                        {
+                            return Err(fail());
+                        }
+                        let next = reconstruct_reconciled_authority_state(
+                            &latest,
+                            next_revision,
+                            terminal.authority_record_commitment_after.clone(),
+                            terminal.resulting_posture,
+                            &terminal.applied_at,
+                        )?;
+                        candidates.push(("completion", intent.intent_id.clone(), next));
+                    }
                 }
                 if let HostSessionPostTurnApplicationV2::Applied {
                     completion_ref,
@@ -292,7 +331,8 @@ impl StateRootV3 {
                     .is_some_and(|intent| {
                         intent.orchestration_session_id == current.orchestration_session_id
                     })
-                    && j.post_turn_application.is_some()
+                    && (j.post_turn_application.is_some()
+                        || j.startup_terminal_application.is_some())
             })
             .count();
         let last = history.last_key_value().ok_or_else(fail)?.1;

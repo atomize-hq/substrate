@@ -1,0 +1,634 @@
+//! Durable no-replay custody for the exact original Host attached to a REPL.
+
+use std::collections::BTreeMap;
+
+use anyhow::{ensure, Result};
+use serde::{Deserialize, Serialize};
+
+use super::{
+    schema::{AuthorityObjectKindV1, AuthorityObjectRefV1, RuntimeBackendKindV1},
+    store_schema::{StartTransactionRecordV1, StartTransactionStateV1, StateRootV3},
+};
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AttachedReplTurnLedgerV1 {
+    source: RegisteredReplSourceV1,
+    inaugural_terminal: CheckedReplTerminalV1,
+    inputs: BTreeMap<String, AcceptedReplInputV1>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RegisteredReplSourceV1 {
+    transaction_id: String,
+    participant_id: String,
+    backend_id: String,
+    backend_kind: RuntimeBackendKindV1,
+    run_id: String,
+    application_ref: AuthorityObjectRefV1,
+    registration_ref: AuthorityObjectRefV1,
+    registration_revision: u64,
+    native_session_sha256: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct AcceptedReplInputV1 {
+    prompt_sha256: String,
+    state: ReplInputStateV1,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", content = "value", deny_unknown_fields)]
+enum ReplInputStateV1 {
+    NoReplay,
+    Completed(CheckedReplTerminalV1),
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CheckedReplTerminalV1 {
+    turn_id_sha256: String,
+    provider_event_kind: String,
+    raw_event_sha256: String,
+    exit_code: i32,
+}
+
+impl AttachedReplTurnLedgerV1 {
+    pub(super) fn binds_registration(&self, transaction: &StartTransactionRecordV1) -> bool {
+        self.source.binds_registration(transaction)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn idle_for_registration(&self, transaction: &StartTransactionRecordV1) -> bool {
+        self.binds_registration(transaction)
+            && self
+                .inputs
+                .values()
+                .all(|input| matches!(&input.state, ReplInputStateV1::Completed(_)))
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn claim_input(&mut self, input_id: &str, prompt_sha256: &str) -> Result<()> {
+        ensure!(
+            real_input_id(input_id) && lower_sha256(prompt_sha256),
+            "invalid typed REPL input"
+        );
+        if let Some(existing) = self.inputs.get(input_id) {
+            ensure!(
+                existing.prompt_sha256 == prompt_sha256,
+                "attached REPL input changed after admission"
+            );
+            anyhow::bail!(
+                "attached REPL input was already accepted and will not be submitted again"
+            );
+        }
+        ensure!(
+            self.inputs
+                .values()
+                .all(|input| matches!(&input.state, ReplInputStateV1::Completed(_))),
+            "submission_outcome_unknown: an attached REPL input still owns this native history"
+        );
+        self.inputs.insert(
+            input_id.to_owned(),
+            AcceptedReplInputV1 {
+                prompt_sha256: prompt_sha256.to_owned(),
+                state: ReplInputStateV1::NoReplay,
+            },
+        );
+        Ok(())
+    }
+}
+
+impl RegisteredReplSourceV1 {
+    fn binds_registration(&self, transaction: &StartTransactionRecordV1) -> bool {
+        self.transaction_id == transaction.transaction_id
+            && self.participant_id == transaction.authoritative_participant_id
+            && self.backend_id == transaction.backend_id
+            && self.backend_id == transaction.public_backend_id
+            && transaction.public_scope == "host"
+            && self.run_id == transaction.start_run_id
+            && self.application_ref == transaction.start_application_result_ref
+            && self.registration_ref.object_kind == AuthorityObjectKindV1::ResumeHandle
+            && self.registration_ref.schema_version == 2
+            && matches!(
+                &transaction.state,
+                StartTransactionStateV1::ContinuationRegistered {
+                    registration_ref,
+                    authority_revision_after,
+                    ..
+                } if registration_ref == &self.registration_ref
+                    && *authority_revision_after == self.registration_revision
+            )
+    }
+}
+
+impl CheckedReplTerminalV1 {
+    fn validate(&self, backend: RuntimeBackendKindV1) -> Result<()> {
+        ensure!(
+            lower_sha256(&self.turn_id_sha256) && lower_sha256(&self.raw_event_sha256),
+            "invalid attached REPL native terminal commitments"
+        );
+        let clean = match (backend, self.provider_event_kind.as_str()) {
+            (RuntimeBackendKindV1::Codex, "turn.completed")
+            | (RuntimeBackendKindV1::ClaudeCode, "result.success") => true,
+            (RuntimeBackendKindV1::Codex, "turn.failed")
+            | (RuntimeBackendKindV1::ClaudeCode, "result.error") => false,
+            _ => anyhow::bail!("invalid attached REPL native terminal event"),
+        };
+        ensure!(
+            (clean && self.exit_code == 0) || (!clean && self.exit_code > 0),
+            "attached REPL terminal event disagrees with checked native exit"
+        );
+        Ok(())
+    }
+}
+
+fn lower_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn real_input_id(value: &str) -> bool {
+    uuid::Uuid::parse_str(value)
+        .is_ok_and(|parsed| parsed.get_version_num() == 7 && parsed.to_string() == value)
+}
+
+pub(super) fn validate_ledgers(root: &StateRootV3) -> Result<()> {
+    use super::schema::{HostSessionTransitionCallerKindV1, HostSessionTransitionModeV1};
+
+    for (session, ledger) in &root.attached_repl_turns {
+        let source = &ledger.source;
+        let transaction = root
+            .start_transaction_map
+            .get(&source.transaction_id)
+            .ok_or_else(|| anyhow::anyhow!("attached REPL has no Start transaction"))?;
+        let start = root
+            .transition_intent_map
+            .get(&transaction.start_intent_id)
+            .ok_or_else(|| anyhow::anyhow!("attached REPL has no Start intent"))?;
+        ensure!(
+            transaction.orchestration_session_id == *session
+                && source.binds_registration(transaction)
+                && start.mode == HostSessionTransitionModeV1::Start
+                && start.caller.kind == HostSessionTransitionCallerKindV1::Repl
+                && lower_sha256(&source.native_session_sha256),
+            "attached REPL original Start binding differs"
+        );
+        ledger.inaugural_terminal.validate(source.backend_kind)?;
+        ensure!(
+            ledger.inaugural_terminal.exit_code == 0,
+            "attached REPL inaugural native turn is not clean"
+        );
+        let mut unresolved = false;
+        for (input_id, input) in &ledger.inputs {
+            ensure!(
+                real_input_id(input_id) && lower_sha256(&input.prompt_sha256),
+                "invalid attached REPL input identity"
+            );
+            match &input.state {
+                ReplInputStateV1::NoReplay => {
+                    ensure!(
+                        !unresolved,
+                        "multiple unresolved inputs in one REPL history"
+                    );
+                    unresolved = true;
+                }
+                ReplInputStateV1::Completed(terminal) => terminal.validate(source.backend_kind)?,
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) use linux::*;
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use anyhow::{Context, Result};
+    use sha2::{Digest, Sha256};
+
+    use super::*;
+    use crate::execution::agent_runtime::host_session_authority::{
+        facade::{self, HostSessionAuthority},
+        schema::{
+            AgentExecutionScopeV1, HostSessionTransitionCallerKindV1, HostSessionTransitionModeV1,
+            StartContinuationHandleStateV2,
+        },
+        start_continuity::{decode_start_continuation_handle, DecodedStartContinuationHandleV1},
+        store,
+        store_schema::{SessionNamespaceRecordV1, VersionedStateRoot},
+        trusted_fs::TrustedWorkspaceRoot,
+    };
+    use crate::execution::prompt_fulfillment::NativeTerminalObservation;
+
+    /// Exact typed terminal evidence from the locally owned native stream.
+    pub(crate) struct ReplAttachedNativeTerminalV1 {
+        pub(crate) thread_id: String,
+        pub(crate) turn_id: String,
+        pub(crate) provider_event_kind: String,
+        pub(crate) raw_event_sha256: String,
+    }
+
+    /// A genuine registered original REPL Host, re-observed at every mutation.
+    pub(crate) struct AuthenticatedAttachedReplHostRunV1<'authority> {
+        authority: &'authority HostSessionAuthority,
+        session: String,
+        source: RegisteredReplSourceV1,
+        native_session_id: String,
+        workspace: TrustedWorkspaceRoot,
+    }
+
+    /// Returned only by the first durable no-replay publication of one input.
+    pub(crate) struct FreshAttachedReplInputV1<'run, 'authority> {
+        run: &'run AuthenticatedAttachedReplHostRunV1<'authority>,
+        input_id: String,
+        prompt_sha256: String,
+    }
+
+    impl HostSessionAuthority {
+        pub(crate) fn observe_attached_repl_host_run_v1<'authority>(
+            &'authority self,
+            session: &str,
+            participant: &str,
+            backend: &str,
+            applied_run: &str,
+        ) -> Result<AuthenticatedAttachedReplHostRunV1<'authority>> {
+            let (_, source, native_session_id, workspace) =
+                read_registered_source(self, session, participant, backend, applied_run)?;
+            Ok(AuthenticatedAttachedReplHostRunV1 {
+                authority: self,
+                session: session.to_owned(),
+                source,
+                native_session_id,
+                workspace,
+            })
+        }
+    }
+
+    impl<'authority> AuthenticatedAttachedReplHostRunV1<'authority> {
+        pub(crate) fn native_session_id(&self) -> &str {
+            &self.native_session_id
+        }
+
+        pub(crate) fn run_id(&self) -> &str {
+            &self.source.run_id
+        }
+
+        pub(crate) async fn record_inaugural_terminal(
+            &self,
+            terminal: &NativeTerminalObservation,
+            evidence: ReplAttachedNativeTerminalV1,
+        ) -> Result<()> {
+            let terminal = self.checked_terminal(terminal, evidence).await?;
+            ensure!(
+                terminal.exit_code == 0,
+                "attached REPL inaugural turn failed"
+            );
+            let root = self.read_current()?;
+            if let Some(existing) = root.attached_repl_turns.get(&self.session) {
+                ensure!(
+                    existing.source == self.source && existing.inaugural_terminal == terminal,
+                    "attached REPL inaugural terminal conflicts with its durable record"
+                );
+                return Ok(());
+            }
+            let mut next = root.clone();
+            next.attached_repl_turns.insert(
+                self.session.clone(),
+                AttachedReplTurnLedgerV1 {
+                    source: self.source.clone(),
+                    inaugural_terminal: terminal,
+                    inputs: BTreeMap::new(),
+                },
+            );
+            self.publish(&root, next)
+        }
+
+        pub(crate) fn admit_input<'run>(
+            &'run self,
+            input_id: &str,
+            prompt: &str,
+        ) -> Result<FreshAttachedReplInputV1<'run, 'authority>> {
+            ensure!(!prompt.is_empty(), "empty typed REPL input");
+            let prompt_sha256 = commitment(b"substrate.repl-attached.prompt.v1", prompt);
+            let root = self.read_current()?;
+            self.ready_ledger(&root)?;
+            let mut next = root.clone();
+            next.attached_repl_turns
+                .get_mut(&self.session)
+                .context("attached REPL ledger disappeared")?
+                .claim_input(input_id, &prompt_sha256)?;
+            self.publish(&root, next)?;
+            Ok(FreshAttachedReplInputV1 {
+                run: self,
+                input_id: input_id.to_owned(),
+                prompt_sha256,
+            })
+        }
+
+        fn ready_ledger<'root>(
+            &self,
+            root: &'root StateRootV3,
+        ) -> Result<&'root AttachedReplTurnLedgerV1> {
+            let ledger = root
+                .attached_repl_turns
+                .get(&self.session)
+                .context("attached REPL inaugural native turn has no checked terminal")?;
+            ensure!(ledger.source == self.source, "attached REPL source changed");
+            Ok(ledger)
+        }
+
+        fn read_current(&self) -> Result<StateRootV3> {
+            self.workspace.revalidate()?;
+            let (root, source, native_session_id, _) = read_registered_source(
+                self.authority,
+                &self.session,
+                &self.source.participant_id,
+                &self.source.backend_id,
+                &self.source.run_id,
+            )?;
+            ensure!(
+                source == self.source && native_session_id == self.native_session_id,
+                "attached REPL Host or registered native history changed"
+            );
+            self.workspace.revalidate()?;
+            Ok(root)
+        }
+
+        fn publish(&self, root: &StateRootV3, mut next: StateRootV3) -> Result<()> {
+            next.root_revision = root
+                .root_revision
+                .checked_add(1)
+                .context("REPL authority root revision exhausted")?;
+            facade::validate_v3_schema_with_external_exact_authority_history(&next)?;
+            store::commit_v3_root_exact_current_opened(
+                self.authority.trusted_root(),
+                root,
+                &next,
+                || {
+                    self.workspace.revalidate().map_err(|_| {
+                        store::BootstrapError::direct_host_inbox(
+                            "attached REPL workspace changed before publication",
+                        )
+                    })
+                },
+            )?;
+            Ok(())
+        }
+
+        async fn checked_terminal(
+            &self,
+            observation: &NativeTerminalObservation,
+            evidence: ReplAttachedNativeTerminalV1,
+        ) -> Result<CheckedReplTerminalV1> {
+            ensure!(
+                evidence.thread_id == self.native_session_id
+                    && !evidence.turn_id.is_empty()
+                    && (self.source.backend_kind != RuntimeBackendKindV1::ClaudeCode
+                        || evidence.turn_id == evidence.thread_id),
+                "attached REPL native terminal substituted its registered continuation"
+            );
+            let observed = observation.wait().await;
+            observed.require_checked()?;
+            let completion = observed
+                .raw
+                .as_ref()
+                .map_err(|err| anyhow::anyhow!("{err}"))?;
+            let terminal = CheckedReplTerminalV1 {
+                turn_id_sha256: commitment(
+                    b"substrate.repl-attached.turn-id.v1",
+                    &evidence.turn_id,
+                ),
+                provider_event_kind: evidence.provider_event_kind,
+                raw_event_sha256: evidence.raw_event_sha256,
+                exit_code: completion
+                    .status
+                    .code()
+                    .context("attached REPL native status unknown")?,
+            };
+            terminal.validate(self.source.backend_kind)?;
+            Ok(terminal)
+        }
+    }
+
+    impl FreshAttachedReplInputV1<'_, '_> {
+        /// Rejoin the still-pending exact input immediately before its one native effect.
+        pub(crate) fn revalidate_before_effect(&self) -> Result<()> {
+            let root = self.run.read_current()?;
+            self.require_pending(self.run.ready_ledger(&root)?)?;
+            Ok(())
+        }
+
+        /// Close only after matched native terminal and checked process/gateway settlement.
+        /// Dropping this permit leaves the original no-replay boundary unresolved.
+        pub(crate) async fn complete(
+            self,
+            terminal: &NativeTerminalObservation,
+            evidence: ReplAttachedNativeTerminalV1,
+        ) -> Result<i32> {
+            let terminal = self.run.checked_terminal(terminal, evidence).await?;
+            let exit_code = terminal.exit_code;
+            let root = self.run.read_current()?;
+            self.require_pending(self.run.ready_ledger(&root)?)?;
+            let mut next = root.clone();
+            next.attached_repl_turns
+                .get_mut(&self.run.session)
+                .and_then(|ledger| ledger.inputs.get_mut(&self.input_id))
+                .context("accepted attached REPL input disappeared")?
+                .state = ReplInputStateV1::Completed(terminal);
+            self.run.publish(&root, next)?;
+            Ok(exit_code)
+        }
+
+        fn require_pending(&self, ledger: &AttachedReplTurnLedgerV1) -> Result<()> {
+            ensure!(
+                ledger
+                    .inputs
+                    .get(&self.input_id)
+                    .is_some_and(|input| input.prompt_sha256 == self.prompt_sha256
+                        && matches!(&input.state, ReplInputStateV1::NoReplay)),
+                "attached REPL accepted input changed or is no longer pending"
+            );
+            Ok(())
+        }
+    }
+
+    fn read_registered_source(
+        authority: &HostSessionAuthority,
+        session: &str,
+        participant: &str,
+        backend: &str,
+        applied_run: &str,
+    ) -> Result<(
+        StateRootV3,
+        RegisteredReplSourceV1,
+        String,
+        TrustedWorkspaceRoot,
+    )> {
+        let gateway = authority.observe_current_host_gateway_run_v1(
+            session,
+            participant,
+            backend,
+            applied_run,
+        )?;
+        let run = gateway.current_run();
+        let start = gateway.original_start();
+        let descriptor = gateway.original_descriptor();
+        ensure!(
+            run.transition_mode() == HostSessionTransitionModeV1::Start
+                && run.intent_id() == run.original_start_intent_id()
+                && run.application_result_ref() == run.original_start_application_result_ref()
+                && run.run_id() == run.original_start_run_id()
+                && start.caller.kind == HostSessionTransitionCallerKindV1::Repl
+                && descriptor.execution_scope == AgentExecutionScopeV1::Host,
+            "follow-up requires the original current attached REPL Host"
+        );
+        let VersionedStateRoot::V3(root) =
+            store::read_opened_root_v2_or_v3(authority.trusted_root())?
+        else {
+            anyhow::bail!("attached REPL requires an existing V3 authority");
+        };
+        ensure!(
+            run.observation().root_revision == root.root_revision,
+            "attached REPL root moved during capture"
+        );
+        let mut transactions = root
+            .start_transaction_map
+            .values()
+            .filter(|transaction| transaction.start_intent_id == run.intent_id());
+        let transaction = transactions
+            .next()
+            .context("attached REPL has no typed Start registration")?;
+        ensure!(
+            transactions.next().is_none(),
+            "attached REPL typed Start registration is ambiguous"
+        );
+        let StartTransactionStateV1::ContinuationRegistered {
+            registration_ref,
+            authority_revision_after,
+            registered_at,
+        } = &transaction.state
+        else {
+            anyhow::bail!("attached REPL requires a durable native continuation registration");
+        };
+        let bytes = store::read_typed_object_v2_or_v3_opened(
+            authority.trusted_root(),
+            root.root_revision,
+            registration_ref,
+            None,
+        )?;
+        let DecodedStartContinuationHandleV1::V2(handle) =
+            decode_start_continuation_handle(registration_ref, &bytes)?
+        else {
+            anyhow::bail!("attached REPL native continuation has the wrong type");
+        };
+        let current = match root.session_namespace_map.get(session) {
+            Some(SessionNamespaceRecordV1::Authority(record)) => record,
+            _ => anyhow::bail!("attached REPL durable owner disappeared"),
+        };
+        let source = RegisteredReplSourceV1 {
+            transaction_id: transaction.transaction_id.clone(),
+            participant_id: participant.to_owned(),
+            backend_id: backend.to_owned(),
+            backend_kind: descriptor.backend_kind,
+            run_id: applied_run.to_owned(),
+            application_ref: run.application_result_ref().clone(),
+            registration_ref: registration_ref.clone(),
+            registration_revision: *authority_revision_after,
+            native_session_sha256: commitment(
+                b"substrate.repl-attached.native-session.v1",
+                &handle.internal_uaa_session_id,
+            ),
+        };
+        ensure!(
+            source.binds_registration(transaction)
+                && handle.authority_store_id == run.authority_store_id()
+                && handle.orchestration_session_id == session
+                && handle.participant_id == participant
+                && handle.backend_id == backend
+                && handle.protocol == descriptor.protocol
+                && handle.protocol == transaction.protocol
+                && handle.start_intent_id == run.intent_id()
+                && handle.start_issuer_request_id == run.original_start_issuer_request_id()
+                && handle.start_payload_commitment == *run.original_start_payload_commitment()
+                && handle.start_application_result_ref == source.application_ref
+                && handle.start_run_id == applied_run
+                && handle.authority_revision_after == source.registration_revision
+                && current.internal_resume_handle_refs.last() == Some(registration_ref)
+                && matches!(&handle.state, StartContinuationHandleStateV2::Registered { observed_at, .. }
+                    if observed_at == registered_at),
+            "attached REPL native registration does not join the exact current Host"
+        );
+        let workspace = TrustedWorkspaceRoot::open_exact(&start.workspace_binding.workspace_root)?;
+        gateway.revalidate()?;
+        workspace.revalidate()?;
+        Ok((root, source, handle.internal_uaa_session_id, workspace))
+    }
+
+    fn commitment(domain: &[u8], value: &str) -> String {
+        let mut hash = Sha256::new();
+        hash.update(domain);
+        hash.update([0]);
+        hash.update(value.as_bytes());
+        format!("{:x}", hash.finalize())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::execution::agent_runtime::host_session_authority::schema::AuthorityObjectCommitmentV1;
+
+    #[test]
+    fn attached_repl_no_replay_survives_reload_and_duplicate_text_gets_new_input() {
+        let reference = |kind| AuthorityObjectRefV1 {
+            schema_version: 2,
+            ref_id: "exact-test".into(),
+            object_kind: kind,
+            commitment: AuthorityObjectCommitmentV1::CanonicalSha256 {
+                digest_hex: "0".repeat(64),
+            },
+        };
+        let terminal = CheckedReplTerminalV1 {
+            turn_id_sha256: "1".repeat(64),
+            raw_event_sha256: "2".repeat(64),
+            provider_event_kind: "result.success".into(),
+            exit_code: 0,
+        };
+        let mut ledger = AttachedReplTurnLedgerV1 {
+            source: RegisteredReplSourceV1 {
+                transaction_id: "start-tx".into(),
+                participant_id: "participant".into(),
+                backend_id: "cli:claude_code-host".into(),
+                backend_kind: RuntimeBackendKindV1::ClaudeCode,
+                run_id: "start-run".into(),
+                application_ref: reference(AuthorityObjectKindV1::ApplicationResult),
+                registration_ref: reference(AuthorityObjectKindV1::ResumeHandle),
+                registration_revision: 2,
+                native_session_sha256: "3".repeat(64),
+            },
+            inaugural_terminal: terminal.clone(),
+            inputs: BTreeMap::new(),
+        };
+        let first = uuid::Uuid::now_v7().to_string();
+        let second = uuid::Uuid::now_v7().to_string();
+        let prompt = "4".repeat(64);
+        ledger.claim_input(&first, &prompt).unwrap();
+        let persisted = serde_json::to_vec(&ledger).unwrap();
+        let mut loaded: AttachedReplTurnLedgerV1 = serde_json::from_slice(&persisted).unwrap();
+
+        assert!(loaded.claim_input(&first, &prompt).is_err());
+        assert!(loaded.claim_input(&first, &"5".repeat(64)).is_err());
+        assert!(loaded.claim_input(&second, &prompt).is_err());
+        assert_eq!(loaded, ledger);
+
+        loaded.inputs.get_mut(&first).unwrap().state = ReplInputStateV1::Completed(terminal);
+        assert!(loaded.claim_input(&first, &prompt).is_err());
+        loaded.claim_input(&second, &prompt).unwrap();
+    }
+}

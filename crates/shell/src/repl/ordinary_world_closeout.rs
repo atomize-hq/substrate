@@ -155,6 +155,73 @@ async fn finish_world_controller_member_observer(
     Ok(())
 }
 
+/// Release shell-local observers after the typed replacement retired their
+/// physical World. Their immutable retained registrations remain historical.
+pub(super) async fn join_replaced_repl_member_observers(
+    world: &WorldSession,
+    members: &mut RetainedMemberRuntimeMap,
+) -> Result<()> {
+    use crate::execution::agent_runtime::control::PromptSubmitAuthorityV1;
+
+    let current = WorldBindingV1 {
+        world_id: world.world_id.clone(),
+        world_generation: world.world_generation,
+    };
+    let mut replaced = Vec::new();
+    for (key, runtime) in members.iter() {
+        let manifest = runtime_manifest_snapshot(runtime);
+        if manifest.handle.role != MEMBER_ROLE {
+            continue;
+        }
+        let previous = WorldBindingV1 {
+            world_id: manifest
+                .handle
+                .world_id
+                .clone()
+                .context("member observer lost its World")?,
+            world_generation: manifest
+                .handle
+                .world_generation
+                .context("member observer lost its World generation")?,
+        };
+        if previous == current {
+            continue;
+        }
+        let PromptSubmitAuthorityV1::Ordinary(selection) = &runtime.prompt_authority else {
+            anyhow::bail!("replaced REPL member observer has no original ordinary authority");
+        };
+        let selection = selection.refresh_original_selection()?;
+        selection.with_ordinary_inspection_sources_v1(|_, facts| {
+            anyhow::ensure!(
+                manifest.handle.orchestration_session_id == selection.original_session_id()
+                    && facts.current.authority.world_binding.as_ref() == Some(&current)
+                    && facts.is_physically_superseded_repl_world(&previous)
+                    && matches!(runtime.retained_control, RetainedRunControl::Remote(_)),
+                "REPL member observer does not belong to the exact retired World"
+            );
+            Ok(())
+        })?;
+        replaced.push(key.clone());
+    }
+
+    for key in replaced {
+        let mut runtime = members
+            .remove(&key)
+            .context("replaced REPL member observer disappeared")?;
+        let ingress = finish_world_controller_member_observer(&mut runtime).await;
+        let RetainedRunControl::Remote(control) = &mut runtime.retained_control else {
+            anyhow::bail!("replaced REPL member lost its remote observer");
+        };
+        let observer = join_direct_host_closeout_task(
+            &mut control.observe_task,
+            "replaced REPL World member observer",
+        )
+        .await;
+        ingress.and(observer)?;
+    }
+    Ok(())
+}
+
 impl WorldNativeHelperSettlementV1 {
     pub(super) fn posture(&self) -> HostSessionPostureV1 {
         match self {

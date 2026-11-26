@@ -1696,7 +1696,7 @@ fn run_public_world_member_turn(
 }
 
 #[cfg(target_os = "linux")]
-fn verify_public_world_turn_completion(
+pub(crate) fn verify_public_world_turn_completion(
     selection: &crate::execution::agent_runtime::native_launch_context::AuthenticatedOrdinarySelectionV1,
     accepted: &crate::execution::agent_runtime::state_store::WorldWorkAcceptanceRecordV1,
     target: &str,

@@ -16,6 +16,17 @@ pub(crate) mod facade;
 pub(crate) mod fork_successor;
 #[allow(dead_code)]
 pub(crate) mod hash;
+pub(crate) mod repl_attached_turn;
+mod repl_bootstrap_world;
+mod repl_world_replacement;
+pub(crate) use repl_bootstrap_world::terminal_world_input;
+#[cfg(target_os = "linux")]
+pub use repl_world_replacement::OrdinaryReplWorldReplacementSourceV1;
+#[cfg(target_os = "linux")]
+pub use terminal_world_input::{
+    ReplTerminalWorldInputLookupV1, ReplTerminalWorldInputProofV1, ReplTerminalWorldOperationV1,
+    ReplTerminalWorldProducerIdentityV1,
+};
 #[allow(dead_code)]
 pub(crate) mod schema;
 #[allow(dead_code)]

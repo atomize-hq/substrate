@@ -5142,7 +5142,12 @@ pub struct OrdinaryWorldExecuteAdmissionV1 {
     >,
     request: transport_api_types::ExecuteRequest,
     runtime: transport_api_types::OrdinaryGatewayRuntimeIdentityV1,
+    installed_repl_producer: Option<std::sync::Arc<InstalledReplProducerVerifier>>,
 }
+
+#[cfg(target_os = "linux")]
+type InstalledReplProducerVerifier =
+    dyn for<'a> Fn(crate::ReplTerminalWorldProducerIdentityV1<'a>) -> Result<()> + Send + Sync;
 
 /// Original initial receiver source custody for closeout data and control
 /// receipt retries. This retains no Execute input, World backend, gateway,
@@ -5228,7 +5233,13 @@ pub struct OrdinaryWorldTurnAdmissionV1 {
     bootstrap: transport_api_types::MemberDispatchRequestV1,
     request: transport_api_types::MemberTurnSubmitRequestV1,
     runtime: transport_api_types::OrdinaryGatewayRuntimeIdentityV1,
+    terminal_producer: Option<std::sync::Arc<InstalledReplTerminalProducerCheckV1>>,
 }
+
+#[cfg(target_os = "linux")]
+type InstalledReplTerminalProducerCheckV1 = dyn for<'identity> Fn(crate::ReplTerminalWorldProducerIdentityV1<'identity>) -> Result<()>
+    + Send
+    + Sync;
 
 #[cfg(target_os = "linux")]
 struct EvaluatedOrdinaryWorldExecuteV1 {
@@ -5237,6 +5248,7 @@ struct EvaluatedOrdinaryWorldExecuteV1 {
     >,
     policy: Policy,
     runtime: transport_api_types::OrdinaryGatewayRuntimeIdentityV1,
+    terminal_input: Option<crate::ReplTerminalWorldInputProofV1>,
 }
 
 #[cfg(target_os = "linux")]
@@ -5247,11 +5259,49 @@ impl crate::execution::agent_runtime::native_launch_context::AuthenticatedOrdina
         self: &std::sync::Arc<Self>,
         request: &transport_api_types::ExecuteRequest,
     ) -> Result<OrdinaryWorldExecuteAdmissionV1> {
-        let evaluated = evaluate_ordinary_world_execute(self, request, false)?;
+        self.prepare_world_execute_using(request, None)
+    }
+
+    /// Join the exact terminal Spawn to its independently observed installed producer.
+    /// The verifier is retained for fresh checks before effects of the same request.
+    ///
+    /// ```no_run
+    /// # fn prepare(
+    /// #     selection: &std::sync::Arc<substrate_shell::AuthenticatedOrdinarySelectionV1>,
+    /// #     request: &transport_api_types::ExecuteRequest,
+    /// #     verify: impl for<'a> Fn(substrate_shell::ReplTerminalWorldProducerIdentityV1<'a>) -> anyhow::Result<()> + Send + Sync + 'static,
+    /// # ) -> anyhow::Result<()> {
+    /// let admission = selection.prepare_world_execute_with_installed_repl_producer(request, verify)?;
+    /// admission.revalidate_before_world_effect()
+    /// # }
+    /// ```
+    pub fn prepare_world_execute_with_installed_repl_producer(
+        self: &std::sync::Arc<Self>,
+        request: &transport_api_types::ExecuteRequest,
+        verify: impl for<'a> Fn(crate::ReplTerminalWorldProducerIdentityV1<'a>) -> Result<()>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Result<OrdinaryWorldExecuteAdmissionV1> {
+        self.prepare_world_execute_using(request, Some(std::sync::Arc::new(verify)))
+    }
+
+    fn prepare_world_execute_using(
+        self: &std::sync::Arc<Self>,
+        request: &transport_api_types::ExecuteRequest,
+        installed_repl_producer: Option<std::sync::Arc<InstalledReplProducerVerifier>>,
+    ) -> Result<OrdinaryWorldExecuteAdmissionV1> {
+        let evaluated = evaluate_ordinary_world_execute(
+            self,
+            request,
+            false,
+            installed_repl_producer.as_deref(),
+        )?;
         Ok(OrdinaryWorldExecuteAdmissionV1 {
             selection: evaluated.selection,
             request: request.clone(),
             runtime: evaluated.runtime,
+            installed_repl_producer,
         })
     }
 }
@@ -5358,8 +5408,19 @@ impl OrdinaryWorldExecuteAdmissionV1 {
     /// # Ok(()) }
     /// ```
     pub fn claim_initial_bootstrap_receiver(&self, service_span_id: &str) -> Result<()> {
-        self.revalidate_before_world_effect()?;
+        let evaluated = self.evaluate_current_execute(false)?;
         if self.request.acceptance_context.is_some() {
+            if self
+                .selection
+                .require_ordinary_configured_authority()
+                .is_err()
+            {
+                return WorldWorkReceiptRegistry::claim_ordinary_task_receiver_for_service_v1(
+                    &self.selection,
+                    &self.request,
+                    service_span_id,
+                );
+            }
             let home = self.selection.held_authority().bootstrap_home();
             let identity = home
                 .identity()
@@ -5376,7 +5437,12 @@ impl OrdinaryWorldExecuteAdmissionV1 {
             );
         }
         crate::execution::agent_runtime::retained_worker_runtime::RetainedWorkerRuntime
-            .claim_initial_bootstrap_receiver(&self.selection, &self.request, service_span_id)
+            .claim_initial_bootstrap_receiver(
+                &self.selection,
+                &self.request,
+                service_span_id,
+                evaluated.terminal_input.as_ref(),
+            )
             .map_err(|error| anyhow::anyhow!("{error}"))
     }
 
@@ -5434,7 +5500,7 @@ impl OrdinaryWorldExecuteAdmissionV1 {
             authenticate_dispatch_policy_commitment, authenticate_ordinary_member_launch_source_v1,
             resolve_retained_worker_cap, ResolvedPolicyCommitmentCompatibilityV1,
         };
-        let child = evaluate_ordinary_world_execute(&self.selection, &self.request, false)?;
+        let child = self.evaluate_current_execute(false)?;
         let original = authenticate_current_ordinary_world_dispatch(&source.selection)?;
         source.request.validate().map_err(anyhow::Error::msg)?;
         let child_member = self
@@ -5561,6 +5627,7 @@ impl OrdinaryWorldExecuteAdmissionV1 {
             selection: std::sync::Arc::clone(&source.selection),
             request: request.clone(),
             runtime: source.runtime.clone(),
+            installed_repl_producer: source.installed_repl_producer.clone(),
         };
         self.validate_initial_fork_source(&substituted)
     }
@@ -5574,11 +5641,23 @@ impl OrdinaryWorldExecuteAdmissionV1 {
     }
 
     pub fn revalidate_before_world_effect(&self) -> Result<()> {
-        let evaluated = evaluate_ordinary_world_execute(&self.selection, &self.request, false)?;
+        self.evaluate_current_execute(false).map(|_| ())
+    }
+
+    fn evaluate_current_execute(
+        &self,
+        allow_already_routable: bool,
+    ) -> Result<EvaluatedOrdinaryWorldExecuteV1> {
+        let evaluated = evaluate_ordinary_world_execute(
+            &self.selection,
+            &self.request,
+            allow_already_routable,
+            self.installed_repl_producer.as_deref(),
+        )?;
         if evaluated.runtime != self.runtime {
             anyhow::bail!("ordinary World bootstrap effect subject changed");
         }
-        Ok(())
+        Ok(evaluated)
     }
 
     pub fn revalidate_for_effect(
@@ -5608,6 +5687,38 @@ impl OrdinaryWorldExecuteAdmissionV1 {
         &self,
         request: &transport_api_types::MemberTurnSubmitRequestV1,
     ) -> Result<OrdinaryWorldTurnAdmissionV1> {
+        self.prepare_turn_inner(request, None)
+    }
+
+    /// Authenticate a terminal turn under the installed service's retained
+    /// verifier of the authenticated peer and live adopted World producer.
+    ///
+    /// ```no_run
+    /// # fn check(
+    /// #     member: &substrate_shell::OrdinaryWorldExecuteAdmissionV1,
+    /// #     request: &transport_api_types::MemberTurnSubmitRequestV1,
+    /// #     verify_live: impl for<'a> Fn(substrate_shell::ReplTerminalWorldProducerIdentityV1<'a>) -> anyhow::Result<()> + Send + Sync + 'static,
+    /// # ) -> anyhow::Result<()> {
+    /// let turn = member.prepare_installed_repl_terminal_turn(request, verify_live)?;
+    /// turn.revalidate_before_world_effect()
+    /// # }
+    /// ```
+    pub fn prepare_installed_repl_terminal_turn(
+        &self,
+        request: &transport_api_types::MemberTurnSubmitRequestV1,
+        verify_live: impl for<'identity> Fn(crate::ReplTerminalWorldProducerIdentityV1<'identity>) -> Result<()>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Result<OrdinaryWorldTurnAdmissionV1> {
+        self.prepare_turn_inner(request, Some(std::sync::Arc::new(verify_live)))
+    }
+
+    fn prepare_turn_inner(
+        &self,
+        request: &transport_api_types::MemberTurnSubmitRequestV1,
+        terminal_producer: Option<std::sync::Arc<InstalledReplTerminalProducerCheckV1>>,
+    ) -> Result<OrdinaryWorldTurnAdmissionV1> {
         let bootstrap = self
             .request
             .member_dispatch
@@ -5617,12 +5728,18 @@ impl OrdinaryWorldExecuteAdmissionV1 {
         if bootstrap.e2_launch_activation.is_none() {
             anyhow::bail!("ordinary ephemeral member cannot acquire retained turn permission");
         }
-        let evaluated = evaluate_ordinary_world_turn(&self.selection, bootstrap, request)?;
+        let evaluated = evaluate_ordinary_world_turn(
+            &self.selection,
+            bootstrap,
+            request,
+            terminal_producer.as_deref(),
+        )?;
         Ok(OrdinaryWorldTurnAdmissionV1 {
             selection: evaluated.selection,
             bootstrap: bootstrap.clone(),
             request: request.clone(),
             runtime: evaluated.runtime,
+            terminal_producer,
         })
     }
 
@@ -5631,7 +5748,7 @@ impl OrdinaryWorldExecuteAdmissionV1 {
     pub fn resolve_current_gateway_handoff(
         &self,
     ) -> Result<transport_api_types::GatewayIntegratedAuthPayloadV1> {
-        let evaluated = evaluate_ordinary_world_execute(&self.selection, &self.request, false)?;
+        let evaluated = self.evaluate_current_execute(false)?;
         let payload = evaluated
             .selection
             .resolve_requested_gateway_handoff(&evaluated.policy)?;
@@ -5642,6 +5759,15 @@ impl OrdinaryWorldExecuteAdmissionV1 {
 
 #[cfg(target_os = "linux")]
 impl OrdinaryWorldTurnAdmissionV1 {
+    fn evaluate_current_turn(&self) -> Result<EvaluatedOrdinaryWorldExecuteV1> {
+        evaluate_ordinary_world_turn(
+            &self.selection,
+            &self.bootstrap,
+            &self.request,
+            self.terminal_producer.as_deref(),
+        )
+    }
+
     /// Match the complete submitted request and revalidate its genuine configured
     /// authority. This is required before ordinary service registry effects.
     ///
@@ -5670,8 +5796,7 @@ impl OrdinaryWorldTurnAdmissionV1 {
     }
 
     pub fn revalidate_before_world_effect(&self) -> Result<()> {
-        let evaluated =
-            evaluate_ordinary_world_turn(&self.selection, &self.bootstrap, &self.request)?;
+        let evaluated = self.evaluate_current_turn()?;
         if evaluated.runtime != self.runtime {
             anyhow::bail!("ordinary turn effect subject changed");
         }
@@ -5698,8 +5823,7 @@ impl OrdinaryWorldTurnAdmissionV1 {
     pub fn resolve_current_gateway_handoff(
         &self,
     ) -> Result<transport_api_types::GatewayIntegratedAuthPayloadV1> {
-        let evaluated =
-            evaluate_ordinary_world_turn(&self.selection, &self.bootstrap, &self.request)?;
+        let evaluated = self.evaluate_current_turn()?;
         let payload = evaluated
             .selection
             .resolve_requested_gateway_handoff(&evaluated.policy)?;
@@ -5718,6 +5842,7 @@ fn evaluate_ordinary_dispatch_policy(
     member: &transport_api_types::MemberDispatchRequestV1,
     action: WorldDispatchActionV1,
     mode: WorldDispatchModeV1,
+    terminal_input: Option<&crate::ReplTerminalWorldInputProofV1>,
 ) -> Result<(
     std::sync::Arc<
         crate::execution::agent_runtime::native_launch_context::AuthenticatedOrdinarySelectionV1,
@@ -5732,6 +5857,7 @@ fn evaluate_ordinary_dispatch_policy(
         &member.orchestrator_participant_id,
         action,
         mode,
+        terminal_input,
     )
 }
 
@@ -5744,6 +5870,7 @@ fn evaluate_current_ordinary_dispatch_policy(
     caller_participant_id: &str,
     action: WorldDispatchActionV1,
     mode: WorldDispatchModeV1,
+    terminal_input: Option<&crate::ReplTerminalWorldInputProofV1>,
 ) -> Result<(
     std::sync::Arc<
         crate::execution::agent_runtime::native_launch_context::AuthenticatedOrdinarySelectionV1,
@@ -5795,7 +5922,14 @@ fn evaluate_current_ordinary_dispatch_policy(
         anyhow::bail!("ordinary current caller/workspace/World authority changed");
     }
     let context = resolve_ordinary_world_dispatch_context(&selection)?;
-    enforce_ordinary_world_execute_steering(&context.base_policy, member, action, mode)?;
+    let steering = match terminal_input {
+        Some(proof) => crate::execution::repl_terminal_world_policy::terminal_world_steering(
+            &context.base_policy,
+            proof,
+        )?,
+        None => context.base_policy.world_dispatch_policy(),
+    };
+    enforce_ordinary_world_execute_steering(&steering, member, action, mode)?;
     let envelope = DispatchRequestEnvelope {
         caller_kind: DispatchCallerKind::OrchestratorMemberStart,
         baseline_kind: DispatchBaselineKind::InventoryLaunch,
@@ -5859,12 +5993,11 @@ fn evaluate_current_ordinary_dispatch_policy(
 
 #[cfg(target_os = "linux")]
 fn enforce_ordinary_world_execute_steering(
-    policy: &Policy,
+    steering: &substrate_broker::WorldDispatchPolicy,
     member: &transport_api_types::MemberDispatchRequestV1,
     action: WorldDispatchActionV1,
     mode: WorldDispatchModeV1,
 ) -> Result<()> {
-    let steering = policy.world_dispatch_policy();
     if !steering.enabled
         || !steering
             .allowed_actions
@@ -5895,6 +6028,7 @@ fn evaluate_ordinary_world_execute(
     >,
     request: &transport_api_types::ExecuteRequest,
     allow_already_routable: bool,
+    installed_repl_producer: Option<&InstalledReplProducerVerifier>,
 ) -> Result<EvaluatedOrdinaryWorldExecuteV1> {
     use crate::execution::agent_runtime::dispatch_policy_commitment::{
         authenticate_ordinary_member_launch_policy_v1, ordinary_policy_snapshot_within_current_v1,
@@ -5911,6 +6045,49 @@ fn evaluate_ordinary_world_execute(
         .as_ref()
         .and_then(transport_api_types::MemberDispatchRequest::as_v1)
         .ok_or_else(|| anyhow::anyhow!("ordinary Execute requires MemberDispatch V1"))?;
+    use crate::{ReplTerminalWorldInputLookupV1, ReplTerminalWorldOperationV1};
+    let terminal_activation = member.e2_launch_activation.as_ref().filter(|activation| {
+        ReplTerminalWorldInputLookupV1::is_terminal_request_id(&activation.request_id)
+    });
+    let terminal_input = if let Some(activation) = terminal_activation {
+        anyhow::ensure!(
+            activation.launch_kind == transport_api_types::E2MemberLaunchKindV1::FreshSpawn
+                && request.acceptance_context.is_none()
+                && activation.orchestration_session_id == member.orchestration_session_id
+                && activation.caller_participant_id == member.orchestrator_participant_id
+                && activation.target_backend_id == member.backend_id
+                && activation.target_world.world_id == member.world_id
+                && activation.target_world.world_generation == member.world_generation,
+            "terminal World input requires its exact Spawn activation"
+        );
+        let prompt = member
+            .initial_prompt
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("terminal World Spawn omitted its initial input"))?;
+        let lookup = ReplTerminalWorldInputLookupV1 {
+            request_id: &activation.request_id,
+            idempotency_key: &activation.idempotency_key,
+            orchestration_session_id: &member.orchestration_session_id,
+            caller_participant_id: &member.orchestrator_participant_id,
+            world_id: &member.world_id,
+            world_generation: member.world_generation,
+            operation: &ReplTerminalWorldOperationV1::Spawn,
+            target_backend_id: &member.backend_id,
+            prompt,
+        };
+        Some(match installed_repl_producer {
+            Some(verify) => {
+                selection.with_installed_repl_terminal_world_input_v1(lookup, verify)?
+            }
+            None => selection.read_repl_terminal_world_input_v1(lookup)?,
+        })
+    } else {
+        anyhow::ensure!(
+            installed_repl_producer.is_none(),
+            "installed REPL World proof requires a terminal Spawn"
+        );
+        None
+    };
     let action = match member
         .e2_launch_activation
         .as_ref()
@@ -5929,8 +6106,13 @@ fn evaluate_ordinary_world_execute(
     } else {
         WorldDispatchModeV1::Retained
     };
-    let (selection, context, current_snapshot) =
-        evaluate_ordinary_dispatch_policy(selection, member, action, mode)?;
+    let (selection, context, current_snapshot) = evaluate_ordinary_dispatch_policy(
+        selection,
+        member,
+        action,
+        mode,
+        terminal_input.as_ref(),
+    )?;
     if request.cwd.as_deref() != Some(selection.workspace_root())
         || request.shared_world.as_ref().is_some_and(|owner| {
             owner.orchestration_session_id != member.orchestration_session_id
@@ -6007,9 +6189,10 @@ fn evaluate_ordinary_world_execute(
                 member,
                 &current_snapshot,
                 &request.policy_snapshot,
-                context
-                    .base_policy
-                    .agents_world_dispatch_allow_capability_narrowing,
+                terminal_input.is_none()
+                    && context
+                        .base_policy
+                        .agents_world_dispatch_allow_capability_narrowing,
                 allow_already_routable,
             )
             .map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -6034,6 +6217,7 @@ fn evaluate_ordinary_world_execute(
         selection,
         policy: context.base_policy,
         runtime,
+        terminal_input,
     })
 }
 
@@ -6044,6 +6228,7 @@ fn evaluate_ordinary_world_turn(
     >,
     bootstrap: &transport_api_types::MemberDispatchRequestV1,
     request: &transport_api_types::MemberTurnSubmitRequestV1,
+    terminal_producer: Option<&InstalledReplTerminalProducerCheckV1>,
 ) -> Result<EvaluatedOrdinaryWorldExecuteV1> {
     request
         .validate_ordinary_representation()
@@ -6056,19 +6241,19 @@ fn evaluate_ordinary_world_turn(
     {
         anyhow::bail!("ordinary turn changed original member or actual placement");
     }
-    let current_selection = authenticate_current_ordinary_world_dispatch(selection)?;
-    let (selection, context, current_snapshot) = evaluate_current_ordinary_dispatch_policy(
-        current_selection,
-        bootstrap,
-        &request.orchestrator_participant_id,
-        WorldDispatchActionV1::ContinueWorldWorker,
-        WorldDispatchModeV1::Retained,
-    )?;
     let acceptance = request.acceptance_context.as_ref().ok_or_else(|| {
         anyhow::anyhow!("ordinary turn omitted exact durable B1 proposal context")
     })?;
-    let snapshot = read_existing_accepted_work_authority_snapshot(selection.held_authority())
-        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    let terminal_request =
+        crate::ReplTerminalWorldInputLookupV1::is_terminal_request_id(&acceptance.request_id);
+    anyhow::ensure!(
+        terminal_request == terminal_producer.is_some(),
+        "ordinary turn intake differs from the verified terminal request plane"
+    );
+    let current_selection = authenticate_current_ordinary_world_dispatch(selection)?;
+    let snapshot =
+        read_existing_accepted_work_authority_snapshot(current_selection.held_authority())
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
     let authenticated = crate::execution::agent_runtime::state_store::authenticate_pending_ordinary_world_work_proposal_v1(
         &snapshot, &request.orchestration_session_id, acceptance,
     )?;
@@ -6081,6 +6266,27 @@ fn evaluate_ordinary_world_turn(
     else {
         anyhow::bail!("ordinary turn proposal changed family");
     };
+    let terminal_input = match terminal_producer {
+        Some(verify_live) => {
+            let operation = crate::ReplTerminalWorldOperationV1::Continue {
+                participant_id: request.participant_id.clone(),
+            };
+            let lookup = continue_terminal_input_lookup(validated_dispatch_request, &operation)?;
+            Some(
+                current_selection
+                    .with_installed_repl_terminal_world_input_v1(lookup, verify_live)?,
+            )
+        }
+        None => None,
+    };
+    let (selection, context, current_snapshot) = evaluate_current_ordinary_dispatch_policy(
+        current_selection,
+        bootstrap,
+        &request.orchestrator_participant_id,
+        WorldDispatchActionV1::ContinueWorldWorker,
+        WorldDispatchModeV1::Retained,
+        terminal_input.as_ref(),
+    )?;
     if proposal.authority_store_id != selection.authority_store_id()
         || proposal.caller_participant_id != selection.current_participant_id()
         || proposal.caller_backend_id != selection.native_selection().backend_id
@@ -6124,6 +6330,7 @@ fn evaluate_ordinary_world_turn(
         selection,
         policy: context.base_policy,
         runtime,
+        terminal_input,
     })
 }
 
@@ -6506,7 +6713,38 @@ pub(crate) fn prepare_ordinary_authority_bound_spawn_world_worker(
     let exact = &inputs.current;
     let workspace_root = PathBuf::from(inputs.selection.workspace_root());
     let context = &inputs.context;
-    let steering_policy = context.base_policy.world_dispatch_policy();
+    let canonical_spawn_request = CanonicalValidatedSpawnRequestV1 {
+        schema_version: 1,
+        request_id: request.request_id.clone(),
+        idempotency_key: request.idempotency_key.clone(),
+        orchestration_session_id: request.orchestration_session_id.clone(),
+        caller_participant_id: request.caller_participant_id.clone(),
+        action: request.action.as_str().to_string(),
+        mode: request.mode.as_str().to_string(),
+        target_backend_id: request.target_backend_id.clone(),
+        task_run_id: request.task_run_id.clone(),
+        target_participant_id: request.target_participant_id.clone(),
+        world_id: request.world_id.clone(),
+        world_generation: request.world_generation,
+        payload: CanonicalWorkerSpawnPayloadV1 {
+            prompt: prompt.clone(),
+        },
+    };
+    use crate::execution::repl_terminal_world_policy::{
+        read_configured_spawn_terminal_proof, terminal_world_steering,
+    };
+    let terminal_input =
+        read_configured_spawn_terminal_proof(&inputs.selection, &canonical_spawn_request)?;
+    let steering_policy = match terminal_input.as_ref() {
+        Some(proof) => {
+            anyhow::ensure!(
+                request.dispatch_policy_narrowing.is_none(),
+                "terminal Spawn cannot narrow policy"
+            );
+            terminal_world_steering(&context.base_policy, proof)?
+        }
+        None => context.base_policy.world_dispatch_policy(),
+    };
     if !steering_policy.enabled {
         return Err(steering_policy_denial(
             WorldDispatchSteeringDenialV1::WorldDispatchDisabled,
@@ -6573,23 +6811,6 @@ pub(crate) fn prepare_ordinary_authority_bound_spawn_world_worker(
     let current_policy_ref = exact.authority.current_policy_ref.clone().ok_or_else(|| {
         anyhow::anyhow!("retained admission authority omits current policy reference")
     })?;
-    let canonical_spawn_request = CanonicalValidatedSpawnRequestV1 {
-        schema_version: 1,
-        request_id: request.request_id.clone(),
-        idempotency_key: request.idempotency_key.clone(),
-        orchestration_session_id: request.orchestration_session_id.clone(),
-        caller_participant_id: request.caller_participant_id.clone(),
-        action: request.action.as_str().to_string(),
-        mode: request.mode.as_str().to_string(),
-        target_backend_id: request.target_backend_id.clone(),
-        task_run_id: request.task_run_id.clone(),
-        target_participant_id: request.target_participant_id.clone(),
-        world_id: request.world_id.clone(),
-        world_generation: request.world_generation,
-        payload: CanonicalWorkerSpawnPayloadV1 {
-            prompt: prompt.clone(),
-        },
-    };
     let e2_policy = resolve_ordinary_e2_dispatch_policy(
         &inputs,
         &request,
@@ -6628,34 +6849,15 @@ pub(crate) fn prepare_ordinary_authority_bound_spawn_world_worker(
             schema_version: 1,
             current_policy_ref,
             current_policy: exact.current_policy.clone(),
-            dispatch_enabled: context.base_policy.agents_world_dispatch_enabled,
-            allowed_backends: context
-                .base_policy
-                .agents_world_dispatch_allowed_backends
-                .clone(),
-            allowed_actions: context
-                .base_policy
-                .agents_world_dispatch_allowed_actions
-                .clone(),
-            allowed_modes: context
-                .base_policy
-                .agents_world_dispatch_allowed_modes
-                .clone(),
-            same_session_only: context.base_policy.agents_world_dispatch_same_session_only,
-            same_world_binding_only: context
-                .base_policy
-                .agents_world_dispatch_same_world_binding_only,
-            allow_capability_narrowing: context
-                .base_policy
-                .agents_world_dispatch_allow_capability_narrowing,
-            max_live_retained_workers: context
-                .base_policy
-                .agents_world_dispatch_max_live_retained_workers
-                .into(),
-            max_concurrent_ephemeral: context
-                .base_policy
-                .agents_world_dispatch_max_concurrent_ephemeral
-                .into(),
+            dispatch_enabled: steering_policy.enabled,
+            allowed_backends: steering_policy.allowed_backends,
+            allowed_actions: steering_policy.allowed_actions,
+            allowed_modes: steering_policy.allowed_modes,
+            same_session_only: steering_policy.same_session_only,
+            same_world_binding_only: steering_policy.same_world_binding_only,
+            allow_capability_narrowing: steering_policy.allow_capability_narrowing,
+            max_live_retained_workers: steering_policy.max_live_retained_workers.into(),
+            max_concurrent_ephemeral: steering_policy.max_concurrent_ephemeral.into(),
         },
     };
     let dispatch_policy_reservation_proof = reservation
@@ -7176,7 +7378,7 @@ impl OrdinaryWorldExecuteAdmissionV1 {
     /// verify the existing backend's complete persisted physical spec before
     /// adoption/effect; an incompatible realization is refused, not recreated.
     pub fn current_world_parent_policy(&self) -> Result<OrdinaryWorldParentPlacementV1> {
-        let evaluated = evaluate_ordinary_world_execute(&self.selection, &self.request, false)?;
+        let evaluated = self.evaluate_current_execute(false)?;
         let member = self
             .request
             .member_dispatch
@@ -7210,8 +7412,7 @@ impl OrdinaryWorldTurnAdmissionV1 {
     /// Authenticate this turn's own B1/E2 subject and current parent separately
     /// from its immutable worker cap and the bootstrap run.
     pub fn current_world_parent_policy(&self) -> Result<OrdinaryWorldParentPlacementV1> {
-        let evaluated =
-            evaluate_ordinary_world_turn(&self.selection, &self.bootstrap, &self.request)?;
+        let evaluated = self.evaluate_current_turn()?;
         let correlation = self
             .request
             .acceptance_context
@@ -7278,11 +7479,7 @@ impl OrdinaryWorldBootstrapEffectAdmissionV1 {
 
     /// Authenticate current permission before any effectful recovery/lookup.
     pub fn revalidate_before_world_effect(&self) -> Result<()> {
-        let evaluated = evaluate_ordinary_world_execute(
-            &self.bootstrap.selection,
-            &self.bootstrap.request,
-            true,
-        )?;
+        let evaluated = self.bootstrap.evaluate_current_execute(true)?;
         if evaluated.runtime != self.bootstrap.runtime {
             anyhow::bail!("ordinary live bootstrap effect subject changed");
         }
@@ -7315,11 +7512,7 @@ impl OrdinaryWorldBootstrapEffectAdmissionV1 {
     }
 
     pub fn current_world_parent_policy(&self) -> Result<OrdinaryWorldParentPlacementV1> {
-        let evaluated = evaluate_ordinary_world_execute(
-            &self.bootstrap.selection,
-            &self.bootstrap.request,
-            true,
-        )?;
+        let evaluated = self.bootstrap.evaluate_current_execute(true)?;
         let member = self
             .bootstrap
             .request
@@ -7351,11 +7544,7 @@ impl OrdinaryWorldBootstrapEffectAdmissionV1 {
     pub fn resolve_current_gateway_handoff(
         &self,
     ) -> Result<transport_api_types::GatewayIntegratedAuthPayloadV1> {
-        let evaluated = evaluate_ordinary_world_execute(
-            &self.bootstrap.selection,
-            &self.bootstrap.request,
-            true,
-        )?;
+        let evaluated = self.bootstrap.evaluate_current_execute(true)?;
         let payload = evaluated
             .selection
             .resolve_requested_gateway_handoff(&evaluated.policy)?;
@@ -10031,15 +10220,58 @@ fn world_lane_completed_display_v1(payload: &serde_json::Value) -> WorldLaneComp
 }
 
 #[cfg(target_os = "linux")]
-#[derive(Debug)]
-enum WorldLaneOrdinaryContinuePolicyV1 {
+enum WorldLaneOrdinaryContinuePolicyV1<'a> {
     Compatibility,
-    PublicFreshOnly,
-    PublicFreshStdio(WorldLaneFreshStdioSinkV1),
+    Public {
+        disposition: WorldLanePublicTurnGuardDispositionV1,
+        stdio: Option<WorldLaneFreshStdioSinkV1>,
+    },
+    ReplTerminal {
+        input: &'a crate::ReplTerminalWorldInputProofV1,
+        stdio: Option<WorldLaneFreshStdioSinkV1>,
+    },
 }
 
 #[cfg(target_os = "linux")]
-impl WorldLaneOrdinaryContinuePolicyV1 {
+impl WorldLaneOrdinaryContinuePolicyV1<'_> {
+    fn permits_first_submission(&self) -> bool {
+        match self {
+            Self::Compatibility => true,
+            Self::Public { disposition, .. } => {
+                *disposition == WorldLanePublicTurnGuardDispositionV1::Created
+            }
+            Self::ReplTerminal { input, .. } => input.is_new_record(),
+        }
+    }
+
+    fn verify_request_origin(
+        &self,
+        selection: &crate::AuthenticatedOrdinarySelectionV1,
+        request: &ValidatedWorldDispatchRequestV1,
+    ) -> Result<Option<crate::ReplTerminalWorldInputProofV1>> {
+        use crate::ReplTerminalWorldInputLookupV1;
+
+        match self {
+            Self::ReplTerminal { input, .. } => {
+                anyhow::ensure!(
+                    input.request_id() == request.request_id
+                        && input.idempotency_key() == request.idempotency_key,
+                    "REPL terminal Continue request differs from its local input"
+                );
+                let current = read_configured_continue_terminal_proof(selection, request)?
+                    .context("REPL terminal Continue requires a verified terminal request")?;
+                Ok(Some(current))
+            }
+            Self::Compatibility | Self::Public { .. } => {
+                anyhow::ensure!(
+                    !ReplTerminalWorldInputLookupV1::is_terminal_request_id(&request.request_id),
+                    "reserved terminal Continue requires its local REPL input"
+                );
+                Ok(None)
+            }
+        }
+    }
+
     fn world_lane_check_publication<T>(
         &self,
         fresh: Option<bool>,
@@ -10047,11 +10279,105 @@ impl WorldLaneOrdinaryContinuePolicyV1 {
         is_unaccepted: impl FnOnce(&T) -> bool,
     ) -> Result<T> {
         let outcome = publication?;
-        if !matches!(self, Self::Compatibility) && is_unaccepted(&outcome) && fresh != Some(true) {
-            anyhow::bail!("submission_outcome_unknown: existing ordinary public proposal will not be resubmitted");
+        if !matches!(self, Self::Compatibility)
+            && is_unaccepted(&outcome)
+            && (fresh != Some(true) || !self.permits_first_submission())
+        {
+            anyhow::bail!(
+                "submission_outcome_unknown: existing ordinary Continue will not be resubmitted"
+            );
         }
         Ok(outcome)
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn read_configured_continue_terminal_proof(
+    selection: &crate::AuthenticatedOrdinarySelectionV1,
+    request: &ValidatedWorldDispatchRequestV1,
+) -> Result<Option<crate::ReplTerminalWorldInputProofV1>> {
+    use crate::{ReplTerminalWorldInputLookupV1, ReplTerminalWorldOperationV1};
+
+    if !ReplTerminalWorldInputLookupV1::is_terminal_request_id(&request.request_id) {
+        return Ok(None);
+    }
+    let operation = ReplTerminalWorldOperationV1::Continue {
+        participant_id: request
+            .target_participant_id
+            .clone()
+            .context("terminal Continue target is missing")?,
+    };
+    selection
+        .read_repl_terminal_world_input_v1(continue_terminal_input_lookup(request, &operation)?)
+        .map(Some)
+}
+
+#[cfg(target_os = "linux")]
+fn continue_terminal_input_lookup<'a>(
+    request: &'a ValidatedWorldDispatchRequestV1,
+    operation: &'a crate::ReplTerminalWorldOperationV1,
+) -> Result<crate::ReplTerminalWorldInputLookupV1<'a>> {
+    let WorldDispatchPayloadV1::WorkerContinue(payload) = &request.payload else {
+        anyhow::bail!("terminal Continue requires a plain retained prompt");
+    };
+    anyhow::ensure!(
+        crate::ReplTerminalWorldInputLookupV1::is_terminal_request_id(&request.request_id)
+            && request.action == WorldDispatchActionV1::ContinueWorldWorker
+            && request.mode == WorldDispatchModeV1::Retained
+            && matches!(operation, crate::ReplTerminalWorldOperationV1::Continue { participant_id }
+                if request.target_participant_id.as_ref() == Some(participant_id))
+            && request.task_run_id.is_none()
+            && request.dispatch_policy_narrowing.is_none()
+            && payload.thread_id.is_none(),
+        "terminal Continue request carries unbound effect material"
+    );
+    Ok(crate::ReplTerminalWorldInputLookupV1 {
+        request_id: &request.request_id,
+        idempotency_key: &request.idempotency_key,
+        orchestration_session_id: &request.orchestration_session_id,
+        caller_participant_id: &request.caller_participant_id,
+        world_id: &request.world_id,
+        world_generation: request.world_generation,
+        operation,
+        target_backend_id: &request.target_backend_id,
+        prompt: &payload.prompt,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn enforce_ordinary_continue_steering(
+    prepared: &PreparedOrchestratorWorldDispatch,
+    base_policy: &Policy,
+    terminal_input: Option<&crate::ReplTerminalWorldInputProofV1>,
+) -> Result<()> {
+    if let Some(input) = terminal_input {
+        let steering = crate::execution::repl_terminal_world_policy::terminal_world_steering(
+            base_policy,
+            input,
+        )?;
+        let request = &prepared.request;
+        anyhow::ensure!(
+            steering.enabled
+                && steering
+                    .allowed_actions
+                    .iter()
+                    .any(|action| action == request.action.as_str())
+                && steering
+                    .allowed_modes
+                    .iter()
+                    .any(|mode| mode == request.mode.as_str())
+                && steering
+                    .allowed_backends
+                    .contains(&request.target_backend_id)
+                && request.dispatch_policy_narrowing.is_none(),
+            "REPL terminal steering differs from the verified Continue"
+        );
+        validate_authoritative_session_boundary(prepared)?;
+        validate_authoritative_world_binding_for_steering(prepared)?;
+    } else {
+        enforce_world_dispatch_steering_policy(prepared, base_policy)?;
+    }
+    enforce_continue_world_worker_payload_policy(prepared, base_policy)
 }
 
 #[cfg(target_os = "linux")]
@@ -10102,6 +10428,50 @@ pub(crate) async fn continue_ordinary_public_member_turn(
     guard_disposition: WorldLanePublicTurnGuardDispositionV1,
     world_lane_stdio: Option<WorldLaneFreshStdioSinkV1>,
 ) -> Result<WorldLanePublicMemberTurnObservationV1> {
+    continue_ordinary_observed_member_turn(
+        store,
+        selection,
+        install_context,
+        request,
+        WorldLaneOrdinaryContinuePolicyV1::Public {
+            disposition: guard_disposition,
+            stdio: world_lane_stdio,
+        },
+    )
+    .await
+}
+
+/// Submit or observe one explicit REPL World Continue through the durable B1 owner.
+#[cfg(target_os = "linux")]
+pub(crate) async fn continue_ordinary_repl_member_turn(
+    store: &AgentRuntimeStateStore,
+    selection: std::sync::Arc<crate::AuthenticatedOrdinarySelectionV1>,
+    install_context: transport_api_types::InstallBootstrapContextCarrierV1,
+    request: WorldDispatchRequestV1,
+    origin: &crate::ReplTerminalWorldInputProofV1,
+    world_lane_stdio: Option<WorldLaneFreshStdioSinkV1>,
+) -> Result<WorldLanePublicMemberTurnObservationV1> {
+    continue_ordinary_observed_member_turn(
+        store,
+        selection,
+        install_context,
+        request,
+        WorldLaneOrdinaryContinuePolicyV1::ReplTerminal {
+            input: origin,
+            stdio: world_lane_stdio,
+        },
+    )
+    .await
+}
+
+#[cfg(target_os = "linux")]
+async fn continue_ordinary_observed_member_turn(
+    store: &AgentRuntimeStateStore,
+    selection: std::sync::Arc<crate::AuthenticatedOrdinarySelectionV1>,
+    install_context: transport_api_types::InstallBootstrapContextCarrierV1,
+    request: WorldDispatchRequestV1,
+    world_lane_policy: WorldLaneOrdinaryContinuePolicyV1<'_>,
+) -> Result<WorldLanePublicMemberTurnObservationV1> {
     use crate::execution::agent_runtime::state_store::{
         authenticate_persisted_world_work_acceptance_by_dispatch_request,
         WorldWorkAcceptanceByDispatchRequestV1,
@@ -10113,6 +10483,7 @@ pub(crate) async fn continue_ordinary_public_member_turn(
     {
         anyhow::bail!("ordinary public retained continuation requires exact Continue payload");
     }
+    world_lane_policy.verify_request_origin(&selection, &expected)?;
 
     // Read the exact accepted request before any effect-oriented current
     // submission. The held selection cut authenticates the original context
@@ -10174,21 +10545,16 @@ pub(crate) async fn continue_ordinary_public_member_turn(
         return Ok(WorldLanePublicMemberTurnObservationV1 { receipt, accepted });
     }
 
-    match guard_disposition {
-        WorldLanePublicTurnGuardDispositionV1::Created => {}
-        WorldLanePublicTurnGuardDispositionV1::Joined => {
-            anyhow::bail!("submission_outcome_unknown: joined public request has no authenticated accepted observation");
-        }
-    }
+    anyhow::ensure!(
+        world_lane_policy.permits_first_submission(),
+        "submission_outcome_unknown: existing Continue has no authenticated accepted observation"
+    );
     let outcome = world_lane_continue_ordinary_world_worker_inner(
         store,
         std::sync::Arc::clone(&selection),
         install_context,
         request,
-        match world_lane_stdio {
-            Some(sink) => WorldLaneOrdinaryContinuePolicyV1::PublicFreshStdio(sink),
-            None => WorldLaneOrdinaryContinuePolicyV1::PublicFreshOnly,
-        },
+        world_lane_policy,
     )
     .await?;
     let WorldDispatchOutcomeV1::AcceptedForeground(receipt) = outcome else {
@@ -10237,7 +10603,7 @@ async fn world_lane_continue_ordinary_world_worker_inner(
     >,
     install_context: transport_api_types::InstallBootstrapContextCarrierV1,
     request: WorldDispatchRequestV1,
-    world_lane_policy: WorldLaneOrdinaryContinuePolicyV1,
+    world_lane_policy: WorldLaneOrdinaryContinuePolicyV1<'_>,
 ) -> Result<WorldDispatchOutcomeV1> {
     let selection = authenticate_refreshed_ordinary_world_dispatch(&selection)?;
     selection.require_ordinary_configured_authority()?;
@@ -10250,6 +10616,7 @@ async fn world_lane_continue_ordinary_world_worker_inner(
     if !matches!(&request.payload, WorldDispatchPayloadV1::WorkerContinue(_)) {
         anyhow::bail!("ordinary Continue payload requires its independently authenticated control/fork operation; later Fork Resume R0Routable dependency remains");
     }
+    let terminal_input = world_lane_policy.verify_request_origin(&selection, &request)?;
     let inputs = authenticate_ordinary_world_dispatch(&selection, &request)?;
     let seal = inputs.selection.require_ordinary_configured_authority()?;
     if store.substrate_home() != Path::new(&seal.accepted_home().physical_path)
@@ -10264,8 +10631,7 @@ async fn world_lane_continue_ordinary_world_worker_inner(
         compatibility: None,
     };
     let base_policy = inputs.context.base_policy.clone();
-    enforce_world_dispatch_steering_policy(&prepared, &base_policy)?;
-    enforce_continue_world_worker_payload_policy(&prepared, &base_policy)?;
+    enforce_ordinary_continue_steering(&prepared, &base_policy, terminal_input.as_ref())?;
     let registry = &inputs.registry_authority;
     let target = registry
         .retained_target
@@ -10285,7 +10651,7 @@ async fn world_lane_continue_ordinary_world_worker_inner(
         },
     )?;
     let cap_ref = cap.commitment_ref().clone();
-    let initial_carrier = crate::execution::agent_runtime::dispatch_policy_commitment::resolve_ordinary_retained_turn_policy_material(
+    let initial_carrier = crate::execution::agent_runtime::dispatch_policy_commitment::resolve_ordinary_continue_turn_policy_material(
         &inputs.selection,
         RetainedTurnPolicyResolutionInputV1 {
             cap: cap.clone(),
@@ -10301,6 +10667,7 @@ async fn world_lane_continue_ordinary_world_worker_inner(
             message_id: None,
             turn_patch: request.dispatch_policy_narrowing.clone(),
         },
+        Some(&request),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?
     .into_carrier();
@@ -10501,8 +10868,13 @@ async fn world_lane_continue_ordinary_world_worker_inner(
         b_owned_authority: Some(post_inputs.registry_authority.clone()),
         compatibility: None,
     };
-    enforce_world_dispatch_steering_policy(&post_prepared, &post_inputs.context.base_policy)?;
-    enforce_continue_world_worker_payload_policy(&post_prepared, &post_inputs.context.base_policy)?;
+    let terminal_input =
+        world_lane_policy.verify_request_origin(&post_inputs.selection, &request)?;
+    enforce_ordinary_continue_steering(
+        &post_prepared,
+        &post_inputs.context.base_policy,
+        terminal_input.as_ref(),
+    )?;
     if let WorldWorkProposalReservationOutcomeV1::Accepted(record) = &outcome {
         let AcceptedWorldWorkIdentityV1::RetainedTurn {
             active_run_id,
@@ -10536,7 +10908,7 @@ async fn world_lane_continue_ordinary_world_worker_inner(
         &request.request_id,
         outcome,
     )?;
-    let final_carrier = crate::execution::agent_runtime::dispatch_policy_commitment::resolve_ordinary_retained_turn_policy_material(
+    let final_carrier = crate::execution::agent_runtime::dispatch_policy_commitment::resolve_ordinary_continue_turn_policy_material(
         &inputs.selection,
         RetainedTurnPolicyResolutionInputV1 {
             cap,
@@ -10552,6 +10924,7 @@ async fn world_lane_continue_ordinary_world_worker_inner(
             message_id: proposal.acceptance_context.message_id.clone(),
             turn_patch: request.dispatch_policy_narrowing.clone(),
         },
+        Some(&request),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?
     .into_carrier();
@@ -10569,10 +10942,12 @@ async fn world_lane_continue_ordinary_world_worker_inner(
         b_owned_authority: Some(effect_inputs.registry_authority.clone()),
         compatibility: None,
     };
-    enforce_world_dispatch_steering_policy(&effect_prepared, &effect_inputs.context.base_policy)?;
-    enforce_continue_world_worker_payload_policy(
+    let terminal_input =
+        world_lane_policy.verify_request_origin(&effect_inputs.selection, &request)?;
+    enforce_ordinary_continue_steering(
         &effect_prepared,
         &effect_inputs.context.base_policy,
+        terminal_input.as_ref(),
     )?;
     let current_snapshot =
         crate::execution::policy_snapshot::resolve_policy_snapshot_for_bootstrap_home(
@@ -10612,8 +10987,9 @@ async fn world_lane_continue_ordinary_world_worker_inner(
         retained_worker_cap_ref: Some(cap_ref),
     };
     let world_lane_stdio = match world_lane_policy {
-        WorldLaneOrdinaryContinuePolicyV1::PublicFreshStdio(sink) => Some(sink),
-        _ => None,
+        WorldLaneOrdinaryContinuePolicyV1::Public { stdio, .. }
+        | WorldLaneOrdinaryContinuePolicyV1::ReplTerminal { stdio, .. } => stdio,
+        WorldLaneOrdinaryContinuePolicyV1::Compatibility => None,
     };
     let receipt = launch_ordinary_retained_turn_supervision_and_handoff_receipt(
         std::sync::Arc::clone(&inputs.selection),
@@ -10715,6 +11091,8 @@ async fn execute_ordinary_continue_world_worker_stream_for_turn_kind_impl(
     };
     let inputs = authenticate_ordinary_world_dispatch(selection, validated_dispatch_request)?;
     validate_ordinary_retained_submission_against_proposal(request, proposal)?;
+    let terminal_input =
+        read_configured_continue_terminal_proof(&inputs.selection, validated_dispatch_request)?;
     let snapshot = crate::execution::policy_snapshot::resolve_policy_snapshot_for_bootstrap_home(
         Path::new(inputs.selection.workspace_root()),
         &inputs.selection.held_authority().bootstrap_home(),
@@ -10723,20 +11101,31 @@ async fn execute_ordinary_continue_world_worker_stream_for_turn_kind_impl(
         inputs.selection.held_authority(),request,&snapshot.snapshot,
     ).map_err(|e|anyhow::anyhow!("{e}"))?;
     let policy = &inputs.context.base_policy;
+    if let Some(origin) = terminal_input.as_ref() {
+        crate::execution::repl_terminal_world_policy::terminal_world_steering(policy, origin)?;
+    }
     inputs.selection.revalidate_requested_account(policy)?;
     inputs.revalidate()?;
-    // Use the same explicit World endpoint override as ordinary initial Start.
-    // Endpoint routing grants no selection, current-target or delivery authority.
-    let socket = std::env::var_os("SUBSTRATE_WORLD_SOCKET")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("/run/substrate.sock"));
+    let socket = if terminal_input.is_some() {
+        std::path::PathBuf::from("/run/substrate.sock")
+    } else {
+        std::env::var_os("SUBSTRATE_WORLD_SOCKET")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("/run/substrate.sock"))
+    };
     let client = transport_api_client::AgentClient::unix_socket(&socket)?;
-    let response = client
-        .submit_ordinary_member_turn_stream(
-            transport_api_types::OrdinaryMemberTurnSubmitRequestV1::from_request(request.clone())
-                .map_err(anyhow::Error::msg)?,
-        )
-        .await;
+    let transport_request =
+        transport_api_types::OrdinaryMemberTurnSubmitRequestV1::from_request(request.clone())
+            .map_err(anyhow::Error::msg)?;
+    let response = if terminal_input.is_some() {
+        client
+            .submit_ordinary_repl_member_turn_stream(transport_request)
+            .await
+    } else {
+        client
+            .submit_ordinary_member_turn_stream(transport_request)
+            .await
+    };
     if let Some(sender) = receipt_tx.take_if(|_| {
         response.as_ref().is_err_and(|error| {
             error.is::<transport_api_client::OrdinaryMemberTurnStaleLinkageV1>()
@@ -18605,8 +18994,20 @@ pub(crate) async fn finish_ordinary_world_worker_stop(
             )
         })?;
         let response = client.retire_ordinary_retained_worker(current.request()).await.map_err(|error| {
-            let category = if error.to_string().contains("unsupported_configuration") { "missing_transport" } else { "refused_transport" };
-            anyhow::anyhow!("{category}: Stop accepted pending closeout; authenticated native retirement was not acknowledged")
+            use transport_api_client::OrdinaryRetainedStopConnectErrorV1;
+            if let Some(connection) = error.downcast_ref::<OrdinaryRetainedStopConnectErrorV1>() {
+                let category = match connection {
+                    OrdinaryRetainedStopConnectErrorV1::Missing => "missing_transport",
+                    OrdinaryRetainedStopConnectErrorV1::Refused => "refused_transport",
+                };
+                return anyhow::anyhow!("{category}: {connection}. Durable stop closeout was not observed");
+            }
+            let category = if error.to_string().contains("unsupported_configuration") {
+                "missing_transport"
+            } else {
+                "refused_transport"
+            };
+            anyhow::anyhow!("{category}: Stop accepted pending closeout. Authenticated native retirement was not acknowledged")
         })?;
         match response.response() {
             transport_api_types::OrdinaryRetainedWorkerStopResponseV1::Retired { .. } => {}
@@ -47251,6 +47652,62 @@ agents:
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn accepted_retained_typed_event_validation_precedes_generic_journaling() {
+        assert_retained_event_refused_before_journaling(
+            "accepted retained Event without worker_event",
+            |submit| {
+                sample_continue_stream_event_for_run(
+                    &submit.run_id,
+                    serde_json::json!({
+                        "event_class": "reply",
+                        "payload": { "message": "should not journal" }
+                    }),
+                )
+            },
+        )
+        .await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn accepted_retained_control_ack_fails_before_generic_journaling() {
+        for (world, expected_error) in [
+            (
+                None,
+                "unsupported_worker_event_class: continue_world_worker accepts control_ack only for typed control_directive delivery",
+            ),
+            (
+                Some("world-drifted"),
+                "worker event world_id world-drifted did not match targeted world",
+            ),
+        ] {
+            assert_retained_event_refused_before_journaling(expected_error, |submit| {
+                let mut event = sample_typed_continue_stream_event_for_request(
+                    submit,
+                    test_runtime_frame_identity(2),
+                    test_runtime_event_identity(1),
+                    serde_json::json!({
+                        "event_class": "control_ack",
+                        "payload": { "message": "should not journal" }
+                    }),
+                );
+                if let Some(world) = world {
+                    event.world_id = Some(world.to_owned());
+                    event.worker_event.as_mut().unwrap().world_id = world.to_owned();
+                }
+                event
+            })
+            .await;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn assert_retained_event_refused_before_journaling(
+        expected_error: &str,
+        event: impl FnOnce(
+            &transport_api_types::MemberTurnSubmitRequestV1,
+        ) -> substrate_common::agent_events::AgentEvent,
+    ) {
         let (authority_root, receipt_registry, execution_supervisor, authority_store_id) =
             b21_test_acceptance_stores();
         let _home_guard = EnvVarGuard::set_path("SUBSTRATE_HOME", authority_root.path());
@@ -47268,7 +47725,7 @@ agents:
         let listener = UnixListener::bind(&socket_path).expect("bind stub world socket");
         let cancel_requests = Arc::new(std::sync::Mutex::new(Vec::<ExecuteCancelRequestV1>::new()));
         let cancel_requests_for_server = cancel_requests.clone();
-        let submit_for_server = submit_request.clone();
+        let refused_event = event(&submit_request);
         let server = tokio::spawn(async move {
             while let Ok((mut stream, _addr)) = listener.accept().await {
                 let Some((header, body)) = read_http_request(&mut stream).await else {
@@ -47300,13 +47757,7 @@ agents:
                         &mut stream,
                         &transport_api_types::ExecuteStreamFrame::Event {
                             frame_identity: test_runtime_frame_identity(2),
-                            event: sample_continue_stream_event_for_run(
-                                &submit_for_server.run_id,
-                                serde_json::json!({
-                                    "event_class": "reply",
-                                    "payload": { "message": "should not journal" }
-                                }),
-                            ),
+                            event: refused_event.clone(),
                         },
                     )
                     .await;
@@ -47359,12 +47810,10 @@ agents:
         .await;
         let error = match result {
             Err(error) => error,
-            Ok(_) => panic!("missing typed worker_event should fail the foreground waiter"),
+            Ok(_) => panic!("invalid worker event should fail the foreground waiter"),
         };
         assert!(
-            error
-                .to_string()
-                .contains("accepted retained Event without worker_event"),
+            error.to_string().contains(expected_error),
             "unexpected error: {error:#}"
         );
         let observation = execution_supervisor

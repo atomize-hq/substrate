@@ -59,6 +59,10 @@ struct CurrentHostRunFactsV1 {
 }
 
 impl AuthenticatedCurrentHostRunV1<'_> {
+    pub(super) fn observation(&self) -> &AuthorityObservationV1 {
+        &self.facts.observation
+    }
+
     pub(crate) fn authority_store_id(&self) -> &str {
         &self.facts.observation.authority_store_id
     }
@@ -1552,7 +1556,9 @@ fn authenticate_current_host_run(
             && attach.contract.backend_id == backend
             && descriptor.descriptor.protocol == attach.contract.protocol
             && attach.contract.descriptor_ref == facts.descriptor_ref
-            && attach.contract.policy_ref == facts.policy_ref
+            && (attach.contract.policy_ref == facts.policy_ref
+                || matches!(captured, VersionedStateRoot::V3(root)
+                    if super::repl_world_replacement::has_reconciled_policy(root, &current)))
             && policy.policy_revision == facts.policy_revision
             && current.host_attach_contract_ref.as_ref() == Some(&facts.attach_contract_ref),
         "current Host descriptor, role, backend, attach contract or policy mismatch"

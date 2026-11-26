@@ -15,6 +15,8 @@ use super::super::{
 };
 use crate::execution::agent_runtime::native_launch_context::AuthenticatedOrdinarySelectionV1;
 use anyhow::{ensure, Result};
+use sha2::{Digest, Sha256};
+use std::path::Path;
 
 /// No serialization or caller-field constructor. This binds a genuine current
 /// run observation to its exact locked preimage. It grants no World send and is
@@ -31,8 +33,25 @@ pub(crate) struct AuthenticatedOrdinaryWorldPublicationV1 {
 pub(crate) fn authenticate_ordinary_world_publication(
     selection: &AuthenticatedOrdinarySelectionV1,
 ) -> Result<AuthenticatedOrdinaryWorldPublicationV1> {
-    use transport_api_types::AgentSelectionPlacementV1;
     selection.require_ordinary_configured_authority()?;
+    authenticate_current_ordinary_world_publication(selection)
+}
+
+pub(crate) fn authenticate_ordinary_service_task_receiver_publication(
+    selection: &AuthenticatedOrdinarySelectionV1,
+) -> Result<AuthenticatedOrdinaryWorldPublicationV1> {
+    selection.require_ordinary_service_home()?;
+    ensure!(
+        selection.current_world_binding().is_some(),
+        "ordinary Task receiver requires an attached World"
+    );
+    authenticate_current_ordinary_world_publication(selection)
+}
+
+fn authenticate_current_ordinary_world_publication(
+    selection: &AuthenticatedOrdinarySelectionV1,
+) -> Result<AuthenticatedOrdinaryWorldPublicationV1> {
+    use transport_api_types::AgentSelectionPlacementV1;
     selection.revalidate()?;
     ensure!(
         selection.native_selection().placement == AgentSelectionPlacementV1::Host
@@ -246,5 +265,210 @@ impl AuthenticatedOrdinaryWorldPublicationV1 {
             return Err(refusal());
         }
         Ok(())
+    }
+}
+
+fn authenticate_repl_custody_receiver(
+    selection: &AuthenticatedOrdinarySelectionV1,
+) -> Result<(
+    AuthenticatedOrdinaryWorldPublicationV1,
+    WorldBindingV1,
+    String,
+)> {
+    use transport_api_types::AgentSelectionPlacementV1;
+
+    selection.require_ordinary_service_home()?;
+    let authority = selection.held_authority();
+    let current = authority.resolve_current_exact(selection.original_session_id(), None)?;
+    let world = current
+        .authority
+        .world_binding
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("REPL World custody is missing its binding"))?;
+    let exact_world = Some((world.world_id.as_str(), world.world_generation));
+    ensure!(
+        selection.native_selection().placement == AgentSelectionPlacementV1::Host
+            && selection.requested_selection().placement == AgentSelectionPlacementV1::World
+            && selection.current_world_binding() == exact_world
+            && current.caller.participant_id == selection.current_participant_id()
+            && current.authority.lifecycle_posture == HostSessionPostureV1::ActiveAttached,
+        "REPL World custody requires the exact active Host and selected World"
+    );
+    let frozen = store::read_opened_root_v2_or_v3(authority.trusted_root())?;
+    let VersionedStateRoot::V3(root) = &frozen else {
+        anyhow::bail!("REPL World custody requires a registered typed Start");
+    };
+    let operation_id = if selection.original_world_binding() == exact_world {
+        selection.original_start_intent_id().to_owned()
+    } else {
+        super::super::repl_world_replacement::committed_replacement(
+            root,
+            selection.original_session_id(),
+            world,
+        )
+        .ok_or_else(|| anyhow::anyhow!("REPL World has no committed replacement"))?
+        .operation_id()
+        .to_owned()
+    };
+    let original = root
+        .transition_intent_map
+        .get(selection.original_start_intent_id())
+        .ok_or_else(|| anyhow::anyhow!("REPL World custody original Start absent"))?;
+    ensure!(
+        original.mode == HostSessionTransitionModeV1::Start
+            && original.caller.kind == HostSessionTransitionCallerKindV1::Repl
+            && original
+                .world_binding
+                .as_ref()
+                .map(|binding| { (binding.world_id.as_str(), binding.world_generation) })
+                == selection.original_world_binding()
+            && original.target_authoritative_participant_id == current.caller.participant_id,
+        "REPL World custody requires the original applied REPL Start"
+    );
+    let observed = authority.observe_current_host_gateway_run_v1(
+        selection.original_session_id(),
+        &current.caller.participant_id,
+        &selection.native_selection().backend_id,
+        &original.run_id,
+    )?;
+    let result = (|| {
+        let proof = observed.current_run();
+        ensure!(
+            proof.intent_id() == original.intent_id
+                && proof.run_id() == original.run_id
+                && proof.transition_mode() == HostSessionTransitionModeV1::Start
+                && proof.authority_store_id() == selection.authority_store_id(),
+            "REPL World custody changed the native Host run"
+        );
+        let mut transactions = root
+            .start_transaction_map
+            .values()
+            .filter(|transaction| transaction.start_intent_id == original.intent_id);
+        let registered = transactions
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("REPL World custody has no typed Host transaction"))?;
+        ensure!(
+            transactions.next().is_none()
+                && registered.orchestration_session_id == selection.original_session_id()
+                && registered.authoritative_participant_id == current.caller.participant_id
+                && registered.start_run_id == original.run_id
+                && registered.public_scope == "host"
+                && registered.public_backend_id == selection.native_selection().backend_id
+                && original.world_binding.as_ref().is_some_and(|binding| {
+                    registered.world_id.as_deref() == Some(binding.world_id.as_str())
+                        && registered.world_generation == Some(binding.world_generation)
+                })
+                && matches!(
+                    registered.state,
+                    StartTransactionStateV1::ContinuationRegistered { .. }
+                ),
+            "REPL World custody requires one exact registered Host continuation"
+        );
+        let publication = AuthenticatedOrdinaryWorldPublicationV1 {
+            observation: current.observation,
+            root_bytes: frozen.to_canonical_bytes()?,
+            participant: current.caller.participant_id,
+            intent_id: original.intent_id.clone(),
+            run_id: original.run_id.clone(),
+            mode: HostSessionTransitionModeV1::Start,
+        };
+        publication.verify_locked_ordinary_world_publication(&frozen)?;
+        Ok((publication, world.clone(), operation_id))
+    })();
+    observed.revalidate()?;
+    selection.revalidate()?;
+    result
+}
+
+/// Exact policy and identity of an applied World-attached REPL Start.
+pub struct OrdinaryReplWorldCustodyV1 {
+    pub session_id: String,
+    pub participant_id: String,
+    pub world_id: String,
+    pub world_generation: u64,
+    pub policy_ref_id: String,
+    pub policy_hash: String,
+    pub operation_id: String,
+    pub world_spec: world_api::WorldSpec,
+}
+
+impl AuthenticatedOrdinarySelectionV1 {
+    /// Hold the exact registered REPL Start while the installed service adopts
+    /// its existing World. The callback is synchronous and must join actual
+    /// physical custody independently.
+    ///
+    /// ```no_run
+    /// # fn check(selection: &substrate_shell::AuthenticatedOrdinarySelectionV1) -> anyhow::Result<()> {
+    /// selection.with_ordinary_repl_world_custody(|source| {
+    ///     assert!(!source.world_id.is_empty());
+    ///     Ok(())
+    /// })?;
+    /// # Ok(()) }
+    /// ```
+    pub fn with_ordinary_repl_world_custody<T>(
+        &self,
+        adopt: impl FnOnce(&OrdinaryReplWorldCustodyV1) -> Result<T>,
+    ) -> Result<T> {
+        use crate::execution::{policy_model, policy_snapshot};
+
+        let (publication, world, operation_id) = authenticate_repl_custody_receiver(self)?;
+        let authority = self.held_authority();
+        let current = authority.resolve_current_exact(self.original_session_id(), None)?;
+        ensure!(
+            current.observation == publication.observation
+                && current.authority.world_binding.as_ref() == Some(&world),
+            "REPL World custody authority changed before adoption"
+        );
+        let policy_ref = current
+            .authority
+            .current_policy_ref
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("REPL World custody omitted current policy"))?;
+        let home = authority.bootstrap_home();
+        let workspace = Path::new(self.workspace_root());
+        let effective =
+            policy_model::resolve_effective_policy_for_bootstrap_home(workspace, &home)?;
+        let network = policy_snapshot::resolve_world_network_policy_for_bootstrap_home(
+            workspace,
+            &home,
+            &self.captured_effective_config(),
+        )?;
+        let policy_hash = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&network.snapshot)?)
+        );
+        ensure!(
+            policy_hash == current.current_policy.canonical_policy_snapshot_sha256
+                && current.authority.current_policy_revision.as_ref()
+                    == Some(&current.current_policy.policy_revision),
+            "REPL World custody policy changed before adoption"
+        );
+        let source = OrdinaryReplWorldCustodyV1 {
+            session_id: current.authority.orchestration_session_id,
+            participant_id: current.caller.participant_id,
+            world_id: world.world_id,
+            world_generation: world.world_generation,
+            policy_ref_id: policy_ref.ref_id.clone(),
+            policy_hash,
+            operation_id,
+            world_spec: policy_snapshot::world_spec_for_network_policy(
+                workspace.to_path_buf(),
+                effective.world_fs_mode,
+                &network,
+            ),
+        };
+        self.revalidate()?;
+        let outcome = store::with_existing_ordinary_selection_snapshot_opened(
+            authority.trusted_root(),
+            |transaction| {
+                Ok(publication
+                    .verify_locked_ordinary_world_publication(transaction.captured_root())
+                    .map_err(anyhow::Error::from)
+                    .and_then(|()| adopt(&source)))
+            },
+        )
+        .map_err(|error| anyhow::anyhow!("REPL World custody HSA snapshot failed: {error:?}"))?;
+        self.revalidate()?;
+        outcome
     }
 }

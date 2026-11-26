@@ -902,6 +902,25 @@ while :; do sleep 1; done
 fn write_fake_claude_script_first_session_then_exit(temp: &Path) -> PathBuf {
     let path = temp.join("fake-claude-first-session-then-exit.sh");
     let state_path = temp.join("fake-claude-first-session-then-exit.count");
+    #[cfg(target_os = "linux")]
+    let body = format!(
+        r#"#!/bin/sh
+if [ "$1" = --version ]; then
+  printf '2.0.0 (Claude Code)\n'
+  exit 0
+fi
+STATE_FILE='{}'
+count=0
+if [ -f "$STATE_FILE" ]; then count=$(cat "$STATE_FILE"); fi
+count=$((count + 1))
+printf '%s' "$count" > "$STATE_FILE"
+printf '%s\n' "$@" > "$STATE_FILE.args.$count"
+printf '{{"type":"system","subtype":"init","session_id":"session-test"}}\r\n'
+printf '{{"type":"result","subtype":"success","session_id":"session-test","is_error":false}}\r\n'
+"#,
+        state_path.display()
+    );
+    #[cfg(target_os = "macos")]
     let body = format!(
         "#!/bin/sh\nSTATE_FILE='{}'\ncount=0\nif [ -f \"$STATE_FILE\" ]; then\n  count=$(cat \"$STATE_FILE\")\nfi\ncount=$((count + 1))\nprintf '%s' \"$count\" > \"$STATE_FILE\"\nif [ \"$count\" -eq 1 ]; then\n  trap 'exit 0' INT TERM\n  printf '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"session-test\"}}\\r\\n'\n  while :; do sleep 1; done\nfi\nexit 0\n",
         state_path.display()
@@ -960,27 +979,13 @@ agents:
 }
 
 #[cfg(target_os = "linux")]
-fn write_fake_codex_script_first_success_then_fail_without_session_handle(temp: &Path) -> PathBuf {
-    let path = temp.join("fake-codex-first-success-then-fail.sh");
-    let state_path = temp.join("fake-codex-first-success-then-fail.count");
-    let body = format!(
-        "#!/bin/sh\nSTATE_FILE='{}'\ncount=0\nif [ -f \"$STATE_FILE\" ]; then\n  count=$(cat \"$STATE_FILE\")\nfi\ncount=$((count + 1))\nprintf '%s' \"$count\" > \"$STATE_FILE\"\nif [ \"$count\" -eq 1 ]; then\n  trap 'exit 0' INT TERM\n  printf '{{\"type\":\"thread.started\",\"thread_id\":\"thread-test\"}}\\r\\n'\n  printf '{{\"type\":\"turn.started\",\"thread_id\":\"thread-test\",\"turn_id\":\"turn-1\"}}\\r\\n'\n  while :; do sleep 1; done\nfi\nprintf 'bootstrap-without-session-handle\\n'\n",
-        state_path.display()
-    );
-    fs::write(&path, body).expect("write fake codex replacement failure script");
-    let mut perms = fs::metadata(&path)
-        .expect("fake codex metadata")
-        .permissions();
-    use std::os::unix::fs::PermissionsExt;
-    perms.set_mode(0o755);
-    fs::set_permissions(&path, perms).expect("set fake codex permissions");
-    path
-}
-
-#[cfg(target_os = "linux")]
 fn write_fake_codex_script_without_session_handle(temp: &Path) -> PathBuf {
     let path = temp.join("fake-codex-no-session-handle.sh");
-    let body = "#!/bin/sh\nprintf 'bootstrap-without-session-handle\\n'\n";
+    let body = format!(
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'codex-cli 0.88.0\\n'; exit 0; fi\nprintf 'native-initial\\n' >> '{}'\ncat > '{}'\nprintf 'bootstrap-without-session-handle\\n'\n",
+        temp.join("bootstrap-native-invocations").display(),
+        temp.join("bootstrap-native-prompt").display(),
+    );
     fs::write(&path, body).expect("write fake codex script without session handle");
     let mut perms = fs::metadata(&path)
         .expect("fake codex metadata")
@@ -1325,7 +1330,7 @@ fn send_internal_toolbox_raw_request(
 }
 
 #[cfg(target_os = "linux")]
-fn send_execute_cancel_request(path: &Path, span_id: &str) {
+fn send_execute_cancel_request(path: &Path, span_id: &str) -> String {
     let request = transport_api_types::ExecuteCancelRequestV1 {
         span_id: span_id.to_string(),
         sig: "INT".to_string(),
@@ -1333,6 +1338,9 @@ fn send_execute_cancel_request(path: &Path, span_id: &str) {
     let body = serde_json::to_vec(&request).expect("serialize execute cancel request");
     let mut stream = UnixStream::connect(path)
         .unwrap_or_else(|_| panic!("connect world socket {}", path.display()));
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("bound legacy execute cancel");
     let header = format!(
         "POST /v1/execute/cancel HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
@@ -1347,11 +1355,7 @@ fn send_execute_cancel_request(path: &Path, span_id: &str) {
     stream
         .read_to_end(&mut response)
         .expect("read execute cancel response");
-    let response_text = String::from_utf8_lossy(&response);
-    assert!(
-        response_text.starts_with("HTTP/1.1 200"),
-        "execute cancel request must succeed: {response_text}"
-    );
+    String::from_utf8(response).expect("UTF-8 legacy execute cancel response")
 }
 
 #[cfg(target_os = "linux")]
@@ -3801,30 +3805,51 @@ fn c3_targeted_turn_requires_exact_double_colon_grammar_before_shell_fallback() 
 #[test]
 #[serial]
 fn c3_targeted_world_turn_reuses_surviving_same_backend_fork_child_after_source_stop() {
+    use sha2::{Digest, Sha256};
+    use transport_api_types::{
+        OrdinaryGatewayRuntimeIdentityV1, OrdinaryRetainedWorkerStopAcknowledgmentV1,
+        OrdinaryRetainedWorkerStopRequestV1, RetainedBootstrapCompletionV1,
+        RetainedForkBootstrapCompletionV1,
+    };
+
+    const HOST: &str = "cli:claude_code-host";
+    const BACKEND: &str = "cli:codex-world";
+    const SOURCE_NATIVE: &str = "c3-retained-source";
+    const CHILD_NATIVE: &str = "c3-retained-fork-child";
+    const CONTINUE_OUTPUT: &str = "C3_FORK_CHILD_CONTINUED";
+    const FORK_PROMPT: &str = "bootstrap a retained child for the follow-up route";
+
     let temp = repl_fixture_dir("substrate-c3-targeted-world-fork-child-submit-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
-    fs::create_dir_all(&home).expect("create home");
-    fs::create_dir_all(&project).expect("create project");
-    fs::create_dir_all(&substrate_home).expect("create substrate home");
-    fs::write(home.join(".substrate/trace.jsonl"), "").expect("seed trace");
+    fs::create_dir_all(&project).expect("create workspace");
+    fs::create_dir_all(&substrate_home).expect("create SUBSTRATE_HOME");
+    fs::write(substrate_home.join("trace.jsonl"), "").expect("seed trace");
     write_profile(&project);
-    let fake_orchestrator = write_fake_claude_script(temp.path());
-    let fake_member = write_fake_codex_script(temp.path());
+    let host = write_fake_claude_script(temp.path());
+    let native_log = project.join("c3-live-fork-native.jsonl");
+    let member = write_c3_live_fork_member(
+        temp.path(),
+        &native_log,
+        SOURCE_NATIVE,
+        CHILD_NATIVE,
+        FORK_PROMPT,
+        CONTINUE_OUTPUT,
+    );
     write_orchestrator_and_world_member_runtime_world_config_with_toolbox(
         &substrate_home,
-        &fake_orchestrator,
-        &fake_member,
+        &host,
+        &member,
         "auto_restart",
     );
     write_member_runtime_policy_with_world_dispatch(
         &substrate_home,
         WorldDispatchPolicyArgs {
             require_world: true,
-            member_backend_id: "cli:codex-world",
+            member_backend_id: BACKEND,
             enabled: true,
-            allowed_backends: &["cli:codex-world"],
+            allowed_backends: &[BACKEND],
             allowed_actions: &[
                 "spawn_world_worker",
                 "fork_world_worker",
@@ -3837,255 +3862,976 @@ fn c3_targeted_world_turn_reuses_surviving_same_backend_fork_child_after_source_
             fork_commands_allowed: false,
         },
     );
-
     admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
 
-    let sock_temp = short_socket_dir("sub-c3ws-targeted-world-fork-child-submit-");
-    let backend_sock = sock_temp.path().join("backend-world.sock");
-    let proxy_sock = sock_temp.path().join("world.sock");
-    let server = ReplWorldAgentStub::start_with_member_dispatch_scripts(
-        &backend_sock,
-        StreamBehavior::Normal,
-        vec![
-            MemberDispatchStreamScript::ReadyAndHoldUntilCancel {
-                session_handle_id: "session-targeted-world-source".to_string(),
-                exit_code_on_cancel: 130,
-            },
-            MemberDispatchStreamScript::ReadyAndHoldUntilCancel {
-                session_handle_id: "session-targeted-world-child".to_string(),
-                exit_code_on_cancel: 130,
-            },
-        ],
-    );
-    wait_for_socket_path(&backend_sock, Duration::from_secs(2));
-    let records = server.records();
-    let (member_turn_submits, proxy_shutdown, proxy_thread) =
-        start_member_turn_intercept_proxy_with_scripts_and_fork_child_persistence(
-            &proxy_sock,
-            &backend_sock,
-            vec![MemberTurnInterceptScript::GenericReply],
-            Some(ForkChildPersistenceConfig {
-                substrate_home: substrate_home.clone(),
-                child_session_handle_id: "session-targeted-world-child".to_string(),
-            }),
-        );
+    struct ScopedC3LiveForkRepl(Option<PtyRepl>);
+    impl Drop for ScopedC3LiveForkRepl {
+        fn drop(&mut self) {
+            if let Some(repl) = self.0.take() {
+                let (_, output) = repl.shutdown();
+                if std::thread::panicking() {
+                    eprintln!("retained Fork REPL output:\n{output}");
+                }
+            }
+        }
+    }
 
-    let mut repl = PtyRepl::spawn(
+    let mut repl_owner = ScopedC3LiveForkRepl(Some(PtyRepl::spawn(
         &project,
         &home,
         &substrate_home,
-        &proxy_sock,
+        Path::new("/run/substrate.sock"),
         &[],
         &["--world"],
-    );
-    repl.wait_for_output("Substrate v", Duration::from_secs(6))
-        .expect("banner");
-    repl.wait_for_prompt(Duration::from_secs(2))
-        .expect("initial prompt");
-    launch_host_runtime_via_targeted_turn(&mut repl, "cli:claude_code-host");
-
-    let orchestration_session_id = load_single_orchestration_session_id(&substrate_home);
-    let toolbox_path = toolbox_transport_path_for_home(&substrate_home, &orchestration_session_id);
-    let toolbox_deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < toolbox_deadline && !toolbox_path.exists() {
-        std::thread::sleep(Duration::from_millis(25));
-    }
+    )));
+    let repl = repl_owner.0.as_mut().expect("retained Fork REPL");
+    repl.wait_for_output("Substrate v", Duration::from_secs(20))
+        .expect("installed REPL banner");
+    repl.wait_for_prompt(Duration::from_secs(3))
+        .expect("initial REPL prompt");
+    let prompt_count = repl.output_string().matches("substrate> ").count();
+    repl.send_line("printf 'C3_FORK_WORLD='; /bin/cat /proc/self/cgroup");
+    repl.wait_for_output("C3_FORK_WORLD=0::/substrate/", Duration::from_secs(15))
+        .expect("installed REPL World");
+    wait_for_c3_terminal_member_prompt(repl, prompt_count);
+    launch_host_runtime_via_targeted_turn(repl, HOST);
+    let session = load_single_orchestration_session_id(&substrate_home);
+    let (host_id, world_id, generation) =
+        repl_world_bound_host_caller(&substrate_home, &session, HOST);
+    let cgroup = format!("0::/substrate/{world_id}");
+    let world = serde_json::json!({"world_id": world_id, "world_generation": generation});
+    assert!(repl
+        .output_string()
+        .contains(&format!("C3_FORK_WORLD={cgroup}")));
+    let toolbox = toolbox_transport_path_for_home(&substrate_home, &session);
+    wait_for_socket_path(&toolbox, Duration::from_secs(5));
     assert!(
-        toolbox_path.exists(),
-        "internal toolbox transport must exist for the active orchestrator runtime: {}",
-        toolbox_path.display()
+        !native_log.exists(),
+        "Host and PTY startup must not launch the member"
     );
 
-    launch_world_member_via_targeted_turn(&mut repl, &records, "cli:codex-world", "first");
-
-    let live_participants = authoritative_live_participant_manifests_for_session(
-        &substrate_home,
-        &orchestration_session_id,
-    );
-    let orchestrator = authoritative_live_participant_manifest_for_backend(
-        &live_participants,
-        "cli:claude_code-host",
-    );
-    let orchestrator_participant_id = orchestrator
-        .get("participant_id")
-        .and_then(Value::as_str)
-        .expect("orchestrator participant_id")
-        .to_string();
-    let live_members = wait_for_live_world_member_count(
-        &substrate_home,
-        &orchestration_session_id,
-        1,
-        Duration::from_secs(5),
-    );
-    let source_member = &live_members[0];
-    let source_participant_id = source_member
-        .get("participant_id")
-        .and_then(Value::as_str)
-        .expect("source participant_id")
-        .to_string();
-    let source_orchestrator_participant_id = source_member
-        .get("orchestrator_participant_id")
-        .and_then(Value::as_str)
-        .expect("source orchestrator_participant_id")
-        .to_string();
-    let world_id = source_member
-        .get("world_id")
-        .and_then(Value::as_str)
-        .expect("source world_id")
-        .to_string();
-    let world_generation = source_member
-        .get("world_generation")
-        .and_then(Value::as_u64)
-        .expect("source world_generation");
-
-    let fork = send_internal_toolbox_world_dispatch_request(
-        &toolbox_path,
-        &serde_json::json!({
-            "request_id": "req_targeted_world_follow_up_fork",
-            "idempotency_key": "idem_targeted_world_follow_up_fork",
-            "orchestration_session_id": orchestration_session_id.clone(),
-            "caller_participant_id": orchestrator_participant_id.clone(),
-            "action": "fork_world_worker",
-            "mode": "retained",
-            "target_backend_id": "cli:codex-world",
-            "target_participant_id": source_participant_id.clone(),
-            "world_id": world_id.clone(),
-            "world_generation": world_generation,
-            "payload": {
-                "payload_kind": "worker_fork",
-                "prompt": "bootstrap a retained child for the follow-up route",
-                "fork_reason": "cover same-backend follow-up reuse",
-                "fork_strategy": "exact_source_retained",
-            }
-        }),
-    );
-    assert_eq!(fork.get("ok").and_then(Value::as_bool), Some(true));
-    assert_eq!(
-        fork.pointer("/outcome/outcome_kind")
-            .and_then(Value::as_str),
-        Some("fork_world_worker")
-    );
-    let child_participant_id = fork
-        .pointer("/outcome/child_participant_id")
-        .and_then(Value::as_str)
-        .expect("fork child participant id")
-        .to_string();
-    assert_ne!(child_participant_id, source_participant_id);
-
-    let fork_live_members = wait_for_live_world_member_count(
-        &substrate_home,
-        &orchestration_session_id,
-        2,
-        Duration::from_secs(5),
-    );
-    assert!(
-        fork_live_members.iter().any(|manifest| {
-            manifest.get("participant_id").and_then(Value::as_str)
-                == Some(child_participant_id.as_str())
-        }),
-        "fork must publish the authoritative live child before the source is stopped: {fork_live_members:?}"
-    );
-
-    let stop = send_internal_toolbox_world_dispatch_request(
-        &toolbox_path,
-        &serde_json::json!({
-            "request_id": "req_targeted_world_follow_up_stop_source",
-            "idempotency_key": "idem_targeted_world_follow_up_stop_source",
-            "orchestration_session_id": orchestration_session_id.clone(),
-            "caller_participant_id": orchestrator_participant_id.clone(),
-            "action": "stop_world_worker",
-            "mode": "retained",
-            "target_backend_id": "cli:codex-world",
-            "target_participant_id": source_participant_id.clone(),
-            "world_id": world_id.clone(),
-            "world_generation": world_generation,
-            "payload": {
-                "payload_kind": "worker_stop"
-            }
-        }),
-    );
-    assert_eq!(stop.get("ok").and_then(Value::as_bool), Some(true));
-    assert_eq!(
-        stop.pointer("/outcome/outcome_kind")
-            .and_then(Value::as_str),
-        Some("stop_world_worker")
-    );
-    assert_eq!(
-        stop.pointer("/outcome/target_participant_id")
-            .and_then(Value::as_str),
-        Some(source_participant_id.as_str())
-    );
-
-    let surviving_members = wait_for_live_world_member_count(
-        &substrate_home,
-        &orchestration_session_id,
-        1,
-        Duration::from_secs(5),
-    );
-    assert_eq!(
-        surviving_members[0]
-            .get("participant_id")
-            .and_then(Value::as_str),
-        Some(child_participant_id.as_str()),
-        "stopping the source must leave the retained fork child as the only live world member"
-    );
-
-    let member_dispatch_count_before_follow_up = {
-        let guard = records.lock().expect("lock records");
-        guard.member_dispatch_requests.len()
-    };
-
-    repl.send_line("::cli:codex-world second");
-    let submit_deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < submit_deadline
-        && member_turn_submits
-            .lock()
-            .expect("lock intercepted member turn submits")
-            .is_empty()
-    {
-        std::thread::sleep(Duration::from_millis(25));
-    }
+    repl.send_line(&format!("::{BACKEND} first"));
     repl.wait_for_output(
-        "targeted follow-up turn completed for cli:codex-world",
-        Duration::from_secs(3),
+        "world-scoped member session is ready via retained attached control ownership",
+        Duration::from_secs(180),
     )
-    .expect("typed submit route completion");
-
-    let guard = records.lock().expect("lock records");
+    .expect("the exact source became routable");
+    let source = read_c3_terminal_retained_member(&substrate_home, &session);
+    let source_id = source["registration"]["retained_participant_id"]
+        .as_str()
+        .expect("registered Fork source");
+    assert_eq!(source["registration"]["world_binding"], world);
+    assert_eq!(source["descriptor"]["descriptor"]["backend_id"], BACKEND);
+    let source_report: RetainedBootstrapCompletionV1 =
+        serde_json::from_value(source["completion"]["completion"].clone())
+            .expect("source's actual native bootstrap completion");
+    source_report
+        .validate()
+        .expect("source bootstrap commitment");
+    assert_eq!(source_report.observation().native_session_id, SOURCE_NATIVE);
+    let runtime = |participant: &str, run: &str| OrdinaryGatewayRuntimeIdentityV1::WorldWorker {
+        orchestration_session_id: session.clone(),
+        caller_participant_id: host_id.clone(),
+        participant_id: participant.into(),
+        backend_id: BACKEND.into(),
+        run_id: run.into(),
+        world_id: world_id.clone(),
+        world_generation: generation,
+    };
     assert_eq!(
-        guard.member_dispatch_requests.len(),
-        member_dispatch_count_before_follow_up,
-        "generic targeted follow-up must reuse the surviving retained child instead of relaunching the backend: {guard:#?}"
+        source_report.observation().runtime,
+        runtime(
+            source_id,
+            source["admission"]["bootstrap_run_id"].as_str().unwrap()
+        ),
     );
-    drop(guard);
+    let source_native = read_c3_live_fork_native_log(&native_log);
+    assert_eq!(source_native.len(), 1, "{source_native:#?}");
+    assert_eq!(source_native[0]["mode"], "start");
+    assert_eq!(source_native[0]["thread"], SOURCE_NATIVE);
+    assert_eq!(source_native[0]["prompt"], "first");
+    assert_eq!(source_native[0]["cgroup"], cgroup);
 
-    let intercepted_turns = member_turn_submits
-        .lock()
-        .expect("lock intercepted member turn submits");
-    let submit = intercepted_turns
-        .last()
-        .expect("member turn submit request");
-    assert_eq!(submit.orchestration_session_id, orchestration_session_id);
-    assert_eq!(submit.participant_id, child_participant_id);
+    let call = |request: Value| {
+        eprintln!(
+            "installed retained Fork fixture Toolbox {}",
+            request["action"]
+        );
+        let mut reader = start_internal_toolbox_world_dispatch_request(&toolbox, &request);
+        reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(300)))
+            .expect("bound genuine Toolbox request");
+        read_internal_toolbox_world_dispatch_result(&mut reader)
+    };
+    let fork = call(serde_json::json!({
+        "request_id": "req_targeted_world_follow_up_fork",
+        "action": "fork_world_worker",
+        "target_participant_id": source_id,
+        "payload": {
+            "payload_kind": "worker_fork",
+            "prompt": FORK_PROMPT,
+            "fork_reason": "cover same-backend follow-up reuse",
+            "fork_strategy": "exact_source_retained"
+        }
+    }));
+    assert_eq!(fork["ok"], true, "{fork:#?}");
+    let fork = &fork["outcome"];
+    assert_eq!(fork["outcome_kind"], "fork_world_worker");
+    assert_eq!(fork["source_participant_id"], source_id);
+    assert_eq!(fork["orchestrator_participant_id"], host_id);
+    assert_eq!(fork["orchestration_session_id"], session);
+    assert_eq!(fork["target_backend_id"], BACKEND);
+    assert_eq!(fork["world_id"], world_id);
+    assert_eq!(fork["world_generation"], generation);
+    let child_id = fork["child_participant_id"]
+        .as_str()
+        .expect("retained Fork child");
+    assert_ne!(source_id, child_id);
+
+    let registry_path =
+        substrate_home.join("authority-v1/retained-worker-admission-v1/registry-v1.json");
+    let fork_registry = read_c3_terminal_retained_json(&registry_path);
+    let forks = fork_registry["ordinary_forks_v1"]["body"]["records_by_session"][&session]
+        .as_object()
+        .expect("owned ordinary Fork admissions");
+    assert_eq!(forks.len(), 1, "{forks:#?}");
+    let child = &forks[child_id];
+    assert!(child["registration"].is_object(), "{child:#?}");
+    assert_eq!(child["activation"]["source_participant_id"], source_id);
+    assert_eq!(child["activation"]["retained_participant_id"], child_id);
+    assert_eq!(child["activation"]["target_world"], world);
+    let child_report: RetainedForkBootstrapCompletionV1 =
+        serde_json::from_value(child["completion"]["report"].clone())
+            .expect("child's actual native Fork completion");
+    child_report
+        .validate()
+        .expect("checked native Fork completion");
+    assert_eq!(child_report.observation().native_session_id, CHILD_NATIVE);
     assert_eq!(
-        submit.orchestrator_participant_id,
-        source_orchestrator_participant_id
+        child_report.provenance().source_native_session_id,
+        SOURCE_NATIVE
     );
-    assert_eq!(submit.backend_id, "cli:codex-world");
-    assert_eq!(submit.world_id, world_id);
-    assert_eq!(submit.world_generation, world_generation);
-    assert_eq!(submit.prompt, "second");
-    drop(intercepted_turns);
+    assert_eq!(
+        child_report.provenance().source_runtime,
+        source_report.observation().runtime
+    );
+    assert_eq!(
+        child_report.observation().runtime,
+        runtime(
+            child_id,
+            child["activation"]["bootstrap_run_id"].as_str().unwrap()
+        ),
+    );
 
+    let after_fork = read_c3_live_fork_native_log(&native_log);
+    assert_eq!(after_fork.len(), 2, "{after_fork:#?}");
+    assert_eq!(after_fork[0], source_native[0]);
+    assert_eq!(after_fork[1]["mode"], "fork");
+    assert_eq!(after_fork[1]["source_thread"], SOURCE_NATIVE);
+    assert_eq!(after_fork[1]["thread"], CHILD_NATIVE);
+    assert_eq!(after_fork[1]["prompt"], FORK_PROMPT);
+    assert_eq!(after_fork[1]["cgroup"], cgroup);
+    assert_eq!(after_fork[1]["home"], source_native[0]["home"]);
+    assert_ne!(after_fork[1]["state"], source_native[0]["state"]);
+
+    let stop = call(serde_json::json!({
+        "request_id": "req_targeted_world_follow_up_stop_source",
+        "action": "stop_world_worker",
+        "target_participant_id": source_id,
+        "payload": {"payload_kind": "worker_stop"}
+    }));
+    assert_eq!(stop["ok"], true, "{stop:#?}");
+    assert_eq!(stop["outcome"]["outcome_kind"], "stop_world_worker");
+    assert_eq!(stop["outcome"]["target_participant_id"], source_id);
+    assert_eq!(stop["outcome"]["world_id"], world_id);
+    assert_eq!(stop["outcome"]["world_generation"], generation);
+    let closed = read_c3_terminal_retained_json(&registry_path);
+    let stops = closed["ordinary_stops_v1"]["body"]["records_by_session"][&session]
+        .as_object()
+        .expect("owned Stop records");
+    assert_eq!(
+        stops.len(),
+        1,
+        "only the original source closes: {stops:#?}"
+    );
+    let stopped = &stops[source_id];
+    let stop_request: OrdinaryRetainedWorkerStopRequestV1 =
+        serde_json::from_value(stopped["request"].clone()).expect("exact source Stop request");
+    let stop_ack: OrdinaryRetainedWorkerStopAcknowledgmentV1 =
+        serde_json::from_value(stopped["acknowledgment"].clone())
+            .expect("source has checked service retirement acknowledgment");
+    stop_ack
+        .validate(&stop_request)
+        .expect("Stop acknowledgment commitment");
+    assert_eq!(stop_request.target_participant_id, source_id);
+    assert_eq!(stop_request.world_id, world_id);
+    assert_eq!(stop_request.world_generation, generation);
+    assert_eq!(read_c3_live_fork_native_log(&native_log), after_fork);
+
+    let prompt_count = repl.output_string().matches("substrate> ").count();
+    repl.send_line(&format!("::{BACKEND} second"));
+    repl.wait_for_output(CONTINUE_OUTPUT, Duration::from_secs(180))
+        .expect("terminal Continue surfaced the surviving child's native reply");
+    wait_for_c3_terminal_member_prompt(repl, prompt_count);
+    let turns = read_c3_live_fork_native_log(&native_log);
+    assert_eq!(
+        turns.len(),
+        3,
+        "no third retained launch or resend: {turns:#?}"
+    );
+    assert_eq!(&turns[..2], &after_fork);
+    assert_eq!(turns[2]["mode"], "resume");
+    assert_eq!(turns[2]["thread"], CHILD_NATIVE);
+    assert_eq!(turns[2]["prompt"], "second");
+    assert_eq!(turns[2]["cgroup"], cgroup);
+    assert_eq!(turns[2]["home"], after_fork[1]["home"]);
+    assert_eq!(turns[2]["state"], after_fork[1]["state"]);
+
+    let root = read_repl_authority_root(&substrate_home);
+    let (current_session, authority) = single_repl_session_authority(&root);
+    assert_eq!(current_session, session);
+    assert_eq!(authority["active_authoritative_participant_id"], host_id);
+    assert_eq!(authority["lifecycle_posture"]["kind"], "ActiveAttached");
+    assert_eq!(authority["world_binding"], world);
+    assert_eq!(
+        authority["authoritative_participant_lineage"],
+        serde_json::json!([host_id, source_id, child_id])
+    );
+    let registrations = root["retained_worker_registration_journal"]
+        .as_object()
+        .unwrap();
+    assert_eq!(
+        registrations.len(),
+        2,
+        "original source and surviving child only"
+    );
+    assert!(registrations.values().any(|row| {
+        row["retained_participant_id"] == child_id
+            && row["registration_id"] == child["registration"]["registration_id"]
+            && row["world_binding"] == world
+    }));
+    let inputs = root["repl_terminal_world_inputs"].as_object().unwrap();
+    assert_eq!(
+        inputs.len(),
+        2,
+        "one initial terminal Spawn and one terminal Continue"
+    );
+    let (request_id, continuation) = inputs
+        .iter()
+        .find(|(_, input)| input["operation"]["kind"] == "continue")
+        .expect("terminal Continue origin");
+    assert_eq!(continuation["operation"]["participant_id"], child_id);
+    assert_eq!(continuation["target_backend_id"], BACKEND);
+    assert_eq!(continuation["world"], world);
+    assert_eq!(
+        continuation["prompt_sha256"],
+        format!("{:x}", Sha256::digest(b"second"))
+    );
+    assert_c3_terminal_retained_receipt(
+        &substrate_home,
+        &host_id,
+        child_id,
+        request_id,
+        continuation,
+    );
+    assert_eq!(
+        read_c3_terminal_retained_json(&registry_path)["ordinary_stops_v1"],
+        closed["ordinary_stops_v1"],
+        "the acknowledged original Stop remains durable after child Continue"
+    );
+
+    let mut repl = repl_owner.0.take().expect("retained Fork REPL");
     repl.send_line("exit");
-    let (_code, _out) = repl.shutdown_graceful(Duration::from_secs(3));
-    proxy_shutdown.store(true, Ordering::SeqCst);
-    proxy_thread
-        .join()
-        .expect("join member turn intercept proxy");
+    let (exit, output) = repl.shutdown_graceful(Duration::from_secs(20));
+    assert_eq!(exit, 0, "{output}");
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn read_c3_live_fork_native_log(path: &Path) -> Vec<Value> {
+    fs::read_to_string(path)
+        .expect("physical native Fork/Continue log")
+        .lines()
+        .map(|row| serde_json::from_str(row).expect("native Fork/Continue observation"))
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn write_c3_live_fork_member(
+    root: &Path,
+    native_log: &Path,
+    source: &str,
+    child: &str,
+    fork_prompt: &str,
+    continue_output: &str,
+) -> PathBuf {
+    let binary = root.join("c3-live-fork-native-codex");
+    let script = r#"#!/usr/bin/python3
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+
+args = sys.argv[1:]
+if args and args[0] in ("--version", "--help", "features"):
+    print({"--version": "codex-cli 0.88.0",
+           "--help": "Usage: --add-dir --allow-dangerously-skip-permissions",
+           "features": '{"features":["add_dir"]}'}[args[0]])
+    raise SystemExit(0)
+
+source_id = __SOURCE__
+child_id = __CHILD__
+fork_prompt = __FORK_PROMPT__
+reply = __CONTINUE_OUTPUT__
+home = Path(os.environ["CODEX_HOME"])
+native_log = Path(__LOG__)
+source_history = home / "c3-native-fork-source.json"
+child_history = home / "c3-native-fork-child.json"
+
+def emit(event):
+    print(json.dumps(event), flush=True)
+
+def inode(path):
+    info = path.stat()
+    return [info.st_dev, info.st_ino]
+
+def record(mode, thread, prompt, history, **extra):
+    data = dict(mode=mode, thread=thread, prompt=prompt, home=inode(home),
+                state=inode(history), cgroup=Path("/proc/self/cgroup").read_text().strip(), **extra)
+    with native_log.open("a") as output:
+        output.write(json.dumps(data) + "\n")
+
+def fork_server():
+    source_bytes = source_history.read_bytes()
+    original = json.loads(source_bytes)
+    assert original == {"thread": source_id, "prompt": "first"}
+    claimed = False
+    for line in sys.stdin:
+        request = json.loads(line)
+        method = request.get("method")
+        params = request.get("params", {})
+        if method == "initialize":
+            result = {"ready": True}
+        elif method == "thread/fork":
+            assert not claimed and params["threadId"] == source_id
+            assert params["persistExtendedHistory"] is True
+            assert params["cwd"] == os.getcwd()
+            assert "model" not in params and "addDirs" not in params
+            claimed = True
+            with child_history.open("x") as file:
+                json.dump(dict(thread=child_id, source_digest=hashlib.sha256(source_bytes).hexdigest(),
+                               turns=0), file)
+            result = {"thread": {"id": child_id}}
+        elif method == "turn/start":
+            assert claimed and params["threadId"] == child_id and params["cwd"] == os.getcwd()
+            assert [item["text"] for item in params["input"]] == [fork_prompt]
+            state = json.loads(child_history.read_text())
+            assert state["turns"] == 0
+            emit(dict(jsonrpc="2.0", method="turn/started",
+                      params=dict(threadId=child_id, turn=dict(id="c3-child-turn-1"))))
+            state["turns"] = 1
+            child_history.write_text(json.dumps(state))
+            record("fork", child_id, fork_prompt, child_history, source_thread=source_id)
+            assert source_history.read_bytes() == source_bytes
+            emit(dict(jsonrpc="2.0", method="turn/completed",
+                      params=dict(threadId=child_id, turn=dict(id="c3-child-turn-1", status="completed"))))
+            result = {"turn": {"id": "c3-child-turn-1", "status": "completed"}}
+        elif method == "shutdown":
+            result = {}
+        elif method == "exit":
+            return
+        else:
+            continue
+        emit(dict(jsonrpc="2.0", id=request["id"], result=result))
+
+if args == ["app-server"]:
+    fork_server()
+    raise SystemExit(0)
+
+prompt = sys.stdin.read().removesuffix("\n")
+if "resume" not in args:
+    assert prompt == "first"
+    with source_history.open("x") as file:
+        json.dump({"thread": source_id, "prompt": prompt}, file)
+    record("start", source_id, prompt, source_history)
+    emit({"type": "thread.started", "thread_id": source_id})
+    emit({"type": "turn.started", "thread_id": source_id, "turn_id": "c3-source-turn-1"})
+    emit({"type": "turn.completed", "thread_id": source_id, "turn_id": "c3-source-turn-1"})
+else:
+    assert args[args.index("resume") + 1] == child_id and prompt == "second"
+    state = json.loads(child_history.read_text())
+    assert state["thread"] == child_id and state["turns"] == 1
+    assert state["source_digest"] == hashlib.sha256(source_history.read_bytes()).hexdigest()
+    state["turns"] = 2
+    child_history.write_text(json.dumps(state))
+    record("resume", child_id, prompt, child_history)
+    emit({"type": "thread.resumed", "thread_id": child_id})
+    emit({"type": "turn.started", "thread_id": child_id, "turn_id": "c3-child-turn-2"})
+    emit({"type": "item.completed", "thread_id": child_id, "turn_id": "c3-child-turn-2",
+          "item_id": "c3-child-reply", "status": "completed", "item_type": "agent_message",
+          "content": {"text": reply}})
+    emit({"type": "turn.completed", "thread_id": child_id, "turn_id": "c3-child-turn-2",
+          "last_item_id": "c3-child-reply"})
+"#;
+    let quote = |value: &str| serde_json::to_string(value).expect("quote synthetic native fixture");
+    fs::write(
+        &binary,
+        script
+            .replace("__SOURCE__", &quote(source))
+            .replace("__CHILD__", &quote(child))
+            .replace("__FORK_PROMPT__", &quote(fork_prompt))
+            .replace("__CONTINUE_OUTPUT__", &quote(continue_output))
+            .replace("__LOG__", &quote(&native_log.to_string_lossy())),
+    )
+    .expect("write kernel-backed Fork native fixture");
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))
+        .expect("make Fork native fixture executable");
+    binary
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn c3_targeted_world_turn_uses_typed_submit_route_without_relaunching_member() {
+    assert_installed_repl_terminal_retained_continuation(
+        "substrate-c3-targeted-world-submit-",
+        true,
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn assert_installed_repl_terminal_retained_continuation(
+    prefix: &str,
+    exclude_internal_continue: bool,
+) {
+    use sha2::{Digest, Sha256};
+    use transport_api_types::{OrdinaryGatewayRuntimeIdentityV1, RetainedBootstrapCompletionV1};
+
+    struct ScopedTerminalWorldRepl(Option<PtyRepl>);
+    impl Drop for ScopedTerminalWorldRepl {
+        fn drop(&mut self) {
+            if let Some(repl) = self.0.take() {
+                let _ = repl.shutdown();
+            }
+        }
+    }
+
+    const BACKEND: &str = "cli:codex-world";
+    const HOST_BACKEND: &str = "cli:claude_code-host";
+    const NATIVE_SESSION: &str = "c3-repl-typed-member-thread";
+    const CONTINUE_OUTPUT: &str = "C3_WORLD_TYPED_CONTINUE_COMPLETED";
+
+    let temp = repl_fixture_dir(prefix);
+    let home = temp.path().join("home");
+    let substrate_home = home.join(".substrate");
+    let project = temp.path().join("project");
+    fs::create_dir_all(&project).expect("create terminal retained workspace");
+    fs::create_dir_all(&substrate_home).expect("create terminal retained authority home");
+    fs::write(substrate_home.join("trace.jsonl"), "").expect("seed trace");
+    write_profile(&project);
+    let host = write_fake_claude_script(temp.path());
+    let attempts = project.join("terminal-retained-native-attempts");
+    let member = write_c3_terminal_retained_native_member(
+        temp.path(),
+        &attempts,
+        NATIVE_SESSION,
+        CONTINUE_OUTPUT,
+    );
+    write_orchestrator_and_exact_world_member_runtime_world_config(
+        &substrate_home,
+        &host,
+        &member,
+        "codex-world",
+        "codex",
+        "auto_restart",
+    );
+    if exclude_internal_continue {
+        write_member_runtime_policy_with_world_dispatch(
+            &substrate_home,
+            WorldDispatchPolicyArgs {
+                require_world: true,
+                member_backend_id: BACKEND,
+                enabled: true,
+                allowed_backends: &[BACKEND],
+                allowed_actions: &["spawn_world_worker", "fork_world_worker"],
+                allowed_modes: &["retained"],
+                max_live_retained_workers: 8,
+                control_directives_allowed: false,
+                progress_acks_allowed: false,
+                fork_commands_allowed: false,
+            },
+        );
+    }
+    admit_native_host_fixture(&substrate_home, &[HOST_BACKEND, BACKEND]);
+
+    let mut scoped_repl = ScopedTerminalWorldRepl(Some(PtyRepl::spawn(
+        &project,
+        &home,
+        &substrate_home,
+        Path::new("/run/substrate.sock"),
+        &[],
+        &["--world"],
+    )));
+    let repl = scoped_repl
+        .0
+        .as_mut()
+        .expect("installed terminal World REPL");
+    repl.wait_for_output("Substrate v", Duration::from_secs(20))
+        .expect("installed REPL banner");
+    repl.wait_for_prompt(Duration::from_secs(3))
+        .expect("initial REPL prompt");
+    let prompt_count = repl.output_string().matches("substrate> ").count();
+    repl.send_line("printf 'C3_TERMINAL_MEMBER_WORLD='; /bin/cat /proc/self/cgroup");
+    repl.wait_for_output(
+        "C3_TERMINAL_MEMBER_WORLD=0::/substrate/",
+        Duration::from_secs(15),
+    )
+    .expect("real REPL World executed the kernel probe");
+    wait_for_c3_terminal_member_prompt(repl, prompt_count);
+    launch_host_runtime_via_targeted_turn(repl, HOST_BACKEND);
+    let session_id = load_single_orchestration_session_id(&substrate_home);
+    let (host_id, world_id, generation) =
+        repl_world_bound_host_caller(&substrate_home, &session_id, HOST_BACKEND);
+    let cgroup = format!("0::/substrate/{world_id}");
+    let world = serde_json::json!({"world_id": world_id, "world_generation": generation});
+    assert!(repl
+        .output_string()
+        .contains(&format!("C3_TERMINAL_MEMBER_WORLD={cgroup}")));
+    assert!(
+        !attempts.exists(),
+        "Host and PTY startup must not launch the World member"
+    );
+
+    repl.send_line(&format!("::{BACKEND} first"));
+    repl.wait_for_output(
+        "world-scoped member session is ready via retained attached control ownership",
+        Duration::from_secs(180),
+    )
+    .expect("exact first terminal World prompt became a routable retained member");
+    let first = read_c3_terminal_retained_member(&substrate_home, &session_id);
+    let registration = &first["registration"];
+    let participant = registration["retained_participant_id"]
+        .as_str()
+        .expect("exact retained participant");
+    let spawn_request = registration["issuer_request_id"]
+        .as_str()
+        .expect("retained authority registration request")
+        .strip_prefix("retained-worker-registration:")
+        .expect("retained registration must identify the original Spawn request");
+    let root = read_repl_authority_root(&substrate_home);
+    let origins = root["repl_terminal_world_inputs"]
+        .as_object()
+        .expect("terminal input ledger");
+    assert_eq!(origins.len(), 1, "{origins:#?}");
+    let spawn = origins
+        .get(spawn_request)
+        .unwrap_or_else(|| panic!("missing terminal Spawn request {spawn_request}: {origins:#?}"));
+    assert_eq!(spawn["operation"]["kind"], "spawn");
+    assert_eq!(spawn["session_id"], session_id);
+    assert_eq!(spawn["target_backend_id"], BACKEND);
+    assert_eq!(spawn["world"], world);
+    assert_eq!(
+        spawn["prompt_sha256"],
+        format!("{:x}", Sha256::digest(b"first"))
+    );
+    assert_eq!(registration["world_binding"], world);
+
+    let descriptor = &first["descriptor"]["descriptor"];
+    assert_eq!(descriptor["agent_id"], "codex-world");
+    assert_eq!(descriptor["backend_id"], BACKEND);
+    assert_eq!(descriptor["backend_kind"]["kind"], "Codex");
+    assert_eq!(descriptor["execution_scope"]["kind"], "World");
+    assert_eq!(descriptor["protocol"], "substrate.agent.session");
+    assert_eq!(descriptor["binary_path"], TEST_CODEX_WORLD_GUEST_ENTRYPOINT);
+    let admission = &first["admission"];
+    assert_eq!(admission["state"]["state"], "routable");
+    assert_eq!(admission["issuer_request_id"], spawn_request);
+    assert_eq!(admission["backend_id"], BACKEND);
+    assert_eq!(admission["retained_participant_id"], participant);
+    assert_eq!(admission["world_binding"], world);
+    let bootstrap_run = admission["bootstrap_run_id"]
+        .as_str()
+        .expect("bootstrap run");
+    let completion: RetainedBootstrapCompletionV1 =
+        serde_json::from_value(first["completion"]["completion"].clone())
+            .expect("typed retained bootstrap completion");
+    completion
+        .validate()
+        .expect("valid retained bootstrap completion");
+    assert_eq!(completion.observation().native_session_id, NATIVE_SESSION);
+    assert_eq!(
+        completion.observation().runtime,
+        OrdinaryGatewayRuntimeIdentityV1::WorldWorker {
+            orchestration_session_id: session_id.clone(),
+            caller_participant_id: host_id.clone(),
+            participant_id: participant.to_owned(),
+            backend_id: BACKEND.into(),
+            run_id: bootstrap_run.to_owned(),
+            world_id: world_id.clone(),
+            world_generation: generation,
+        }
+    );
+    let first_native = fs::read_to_string(&attempts).expect("first native dispatch observation");
+    let first_line: Vec<_> = first_native.trim_end().split('\t').collect();
+    assert_eq!(first_line.len(), 4, "{first_native:?}");
+    assert_eq!(&first_line[..3], &["start", "first", cgroup.as_str()]);
+    assert!(!first_line[3].is_empty(), "native history inode is missing");
+
+    let prompt_count = repl.output_string().matches("substrate> ").count();
+    repl.send_line(&format!("::{BACKEND} second"));
+    repl.wait_for_output(CONTINUE_OUTPUT, Duration::from_secs(180))
+        .expect("typed installed Continue must surface the real native reply");
+    wait_for_c3_terminal_member_prompt(repl, prompt_count);
+    assert_eq!(
+        fs::read_to_string(&attempts).expect("read both exact native prompt attempts"),
+        format!(
+            "{first_native}resume\tsecond\t{cgroup}\t{}\n",
+            first_line[3]
+        ),
+        "Continue must resume once inside the same World and existing native history"
+    );
+
+    let latest = read_repl_authority_root(&substrate_home);
+    let (latest_session, authority) = single_repl_session_authority(&latest);
+    assert_eq!(latest_session, session_id);
+    assert_eq!(authority["active_authoritative_participant_id"], host_id);
+    assert_eq!(authority["lifecycle_posture"]["kind"], "ActiveAttached");
+    assert_eq!(authority["world_binding"], world);
+    assert_eq!(
+        authority["authoritative_participant_lineage"],
+        serde_json::json!([host_id, participant])
+    );
+    assert_eq!(
+        read_c3_terminal_retained_member(&substrate_home, &session_id),
+        first,
+        "Continue must keep the same registration, alias, native resume and original bootstrap"
+    );
+    let origins = latest["repl_terminal_world_inputs"]
+        .as_object()
+        .expect("terminal input ledger");
+    assert_eq!(origins.len(), 2, "{origins:#?}");
+    assert_eq!(&origins[spawn_request], spawn);
+    let (continue_id, continuation) = origins
+        .iter()
+        .find(|(_, input)| input["operation"]["kind"] == "continue")
+        .expect("exact terminal Continue origin");
+    assert_eq!(continuation["operation"]["participant_id"], participant);
+    assert_eq!(continuation["session_id"], session_id);
+    assert_eq!(continuation["target_backend_id"], BACKEND);
+    assert_eq!(continuation["world"], world);
+    assert_eq!(
+        continuation["producer_nonce_sha256"],
+        spawn["producer_nonce_sha256"]
+    );
+    assert_eq!(
+        continuation["prompt_sha256"],
+        format!("{:x}", Sha256::digest(b"second"))
+    );
+    assert_ne!(continuation["command_id"], spawn["command_id"]);
+    assert!(
+        !temp.path().join("fake-claude-toolbox-endpoint").exists(),
+        "the terminal World turn must not use the private Toolbox surface"
+    );
+    assert_c3_terminal_retained_receipt(
+        &substrate_home,
+        &host_id,
+        participant,
+        continue_id,
+        continuation,
+    );
+
+    let mut repl = scoped_repl.0.take().expect("installed terminal World REPL");
+    repl.send_line("exit");
+    let (code, output) = repl.shutdown_graceful(Duration::from_secs(20));
+    assert_eq!(code, 0, "{output}");
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_c3_terminal_member_prompt(repl: &PtyRepl, previous_count: usize) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let output = repl.output_string();
+        if output.matches("substrate> ").count() > previous_count {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "REPL prompt did not return: {output}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn write_c3_terminal_retained_native_member(
+    temp: &Path,
+    attempts: &Path,
+    session: &str,
+    output: &str,
+) -> PathBuf {
+    let path = temp.join("c3-terminal-retained-codex");
+    let script = r#"#!/bin/sh
+set -eu
+case "${1-}" in
+    --version) printf 'codex-cli 0.88.0\n'; exit 0 ;;
+    --help) printf 'Usage: --add-dir --allow-dangerously-skip-permissions\n'; exit 0 ;;
+    features) printf '{"features":["add_dir"]}\n'; exit 0 ;;
+esac
+mode=start
+matched_session=no
+for arg in "$@"; do
+    case "$arg" in
+        resume) mode=resume ;;
+        __NATIVE_SESSION__) matched_session=yes ;;
+    esac
+done
+prompt=$(cat)
+cgroup=$(cat /proc/self/cgroup)
+history=$(/usr/bin/stat -Lc '%d:%i' "$CODEX_HOME")
+printf '%s\t%s\t%s\t%s\n' "$mode" "$prompt" "$cgroup" "$history" >> __ATTEMPTS__
+case "$mode:$prompt:$matched_session" in
+    start:first:no) thread_event=thread.started; turn_id=turn-1 ;;
+    resume:second:yes) thread_event=thread.resumed; turn_id=turn-2 ;;
+    *) exit 31 ;;
+esac
+printf '{"type":"%s","thread_id":"__NATIVE_SESSION__"}\n' "$thread_event"
+printf '{"type":"turn.started","thread_id":"__NATIVE_SESSION__","turn_id":"%s"}\n' "$turn_id"
+if [ "$mode" = resume ]; then
+    printf '{"type":"item.completed","thread_id":"__NATIVE_SESSION__","turn_id":"turn-2","item_id":"msg-2","status":"completed","item_type":"agent_message","content":{"text":"__CONTINUE_OUTPUT__"}}\n'
+    printf '{"type":"turn.completed","thread_id":"__NATIVE_SESSION__","turn_id":"turn-2","last_item_id":"msg-2"}\n'
+else
+    printf '{"type":"turn.completed","thread_id":"__NATIVE_SESSION__","turn_id":"turn-1"}\n'
+fi
+"#;
+    let attempts = format!(
+        "'{}'",
+        attempts.display().to_string().replace('\'', "'\\''")
+    );
+    fs::write(
+        &path,
+        script
+            .replace("__ATTEMPTS__", &attempts)
+            .replace("__NATIVE_SESSION__", session)
+            .replace("__CONTINUE_OUTPUT__", output),
+    )
+    .expect("write terminal retained native fixture");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+        .expect("make terminal retained native fixture executable");
+    path
+}
+
+#[cfg(target_os = "linux")]
+fn read_c3_terminal_retained_member(substrate_home: &Path, session_id: &str) -> Value {
+    let root = read_repl_authority_root(substrate_home);
+    let registrations = root["retained_worker_registration_journal"]
+        .as_object()
+        .expect("retained worker registrations");
+    assert_eq!(registrations.len(), 1, "{registrations:#?}");
+    let registration = registrations
+        .values()
+        .next()
+        .expect("one retained registration");
+    let participant = registration["retained_participant_id"]
+        .as_str()
+        .expect("registered participant");
+    assert_eq!(registration["orchestration_session_id"], session_id);
+    let (_, authority) = single_repl_session_authority(&root);
+    assert_eq!(
+        authority["retained_worker_refs"],
+        serde_json::json!([registration["retained_worker_ref"]])
+    );
+    let read_object = |kind: &str, reference: &Value| -> Value {
+        let version = reference["schema_version"]
+            .as_u64()
+            .expect("retained object schema");
+        let object = reference["ref_id"]
+            .as_str()
+            .expect("retained object reference");
+        read_c3_terminal_retained_json(&substrate_home.join(format!(
+            "authority-v1/objects/{kind}/v{version}/{object}.obj"
+        )))
+    };
+    let registry = wait_for_repl_retained_completion(substrate_home, session_id, participant);
+    let admissions = registry["records_by_session"][session_id]
+        .as_object()
+        .expect("session's retained admissions");
+    assert_eq!(admissions.len(), 1, "{admissions:#?}");
+    let admission = &admissions[participant];
+    let completions = registry["native_lifecycle_v1"]["body"]["completions_by_session"][session_id]
+        .as_object()
+        .expect("native initial completion records");
+    assert_eq!(completions.len(), 1, "{completions:#?}");
+    let completion = &completions[participant];
+    assert_eq!(
+        completion["registration"],
+        admission["state"]["registration"]
+    );
+    assert_eq!(
+        admission["state"]["registration"]["registration_id"],
+        registration["registration_id"]
+    );
+    assert_eq!(
+        admission["state"]["registration"]["retained_worker_ref"],
+        registration["retained_worker_ref"]
+    );
+    let descriptor = read_object("agent-descriptor", &registration["descriptor_ref"]);
+    let resume = read_object("resume-handle", &registration["resume_handle_ref"]);
+    assert_eq!(resume["participant_id"], participant);
+    assert_eq!(resume["orchestration_session_id"], session_id);
+    assert_eq!(resume["backend_id"], descriptor["descriptor"]["backend_id"]);
+    serde_json::json!({
+        "registration": registration,
+        "descriptor": descriptor,
+        "resume": resume,
+        "admission": admission,
+        "completion": completion,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn read_c3_terminal_retained_json(path: &Path) -> Value {
+    let bytes = fs::read(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    serde_json::from_slice(&bytes)
+        .unwrap_or_else(|error| panic!("parse {}: {error}", path.display()))
+}
+
+#[cfg(target_os = "linux")]
+fn assert_c3_terminal_retained_receipt(
+    substrate_home: &Path,
+    host_id: &str,
+    participant: &str,
+    request_id: &str,
+    continuation: &Value,
+) {
+    let session_id = continuation["session_id"]
+        .as_str()
+        .expect("Continue session ID");
+    let backend = continuation["target_backend_id"]
+        .as_str()
+        .expect("Continue backend");
+    let world = &continuation["world"];
+    let registry = read_c3_terminal_retained_json(
+        &substrate_home.join("run/agent-hub/world-work-receipt-registry-v1.json"),
+    );
+    let session = &registry["sessions_by_id"][session_id];
+    let proposals = session["proposals_by_request_id"]
+        .as_object()
+        .expect("B1 retained proposals");
+    assert_eq!(proposals.len(), 1, "{proposals:#?}");
+    let entry = &proposals[request_id];
+    assert_eq!(entry["kind"], "OrdinaryRetainedTurnV3");
+    let proposal = &entry["proposal"];
+    let submission = &proposal["submission_identity"];
+    assert_eq!(submission["kind"], "RetainedTurn");
+    let submission = &submission["value"];
+    assert!(submission["canonical_member_turn_submit_request_sha256"]
+        .as_str()
+        .is_some_and(|hash| hash.len() == 64));
+    let dispatch = &submission["validated_dispatch_request"];
+    assert_eq!(dispatch["request_id"], request_id);
+    let command_id = continuation["command_id"]
+        .as_str()
+        .expect("Continue command UUID");
+    assert_eq!(request_id, format!("repl-terminal-{command_id}"));
+    assert_eq!(
+        dispatch["idempotency_key"],
+        format!("repl-terminal-input-{command_id}")
+    );
+    assert_eq!(dispatch["action"]["kind"], "ContinueWorldWorker");
+    assert_eq!(dispatch["mode"]["kind"], "Retained");
+    assert_eq!(dispatch["target_backend_id"], backend);
+    assert_eq!(dispatch["target_participant_id"], participant);
+    assert_eq!(dispatch["payload"]["kind"], "WorkerContinue");
+    assert_eq!(dispatch["payload"]["value"]["prompt"], "second");
+    assert!(dispatch["payload"]["value"]["thread_id"].is_null());
+    assert!(dispatch["dispatch_policy_narrowing"].is_null());
+
+    let accepted = session["records_by_acceptance_record_id"]
+        .as_object()
+        .expect("accepted B1 retained turns");
+    assert_eq!(accepted.len(), 1, "{accepted:#?}");
+    let (acceptance_id, receipt) = accepted.iter().next().expect("one accepted typed Continue");
+    assert_eq!(receipt["acceptance_record_id"], *acceptance_id);
+    assert_eq!(
+        proposal["acceptance_context"]["proposed_acceptance_record_id"],
+        *acceptance_id
+    );
+    assert_eq!(receipt["request_id"], request_id);
+    assert_eq!(receipt["orchestration_session_id"], session_id);
+    assert_eq!(receipt["caller_participant_id"], host_id);
+    assert_eq!(receipt["caller_backend_id"], "cli:claude_code-host");
+    assert_eq!(receipt["target_backend_id"], backend);
+    assert_eq!(receipt["world_id"], world["world_id"]);
+    assert_eq!(receipt["world_generation"], world["world_generation"]);
+    let work = &receipt["work_identity"];
+    assert_eq!(work["kind"], "retained_turn");
+    assert_eq!(work["value"]["target_participant_id"], participant);
+    assert_eq!(work["value"]["active_run_id"], request_id);
+    let runtime = &receipt["runtime_acceptance"];
+    assert_eq!(runtime["retained_participant_id"], participant);
+    assert_eq!(runtime["active_run_id"], request_id);
+    assert_eq!(
+        runtime["message_id"],
+        proposal["acceptance_context"]["message_id"]
+    );
+    assert_eq!(runtime["message_id"], work["value"]["message_id"]);
+    assert_eq!(runtime["acceptance_record_id"], *acceptance_id);
+
+    let supervisor_path =
+        substrate_home.join("run/agent-hub/world-work-execution-supervisor-v1.json");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let supervisor = loop {
+        let state = read_c3_terminal_retained_json(&supervisor_path);
+        let run = &state["executions_by_acceptance_record_id"][acceptance_id];
+        assert!(run["interruption"].is_null(), "{run:#?}");
+        if !run["terminal"].is_null() {
+            break state;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no durable terminal observation: {run:#?}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let executions = supervisor["executions_by_acceptance_record_id"]
+        .as_object()
+        .expect("durable Continue supervisor executions");
+    assert_eq!(executions.len(), 1, "{executions:#?}");
+    let execution = &executions[acceptance_id];
+    assert_eq!(execution["claim"]["work_identity"], *work);
+    assert_eq!(execution["claim"]["stream_id"], runtime["stream_id"]);
+    assert_eq!(
+        execution["claim"]["acceptance_frame_sequence"],
+        runtime["frame_sequence"]
+    );
+    assert!(execution["interruption"].is_null(), "{execution:#?}");
+    let terminal = &execution["terminal"];
+    assert_eq!(terminal["exit_code"], 0, "{terminal:#?}");
+    assert_eq!(
+        terminal["frame_identity"]["stream_id"],
+        runtime["stream_id"]
+    );
+    assert_eq!(
+        terminal["event_identity"]["event_id"],
+        terminal["terminal_identity"]["terminal_event_id"]
+    );
+    assert_eq!(
+        terminal["event_identity"]["event_sequence"],
+        terminal["terminal_identity"]["terminal_event_sequence"]
+    );
+    let terminal_frame = terminal["frame_identity"]["frame_sequence"]
+        .as_u64()
+        .expect("terminal frame sequence");
+    assert!(
+        terminal_frame
+            > runtime["frame_sequence"]
+                .as_u64()
+                .expect("accepted frame sequence")
+    );
+}
+
+#[cfg(target_os = "macos")]
 #[test]
 #[serial]
 fn c3_targeted_world_turn_uses_typed_submit_route_without_relaunching_member() {
@@ -4436,204 +5182,437 @@ fn c3_internal_toolbox_rejects_raw_world_dispatch_requests_on_runtime_endpoint()
 }
 
 #[cfg(target_os = "linux")]
+struct ScopedLiveTaskRepl(Option<PtyRepl>);
+
+#[cfg(target_os = "linux")]
+impl Drop for ScopedLiveTaskRepl {
+    fn drop(&mut self) {
+        if let Some(repl) = self.0.take() {
+            let _ = repl.shutdown();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct LiveWorldTaskFixture {
+    repl: ScopedLiveTaskRepl,
+    _temp: TempDir,
+    substrate_home: PathBuf,
+    toolbox_path: PathBuf,
+    release: PathBuf,
+    session_id: String,
+    host_participant_id: String,
+    world_id: String,
+    world_generation: u64,
+    sibling_pid: u32,
+    native_pid: u32,
+    task_run_id: String,
+    acceptance_record_id: String,
+    stream_id: String,
+    run_reader: BufReader<UnixStream>,
+}
+
+#[cfg(target_os = "linux")]
+impl LiveWorldTaskFixture {
+    fn start(prefix: &str, request_id: &str, prompt: &str, follow_up_action: &str) -> Self {
+        let temp = repl_fixture_dir(prefix);
+        let home = temp.path().join("home");
+        let project = temp.path().join("project");
+        let substrate_home = home.join(".substrate");
+        fs::create_dir_all(&project).expect("create workspace");
+        fs::create_dir_all(&substrate_home).expect("create SUBSTRATE_HOME");
+        fs::write(substrate_home.join("trace.jsonl"), "").expect("seed trace");
+        write_profile(&project);
+        let fake_orchestrator = write_fake_claude_script(temp.path());
+        let native_receipt = project.join("live-task-native-receipt");
+        let release = project.join("live-task-release");
+        let fake_member = write_live_world_task_codex(temp.path(), &native_receipt, &release);
+        write_orchestrator_and_world_member_runtime_world_config_with_toolbox(
+            &substrate_home,
+            &fake_orchestrator,
+            &fake_member,
+            "auto_restart",
+        );
+        write_member_runtime_policy_with_world_dispatch(
+            &substrate_home,
+            WorldDispatchPolicyArgs {
+                require_world: true,
+                member_backend_id: "cli:codex-world",
+                enabled: true,
+                allowed_backends: &["cli:codex-world"],
+                allowed_actions: &["run_world_task", follow_up_action],
+                allowed_modes: &["ephemeral"],
+                max_live_retained_workers: 8,
+                control_directives_allowed: false,
+                progress_acks_allowed: false,
+                fork_commands_allowed: false,
+            },
+        );
+        admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
+
+        let mut scoped_repl = ScopedLiveTaskRepl(Some(PtyRepl::spawn(
+            &project,
+            &home,
+            &substrate_home,
+            Path::new("/run/substrate.sock"),
+            &[],
+            &["--world"],
+        )));
+        let repl = scoped_repl.0.as_mut().expect("live Task REPL");
+        repl.wait_for_output("Substrate v", Duration::from_secs(20))
+            .expect("banner");
+        repl.wait_for_prompt(Duration::from_secs(2))
+            .expect("initial prompt");
+        let prompt_count = repl.output_string().matches("substrate> ").count();
+        repl.send_line(
+            "/usr/bin/nohup /usr/bin/setsid /bin/sleep 1800 </dev/null >/dev/null 2>&1 & sibling=$!; for try in {1..20}; do [ \"$(/bin/cat /proc/$sibling/comm)\" = sleep ] && break; /bin/sleep 0.01; done; printf 'LIVE_TASK_SIBLING=%s\\n' \"$sibling\"; printf 'LIVE_TASK_KERNEL='; /bin/cat /proc/self/cgroup",
+        );
+        repl.wait_for_output("LIVE_TASK_KERNEL=0::/substrate/", Duration::from_secs(15))
+            .expect("actual persistent World ran the kernel probe");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while repl.output_string().matches("substrate> ").count() == prompt_count {
+            assert!(Instant::now() < deadline, "no prompt after World probe");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let world_output = repl.output_string();
+        let sibling_pid = world_output
+            .lines()
+            .filter_map(|line| line.trim().split_once("LIVE_TASK_SIBLING="))
+            .find_map(|(_, pid)| pid.parse::<u32>().ok())
+            .unwrap_or_else(|| panic!("missing native sibling PID: {world_output}"));
+        launch_host_runtime_via_targeted_turn(repl, "cli:claude_code-host");
+        let session_id = load_single_orchestration_session_id(&substrate_home);
+        let toolbox_path = toolbox_transport_path_for_home(&substrate_home, &session_id);
+        wait_for_socket_path(&toolbox_path, Duration::from_secs(3));
+        let (host_participant_id, world_id, world_generation) =
+            repl_world_bound_host_caller(&substrate_home, &session_id, "cli:claude_code-host");
+        assert!(repl
+            .output_string()
+            .contains(&format!("LIVE_TASK_KERNEL=0::/substrate/{world_id}")));
+        assert_process_in_task_world(sibling_pid, &world_id);
+
+        let mut run_reader = start_internal_toolbox_world_dispatch_request(
+            &toolbox_path,
+            &serde_json::json!({
+                "request_id": request_id,
+                "action": "run_world_task",
+                "target_backend_id": "cli:codex-world",
+                "payload": {"payload_kind": "task", "prompt": prompt}
+            }),
+        );
+        run_reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(150)))
+            .expect("bound ordinary Task response");
+        let task_run_id = read_internal_toolbox_world_dispatch_started_task_run_id(&mut run_reader);
+
+        use std::os::unix::fs::MetadataExt;
+        let file = fs::File::open(
+            substrate_home.join("run/agent-hub/world-work-receipt-registry-v1.json"),
+        )
+        .expect("actor reads B1 at registration");
+        let metadata = file.metadata().expect("B1 inode metadata");
+        assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
+        assert_eq!(metadata.mode() & 0o7777, 0o600);
+        assert_eq!(metadata.nlink(), 1);
+        let registry: Value = serde_json::from_reader(file).expect("canonical B1 registry");
+        let records = registry["sessions_by_id"][&session_id]["records_by_acceptance_record_id"]
+            .as_object()
+            .expect("canonical Task acceptance records");
+        assert_eq!(records.len(), 1, "the Task was submitted once");
+        let (acceptance_record_id, record) = records.iter().next().expect("exact Task acceptance");
+        assert_eq!(record["request_id"], format!("toolbox-{request_id}"));
+        assert_eq!(record["orchestration_session_id"], session_id);
+        assert_eq!(record["caller_participant_id"], host_participant_id);
+        assert_eq!(record["target_backend_id"], "cli:codex-world");
+        assert_eq!(record["world_id"], world_id);
+        assert_eq!(record["world_generation"], world_generation);
+        assert_eq!(
+            record["work_identity"],
+            serde_json::json!({
+                "kind": "ephemeral_task", "value": {"task_run_id": task_run_id}
+            })
+        );
+        assert_eq!(record["runtime_acceptance"]["task_run_id"], task_run_id);
+        assert_eq!(
+            record["runtime_acceptance"]["acknowledgement_kind"]["kind"],
+            "StartFrame"
+        );
+        let stream_id = record["runtime_acceptance"]["stream_id"]
+            .as_str()
+            .expect("exact durable Task stream")
+            .to_owned();
+
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let native_pid = loop {
+            if let Ok(contents) = fs::read_to_string(&native_receipt) {
+                if let Some((header, native_prompt)) = contents.split_once('\n') {
+                    if let Some((pid, native_prompt)) = native_prompt.split_once('\n') {
+                        assert_eq!(header, format!("0::/substrate/{world_id}"));
+                        assert!(
+                            native_prompt.lines().any(|line| line == prompt),
+                            "{contents:?}"
+                        );
+                        break pid.parse::<u32>().expect("valid native Task PID");
+                    }
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "actual native task never received prompt"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert_ne!(native_pid, sibling_pid);
+        let fixture = Self {
+            repl: scoped_repl,
+            _temp: temp,
+            substrate_home,
+            toolbox_path,
+            release,
+            session_id,
+            host_participant_id,
+            world_id,
+            world_generation,
+            sibling_pid,
+            native_pid,
+            task_run_id,
+            acceptance_record_id: acceptance_record_id.clone(),
+            stream_id,
+            run_reader,
+        };
+        fixture.assert_live();
+        fixture
+    }
+
+    fn follow_up(&self, request: Value) -> Value {
+        let mut reader =
+            start_internal_toolbox_world_dispatch_request(&self.toolbox_path, &request);
+        reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(75)))
+            .expect("bound live Task control response");
+        read_internal_toolbox_world_dispatch_result(&mut reader)
+    }
+
+    fn assert_target(&self, outcome: &Value) {
+        assert_eq!(outcome["task_run_id"], self.task_run_id);
+        assert_eq!(outcome["target_backend_id"], "cli:codex-world");
+        assert_eq!(outcome["world_id"], self.world_id);
+        assert_eq!(outcome["world_generation"], self.world_generation);
+        assert_eq!(outcome["orchestration_session_id"], self.session_id);
+    }
+
+    fn read_run_acceptance(&mut self) {
+        let response = read_internal_toolbox_world_dispatch_result(&mut self.run_reader);
+        assert_eq!(response["ok"], true, "{response:#?}");
+        let outcome = &response["outcome"];
+        self.assert_target(outcome);
+        assert_eq!(outcome["caller_participant_id"], self.host_participant_id);
+        assert_eq!(outcome["acceptance_record_id"], self.acceptance_record_id);
+        assert_eq!(outcome["runtime_acceptance"]["stream_id"], self.stream_id);
+        assert_eq!(outcome["state"], "accepted", "{outcome:#?}");
+    }
+
+    fn supervised(&self) -> Value {
+        let path = self
+            .substrate_home
+            .join("run/agent-hub/world-work-execution-supervisor-v1.json");
+        let supervision: Value =
+            serde_json::from_slice(&fs::read(path).expect("read B0 supervision"))
+                .expect("parse B0 supervision");
+        let runs = supervision["executions_by_acceptance_record_id"]
+            .as_object()
+            .expect("durable World Task observations");
+        assert_eq!(runs.len(), 1, "exactly one native Task execution");
+        let run = &runs[&self.acceptance_record_id];
+        assert!(run["interruption"].is_null(), "{run:#?}");
+        run.clone()
+    }
+
+    fn assert_live(&self) {
+        assert_process_in_task_world(self.native_pid, &self.world_id);
+        assert_process_in_task_world(self.sibling_pid, &self.world_id);
+        let run = self.supervised();
+        assert!(run["terminal"].is_null(), "{run:#?}");
+        assert!(run["cancellation"].is_null(), "{run:#?}");
+        assert!(run["cancellation_delivery"].is_null(), "{run:#?}");
+    }
+
+    fn wait_terminal(&self, expected_exit: i32) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            let run = self.supervised();
+            let terminal = &run["terminal"];
+            if !terminal.is_null() {
+                assert_eq!(terminal["span_id"], self.task_run_id);
+                assert_eq!(terminal["frame_identity"]["stream_id"], self.stream_id);
+                assert_eq!(terminal["exit_code"], expected_exit, "{terminal:#?}");
+                assert_process_in_task_world(self.sibling_pid, &self.world_id);
+                assert!(!Path::new(&format!("/proc/{}", self.native_pid)).exists());
+                return run;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "missing exact terminal: {run:#?}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn finish(mut self) {
+        let repl = self.repl.0.as_mut().expect("live Task REPL");
+        repl.send_line(&format!(
+            "kill -TERM -- {} && {{ printf 'LIVE_TASK_SIBLING_TERM_ACCEPTED='; /bin/cat /proc/self/cgroup; }}",
+            self.sibling_pid
+        ));
+        repl.wait_for_output(
+            &format!(
+                "LIVE_TASK_SIBLING_TERM_ACCEPTED=0::/substrate/{}",
+                self.world_id
+            ),
+            Duration::from_secs(15),
+        )
+        .expect("the exact World accepted TERM for the sibling before shutdown");
+        let events = Path::new("/sys/fs/cgroup/substrate")
+            .join(&self.world_id)
+            .join("cgroup.events");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let state = fs::read_to_string(&events).expect("read the actual World cgroup events");
+            if state.lines().any(|line| line == "populated 0") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "World {} must drain before the service serves the next fixture: {state}",
+                self.world_id
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let mut repl = self.repl.0.take().expect("live Task REPL");
+        repl.send_line("exit");
+        let (code, output) = repl.shutdown_graceful(Duration::from_secs(12));
+        assert_eq!(code, 0, "{output}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn assert_process_in_task_world(pid: u32, world_id: &str) {
+    let membership = fs::read_to_string(format!("/proc/{pid}/cgroup"))
+        .unwrap_or_else(|error| panic!("read actual process {pid} in World {world_id}: {error}"));
+    assert_eq!(membership.trim(), format!("0::/substrate/{world_id}"));
+}
+
+#[cfg(target_os = "linux")]
+fn write_live_world_task_codex(temp: &Path, receipt: &Path, release: &Path) -> PathBuf {
+    let path = temp.join("held-world-task-codex");
+    let body = r#"#!/bin/sh
+set -eu
+case "${1-}" in
+    --version) printf 'codex-cli 0.88.0\n'; exit 0 ;;
+    --help) printf 'Usage: --add-dir --allow-dangerously-skip-permissions\n'; exit 0 ;;
+    features) printf '{"features":["add_dir"]}\n'; exit 0 ;;
+esac
+prompt=$(cat)
+case "$prompt" in
+    *'hold the in-flight world task open until the host '*) ;;
+    *) exit 92 ;;
+esac
+cgroup=$(cat /proc/self/cgroup)
+trap 'exit 130' INT
+trap 'exit 143' TERM
+set -C
+printf '%s\n%s\n%s\n' "$cgroup" "$$" "$prompt" > __TASK_RECEIPT__
+printf '{"type":"thread.started","thread_id":"repl-live-world-task"}\n'
+printf '{"type":"turn.started","thread_id":"repl-live-world-task","turn_id":"turn-1"}\n'
+while [ ! -f __TASK_RELEASE__ ]; do sleep 0.05; done
+printf '{"type":"turn.completed","thread_id":"repl-live-world-task","turn_id":"turn-1"}\n'
+"#;
+    let quote = |file: &Path| format!("'{}'", file.display().to_string().replace('\'', "'\\''"));
+    fs::write(
+        &path,
+        body.replace("__TASK_RECEIPT__", &quote(receipt))
+            .replace("__TASK_RELEASE__", &quote(release)),
+    )
+    .expect("write held World Task native fixture");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+        .expect("executable World Task fixture");
+    path
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 #[serial]
 fn c3_internal_toolbox_run_world_task_streams_registered_task_run_id_before_terminal_result_and_ephemeral_inspect_uses_it(
 ) {
-    let temp = repl_fixture_dir("substrate-c3-toolbox-run-world-task-");
-    let home = temp.path().join("home");
-    let project = temp.path().join("project");
-    let substrate_home = home.join(".substrate");
-    fs::create_dir_all(&home).expect("create home");
-    fs::create_dir_all(&project).expect("create project");
-    fs::create_dir_all(&substrate_home).expect("create substrate home");
-    fs::write(home.join(".substrate/trace.jsonl"), "").expect("seed trace");
-    write_profile(&project);
-    let fake_orchestrator = write_fake_claude_script(temp.path());
-    let fake_member = write_fake_codex_script(temp.path());
-    write_orchestrator_and_world_member_runtime_world_config_with_toolbox(
-        &substrate_home,
-        &fake_orchestrator,
-        &fake_member,
-        "auto_restart",
-    );
-    write_member_runtime_policy_with_world_dispatch(
-        &substrate_home,
-        WorldDispatchPolicyArgs {
-            require_world: true,
-            member_backend_id: "cli:codex-world",
-            enabled: true,
-            allowed_backends: &["cli:codex-world"],
-            allowed_actions: &["run_world_task", "inspect_world_worker"],
-            allowed_modes: &["ephemeral"],
-            max_live_retained_workers: 8,
-            control_directives_allowed: false,
-            progress_acks_allowed: false,
-            fork_commands_allowed: false,
-        },
+    let mut task = LiveWorldTaskFixture::start(
+        "substrate-c3-toolbox-run-world-task-",
+        "req_toolbox_run_world_task_live_id",
+        "hold the in-flight world task open until the host inspects it",
+        "inspect_world_worker",
     );
 
-    admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
+    let wrong = task.follow_up(serde_json::json!({
+        "request_id": "req_toolbox_inspect_wrong_task",
+        "action": "inspect_world_worker",
+        "task_run_id": "spn_wrong_sibling_task",
+        "payload": {"payload_kind": "worker_inspect"}
+    }));
+    assert_eq!(wrong["ok"], false, "{wrong:#?}");
+    task.assert_live();
 
-    let sock_temp = short_socket_dir("sub-c3ws-toolbox-run-world-task-");
-    let backend_sock = sock_temp.path().join("backend-world.sock");
-    let mut server = Some(ReplWorldAgentStub::start_with_member_dispatch_scripts(
-        &backend_sock,
-        StreamBehavior::Normal,
-        vec![MemberDispatchStreamScript::ReadyAndHoldUntilCancel {
-            session_handle_id: "session-toolbox-run-world-task".to_string(),
-            exit_code_on_cancel: 0,
-        }],
-    ));
-    wait_for_socket_path(&backend_sock, Duration::from_secs(2));
-    let records = server.as_ref().expect("world stub should exist").records();
-
-    let mut repl = PtyRepl::spawn(
-        &project,
-        &home,
-        &substrate_home,
-        &backend_sock,
-        &[],
-        &["--world"],
-    );
-    repl.wait_for_output("Substrate v", Duration::from_secs(6))
-        .expect("banner");
-    repl.wait_for_prompt(Duration::from_secs(2))
-        .expect("initial prompt");
-    launch_host_runtime_via_targeted_turn(&mut repl, "cli:claude_code-host");
-
-    let orchestration_session_id = load_single_orchestration_session_id(&substrate_home);
-    let toolbox_path = toolbox_transport_path_for_home(&substrate_home, &orchestration_session_id);
-    let toolbox_deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < toolbox_deadline && !toolbox_path.exists() {
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    assert!(
-        toolbox_path.exists(),
-        "internal toolbox transport must exist for the active orchestrator runtime: {}",
-        toolbox_path.display()
-    );
-
-    let (orchestrator_participant_id, world_id, world_generation) = repl_world_bound_host_caller(
-        &substrate_home,
-        &orchestration_session_id,
-        "cli:claude_code-host",
-    );
-
-    let mut run_response_reader = start_internal_toolbox_world_dispatch_request(
-        &toolbox_path,
-        &serde_json::json!({
-            "request_id": "req_toolbox_run_world_task_live_id",
-            "idempotency_key": "idem_toolbox_run_world_task_live_id",
-            "orchestration_session_id": orchestration_session_id.clone(),
-            "caller_participant_id": orchestrator_participant_id.clone(),
-            "action": "run_world_task",
-            "mode": "ephemeral",
-            "target_backend_id": "cli:codex-world",
-            "world_id": world_id.clone(),
-            "world_generation": world_generation,
-            "payload": {
-                "payload_kind": "task",
-                "prompt": "hold the in-flight world task open until the host inspects it"
-            }
-        }),
-    );
-    let task_run_id =
-        read_internal_toolbox_world_dispatch_started_task_run_id(&mut run_response_reader);
-    assert!(
-        task_run_id.starts_with("member-span-"),
-        "run_world_task must surface the authoritative member dispatch span id: {task_run_id}"
-    );
-
-    let guard = records.lock().expect("lock records");
+    let inspect = task.follow_up(serde_json::json!({
+        "request_id": "req_toolbox_inspect_live_task",
+        "action": "inspect_world_worker",
+        "task_run_id": task.task_run_id,
+        "payload": {"payload_kind": "worker_inspect"}
+    }));
+    assert_eq!(inspect["ok"], true, "{inspect:#?}");
+    let outcome = &inspect["outcome"];
+    task.assert_target(outcome);
+    assert_eq!(outcome["outcome_kind"], "inspect_world_worker");
+    assert_eq!(outcome["mode"], "ephemeral");
     assert_eq!(
-        guard.member_dispatch_requests.len(),
-        1,
-        "run_world_task must still be in flight when the started event is delivered: {guard:#?}"
+        outcome["ephemeral_snapshot"],
+        serde_json::json!({
+            "state": "accepted", "authoritative_live": true, "cancel_supported": true
+        })
     );
-    drop(guard);
+    assert!(outcome["snapshot"].is_null());
+    assert!(outcome["terminal"].is_null());
+    task.assert_live();
 
-    let inspect = send_internal_toolbox_world_dispatch_request(
-        &toolbox_path,
-        &serde_json::json!({
-            "request_id": "req_toolbox_inspect_live_task",
-            "idempotency_key": "idem_toolbox_inspect_live_task",
-            "orchestration_session_id": orchestration_session_id.clone(),
-            "caller_participant_id": orchestrator_participant_id,
-            "action": "inspect_world_worker",
-            "mode": "ephemeral",
-            "target_backend_id": "cli:codex-world",
-            "task_run_id": task_run_id.clone(),
-            "world_id": world_id.clone(),
-            "world_generation": world_generation,
-            "payload": {
-                "payload_kind": "worker_inspect"
-            }
-        }),
-    );
-    assert_eq!(inspect.get("ok").and_then(Value::as_bool), Some(true));
-    assert_eq!(
-        inspect
-            .pointer("/outcome/outcome_kind")
-            .and_then(Value::as_str),
-        Some("inspect_world_worker")
-    );
-    assert_eq!(
-        inspect
-            .pointer("/outcome/target_participant_id")
-            .and_then(Value::as_str),
-        Some(task_run_id.as_str())
-    );
-    assert_eq!(
-        inspect
-            .pointer("/outcome/target_backend_id")
-            .and_then(Value::as_str),
-        Some("cli:codex-world")
-    );
-    assert_eq!(
-        inspect.pointer("/outcome/world_id").and_then(Value::as_str),
-        Some(world_id.as_str())
-    );
-    assert_eq!(
-        inspect
-            .pointer("/outcome/world_generation")
-            .and_then(Value::as_u64),
-        Some(world_generation)
-    );
-    assert_eq!(
-        inspect
-            .pointer("/outcome/snapshot/participant_state")
-            .and_then(Value::as_str),
-        Some("running")
-    );
+    let legacy = send_execute_cancel_request(Path::new("/run/substrate.sock"), &task.task_run_id);
+    assert!(legacy.starts_with("HTTP/1.1 500"), "{legacy}");
+    task.assert_live();
+    fs::write(&task.release, "").expect("release the exact native Task after inspection");
+    task.read_run_acceptance();
+    let run = task.wait_terminal(0);
+    assert!(run["cancellation"].is_null(), "{run:#?}");
 
-    send_execute_cancel_request(&backend_sock, &task_run_id);
-    wait_for_min_execute_cancel_requests(&records, 1, Duration::from_secs(3));
-
-    let run_response = read_internal_toolbox_world_dispatch_result(&mut run_response_reader);
-    assert_eq!(run_response.get("ok").and_then(Value::as_bool), Some(true));
+    let settled = task.follow_up(serde_json::json!({
+        "request_id": "req_toolbox_inspect_completed_task",
+        "action": "inspect_world_worker",
+        "task_run_id": task.task_run_id,
+        "payload": {"payload_kind": "worker_inspect"}
+    }));
+    assert_eq!(settled["ok"], true, "{settled:#?}");
+    let outcome = &settled["outcome"];
+    task.assert_target(outcome);
     assert_eq!(
-        run_response
-            .pointer("/outcome/outcome_kind")
-            .and_then(Value::as_str),
-        Some("run_world_task")
+        outcome["ephemeral_snapshot"],
+        serde_json::json!({
+            "state": "terminal", "authoritative_live": false, "cancel_supported": false
+        })
     );
+    assert_eq!(outcome["runtime_submission_id"], task.task_run_id);
+    assert_eq!(outcome["terminal"]["result_class"], "completed");
     assert_eq!(
-        run_response
-            .pointer("/outcome/task_run_id")
-            .and_then(Value::as_str),
-        Some(task_run_id.as_str())
+        outcome["terminal_ref"],
+        run["terminal"]["terminal_identity"]
     );
-    assert_eq!(
-        run_response
-            .pointer("/outcome/state")
-            .and_then(Value::as_str),
-        Some("completed")
-    );
-
-    repl.send_line("exit");
-    let (_code, _out) = repl.shutdown_graceful(Duration::from_secs(3));
-    drop(server.take());
+    task.finish();
 }
 
 #[cfg(target_os = "linux")]
@@ -4641,233 +5620,152 @@ fn c3_internal_toolbox_run_world_task_streams_registered_task_run_id_before_term
 #[serial]
 fn c3_internal_toolbox_run_world_task_ephemeral_cancel_uses_registered_task_run_id_and_execute_cancel_surface(
 ) {
-    let temp = repl_fixture_dir("substrate-c3-toolbox-run-world-task-cancel-");
-    let home = temp.path().join("home");
-    let project = temp.path().join("project");
-    let substrate_home = home.join(".substrate");
-    fs::create_dir_all(&home).expect("create home");
-    fs::create_dir_all(&project).expect("create project");
-    fs::create_dir_all(&substrate_home).expect("create substrate home");
-    fs::write(home.join(".substrate/trace.jsonl"), "").expect("seed trace");
-    write_profile(&project);
-    let fake_orchestrator = write_fake_claude_script(temp.path());
-    let fake_member = write_fake_codex_script(temp.path());
-    write_orchestrator_and_world_member_runtime_world_config_with_toolbox(
-        &substrate_home,
-        &fake_orchestrator,
-        &fake_member,
-        "auto_restart",
+    let mut task = LiveWorldTaskFixture::start(
+        "substrate-c3-toolbox-run-world-task-cancel-",
+        "req_toolbox_run_world_task_cancel",
+        "hold the in-flight world task open until the host cancels it",
+        "cancel_world_work",
     );
-    write_member_runtime_policy_with_world_dispatch(
-        &substrate_home,
-        WorldDispatchPolicyArgs {
-            require_world: true,
-            member_backend_id: "cli:codex-world",
-            enabled: true,
-            allowed_backends: &["cli:codex-world"],
-            allowed_actions: &["run_world_task", "cancel_world_work"],
-            allowed_modes: &["ephemeral"],
-            max_live_retained_workers: 8,
-            control_directives_allowed: false,
-            progress_acks_allowed: false,
-            fork_commands_allowed: false,
-        },
+    for (request_id, task_run_id, participant_id) in [
+        (
+            "req_toolbox_cancel_wrong_task",
+            "spn_wrong_sibling_task",
+            Value::Null,
+        ),
+        (
+            "req_toolbox_cancel_mixed_handles",
+            task.task_run_id.as_str(),
+            Value::String(task.host_participant_id.clone()),
+        ),
+    ] {
+        let refused = task.follow_up(serde_json::json!({
+            "request_id": request_id,
+            "action": "cancel_world_work",
+            "task_run_id": task_run_id,
+            "target_participant_id": participant_id,
+            "payload": {"payload_kind": "worker_cancel", "reason": "operator requested cancel", "graceful": false}
+        }));
+        assert!(
+            refused["ok"] == false
+                || matches!(
+                    refused["outcome"]["state"].as_str(),
+                    Some("invalid_target" | "no_active_cancelable_work" | "ambiguous_target")
+                ),
+            "{refused:#?}"
+        );
+        task.assert_live();
+    }
+
+    let cancel = task.follow_up(serde_json::json!({
+        "request_id": "req_toolbox_cancel_live_task",
+        "action": "cancel_world_work",
+        "task_run_id": task.task_run_id,
+        "payload": {"payload_kind": "worker_cancel", "reason": "operator requested cancel", "graceful": false}
+    }));
+    assert_eq!(cancel["ok"], true, "{cancel:#?}");
+    let outcome = &cancel["outcome"];
+    task.assert_target(outcome);
+    assert_eq!(outcome["outcome_kind"], "cancel_world_work");
+    assert_eq!(outcome["mode"], "ephemeral");
+    assert!(outcome["closeout"].is_null(), "{outcome:#?}");
+    assert!(
+        matches!(
+            outcome["state"].as_str(),
+            Some("cancelled_via_live_transport" | "cancel_accepted_pending_closeout")
+        ),
+        "{outcome:#?}"
     );
-
-    admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
-
-    let sock_temp = short_socket_dir("sub-c3ws-toolbox-run-world-task-cancel-");
-    let backend_sock = sock_temp.path().join("backend-world.sock");
-    let mut server = Some(ReplWorldAgentStub::start_with_member_dispatch_scripts(
-        &backend_sock,
-        StreamBehavior::Normal,
-        vec![MemberDispatchStreamScript::ReadyAndHoldUntilCancel {
-            session_handle_id: "session-toolbox-run-world-task-cancel".to_string(),
-            exit_code_on_cancel: 130,
-        }],
-    ));
-    wait_for_socket_path(&backend_sock, Duration::from_secs(2));
-    let records = server.as_ref().expect("world stub should exist").records();
-
-    let mut repl = PtyRepl::spawn(
-        &project,
-        &home,
-        &substrate_home,
-        &backend_sock,
-        &[],
-        &["--world"],
+    let cancel_request_id = outcome["cancel_request_id"]
+        .as_str()
+        .expect("durable Cancel request");
+    task.read_run_acceptance();
+    let run = task.wait_terminal(143);
+    assert_eq!(run["cancellation"]["cancel_request_id"], cancel_request_id);
+    assert_eq!(
+        run["cancellation_delivery"]["state"], "confirmed",
+        "{run:#?}"
     );
-    repl.wait_for_output("Substrate v", Duration::from_secs(6))
-        .expect("banner");
-    repl.wait_for_prompt(Duration::from_secs(2))
-        .expect("initial prompt");
-    launch_host_runtime_via_targeted_turn(&mut repl, "cli:claude_code-host");
-
-    let orchestration_session_id = load_single_orchestration_session_id(&substrate_home);
-    let toolbox_path = toolbox_transport_path_for_home(&substrate_home, &orchestration_session_id);
-    let toolbox_deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < toolbox_deadline && !toolbox_path.exists() {
-        std::thread::sleep(Duration::from_millis(25));
+    if outcome["state"] == "cancelled_via_live_transport" {
+        assert_eq!(outcome["runtime_submission_id"], task.task_run_id);
+        assert_eq!(outcome["terminal"]["result_class"], "cancelled");
+        assert_eq!(
+            outcome["terminal_ref"],
+            run["terminal"]["terminal_identity"]
+        );
+    } else {
+        assert!(outcome["terminal_ref"].is_null(), "{outcome:#?}");
     }
     assert!(
-        toolbox_path.exists(),
-        "internal toolbox transport must exist for the active orchestrator runtime: {}",
-        toolbox_path.display()
+        !task.release.exists(),
+        "only checked cancellation may end this task"
     );
+    task.finish();
+}
 
-    let (orchestrator_participant_id, world_id, world_generation) = repl_world_bound_host_caller(
-        &substrate_home,
-        &orchestration_session_id,
-        "cli:claude_code-host",
-    );
+#[cfg(target_os = "linux")]
+fn write_fast_world_task_codex(temp: &Path, receipt: &Path) -> PathBuf {
+    let path = temp.join("fast-world-task-codex");
+    let body = r#"#!/bin/sh
+set -eu
+case "${1-}" in
+    --version) printf 'codex-cli 0.88.0\n'; exit 0 ;;
+    --help) printf 'Usage: --add-dir --allow-dangerously-skip-permissions\n'; exit 0 ;;
+    features) printf '{"features":["add_dir"]}\n'; exit 0 ;;
+esac
+prompt=$(cat)
+case "$prompt" in
+    *'complete this world task immediately after registration'*) ;;
+    *) exit 92 ;;
+esac
+cgroup=$(cat /proc/self/cgroup)
+set -C
+printf '%s\n%s\n' "$cgroup" "$prompt" > __TASK_RECEIPT__
+printf '{"type":"thread.started","thread_id":"repl-fast-world-task"}\n'
+printf '{"type":"turn.started","thread_id":"repl-fast-world-task","turn_id":"turn-1"}\n'
+printf '{"type":"turn.completed","thread_id":"repl-fast-world-task","turn_id":"turn-1"}\n'
+"#;
+    let quoted = format!("'{}'", receipt.display().to_string().replace('\'', "'\\''"));
+    fs::write(&path, body.replace("__TASK_RECEIPT__", &quoted))
+        .expect("write fast World task Codex fixture");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+        .expect("make fast World task Codex fixture executable");
+    path
+}
 
-    let mut run_response_reader = start_internal_toolbox_world_dispatch_request(
-        &toolbox_path,
-        &serde_json::json!({
-            "request_id": "req_toolbox_run_world_task_cancel",
-            "idempotency_key": "idem_toolbox_run_world_task_cancel",
-            "orchestration_session_id": orchestration_session_id.clone(),
-            "caller_participant_id": orchestrator_participant_id.clone(),
-            "action": "run_world_task",
-            "mode": "ephemeral",
-            "target_backend_id": "cli:codex-world",
-            "world_id": world_id.clone(),
-            "world_generation": world_generation,
-            "payload": {
-                "payload_kind": "task",
-                "prompt": "hold the in-flight world task open until the host cancels it"
-            }
-        }),
-    );
-    let task_run_id =
-        read_internal_toolbox_world_dispatch_started_task_run_id(&mut run_response_reader);
-    assert!(
-        task_run_id.starts_with("member-span-"),
-        "run_world_task must surface the authoritative member dispatch span id: {task_run_id}"
-    );
-
-    let cancel = send_internal_toolbox_world_dispatch_request(
-        &toolbox_path,
-        &serde_json::json!({
-            "request_id": "req_toolbox_cancel_live_task",
-            "idempotency_key": "idem_toolbox_cancel_live_task",
-            "orchestration_session_id": orchestration_session_id.clone(),
-            "caller_participant_id": orchestrator_participant_id,
-            "action": "cancel_world_work",
-            "mode": "ephemeral",
-            "target_backend_id": "cli:codex-world",
-            "task_run_id": task_run_id.clone(),
-            "world_id": world_id.clone(),
-            "world_generation": world_generation,
-            "payload": {
-                "payload_kind": "worker_cancel",
-                "reason": "operator requested cancel",
-                "graceful": false
-            }
-        }),
-    );
-    assert_eq!(cancel.get("ok").and_then(Value::as_bool), Some(true));
-    assert_eq!(
-        cancel
-            .pointer("/outcome/outcome_kind")
-            .and_then(Value::as_str),
-        Some("cancel_world_work")
-    );
-    assert_eq!(
-        cancel.pointer("/outcome/mode").and_then(Value::as_str),
-        Some("ephemeral")
-    );
-    assert_eq!(
-        cancel
-            .pointer("/outcome/target_participant_id")
-            .and_then(Value::as_str),
-        Some(task_run_id.as_str())
-    );
-    assert_eq!(
-        cancel
-            .pointer("/outcome/target_backend_id")
-            .and_then(Value::as_str),
-        Some("cli:codex-world")
-    );
-    assert_eq!(
-        cancel.pointer("/outcome/world_id").and_then(Value::as_str),
-        Some(world_id.as_str())
-    );
-    assert_eq!(
-        cancel
-            .pointer("/outcome/world_generation")
-            .and_then(Value::as_u64),
-        Some(world_generation)
-    );
-    assert_eq!(
-        cancel.pointer("/outcome/state").and_then(Value::as_str),
-        Some("cancelled")
-    );
-    assert_eq!(
-        cancel
-            .pointer("/outcome/closeout/participant_state")
-            .and_then(Value::as_str),
-        None
-    );
-    assert_eq!(
-        cancel
-            .pointer("/outcome/closeout/session_state")
-            .and_then(Value::as_str),
-        None
-    );
-
-    wait_for_min_execute_cancel_requests(&records, 1, Duration::from_secs(3));
-    let guard = records.lock().expect("lock records");
-    assert_eq!(
-        guard.member_dispatch_requests.len(),
-        1,
-        "ephemeral cancel must reuse the active task seam instead of re-materializing a fresh launch request: {guard:#?}"
-    );
-    assert_eq!(
-        guard.execute_cancel_requests.len(),
-        1,
-        "ephemeral cancel must route exactly one execute-cancel request: {guard:#?}"
-    );
-    assert_eq!(
-        guard.execute_cancel_requests[0].span_id, task_run_id,
-        "ephemeral cancel must target the authoritative in-flight task_run_id: {guard:#?}"
-    );
-    assert_eq!(
-        guard.execute_cancel_requests[0].sig, "TERM",
-        "ephemeral cancel must preserve the exact graceful=false signal mapping: {guard:#?}"
-    );
-    assert!(
-        guard.execute_cancel_requests
-            .iter()
-            .all(|request| request.span_id == task_run_id),
-        "ephemeral cancel retries must stay pinned to the authoritative in-flight task_run_id: {guard:#?}"
-    );
-    drop(guard);
-
-    let run_response = read_internal_toolbox_world_dispatch_result(&mut run_response_reader);
-    assert_eq!(run_response.get("ok").and_then(Value::as_bool), Some(true));
-    assert_eq!(
-        run_response
-            .pointer("/outcome/outcome_kind")
-            .and_then(Value::as_str),
-        Some("run_world_task")
-    );
-    assert_eq!(
-        run_response
-            .pointer("/outcome/task_run_id")
-            .and_then(Value::as_str),
-        Some(task_run_id.as_str())
-    );
-    assert_eq!(
-        run_response
-            .pointer("/outcome/state")
-            .and_then(Value::as_str),
-        Some("cancelled")
-    );
-
-    repl.send_line("exit");
-    let (_code, _out) = repl.shutdown_graceful(Duration::from_secs(3));
-    drop(server.take());
+#[cfg(target_os = "linux")]
+fn assert_fast_world_task_terminal(
+    substrate_home: &Path,
+    acceptance_record_id: &str,
+    stream_id: &str,
+    task_run_id: &str,
+) {
+    let supervision_path =
+        substrate_home.join("run/agent-hub/world-work-execution-supervisor-v1.json");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let supervision: Value = serde_json::from_slice(
+            &fs::read(&supervision_path).expect("read durable World task supervision"),
+        )
+        .expect("parse durable World task supervision");
+        let runs = supervision["executions_by_acceptance_record_id"]
+            .as_object()
+            .expect("durable World task observation records");
+        assert_eq!(runs.len(), 1, "the task was submitted once");
+        let run = &runs[acceptance_record_id];
+        assert!(run["interruption"].is_null(), "{run:#?}");
+        let terminal = &run["terminal"];
+        if !terminal.is_null() {
+            assert_eq!(terminal["span_id"], task_run_id);
+            assert_eq!(terminal["frame_identity"]["stream_id"], stream_id);
+            assert_eq!(terminal["exit_code"], 0, "{terminal:#?}");
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "missing World task terminal {run:#?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -4875,6 +5773,10 @@ fn c3_internal_toolbox_run_world_task_ephemeral_cancel_uses_registered_task_run_
 #[serial]
 fn c3_internal_toolbox_run_world_task_fast_completion_still_streams_registered_task_run_id_before_terminal_result(
 ) {
+    use std::os::unix::fs::MetadataExt;
+
+    const TASK_PROMPT: &str = "complete this world task immediately after registration";
+    let backend_sock = Path::new("/run/substrate.sock");
     let temp = repl_fixture_dir("substrate-c3-toolbox-run-world-task-fast-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
@@ -4885,7 +5787,8 @@ fn c3_internal_toolbox_run_world_task_fast_completion_still_streams_registered_t
     fs::write(home.join(".substrate/trace.jsonl"), "").expect("seed trace");
     write_profile(&project);
     let fake_orchestrator = write_fake_claude_script(temp.path());
-    let fake_member = write_fake_codex_script(temp.path());
+    let native_receipt = project.join("fast-world-task-native-receipt");
+    let fake_member = write_fast_world_task_codex(temp.path(), &native_receipt);
     write_orchestrator_and_world_member_runtime_world_config_with_toolbox(
         &substrate_home,
         &fake_orchestrator,
@@ -4910,23 +5813,11 @@ fn c3_internal_toolbox_run_world_task_fast_completion_still_streams_registered_t
 
     admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
 
-    let sock_temp = short_socket_dir("sub-c3ws-toolbox-run-world-task-fast-");
-    let backend_sock = sock_temp.path().join("backend-world.sock");
-    let mut server = Some(ReplWorldAgentStub::start_with_member_dispatch_scripts(
-        &backend_sock,
-        StreamBehavior::Normal,
-        vec![MemberDispatchStreamScript::ReadyAndExit {
-            session_handle_id: "session-toolbox-run-world-task-fast".to_string(),
-            exit_code: 0,
-        }],
-    ));
-    wait_for_socket_path(&backend_sock, Duration::from_secs(2));
-
     let mut repl = PtyRepl::spawn(
         &project,
         &home,
         &substrate_home,
-        &backend_sock,
+        backend_sock,
         &[],
         &["--world"],
     );
@@ -4934,6 +5825,18 @@ fn c3_internal_toolbox_run_world_task_fast_completion_still_streams_registered_t
         .expect("banner");
     repl.wait_for_prompt(Duration::from_secs(2))
         .expect("initial prompt");
+    let previous_prompt_count = repl.output_string().matches("substrate> ").count();
+    repl.send_line("printf 'FAST_WORLD_KERNEL='; /bin/cat /proc/self/cgroup");
+    repl.wait_for_output("FAST_WORLD_KERNEL=0::/substrate/", Duration::from_secs(15))
+        .expect("the actual persistent World ran the kernel probe");
+    let prompt_deadline = Instant::now() + Duration::from_secs(5);
+    while repl.output_string().matches("substrate> ").count() == previous_prompt_count {
+        assert!(
+            Instant::now() < prompt_deadline,
+            "no prompt after the World probe"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
     launch_host_runtime_via_targeted_turn(&mut repl, "cli:claude_code-host");
 
     let orchestration_session_id = load_single_orchestration_session_id(&substrate_home);
@@ -4953,6 +5856,9 @@ fn c3_internal_toolbox_run_world_task_fast_completion_still_streams_registered_t
         &orchestration_session_id,
         "cli:claude_code-host",
     );
+    assert!(repl
+        .output_string()
+        .contains(&format!("FAST_WORLD_KERNEL=0::/substrate/{world_id}")));
 
     let mut run_response_reader = start_internal_toolbox_world_dispatch_request(
         &toolbox_path,
@@ -4968,461 +5874,170 @@ fn c3_internal_toolbox_run_world_task_fast_completion_still_streams_registered_t
             "world_generation": world_generation,
             "payload": {
                 "payload_kind": "task",
-                "prompt": "complete this world task immediately after registration"
+                "prompt": TASK_PROMPT
             }
         }),
     );
+    run_response_reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(150)))
+        .expect("bound the real World task response");
     let task_run_id =
         read_internal_toolbox_world_dispatch_started_task_run_id(&mut run_response_reader);
-    assert!(
-        task_run_id.starts_with("member-span-"),
-        "fast run_world_task must surface the authoritative member dispatch span id: {task_run_id}"
+
+    let b1_path = substrate_home.join("run/agent-hub/world-work-receipt-registry-v1.json");
+    let b1_file = fs::File::open(&b1_path).expect("actor can read B1 at the registered event");
+    let b1_metadata = b1_file.metadata().expect("read registry inode metadata");
+    assert_eq!(b1_metadata.uid(), unsafe { libc::geteuid() });
+    assert_eq!(b1_metadata.mode() & 0o7777, 0o600);
+    assert_eq!(b1_metadata.nlink(), 1);
+    let b1: Value = serde_json::from_reader(b1_file).expect("parse B1 reached at registration");
+    let records = b1["sessions_by_id"][&orchestration_session_id]
+        ["records_by_acceptance_record_id"]
+        .as_object()
+        .expect("canonical World task acceptance records");
+    assert_eq!(records.len(), 1, "the actual task was accepted once");
+    let (acceptance_record_id, record) = records.iter().next().expect("durable acceptance");
+    assert_eq!(record["work_identity"]["kind"], "ephemeral_task");
+    assert_eq!(record["work_identity"]["value"]["task_run_id"], task_run_id);
+    assert_eq!(record["runtime_acceptance"]["task_run_id"], task_run_id);
+    assert_eq!(
+        record["runtime_acceptance"]["acknowledgement_kind"]["kind"],
+        "StartFrame"
     );
+    assert_eq!(
+        record["request_id"],
+        "toolbox-req_toolbox_run_world_task_fast"
+    );
+    assert_eq!(record["caller_participant_id"], orchestrator_participant_id);
+    assert_eq!(record["target_backend_id"], "cli:codex-world");
+    assert_eq!(record["orchestration_session_id"], orchestration_session_id);
+    assert_eq!(record["world_id"], world_id);
+    assert_eq!(record["world_generation"], world_generation);
+    let stream_id = record["runtime_acceptance"]["stream_id"]
+        .as_str()
+        .expect("durable Task stream ID");
 
     let run_response = read_internal_toolbox_world_dispatch_result(&mut run_response_reader);
-    assert_eq!(run_response.get("ok").and_then(Value::as_bool), Some(true));
+    assert_eq!(run_response["ok"], true, "{run_response:#?}");
+    let outcome = &run_response["outcome"];
+    assert_eq!(outcome["task_run_id"], task_run_id);
     assert_eq!(
-        run_response
-            .pointer("/outcome/outcome_kind")
-            .and_then(Value::as_str),
-        Some("run_world_task")
+        outcome["acceptance_record_id"].as_str(),
+        Some(acceptance_record_id.as_str())
     );
+    assert_eq!(outcome["runtime_acceptance"]["stream_id"], stream_id);
     assert_eq!(
-        run_response
-            .pointer("/outcome/task_run_id")
-            .and_then(Value::as_str),
-        Some(task_run_id.as_str())
+        outcome["orchestration_session_id"],
+        orchestration_session_id
     );
-    assert_eq!(
-        run_response
-            .pointer("/outcome/state")
-            .and_then(Value::as_str),
-        Some("completed")
+    assert_eq!(outcome["world_id"], world_id);
+    assert_eq!(outcome["world_generation"], world_generation);
+    assert_eq!(outcome["state"], "accepted");
+
+    assert_fast_world_task_terminal(
+        &substrate_home,
+        acceptance_record_id,
+        stream_id,
+        &task_run_id,
     );
+    let native =
+        fs::read_to_string(native_receipt).expect("actual native World task received prompt");
+    let (kernel_cgroup, prompt) = native
+        .split_once('\n')
+        .expect("native cgroup and exact prompt");
+    assert_eq!(kernel_cgroup, format!("0::/substrate/{world_id}"));
+    assert!(prompt.lines().any(|line| line == TASK_PROMPT), "{prompt:?}");
 
     repl.send_line("exit");
-    let (_code, _out) = repl.shutdown_graceful(Duration::from_secs(3));
-    drop(server.take());
+    let (code, output) = repl.shutdown_graceful(Duration::from_secs(12));
+    assert_eq!(code, 0, "{output}");
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 #[serial]
 fn c3_internal_toolbox_control_directive_routes_rendered_prompt_to_exact_retained_member() {
-    let temp = repl_fixture_dir("substrate-c3-toolbox-control-directive-");
-    let home = temp.path().join("home");
-    let project = temp.path().join("project");
-    let substrate_home = home.join(".substrate");
-    fs::create_dir_all(&home).expect("create home");
-    fs::create_dir_all(&project).expect("create project");
-    fs::create_dir_all(&substrate_home).expect("create substrate home");
-    fs::write(home.join(".substrate/trace.jsonl"), "").expect("seed trace");
-    write_profile(&project);
-    let fake_orchestrator = write_fake_claude_script(temp.path());
-    let fake_member = write_fake_codex_script(temp.path());
-    write_orchestrator_and_world_member_runtime_world_config_with_toolbox(
-        &substrate_home,
-        &fake_orchestrator,
-        &fake_member,
-        "auto_restart",
+    assert_unsupported_retained_toolbox_arguments(
+        "substrate-c3-toolbox-control-directive-",
+        UnsupportedRetainedTool::ControlDirective,
+        &[("req_toolbox_control_directive", "thread-control-43")],
     );
-    write_member_runtime_policy_with_world_dispatch_control_directives(
-        &substrate_home,
-        WorldDispatchPolicyArgs {
-            require_world: true,
-            member_backend_id: "cli:codex-world",
-            enabled: true,
-            allowed_backends: &["cli:codex-world"],
-            allowed_actions: &["spawn_world_worker", "fork_world_worker"],
-            allowed_modes: &["retained"],
-            max_live_retained_workers: 8,
-            control_directives_allowed: true,
-            progress_acks_allowed: false,
-            fork_commands_allowed: false,
-        },
-    );
-
-    admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
-
-    let sock_temp = short_socket_dir("sub-c3ws-toolbox-control-directive-");
-    let backend_sock = sock_temp.path().join("backend-world.sock");
-    let proxy_sock = sock_temp.path().join("world.sock");
-    let server = ReplWorldAgentStub::start_with_member_dispatch_scripts(
-        &backend_sock,
-        StreamBehavior::Normal,
-        vec![MemberDispatchStreamScript::ReadyAndHoldUntilCancel {
-            session_handle_id: "session-toolbox-control-directive".to_string(),
-            exit_code_on_cancel: 130,
-        }],
-    );
-    wait_for_socket_path(&backend_sock, Duration::from_secs(2));
-    let records = server.records();
-    let (member_turn_submits, proxy_shutdown, proxy_thread) =
-        start_member_turn_intercept_proxy(&proxy_sock, &backend_sock);
-
-    let mut repl = PtyRepl::spawn(
-        &project,
-        &home,
-        &substrate_home,
-        &proxy_sock,
-        &[],
-        &["--world"],
-    );
-    repl.wait_for_output("Substrate v", Duration::from_secs(6))
-        .expect("banner");
-    repl.wait_for_prompt(Duration::from_secs(2))
-        .expect("initial prompt");
-    launch_host_runtime_via_targeted_turn(&mut repl, "cli:claude_code-host");
-
-    let orchestration_session_id = load_single_orchestration_session_id(&substrate_home);
-    let toolbox_path = toolbox_transport_path_for_home(&substrate_home, &orchestration_session_id);
-    let toolbox_deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < toolbox_deadline && !toolbox_path.exists() {
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    assert!(
-        toolbox_path.exists(),
-        "internal toolbox transport must exist for the active orchestrator runtime: {}",
-        toolbox_path.display()
-    );
-
-    launch_world_member_via_targeted_turn(&mut repl, &records, "cli:codex-world", "first");
-
-    let live_participants = authoritative_live_participant_manifests_for_session(
-        &substrate_home,
-        &orchestration_session_id,
-    );
-    let orchestrator = authoritative_live_participant_manifest_for_backend(
-        &live_participants,
-        "cli:claude_code-host",
-    );
-    let orchestrator_participant_id = orchestrator
-        .get("participant_id")
-        .and_then(Value::as_str)
-        .expect("orchestrator participant_id")
-        .to_string();
-    let live_members = wait_for_live_world_member_count(
-        &substrate_home,
-        &orchestration_session_id,
-        1,
-        Duration::from_secs(5),
-    );
-    let member = &live_members[0];
-    let member_participant_id = member
-        .get("participant_id")
-        .and_then(Value::as_str)
-        .expect("member participant_id")
-        .to_string();
-    let member_orchestrator_participant_id = member
-        .get("orchestrator_participant_id")
-        .and_then(Value::as_str)
-        .expect("member orchestrator_participant_id")
-        .to_string();
-    let world_id = member
-        .get("world_id")
-        .and_then(Value::as_str)
-        .expect("member world_id")
-        .to_string();
-    let world_generation = member
-        .get("world_generation")
-        .and_then(Value::as_u64)
-        .expect("member world_generation");
-    assert_eq!(
-        member_orchestrator_participant_id, orchestrator_participant_id,
-        "control-directive delivery must preserve exact retained-worker ownership"
-    );
-
-    let response = send_internal_toolbox_world_dispatch_request(
-        &toolbox_path,
-        &serde_json::json!({
-            "request_id": "req_toolbox_control_directive",
-            "idempotency_key": "idem_toolbox_control_directive",
-            "orchestration_session_id": orchestration_session_id.clone(),
-            "caller_participant_id": orchestrator_participant_id.clone(),
-            "action": "continue_world_worker",
-            "mode": "retained",
-            "target_backend_id": "cli:codex-world",
-            "target_participant_id": member_participant_id.clone(),
-            "world_id": world_id.clone(),
-            "world_generation": world_generation,
-            "payload": {
-                "payload_kind": "worker_continue_control_directive",
-                "directive_kind": "prepare_handoff",
-                "directive_text": "timing:before_stop",
-                "thread_id": "thread-control-43"
-            }
-        }),
-    );
-
-    let guard = records.lock().expect("lock records");
-    assert_eq!(
-        guard.member_dispatch_requests.len(),
-        1,
-        "unsupported control_directive payloads must fail before launching any additional member runtime work: {guard:#?}"
-    );
-    drop(guard);
-
-    let intercepted_turns = member_turn_submits
-        .lock()
-        .expect("lock intercepted member turn submits");
-    assert_eq!(
-        intercepted_turns.len(),
-        0,
-        "unsupported control_directive payloads must fail before submitting any retained member turn: {intercepted_turns:#?}"
-    );
-    drop(intercepted_turns);
-
-    assert_eq!(response.get("ok").and_then(Value::as_bool), Some(false));
-    assert!(
-        response
-            .get("error")
-            .and_then(Value::as_str)
-            .is_some_and(|error| error.contains(
-                "invalid_tool_arguments: tool continue_world_worker received arguments that do not match the frozen contract"
-            )),
-        "unsupported control_directive payloads must fail closed at the frozen host-tool contract boundary: {response:#?}"
-    );
-    let obligations_dir = canonical_obligations_dir(&substrate_home, &orchestration_session_id);
-    let obligation_count = fs::read_dir(&obligations_dir)
-        .ok()
-        .into_iter()
-        .flat_map(|entries| entries.filter_map(Result::ok))
-        .count();
-    assert_eq!(
-        obligation_count, 0,
-        "control_ack must not persist durable obligations on the routed toolbox path"
-    );
-
-    repl.send_line("exit");
-    let (_code, _out) = repl.shutdown_graceful(Duration::from_secs(3));
-    proxy_shutdown.store(true, Ordering::SeqCst);
-    proxy_thread
-        .join()
-        .expect("join member turn intercept proxy");
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 #[serial]
 fn c3_internal_toolbox_progress_ack_routes_seen_progress_without_durable_side_effects() {
-    let temp = repl_fixture_dir("substrate-c3-toolbox-progress-ack-");
-    let home = temp.path().join("home");
-    let project = temp.path().join("project");
-    let substrate_home = home.join(".substrate");
-    fs::create_dir_all(&home).expect("create home");
-    fs::create_dir_all(&project).expect("create project");
-    fs::create_dir_all(&substrate_home).expect("create substrate home");
-    fs::write(home.join(".substrate/trace.jsonl"), "").expect("seed trace");
-    write_profile(&project);
-    let fake_orchestrator = write_fake_claude_script(temp.path());
-    let fake_member = write_fake_codex_script(temp.path());
-    write_orchestrator_and_world_member_runtime_world_config_with_toolbox(
-        &substrate_home,
-        &fake_orchestrator,
-        &fake_member,
-        "auto_restart",
+    assert_unsupported_retained_toolbox_arguments(
+        "substrate-c3-toolbox-progress-ack-",
+        UnsupportedRetainedTool::ProgressAck,
+        &[("req_toolbox_progress_ack", "thread-progress-46")],
     );
-    write_member_runtime_policy_with_world_dispatch_control_directives(
-        &substrate_home,
-        WorldDispatchPolicyArgs {
-            require_world: true,
-            member_backend_id: "cli:codex-world",
-            enabled: true,
-            allowed_backends: &["cli:codex-world"],
-            allowed_actions: &["spawn_world_worker", "fork_world_worker"],
-            allowed_modes: &["retained"],
-            max_live_retained_workers: 8,
-            control_directives_allowed: false,
-            progress_acks_allowed: true,
-            fork_commands_allowed: false,
-        },
-    );
-
-    admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
-
-    let sock_temp = short_socket_dir("sub-c3ws-toolbox-progress-ack-");
-    let backend_sock = sock_temp.path().join("backend-world.sock");
-    let proxy_sock = sock_temp.path().join("world.sock");
-    let server = ReplWorldAgentStub::start_with_member_dispatch_scripts(
-        &backend_sock,
-        StreamBehavior::Normal,
-        vec![MemberDispatchStreamScript::ReadyAndHoldUntilCancel {
-            session_handle_id: "session-toolbox-progress-ack".to_string(),
-            exit_code_on_cancel: 130,
-        }],
-    );
-    wait_for_socket_path(&backend_sock, Duration::from_secs(2));
-    let records = server.records();
-    let (member_turn_submits, proxy_shutdown, proxy_thread) =
-        start_member_turn_intercept_proxy_with_scripts(
-            &proxy_sock,
-            &backend_sock,
-            vec![MemberTurnInterceptScript::UnsupportedWorkerEvent {
-                event_class: "progress_update".to_string(),
-                message: "still making progress".to_string(),
-            }],
-        );
-
-    let mut repl = PtyRepl::spawn(
-        &project,
-        &home,
-        &substrate_home,
-        &proxy_sock,
-        &[],
-        &["--world"],
-    );
-    repl.wait_for_output("Substrate v", Duration::from_secs(6))
-        .expect("banner");
-    repl.wait_for_prompt(Duration::from_secs(2))
-        .expect("initial prompt");
-    launch_host_runtime_via_targeted_turn(&mut repl, "cli:claude_code-host");
-
-    let orchestration_session_id = load_single_orchestration_session_id(&substrate_home);
-    let toolbox_path = toolbox_transport_path_for_home(&substrate_home, &orchestration_session_id);
-    let toolbox_deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < toolbox_deadline && !toolbox_path.exists() {
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    assert!(
-        toolbox_path.exists(),
-        "internal toolbox transport must exist for the active orchestrator runtime: {}",
-        toolbox_path.display()
-    );
-
-    launch_world_member_via_targeted_turn(&mut repl, &records, "cli:codex-world", "first");
-
-    let live_participants = authoritative_live_participant_manifests_for_session(
-        &substrate_home,
-        &orchestration_session_id,
-    );
-    let orchestrator = authoritative_live_participant_manifest_for_backend(
-        &live_participants,
-        "cli:claude_code-host",
-    );
-    let orchestrator_participant_id = orchestrator
-        .get("participant_id")
-        .and_then(Value::as_str)
-        .expect("orchestrator participant_id")
-        .to_string();
-    let live_members = wait_for_live_world_member_count(
-        &substrate_home,
-        &orchestration_session_id,
-        1,
-        Duration::from_secs(5),
-    );
-    let member = &live_members[0];
-    let member_participant_id = member
-        .get("participant_id")
-        .and_then(Value::as_str)
-        .expect("member participant_id")
-        .to_string();
-    let member_orchestrator_participant_id = member
-        .get("orchestrator_participant_id")
-        .and_then(Value::as_str)
-        .expect("member orchestrator_participant_id")
-        .to_string();
-    let world_id = member
-        .get("world_id")
-        .and_then(Value::as_str)
-        .expect("member world_id")
-        .to_string();
-    let world_generation = member
-        .get("world_generation")
-        .and_then(Value::as_u64)
-        .expect("member world_generation");
-    assert_eq!(
-        member_orchestrator_participant_id, orchestrator_participant_id,
-        "progress_ack delivery must preserve exact retained-worker ownership"
-    );
-
-    let response = send_internal_toolbox_world_dispatch_request(
-        &toolbox_path,
-        &serde_json::json!({
-            "request_id": "req_toolbox_progress_ack",
-            "idempotency_key": "idem_toolbox_progress_ack",
-            "orchestration_session_id": orchestration_session_id.clone(),
-            "caller_participant_id": orchestrator_participant_id.clone(),
-            "action": "continue_world_worker",
-            "mode": "retained",
-            "target_backend_id": "cli:codex-world",
-            "target_participant_id": member_participant_id.clone(),
-            "world_id": world_id.clone(),
-            "world_generation": world_generation,
-            "payload": {
-                "payload_kind": "worker_continue_progress_ack",
-                "thread_id": "thread-progress-46"
-            }
-        }),
-    );
-
-    let guard = records.lock().expect("lock records");
-    assert_eq!(
-        guard.member_dispatch_requests.len(),
-        1,
-        "unsupported progress_ack payloads must fail before launching any additional member runtime work: {guard:#?}"
-    );
-    drop(guard);
-
-    let intercepted_turns = member_turn_submits
-        .lock()
-        .expect("lock intercepted member turn submits");
-    assert_eq!(
-        intercepted_turns.len(),
-        0,
-        "unsupported progress_ack payloads must fail before submitting any retained member turn: {intercepted_turns:#?}"
-    );
-    drop(intercepted_turns);
-
-    assert_eq!(response.get("ok").and_then(Value::as_bool), Some(false));
-    assert!(
-        response
-            .get("error")
-            .and_then(Value::as_str)
-            .is_some_and(|error| error.contains(
-                "invalid_tool_arguments: tool continue_world_worker received arguments that do not match the frozen contract"
-            )),
-        "unsupported progress_ack payloads must fail closed at the frozen host-tool contract boundary: {response:#?}"
-    );
-    let obligations_dir = canonical_obligations_dir(&substrate_home, &orchestration_session_id);
-    let obligation_count = fs::read_dir(&obligations_dir)
-        .ok()
-        .into_iter()
-        .flat_map(|entries| entries.filter_map(Result::ok))
-        .count();
-    assert_eq!(
-        obligation_count, 0,
-        "progress_ack must not persist durable obligations on the routed toolbox path"
-    );
-
-    repl.send_line("exit");
-    let (_code, _out) = repl.shutdown_graceful(Duration::from_secs(3));
-    proxy_shutdown.store(true, Ordering::SeqCst);
-    proxy_thread
-        .join()
-        .expect("join member turn intercept proxy");
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 #[serial]
 fn c3_internal_toolbox_progress_ack_fail_closed_for_control_and_fork_worker_events() {
-    let temp = repl_fixture_dir("substrate-c3-toolbox-progress-ack-fail-closed-");
+    assert_unsupported_retained_toolbox_arguments(
+        "substrate-c3-toolbox-progress-ack-fail-closed-",
+        UnsupportedRetainedTool::ProgressAck,
+        &[
+            (
+                "req_toolbox_progress_ack_control_ack",
+                "thread-progress-46-control-ack",
+            ),
+            (
+                "req_toolbox_progress_ack_fork_command",
+                "thread-progress-46-fork-command",
+            ),
+            (
+                "req_toolbox_progress_ack_control_directive",
+                "thread-progress-46-control-directive",
+            ),
+        ],
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+enum UnsupportedRetainedTool {
+    ControlDirective,
+    ProgressAck,
+    ForkCommand { max_live: usize },
+}
+
+#[cfg(target_os = "linux")]
+fn assert_unsupported_retained_toolbox_arguments(
+    fixture_name: &str,
+    kind: UnsupportedRetainedTool,
+    requests: &[(&str, &str)],
+) {
+    let temp = repl_fixture_dir(fixture_name);
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
-    fs::create_dir_all(&home).expect("create home");
-    fs::create_dir_all(&project).expect("create project");
-    fs::create_dir_all(&substrate_home).expect("create substrate home");
-    fs::write(home.join(".substrate/trace.jsonl"), "").expect("seed trace");
+    fs::create_dir_all(&project).expect("create workspace");
+    fs::create_dir_all(&substrate_home).expect("create SUBSTRATE_HOME");
+    fs::write(substrate_home.join("trace.jsonl"), "").expect("seed trace");
     write_profile(&project);
-    let fake_orchestrator = write_fake_claude_script(temp.path());
-    let fake_member = write_fake_codex_script(temp.path());
+    let host_script = write_fake_claude_script(temp.path());
+    let attempts = project.join("member-native-attempts");
+    let receipt = project.join("member-native-input");
+    let native = write_repl_reuse_native_member(temp.path(), &attempts, &receipt);
     write_orchestrator_and_world_member_runtime_world_config_with_toolbox(
         &substrate_home,
-        &fake_orchestrator,
-        &fake_member,
+        &host_script,
+        &native,
         "auto_restart",
     );
+    let (actions, max_live): (&[&str], usize) = match kind {
+        UnsupportedRetainedTool::ForkCommand { max_live } => {
+            (&["spawn_world_worker", "continue_world_worker"], max_live)
+        }
+        _ => (&["spawn_world_worker", "fork_world_worker"], 8),
+    };
     write_member_runtime_policy_with_world_dispatch_control_directives(
         &substrate_home,
         WorldDispatchPolicyArgs {
@@ -5430,231 +6045,128 @@ fn c3_internal_toolbox_progress_ack_fail_closed_for_control_and_fork_worker_even
             member_backend_id: "cli:codex-world",
             enabled: true,
             allowed_backends: &["cli:codex-world"],
-            allowed_actions: &["spawn_world_worker", "continue_world_worker"],
+            allowed_actions: actions,
             allowed_modes: &["retained"],
-            max_live_retained_workers: 8,
-            control_directives_allowed: false,
-            progress_acks_allowed: true,
-            fork_commands_allowed: false,
+            max_live_retained_workers: max_live,
+            control_directives_allowed: matches!(kind, UnsupportedRetainedTool::ControlDirective),
+            progress_acks_allowed: matches!(kind, UnsupportedRetainedTool::ProgressAck),
+            fork_commands_allowed: matches!(kind, UnsupportedRetainedTool::ForkCommand { .. }),
         },
     );
-
     admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
 
-    let sock_temp = short_socket_dir("sub-c3ws-toolbox-progress-ack-fail-closed-");
-    let backend_sock = sock_temp.path().join("backend-world.sock");
-    let proxy_sock = sock_temp.path().join("world.sock");
-    let server = ReplWorldAgentStub::start_with_member_dispatch_scripts(
-        &backend_sock,
-        StreamBehavior::Normal,
-        vec![MemberDispatchStreamScript::ReadyAndHoldUntilCancel {
-            session_handle_id: "session-toolbox-progress-ack-fail-closed".to_string(),
-            exit_code_on_cancel: 130,
-        }],
-    );
-    wait_for_socket_path(&backend_sock, Duration::from_secs(2));
-    let records = server.records();
-    let (member_turn_submits, proxy_shutdown, proxy_thread) =
-        start_member_turn_intercept_proxy_with_scripts(
-            &proxy_sock,
-            &backend_sock,
-            vec![
-                MemberTurnInterceptScript::ControlAck,
-                MemberTurnInterceptScript::UnsupportedWorkerEvent {
-                    event_class: "fork_command".to_string(),
-                    message: "not in packet 3".to_string(),
-                },
-                MemberTurnInterceptScript::UnsupportedWorkerEvent {
-                    event_class: "control_directive".to_string(),
-                    message: "not in packet 3".to_string(),
-                },
-            ],
-        );
-
-    let mut repl = PtyRepl::spawn(
+    let mut scoped = ScopedLiveTaskRepl(Some(PtyRepl::spawn(
         &project,
         &home,
         &substrate_home,
-        &proxy_sock,
+        Path::new("/run/substrate.sock"),
         &[],
         &["--world"],
-    );
-    repl.wait_for_output("Substrate v", Duration::from_secs(6))
+    )));
+    let repl = scoped.0.as_mut().expect("installed retained Toolbox REPL");
+    repl.wait_for_output("Substrate v", Duration::from_secs(20))
         .expect("banner");
-    repl.wait_for_prompt(Duration::from_secs(2))
+    repl.wait_for_prompt(Duration::from_secs(3))
         .expect("initial prompt");
-    launch_host_runtime_via_targeted_turn(&mut repl, "cli:claude_code-host");
+    launch_host_runtime_via_targeted_turn(repl, "cli:claude_code-host");
+    let session = load_single_orchestration_session_id(&substrate_home);
+    let toolbox = toolbox_transport_path_for_home(&substrate_home, &session);
+    wait_for_socket_path(&toolbox, Duration::from_secs(3));
+    let (host, world, generation) =
+        repl_world_bound_host_caller(&substrate_home, &session, "cli:claude_code-host");
+    repl.send_line("::cli:codex-world first");
+    repl.wait_for_output(
+        "world-scoped member session is ready via retained attached control ownership",
+        Duration::from_secs(230),
+    )
+    .expect("installed native retained member is registered");
+    repl.wait_for_prompt(Duration::from_secs(15))
+        .expect("typed Spawn returned");
 
-    let orchestration_session_id = load_single_orchestration_session_id(&substrate_home);
-    let toolbox_path = toolbox_transport_path_for_home(&substrate_home, &orchestration_session_id);
-    let toolbox_deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < toolbox_deadline && !toolbox_path.exists() {
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    assert!(
-        toolbox_path.exists(),
-        "internal toolbox transport must exist for the active orchestrator runtime: {}",
-        toolbox_path.display()
+    let retained = read_repl_retained_reuse_state(&substrate_home, &session);
+    let participant = retained["registration"]["retained_participant_id"]
+        .as_str()
+        .expect("exact retained participant");
+    assert_eq!(retained["registration"]["world_binding"]["world_id"], world);
+    assert_eq!(
+        retained["registration"]["world_binding"]["world_generation"],
+        generation
     );
+    assert_eq!(retained["origin"]["target_backend_id"], "cli:codex-world");
+    let native_input = fs::read_to_string(&receipt).expect("actual native retained input");
+    assert_eq!(native_input, format!("0::/substrate/{world}\nfirst\n"));
+    let native_calls = fs::read_to_string(&attempts).expect("native invocation count");
+    assert_eq!(native_calls.lines().count(), 1);
 
-    launch_world_member_via_targeted_turn(&mut repl, &records, "cli:codex-world", "first");
-
-    let live_participants = authoritative_live_participant_manifests_for_session(
-        &substrate_home,
-        &orchestration_session_id,
-    );
-    let orchestrator = authoritative_live_participant_manifest_for_backend(
-        &live_participants,
-        "cli:claude_code-host",
-    );
-    let orchestrator_participant_id = orchestrator
-        .get("participant_id")
-        .and_then(Value::as_str)
-        .expect("orchestrator participant_id")
-        .to_string();
-    let live_members = wait_for_live_world_member_count(
-        &substrate_home,
-        &orchestration_session_id,
-        1,
-        Duration::from_secs(5),
-    );
-    let member = &live_members[0];
-    let member_participant_id = member
-        .get("participant_id")
-        .and_then(Value::as_str)
-        .expect("member participant_id")
-        .to_string();
-    let _member_orchestrator_participant_id = member
-        .get("orchestrator_participant_id")
-        .and_then(Value::as_str)
-        .expect("member orchestrator_participant_id")
-        .to_string();
-    let world_id = member
-        .get("world_id")
-        .and_then(Value::as_str)
-        .expect("member world_id")
-        .to_string();
-    let world_generation = member
-        .get("world_generation")
-        .and_then(Value::as_u64)
-        .expect("member world_generation");
-
-    let send_progress_ack = |request_id: &str, idempotency_key: &str, thread_id: &str| {
-        send_internal_toolbox_world_dispatch_request(
-            &toolbox_path,
+    let b1 = substrate_home.join("run/agent-hub/world-work-receipt-registry-v1.json");
+    let read_receipts = || match fs::read(&b1) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => panic!("read installed B1 source: {error}"),
+    };
+    let original_receipts = read_receipts();
+    for (request_id, thread_id) in requests {
+        let payload = match kind {
+            UnsupportedRetainedTool::ControlDirective => serde_json::json!({
+                "payload_kind": "worker_continue_control_directive",
+                "directive_kind": "prepare_handoff",
+                "directive_text": "timing:before_stop",
+                "thread_id": thread_id,
+            }),
+            UnsupportedRetainedTool::ProgressAck => serde_json::json!({
+                "payload_kind": "worker_continue_progress_ack",
+                "thread_id": thread_id,
+            }),
+            UnsupportedRetainedTool::ForkCommand { .. } => serde_json::json!({
+                "payload_kind": "worker_continue_fork_command",
+                "child_prompt": "Investigate the flaky Linux replay trace.",
+                "fork_reason": "parallelize_investigation",
+                "fork_strategy": "exact_source_retained",
+                "thread_id": thread_id,
+            }),
+        };
+        let response = send_internal_toolbox_world_dispatch_request(
+            &toolbox,
             &serde_json::json!({
                 "request_id": request_id,
-                "idempotency_key": idempotency_key,
-                "orchestration_session_id": orchestration_session_id.clone(),
-                "caller_participant_id": orchestrator_participant_id.clone(),
+                "idempotency_key": request_id.replacen("req_", "idem_", 1),
+                "orchestration_session_id": session,
+                "caller_participant_id": host,
                 "action": "continue_world_worker",
                 "mode": "retained",
                 "target_backend_id": "cli:codex-world",
-                "target_participant_id": member_participant_id.clone(),
-                "world_id": world_id.clone(),
-                "world_generation": world_generation,
-                "payload": {
-                    "payload_kind": "worker_continue_progress_ack",
-                    "thread_id": thread_id,
-                }
+                "target_participant_id": participant,
+                "world_id": world,
+                "world_generation": generation,
+                "payload": payload,
             }),
-        )
-    };
+        );
+        assert_eq!(response["ok"], false, "{response:#?}");
+        assert!(response["error"].as_str().is_some_and(|error| error.contains(
+            "invalid_tool_arguments: tool continue_world_worker received arguments that do not match the frozen contract"
+        )), "{response:#?}");
+    }
 
-    let control_ack_response = send_progress_ack(
-        "req_toolbox_progress_ack_control_ack",
-        "idem_toolbox_progress_ack_control_ack",
-        "thread-progress-46-control-ack",
-    );
     assert_eq!(
-        control_ack_response.get("ok").and_then(Value::as_bool),
-        Some(false)
+        read_repl_retained_reuse_state(&substrate_home, &session),
+        retained
     );
-    assert!(
-        control_ack_response
-            .get("error")
-            .and_then(Value::as_str)
-            .is_some_and(|error| error.contains(
-                "invalid_tool_arguments: tool continue_world_worker received arguments that do not match the frozen contract"
-            )),
-        "unsupported progress_ack payloads must fail at argument validation before control_ack worker-event handling: {control_ack_response:#?}"
-    );
-
-    let fork_command_response = send_progress_ack(
-        "req_toolbox_progress_ack_fork_command",
-        "idem_toolbox_progress_ack_fork_command",
-        "thread-progress-46-fork-command",
-    );
+    assert_eq!(fs::read_to_string(&attempts).unwrap(), native_calls);
+    assert_eq!(fs::read_to_string(&receipt).unwrap(), native_input);
     assert_eq!(
-        fork_command_response.get("ok").and_then(Value::as_bool),
-        Some(false)
+        read_receipts(),
+        original_receipts,
+        "no additional retained turn accepted"
     );
-    assert!(
-        fork_command_response
-            .get("error")
-            .and_then(Value::as_str)
-            .is_some_and(|error| error.contains(
-                "invalid_tool_arguments: tool continue_world_worker received arguments that do not match the frozen contract"
-            )),
-        "unsupported progress_ack payloads must fail at argument validation before deferred fork_command handling: {fork_command_response:#?}"
-    );
-
-    let control_directive_response = send_progress_ack(
-        "req_toolbox_progress_ack_control_directive",
-        "idem_toolbox_progress_ack_control_directive",
-        "thread-progress-46-control-directive",
-    );
+    let obligations = canonical_obligations_dir(&substrate_home, &session);
     assert_eq!(
-        control_directive_response
-            .get("ok")
-            .and_then(Value::as_bool),
-        Some(false)
+        fs::read_dir(obligations).ok().into_iter().flatten().count(),
+        0
     );
-    assert!(
-        control_directive_response
-            .get("error")
-            .and_then(Value::as_str)
-            .is_some_and(|error| error.contains(
-                "invalid_tool_arguments: tool continue_world_worker received arguments that do not match the frozen contract"
-            )),
-        "unsupported progress_ack payloads must fail at argument validation before deferred control_directive handling: {control_directive_response:#?}"
-    );
-
-    let guard = records.lock().expect("lock records");
-    assert_eq!(
-        guard.member_dispatch_requests.len(),
-        1,
-        "progress_ack fail-closed coverage must keep reusing the retained member instead of relaunching it: {guard:#?}"
-    );
-    drop(guard);
-
-    let intercepted_turns = member_turn_submits
-        .lock()
-        .expect("lock intercepted member turn submits");
-    assert_eq!(
-        intercepted_turns.len(),
-        0,
-        "unsupported progress_ack payloads must fail before submitting any retained member turn: {intercepted_turns:#?}"
-    );
-    drop(intercepted_turns);
-
-    let obligations_dir = canonical_obligations_dir(&substrate_home, &orchestration_session_id);
-    let obligation_count = fs::read_dir(&obligations_dir)
-        .ok()
-        .into_iter()
-        .flat_map(|entries| entries.filter_map(Result::ok))
-        .count();
-    assert_eq!(
-        obligation_count, 0,
-        "progress_ack fail-closed coverage must not persist durable obligations"
-    );
-
+    let mut repl = scoped.0.take().expect("Toolbox REPL");
     repl.send_line("exit");
-    let (_code, _out) = repl.shutdown_graceful(Duration::from_secs(3));
-    proxy_shutdown.store(true, Ordering::SeqCst);
-    proxy_thread
-        .join()
-        .expect("join member turn intercept proxy");
+    let (code, out) = repl.shutdown_graceful(Duration::from_secs(12));
+    assert_eq!(code, 0, "{out}");
 }
 
 #[cfg(target_os = "linux")]
@@ -5662,30 +6174,35 @@ fn c3_internal_toolbox_progress_ack_fail_closed_for_control_and_fork_worker_even
 #[serial]
 fn c3_internal_toolbox_control_ack_fail_closed_for_invalid_contexts_and_out_of_scope_worker_events()
 {
+    const BACKEND: &str = "cli:codex-world";
+    const HOST_BACKEND: &str = "cli:claude_code-host";
+    const PROMPT: &str = "continue current work";
+    const REPLY: &str = "C3_CONTROL_ACK_NATIVE_REPLY";
+
     let temp = repl_fixture_dir("substrate-c3-toolbox-control-ack-fail-closed-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
-    fs::create_dir_all(&home).expect("create home");
-    fs::create_dir_all(&project).expect("create project");
-    fs::create_dir_all(&substrate_home).expect("create substrate home");
-    fs::write(home.join(".substrate/trace.jsonl"), "").expect("seed trace");
+    fs::create_dir_all(&project).expect("create workspace");
+    fs::create_dir_all(&substrate_home).expect("create authority home");
+    fs::write(substrate_home.join("trace.jsonl"), "").expect("seed trace");
     write_profile(&project);
-    let fake_orchestrator = write_fake_claude_script(temp.path());
-    let fake_member = write_fake_codex_script(temp.path());
+    let host = write_fake_claude_script(temp.path());
+    let attempts = project.join("control-ack-native-attempts");
+    let member = write_control_ack_native_member(temp.path(), &attempts);
     write_orchestrator_and_world_member_runtime_world_config_with_toolbox(
         &substrate_home,
-        &fake_orchestrator,
-        &fake_member,
+        &host,
+        &member,
         "auto_restart",
     );
     write_member_runtime_policy_with_world_dispatch_control_directives(
         &substrate_home,
         WorldDispatchPolicyArgs {
             require_world: true,
-            member_backend_id: "cli:codex-world",
+            member_backend_id: BACKEND,
             enabled: true,
-            allowed_backends: &["cli:codex-world"],
+            allowed_backends: &[BACKEND],
             allowed_actions: &["spawn_world_worker", "continue_world_worker"],
             allowed_modes: &["retained"],
             max_live_retained_workers: 8,
@@ -5694,1167 +6211,693 @@ fn c3_internal_toolbox_control_ack_fail_closed_for_invalid_contexts_and_out_of_s
             fork_commands_allowed: false,
         },
     );
-
     admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
 
-    let sock_temp = short_socket_dir("sub-c3ws-toolbox-control-ack-fail-closed-");
-    let backend_sock = sock_temp.path().join("backend-world.sock");
-    let proxy_sock = sock_temp.path().join("world.sock");
-    let server = ReplWorldAgentStub::start_with_member_dispatch_scripts(
-        &backend_sock,
-        StreamBehavior::Normal,
-        vec![MemberDispatchStreamScript::ReadyAndHoldUntilCancel {
-            session_handle_id: "session-toolbox-control-ack-fail-closed".to_string(),
-            exit_code_on_cancel: 130,
-        }],
-    );
-    wait_for_socket_path(&backend_sock, Duration::from_secs(2));
-    let records = server.records();
-    let unsupported_worker_event_cases = [
-        ("fork_command", "thread-control-44-unsupported-fork-command"),
-        (
-            "control_directive",
-            "thread-control-44-unsupported-control-directive",
-        ),
-        (
-            "attention_required",
-            "thread-control-44-unsupported-attention-required",
-        ),
-    ];
-    let (member_turn_submits, proxy_shutdown, proxy_thread) =
-        start_member_turn_intercept_proxy_with_scripts(
-            &proxy_sock,
-            &backend_sock,
-            vec![
-                MemberTurnInterceptScript::ControlAck,
-                MemberTurnInterceptScript::DriftedControlAckWorldId("world-drifted".to_string()),
-                MemberTurnInterceptScript::UnsupportedWorkerEvent {
-                    event_class: unsupported_worker_event_cases[0].0.to_string(),
-                    message: "not in slice 44".to_string(),
-                },
-                MemberTurnInterceptScript::UnsupportedWorkerEvent {
-                    event_class: unsupported_worker_event_cases[1].0.to_string(),
-                    message: "not in slice 44".to_string(),
-                },
-                MemberTurnInterceptScript::UnsupportedWorkerEvent {
-                    event_class: unsupported_worker_event_cases[2].0.to_string(),
-                    message: "not in slice 44".to_string(),
-                },
-            ],
-        );
-
-    let mut repl = PtyRepl::spawn(
+    let mut scoped = ScopedLiveTaskRepl(Some(PtyRepl::spawn(
         &project,
         &home,
         &substrate_home,
-        &proxy_sock,
+        Path::new("/run/substrate.sock"),
         &[],
         &["--world"],
-    );
-    repl.wait_for_output("Substrate v", Duration::from_secs(6))
+    )));
+    let repl = scoped.0.as_mut().expect("installed control-ack REPL");
+    repl.wait_for_output("Substrate v", Duration::from_secs(20))
         .expect("banner");
-    repl.wait_for_prompt(Duration::from_secs(2))
+    repl.wait_for_prompt(Duration::from_secs(3))
         .expect("initial prompt");
-    launch_host_runtime_via_targeted_turn(&mut repl, "cli:claude_code-host");
+    launch_host_runtime_via_targeted_turn(repl, HOST_BACKEND);
+    let session = load_single_orchestration_session_id(&substrate_home);
+    let toolbox = toolbox_transport_path_for_home(&substrate_home, &session);
+    wait_for_socket_path(&toolbox, Duration::from_secs(3));
+    let (host_id, world_id, generation) =
+        repl_world_bound_host_caller(&substrate_home, &session, HOST_BACKEND);
+    let world = serde_json::json!({"world_id": world_id, "world_generation": generation});
+    let cgroup = format!("0::/substrate/{world_id}");
 
-    let orchestration_session_id = load_single_orchestration_session_id(&substrate_home);
-    let toolbox_path = toolbox_transport_path_for_home(&substrate_home, &orchestration_session_id);
-    let toolbox_deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < toolbox_deadline && !toolbox_path.exists() {
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    assert!(
-        toolbox_path.exists(),
-        "internal toolbox transport must exist for the active orchestrator runtime: {}",
-        toolbox_path.display()
-    );
+    let prompt_count = repl.output_string().matches("substrate> ").count();
+    repl.send_line("::cli:codex-world first");
+    repl.wait_for_output(
+        "world-scoped member session is ready via retained attached control ownership",
+        Duration::from_secs(230),
+    )
+    .expect("registered native retained worker");
+    wait_for_c3_terminal_member_prompt(repl, prompt_count);
+    let retained = read_c3_terminal_retained_member(&substrate_home, &session);
+    let participant = retained["registration"]["retained_participant_id"]
+        .as_str()
+        .expect("exact retained participant");
+    assert_eq!(retained["registration"]["world_binding"], world);
+    assert_eq!(retained["resume"]["backend_id"], BACKEND);
+    let before = fs::read_to_string(&attempts).expect("read actual native bootstrap");
+    assert_eq!(before, format!("start\tfirst\t{cgroup}\n"));
 
-    launch_world_member_via_targeted_turn(&mut repl, &records, "cli:codex-world", "first");
-
-    let live_participants = authoritative_live_participant_manifests_for_session(
-        &substrate_home,
-        &orchestration_session_id,
-    );
-    let orchestrator = authoritative_live_participant_manifest_for_backend(
-        &live_participants,
-        "cli:claude_code-host",
-    );
-    let orchestrator_participant_id = orchestrator
-        .get("participant_id")
-        .and_then(Value::as_str)
-        .expect("orchestrator participant_id")
-        .to_string();
-    let live_members = wait_for_live_world_member_count(
-        &substrate_home,
-        &orchestration_session_id,
-        1,
-        Duration::from_secs(5),
-    );
-    let member = &live_members[0];
-    let member_participant_id = member
-        .get("participant_id")
-        .and_then(Value::as_str)
-        .expect("member participant_id")
-        .to_string();
-    let member_orchestrator_participant_id = member
-        .get("orchestrator_participant_id")
-        .and_then(Value::as_str)
-        .expect("member orchestrator_participant_id")
-        .to_string();
-    let world_id = member
-        .get("world_id")
-        .and_then(Value::as_str)
-        .expect("member world_id")
-        .to_string();
-    let world_generation = member
-        .get("world_generation")
-        .and_then(Value::as_u64)
-        .expect("member world_generation");
-    assert_eq!(
-        member_orchestrator_participant_id, orchestrator_participant_id,
-        "Packet 3 fail-closed coverage must keep exact retained-worker ownership"
-    );
-
-    let send_request = |request_id: &str, idempotency_key: &str, payload: serde_json::Value| {
-        send_internal_toolbox_world_dispatch_request(
-            &toolbox_path,
+    let b1_path = substrate_home.join("run/agent-hub/world-work-receipt-registry-v1.json");
+    let read_receipts = || match fs::read(&b1_path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => panic!("read installed B1 receipts: {error}"),
+    };
+    let initial_receipts = read_receipts();
+    for (request_id, thread_id) in [
+        (
+            "req_toolbox_control_ack_world_drift",
+            "thread-control-44-drift",
+        ),
+        (
+            "req_toolbox_control_ack_unsupported_label_fork_command",
+            "thread-control-44-unsupported-fork-command",
+        ),
+        (
+            "req_toolbox_control_ack_unsupported_label_control_directive",
+            "thread-control-44-unsupported-control-directive",
+        ),
+        (
+            "req_toolbox_control_ack_unsupported_label_attention_required",
+            "thread-control-44-unsupported-attention-required",
+        ),
+    ] {
+        let response = send_internal_toolbox_world_dispatch_request(
+            &toolbox,
             &serde_json::json!({
                 "request_id": request_id,
-                "idempotency_key": idempotency_key,
-                "orchestration_session_id": orchestration_session_id.clone(),
-                "caller_participant_id": orchestrator_participant_id.clone(),
                 "action": "continue_world_worker",
-                "mode": "retained",
-                "target_backend_id": "cli:codex-world",
-                "target_participant_id": member_participant_id.clone(),
-                "world_id": world_id.clone(),
-                "world_generation": world_generation,
-                "payload": payload,
+                "target_participant_id": participant,
+                "payload": {
+                    "payload_kind": "worker_continue_control_directive",
+                    "directive_kind": "prepare_handoff",
+                    "directive_text": "timing:before_stop",
+                    "thread_id": thread_id,
+                },
             }),
-        )
-    };
-
-    let generic_continue_response = send_request(
-        "req_toolbox_control_ack_invalid_context",
-        "idem_toolbox_control_ack_invalid_context",
-        serde_json::json!({
-            "payload_kind": "worker_continue",
-            "prompt": "continue current work",
-            "thread_id": "thread-generic-44"
-        }),
-    );
-    assert_eq!(
-        generic_continue_response.get("ok").and_then(Value::as_bool),
-        Some(false)
-    );
-    assert!(
-        generic_continue_response
-            .get("error")
-            .and_then(Value::as_str)
-            .is_some_and(|error| error.contains(
-                "unsupported_worker_event_class: continue_world_worker accepts control_ack only for typed control_directive delivery"
-            )),
-        "generic continue must fail closed for control_ack: {generic_continue_response:#?}"
-    );
-
-    let world_drift_response = send_request(
-        "req_toolbox_control_ack_world_drift",
-        "idem_toolbox_control_ack_world_drift",
-        serde_json::json!({
-            "payload_kind": "worker_continue_control_directive",
-            "directive_kind": "prepare_handoff",
-            "directive_text": "timing:before_stop",
-            "thread_id": "thread-control-44-drift"
-        }),
-    );
-    assert_eq!(
-        world_drift_response.get("ok").and_then(Value::as_bool),
-        Some(false)
-    );
-    assert!(
-        world_drift_response
-            .get("error")
-            .and_then(Value::as_str)
-            .is_some_and(|error| error.contains(
+        );
+        assert_eq!(response["ok"], false, "{response:#?}");
+        assert!(
+            response["error"].as_str().is_some_and(|error| error.contains(
                 "invalid_tool_arguments: tool continue_world_worker received arguments that do not match the frozen contract"
             )),
-        "unsupported typed control_directive payloads must fail at argument validation before world-drift routing is considered: {world_drift_response:#?}"
-    );
-
-    for (event_class, thread_id) in unsupported_worker_event_cases {
-        let unsupported_event_response = send_request(
-            &format!("req_toolbox_control_ack_unsupported_label_{event_class}"),
-            &format!("idem_toolbox_control_ack_unsupported_label_{event_class}"),
-            serde_json::json!({
-                "payload_kind": "worker_continue_control_directive",
-                "directive_kind": "prepare_handoff",
-                "directive_text": "timing:before_stop",
-                "thread_id": thread_id,
-            }),
-        );
-        assert_eq!(
-            unsupported_event_response
-                .get("ok")
-                .and_then(Value::as_bool),
-            Some(false)
-        );
-        assert!(
-            unsupported_event_response
-                .get("error")
-                .and_then(Value::as_str)
-                .is_some_and(|error| error.contains(
-                    "invalid_tool_arguments: tool continue_world_worker received arguments that do not match the frozen contract"
-                )),
-            "unsupported typed control_directive payloads must fail at argument validation before worker-event-class handling for {event_class}: {unsupported_event_response:#?}"
+            "{request_id}: {response:#?}"
         );
     }
-
-    let guard = records.lock().expect("lock records");
     assert_eq!(
-        guard.member_dispatch_requests.len(),
-        1,
-        "Packet 3 fail-closed proofs must keep reusing the retained member instead of relaunching it: {guard:#?}"
+        read_receipts(),
+        initial_receipts,
+        "no refused turn accepted"
     );
-    drop(guard);
+    assert_eq!(fs::read_to_string(&attempts).unwrap(), before);
 
-    let intercepted_turns = member_turn_submits
-        .lock()
-        .expect("lock intercepted member turn submits");
-    assert_eq!(
-        intercepted_turns.len(),
-        1,
-        "only the in-contract generic continue payload should reach the retained member-turn seam: {intercepted_turns:#?}"
+    // The generic Toolbox turn admits ordinary native output. Class and World
+    // labels in provider extras must not become authenticated worker events.
+    let mut response = start_internal_toolbox_world_dispatch_request(
+        &toolbox,
+        &serde_json::json!({
+            "request_id": "req_toolbox_control_ack_invalid_context",
+            "action": "continue_world_worker",
+            "target_participant_id": participant,
+            "payload": {"payload_kind": "worker_continue", "prompt": PROMPT}
+        }),
     );
-    for submit in intercepted_turns.iter() {
-        assert_eq!(submit.orchestration_session_id, orchestration_session_id);
-        assert_eq!(submit.participant_id, member_participant_id);
-        assert_eq!(
-            submit.orchestrator_participant_id,
-            member_orchestrator_participant_id
-        );
-        assert_eq!(submit.backend_id, "cli:codex-world");
-        assert_eq!(submit.world_id, world_id);
-        assert_eq!(submit.world_generation, world_generation);
+    response
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(210)))
+        .expect("bound generic Toolbox Continue");
+    let response = read_internal_toolbox_world_dispatch_result(&mut response);
+    assert_eq!(response["ok"], true, "{response:#?}");
+    let receipt = &response["outcome"];
+    assert_eq!(
+        receipt["request_id"],
+        "toolbox-req_toolbox_control_ack_invalid_context"
+    );
+    assert_eq!(receipt["orchestration_session_id"], session);
+    assert_eq!(receipt["orchestrator_participant_id"], host_id);
+    assert_eq!(receipt["target_participant_id"], participant);
+    assert_eq!(receipt["target_backend_id"], BACKEND);
+    assert_eq!(receipt["world_id"], world_id);
+    assert_eq!(receipt["world_generation"], generation);
+    assert!(receipt["worker_event"].is_null(), "{receipt:#?}");
+    assert_control_ack_native_continue_receipt(
+        &substrate_home,
+        &session,
+        &host_id,
+        participant,
+        &world,
+        receipt,
+        REPLY,
+    );
+    assert_eq!(
+        fs::read_to_string(&attempts).expect("read actual native Resume"),
+        format!("{before}resume\t{PROMPT}\t{cgroup}\n"),
+        "only the authorized generic turn may reuse the same native worker"
+    );
+    assert_eq!(
+        read_c3_terminal_retained_member(&substrate_home, &session),
+        retained,
+        "provider extras and refused Toolbox calls must keep the original member"
+    );
+    let authority = read_repl_authority_root(&substrate_home);
+    let origins = authority["repl_terminal_world_inputs"]
+        .as_object()
+        .expect("installed terminal World origins");
+    assert_eq!(
+        origins.len(),
+        1,
+        "the initial Spawn is the only terminal turn: {origins:#?}"
+    );
+
+    let obligations = canonical_obligations_dir(&substrate_home, &session);
+    match fs::read_dir(obligations) {
+        Ok(mut entries) => assert!(entries.next().is_none(), "unexpected durable obligation"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => panic!("read durable obligations: {error}"),
     }
-    drop(intercepted_turns);
-
-    let obligations_dir = canonical_obligations_dir(&substrate_home, &orchestration_session_id);
-    let obligation_count = fs::read_dir(&obligations_dir)
-        .ok()
-        .into_iter()
-        .flat_map(|entries| entries.filter_map(Result::ok))
-        .count();
-    assert_eq!(
-        obligation_count, 0,
-        "Packet 3 fail-closed routing proofs must not persist durable obligations"
-    );
-
+    let mut repl = scoped.0.take().expect("installed control-ack REPL");
     repl.send_line("exit");
-    let (_code, _out) = repl.shutdown_graceful(Duration::from_secs(3));
-    proxy_shutdown.store(true, Ordering::SeqCst);
-    proxy_thread
-        .join()
-        .expect("join member turn intercept proxy");
+    let (code, output) = repl.shutdown_graceful(Duration::from_secs(20));
+    assert_eq!(code, 0, "{output}");
+}
+
+#[cfg(target_os = "linux")]
+fn write_control_ack_native_member(temp: &Path, attempts: &Path) -> PathBuf {
+    let path = temp.join("c3-control-ack-native-codex");
+    let script = r#"#!/bin/sh
+set -eu
+case "${1-}" in
+    --version) printf 'codex-cli 0.88.0\n'; exit 0 ;;
+    --help) printf 'Usage: --add-dir --allow-dangerously-skip-permissions\n'; exit 0 ;;
+    features) printf '{"features":["add_dir"]}\n'; exit 0 ;;
+esac
+mode=start
+matched=no
+for arg in "$@"; do
+    case "$arg" in
+        resume) mode=resume ;;
+        c3-control-ack-native-thread) matched=yes ;;
+    esac
+done
+prompt=$(cat)
+cgroup=$(cat /proc/self/cgroup)
+printf '%s\t%s\t%s\n' "$mode" "$prompt" "$cgroup" >> __ATTEMPTS__
+case "$mode:$prompt:$matched" in
+    start:first:no)
+        printf '{"type":"thread.started","thread_id":"c3-control-ack-native-thread"}\n'
+        printf '{"type":"turn.started","thread_id":"c3-control-ack-native-thread","turn_id":"initial"}\n'
+        printf '{"type":"turn.completed","thread_id":"c3-control-ack-native-thread","turn_id":"initial"}\n'
+        ;;
+    'resume:continue current work:yes')
+        printf '{"type":"thread.resumed","thread_id":"c3-control-ack-native-thread"}\n'
+        printf '{"type":"turn.started","thread_id":"c3-control-ack-native-thread","turn_id":"generic"}\n'
+        printf '{"type":"item.completed","thread_id":"c3-control-ack-native-thread","turn_id":"generic","item_id":"reply","status":"completed","item_type":"agent_message","content":{"text":"C3_CONTROL_ACK_NATIVE_REPLY"},"event_class":"control_ack","world_id":"untrusted-world","attention_required":true}\n'
+        printf '{"type":"turn.completed","thread_id":"c3-control-ack-native-thread","turn_id":"generic","last_item_id":"reply"}\n'
+        ;;
+    *) exit 31 ;;
+esac
+"#;
+    let attempts = format!("'{}'", attempts.to_string_lossy().replace('\'', "'\\''"));
+    fs::write(&path, script.replace("__ATTEMPTS__", &attempts))
+        .expect("write inert provider event fixture");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+        .expect("make native event fixture executable");
+    path
+}
+
+#[cfg(target_os = "linux")]
+fn assert_control_ack_native_continue_receipt(
+    substrate_home: &Path,
+    session_id: &str,
+    host: &str,
+    participant: &str,
+    world: &Value,
+    visible_receipt: &Value,
+    reply: &str,
+) {
+    use substrate_common::agent_events::WorldWorkerEventClassV1;
+    use transport_api_types::ExecuteStreamFrame;
+
+    let request = visible_receipt["request_id"]
+        .as_str()
+        .expect("the installed Toolbox return identifies the request");
+    let registry = read_c3_terminal_retained_json(
+        &substrate_home.join("run/agent-hub/world-work-receipt-registry-v1.json"),
+    );
+    let accepted = registry["sessions_by_id"][session_id]["records_by_acceptance_record_id"]
+        .as_object()
+        .expect("accepted retained Continue");
+    assert_eq!(accepted.len(), 1, "{accepted:#?}");
+    let (acceptance_id, receipt) = accepted.iter().next().expect("one accepted native turn");
+    assert_eq!(visible_receipt["acceptance_record_id"], *acceptance_id);
+    assert_eq!(receipt["request_id"], request);
+    assert_eq!(receipt["orchestration_session_id"], session_id);
+    assert_eq!(receipt["caller_participant_id"], host);
+    assert_eq!(receipt["caller_backend_id"], "cli:claude_code-host");
+    assert_eq!(receipt["target_backend_id"], "cli:codex-world");
+    assert_eq!(receipt["world_id"], world["world_id"]);
+    assert_eq!(receipt["world_generation"], world["world_generation"]);
+    let work = &receipt["work_identity"];
+    assert_eq!(work["kind"], "retained_turn");
+    assert_eq!(work["value"]["target_participant_id"], participant);
+    assert_eq!(work["value"]["active_run_id"], request);
+
+    let supervisor_path =
+        substrate_home.join("run/agent-hub/world-work-execution-supervisor-v1.json");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let supervised = loop {
+        let state = read_c3_terminal_retained_json(&supervisor_path);
+        let run = &state["executions_by_acceptance_record_id"][acceptance_id];
+        assert!(run["interruption"].is_null(), "{run:#?}");
+        if !run["terminal"].is_null() {
+            break state;
+        }
+        assert!(Instant::now() < deadline, "no durable terminal: {run:#?}");
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let executions = supervised["executions_by_acceptance_record_id"]
+        .as_object()
+        .expect("supervised retained Continue");
+    assert_eq!(executions.len(), 1, "{executions:#?}");
+    let execution = &executions[acceptance_id];
+    let stream = receipt["runtime_acceptance"]["stream_id"]
+        .as_str()
+        .expect("accepted stream identity");
+    assert_eq!(visible_receipt["runtime_acceptance"]["stream_id"], stream);
+    assert!(execution["interruption"].is_null(), "{execution:#?}");
+    assert_eq!(execution["claim"]["stream_id"], stream);
+    assert_eq!(execution["claim"]["work_identity"], *work);
+    assert_eq!(execution["terminal"]["frame_identity"]["stream_id"], stream);
+    assert_eq!(execution["terminal"]["exit_code"], 0);
+    let mut replies = 0;
+    for entry in execution["journal"]
+        .as_array()
+        .expect("checked runtime journal")
+    {
+        let bytes: Vec<u8> = serde_json::from_value(entry["canonical_ndjson_bytes"].clone())
+            .expect("read exact journal frame bytes");
+        let frame: ExecuteStreamFrame =
+            serde_json::from_slice(&bytes).expect("decode exact journal frame");
+        let ExecuteStreamFrame::Event {
+            frame_identity,
+            event,
+        } = frame
+        else {
+            continue;
+        };
+        let worker = event
+            .worker_event
+            .expect("typed authenticated worker facet");
+        assert_eq!(frame_identity.stream_id, stream);
+        assert_eq!(worker.acceptance_record_id, *acceptance_id);
+        assert_eq!(worker.request_id, request);
+        assert_eq!(worker.source_participant_id, participant);
+        assert_eq!(worker.target_participant_id, host);
+        assert_eq!(worker.source_backend_id, "cli:codex-world");
+        assert_eq!(worker.world_id, world["world_id"].as_str().unwrap());
+        assert_eq!(
+            worker.world_generation,
+            world["world_generation"].as_u64().unwrap()
+        );
+        assert!(!worker.attention_required, "{worker:#?}");
+        assert!(
+            matches!(
+                worker.event_class,
+                WorldWorkerEventClassV1::Reply
+                    | WorldWorkerEventClassV1::ProgressUpdate
+                    | WorldWorkerEventClassV1::Result
+            ),
+            "provider extras must not authorize a worker event: {worker:#?}"
+        );
+        if worker.event_class == WorldWorkerEventClassV1::Reply {
+            assert_eq!(
+                worker.payload["world_lane_completed_agent_message"]["text"],
+                reply
+            );
+            replies += 1;
+        }
+    }
+    assert_eq!(
+        replies, 1,
+        "one native reply, zero control acknowledgements"
+    );
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 #[serial]
 fn c3_internal_toolbox_fork_command_reuses_retained_fork_bootstrap_with_explicit_lineage() {
-    let temp = repl_fixture_dir("substrate-c3-toolbox-fork-command-success-");
-    let home = temp.path().join("home");
-    let project = temp.path().join("project");
-    let substrate_home = home.join(".substrate");
-    fs::create_dir_all(&home).expect("create home");
-    fs::create_dir_all(&project).expect("create project");
-    fs::create_dir_all(&substrate_home).expect("create substrate home");
-    fs::write(home.join(".substrate/trace.jsonl"), "").expect("seed trace");
-    write_profile(&project);
-    let fake_orchestrator = write_fake_claude_script(temp.path());
-    let fake_member = write_fake_codex_script(temp.path());
-    write_orchestrator_and_world_member_runtime_world_config_with_toolbox(
-        &substrate_home,
-        &fake_orchestrator,
-        &fake_member,
-        "auto_restart",
+    assert_unsupported_retained_toolbox_arguments(
+        "substrate-c3-toolbox-fork-command-success-",
+        UnsupportedRetainedTool::ForkCommand { max_live: 8 },
+        &[("req_toolbox_fork_command", "thread-fork-command-45")],
     );
-    write_member_runtime_policy_with_world_dispatch_control_directives(
-        &substrate_home,
-        WorldDispatchPolicyArgs {
-            require_world: true,
-            member_backend_id: "cli:codex-world",
-            enabled: true,
-            allowed_backends: &["cli:codex-world"],
-            allowed_actions: &["spawn_world_worker", "continue_world_worker"],
-            allowed_modes: &["retained"],
-            max_live_retained_workers: 8,
-            control_directives_allowed: false,
-            progress_acks_allowed: false,
-            fork_commands_allowed: true,
-        },
-    );
-
-    admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
-
-    let sock_temp = short_socket_dir("sub-c3ws-toolbox-fork-command-success-");
-    let backend_sock = sock_temp.path().join("backend-world.sock");
-    let proxy_sock = sock_temp.path().join("world.sock");
-    let server = ReplWorldAgentStub::start_with_member_dispatch_scripts(
-        &backend_sock,
-        StreamBehavior::Normal,
-        vec![
-            MemberDispatchStreamScript::ReadyAndHoldUntilCancel {
-                session_handle_id: "session-toolbox-fork-source".to_string(),
-                exit_code_on_cancel: 130,
-            },
-            MemberDispatchStreamScript::ReadyAndHoldUntilCancel {
-                session_handle_id: "session-toolbox-fork-child".to_string(),
-                exit_code_on_cancel: 130,
-            },
-        ],
-    );
-    wait_for_socket_path(&backend_sock, Duration::from_secs(2));
-    let records = server.records();
-    let (member_turn_submits, proxy_shutdown, proxy_thread) =
-        start_member_turn_intercept_proxy_with_scripts_and_fork_child_persistence(
-            &proxy_sock,
-            &backend_sock,
-            vec![MemberTurnInterceptScript::GenericReply],
-            Some(ForkChildPersistenceConfig {
-                substrate_home: substrate_home.clone(),
-                child_session_handle_id: "session-toolbox-fork-child".to_string(),
-            }),
-        );
-
-    let mut repl = PtyRepl::spawn(
-        &project,
-        &home,
-        &substrate_home,
-        &proxy_sock,
-        &[],
-        &["--world"],
-    );
-    repl.wait_for_output("Substrate v", Duration::from_secs(6))
-        .expect("banner");
-    repl.wait_for_prompt(Duration::from_secs(2))
-        .expect("initial prompt");
-    launch_host_runtime_via_targeted_turn(&mut repl, "cli:claude_code-host");
-
-    let orchestration_session_id = load_single_orchestration_session_id(&substrate_home);
-    let toolbox_path = toolbox_transport_path_for_home(&substrate_home, &orchestration_session_id);
-    let toolbox_deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < toolbox_deadline && !toolbox_path.exists() {
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    assert!(
-        toolbox_path.exists(),
-        "internal toolbox transport must exist for the active orchestrator runtime: {}",
-        toolbox_path.display()
-    );
-
-    launch_world_member_via_targeted_turn(&mut repl, &records, "cli:codex-world", "first");
-
-    let live_participants = authoritative_live_participant_manifests_for_session(
-        &substrate_home,
-        &orchestration_session_id,
-    );
-    let orchestrator = authoritative_live_participant_manifest_for_backend(
-        &live_participants,
-        "cli:claude_code-host",
-    );
-    let orchestrator_participant_id = orchestrator
-        .get("participant_id")
-        .and_then(Value::as_str)
-        .expect("orchestrator participant_id")
-        .to_string();
-    let live_members = wait_for_live_world_member_count(
-        &substrate_home,
-        &orchestration_session_id,
-        1,
-        Duration::from_secs(5),
-    );
-    let source_member = &live_members[0];
-    let source_participant_id = source_member
-        .get("participant_id")
-        .and_then(Value::as_str)
-        .expect("source participant_id")
-        .to_string();
-    let source_orchestrator_participant_id = source_member
-        .get("orchestrator_participant_id")
-        .and_then(Value::as_str)
-        .expect("source orchestrator_participant_id")
-        .to_string();
-    let world_id = source_member
-        .get("world_id")
-        .and_then(Value::as_str)
-        .expect("source world_id")
-        .to_string();
-    let world_generation = source_member
-        .get("world_generation")
-        .and_then(Value::as_u64)
-        .expect("source world_generation");
-    assert_eq!(
-        source_orchestrator_participant_id, orchestrator_participant_id,
-        "fork-command routing must preserve exact retained-worker ownership"
-    );
-
-    let response = send_internal_toolbox_world_dispatch_request(
-        &toolbox_path,
-        &serde_json::json!({
-            "request_id": "req_toolbox_fork_command",
-            "idempotency_key": "idem_toolbox_fork_command",
-            "orchestration_session_id": orchestration_session_id.clone(),
-            "caller_participant_id": orchestrator_participant_id.clone(),
-            "action": "continue_world_worker",
-            "mode": "retained",
-            "target_backend_id": "cli:codex-world",
-            "target_participant_id": source_participant_id.clone(),
-            "world_id": world_id.clone(),
-            "world_generation": world_generation,
-            "payload": {
-                "payload_kind": "worker_continue_fork_command",
-                "child_prompt": "Investigate the flaky Linux replay trace.",
-                "fork_reason": "parallelize_investigation",
-                "fork_strategy": "exact_source_retained",
-                "thread_id": "thread-fork-command-45"
-            }
-        }),
-    );
-
-    let guard = records.lock().expect("lock records");
-    assert_eq!(
-        guard.member_dispatch_requests.len(),
-        1,
-        "unsupported fork-command payloads must fail before launching any additional retained child bootstrap: {guard:#?}"
-    );
-    drop(guard);
-
-    let intercepted_turns = member_turn_submits
-        .lock()
-        .expect("lock intercepted member turn submits");
-    assert_eq!(
-        intercepted_turns.len(),
-        0,
-        "unsupported fork-command payloads must fail before submitting any retained member turn: {intercepted_turns:#?}"
-    );
-    drop(intercepted_turns);
-
-    assert_eq!(response.get("ok").and_then(Value::as_bool), Some(false));
-    assert!(
-        response
-            .get("error")
-            .and_then(Value::as_str)
-            .is_some_and(|error| error.contains(
-                "invalid_tool_arguments: tool continue_world_worker received arguments that do not match the frozen contract"
-            )),
-        "unsupported fork-command payloads must fail closed at the frozen host-tool contract boundary: {response:#?}"
-    );
-
-    let obligations_dir = canonical_obligations_dir(&substrate_home, &orchestration_session_id);
-    let obligation_count = fs::read_dir(&obligations_dir)
-        .ok()
-        .into_iter()
-        .flat_map(|entries| entries.filter_map(Result::ok))
-        .count();
-    assert_eq!(
-        obligation_count, 0,
-        "fork-command routing must not persist durable obligations when the child allocation succeeds"
-    );
-
-    repl.send_line("exit");
-    let (_code, _out) = repl.shutdown_graceful(Duration::from_secs(3));
-    proxy_shutdown.store(true, Ordering::SeqCst);
-    proxy_thread
-        .join()
-        .expect("join member turn intercept proxy");
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 #[serial]
 fn c3_internal_toolbox_fork_command_rejects_live_retained_worker_cap_before_delivery() {
-    let temp = repl_fixture_dir("substrate-c3-toolbox-fork-command-cap-deny-");
-    let home = temp.path().join("home");
-    let project = temp.path().join("project");
-    let substrate_home = home.join(".substrate");
-    fs::create_dir_all(&home).expect("create home");
-    fs::create_dir_all(&project).expect("create project");
-    fs::create_dir_all(&substrate_home).expect("create substrate home");
-    fs::write(home.join(".substrate/trace.jsonl"), "").expect("seed trace");
-    write_profile(&project);
-    let fake_orchestrator = write_fake_claude_script(temp.path());
-    let fake_member = write_fake_codex_script(temp.path());
-    write_orchestrator_and_world_member_runtime_world_config_with_toolbox(
-        &substrate_home,
-        &fake_orchestrator,
-        &fake_member,
-        "auto_restart",
+    assert_unsupported_retained_toolbox_arguments(
+        "substrate-c3-toolbox-fork-command-cap-deny-",
+        UnsupportedRetainedTool::ForkCommand { max_live: 1 },
+        &[(
+            "req_toolbox_fork_command_live_cap",
+            "thread-fork-command-cap-deny-45",
+        )],
     );
-    write_member_runtime_policy_with_world_dispatch_control_directives(
-        &substrate_home,
-        WorldDispatchPolicyArgs {
-            require_world: true,
-            member_backend_id: "cli:codex-world",
-            enabled: true,
-            allowed_backends: &["cli:codex-world"],
-            allowed_actions: &["spawn_world_worker", "continue_world_worker"],
-            allowed_modes: &["retained"],
-            max_live_retained_workers: 1,
-            control_directives_allowed: false,
-            progress_acks_allowed: false,
-            fork_commands_allowed: true,
-        },
-    );
-
-    admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
-
-    let sock_temp = short_socket_dir("sub-c3ws-toolbox-fork-command-cap-deny-");
-    let backend_sock = sock_temp.path().join("backend-world.sock");
-    let proxy_sock = sock_temp.path().join("world.sock");
-    let server = ReplWorldAgentStub::start_with_member_dispatch_scripts(
-        &backend_sock,
-        StreamBehavior::Normal,
-        vec![MemberDispatchStreamScript::ReadyAndHoldUntilCancel {
-            session_handle_id: "session-toolbox-fork-source".to_string(),
-            exit_code_on_cancel: 130,
-        }],
-    );
-    wait_for_socket_path(&backend_sock, Duration::from_secs(2));
-    let records = server.records();
-    let (member_turn_submits, proxy_shutdown, proxy_thread) =
-        start_member_turn_intercept_proxy(&proxy_sock, &backend_sock);
-
-    let mut repl = PtyRepl::spawn(
-        &project,
-        &home,
-        &substrate_home,
-        &proxy_sock,
-        &[],
-        &["--world"],
-    );
-    repl.wait_for_output("Substrate v", Duration::from_secs(6))
-        .expect("banner");
-    repl.wait_for_prompt(Duration::from_secs(2))
-        .expect("initial prompt");
-    launch_host_runtime_via_targeted_turn(&mut repl, "cli:claude_code-host");
-
-    let orchestration_session_id = load_single_orchestration_session_id(&substrate_home);
-    let toolbox_path = toolbox_transport_path_for_home(&substrate_home, &orchestration_session_id);
-    let toolbox_deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < toolbox_deadline && !toolbox_path.exists() {
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    assert!(
-        toolbox_path.exists(),
-        "internal toolbox transport must exist for the active orchestrator runtime: {}",
-        toolbox_path.display()
-    );
-
-    launch_world_member_via_targeted_turn(&mut repl, &records, "cli:codex-world", "first");
-
-    let live_participants = authoritative_live_participant_manifests_for_session(
-        &substrate_home,
-        &orchestration_session_id,
-    );
-    let orchestrator = authoritative_live_participant_manifest_for_backend(
-        &live_participants,
-        "cli:claude_code-host",
-    );
-    let orchestrator_participant_id = orchestrator
-        .get("participant_id")
-        .and_then(Value::as_str)
-        .expect("orchestrator participant_id")
-        .to_string();
-    let live_members = wait_for_live_world_member_count(
-        &substrate_home,
-        &orchestration_session_id,
-        1,
-        Duration::from_secs(5),
-    );
-    let source_member = &live_members[0];
-    let source_participant_id = source_member
-        .get("participant_id")
-        .and_then(Value::as_str)
-        .expect("source participant_id")
-        .to_string();
-    let world_id = source_member
-        .get("world_id")
-        .and_then(Value::as_str)
-        .expect("source world_id")
-        .to_string();
-    let world_generation = source_member
-        .get("world_generation")
-        .and_then(Value::as_u64)
-        .expect("source world_generation");
-
-    let response = send_internal_toolbox_world_dispatch_request(
-        &toolbox_path,
-        &serde_json::json!({
-            "request_id": "req_toolbox_fork_command_live_cap",
-            "idempotency_key": "idem_toolbox_fork_command_live_cap",
-            "orchestration_session_id": orchestration_session_id.clone(),
-            "caller_participant_id": orchestrator_participant_id.clone(),
-            "action": "continue_world_worker",
-            "mode": "retained",
-            "target_backend_id": "cli:codex-world",
-            "target_participant_id": source_participant_id.clone(),
-            "world_id": world_id.clone(),
-            "world_generation": world_generation,
-            "payload": {
-                "payload_kind": "worker_continue_fork_command",
-                "child_prompt": "Investigate the flaky Linux replay trace.",
-                "fork_reason": "parallelize_investigation",
-                "fork_strategy": "exact_source_retained",
-                "thread_id": "thread-fork-command-cap-deny-45"
-            }
-        }),
-    );
-
-    assert_eq!(response.get("ok").and_then(Value::as_bool), Some(false));
-    assert!(
-        response
-            .get("error")
-            .and_then(Value::as_str)
-            .is_some_and(|error| error.contains(
-                "invalid_tool_arguments: tool continue_world_worker received arguments that do not match the frozen contract"
-            )),
-        "unsupported fork-command payloads must fail at the frozen host-tool contract boundary before concurrency-cap checks: {response:#?}"
-    );
-
-    let guard = records.lock().expect("lock records");
-    assert_eq!(
-        guard.member_dispatch_requests.len(),
-        1,
-        "fork-command capacity denial must fail before launching a retained child bootstrap: {guard:#?}"
-    );
-    drop(guard);
-
-    let intercepted_turns = member_turn_submits
-        .lock()
-        .expect("lock intercepted member turn submits");
-    assert_eq!(
-        intercepted_turns.len(),
-        0,
-        "fork-command capacity denial must fail before submitting any retained member turn: {intercepted_turns:#?}"
-    );
-    drop(intercepted_turns);
-
-    let live_participants_after = authoritative_live_participant_manifests_for_session(
-        &substrate_home,
-        &orchestration_session_id,
-    );
-    assert_eq!(
-        live_participants_after.len(),
-        2,
-        "pre-delivery fork-command cap denial must not register any additional authoritative participant: {live_participants_after:?}"
-    );
-    let live_members_after = wait_for_live_world_member_count(
-        &substrate_home,
-        &orchestration_session_id,
-        1,
-        Duration::from_secs(3),
-    );
-    assert_eq!(
-        live_members_after
-            .iter()
-            .filter(|manifest| {
-                manifest.get("participant_id").and_then(Value::as_str)
-                    == Some(source_participant_id.as_str())
-            })
-            .count(),
-        1,
-        "pre-delivery fork-command cap denial must leave only the exact retained source authoritative-live: {live_members_after:?}"
-    );
-
-    let obligations_dir = canonical_obligations_dir(&substrate_home, &orchestration_session_id);
-    let obligation_count = fs::read_dir(&obligations_dir)
-        .ok()
-        .into_iter()
-        .flat_map(|entries| entries.filter_map(Result::ok))
-        .count();
-    assert_eq!(
-        obligation_count, 0,
-        "pre-delivery fork-command cap denial must not persist durable obligations"
-    );
-
-    repl.send_line("exit");
-    let (_code, _out) = repl.shutdown_graceful(Duration::from_secs(3));
-    proxy_shutdown.store(true, Ordering::SeqCst);
-    proxy_thread
-        .join()
-        .expect("join member turn intercept proxy");
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 #[serial]
 fn c3_internal_toolbox_fork_command_fail_closed_before_child_registration() {
-    let temp = repl_fixture_dir("substrate-c3-toolbox-fork-command-fail-closed-");
-    let home = temp.path().join("home");
-    let project = temp.path().join("project");
-    let substrate_home = home.join(".substrate");
-    fs::create_dir_all(&home).expect("create home");
-    fs::create_dir_all(&project).expect("create project");
-    fs::create_dir_all(&substrate_home).expect("create substrate home");
-    fs::write(home.join(".substrate/trace.jsonl"), "").expect("seed trace");
-    write_profile(&project);
-    let fake_orchestrator = write_fake_claude_script(temp.path());
-    let fake_member = write_fake_codex_script(temp.path());
-    write_orchestrator_and_world_member_runtime_world_config_with_toolbox(
-        &substrate_home,
-        &fake_orchestrator,
-        &fake_member,
-        "auto_restart",
+    assert_unsupported_retained_toolbox_arguments(
+        "substrate-c3-toolbox-fork-command-fail-closed-",
+        UnsupportedRetainedTool::ForkCommand { max_live: 8 },
+        &[("req_toolbox_fork_command", "thread-fork-command-45")],
     );
-    write_member_runtime_policy_with_world_dispatch_control_directives(
-        &substrate_home,
-        WorldDispatchPolicyArgs {
-            require_world: true,
-            member_backend_id: "cli:codex-world",
-            enabled: true,
-            allowed_backends: &["cli:codex-world"],
-            allowed_actions: &["spawn_world_worker", "continue_world_worker"],
-            allowed_modes: &["retained"],
-            max_live_retained_workers: 8,
-            control_directives_allowed: false,
-            progress_acks_allowed: false,
-            fork_commands_allowed: true,
-        },
-    );
-
-    admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
-
-    let sock_temp = short_socket_dir("sub-c3ws-toolbox-fork-command-fail-closed-");
-    let backend_sock = sock_temp.path().join("backend-world.sock");
-    let proxy_sock = sock_temp.path().join("world.sock");
-    let server = ReplWorldAgentStub::start_with_member_dispatch_scripts(
-        &backend_sock,
-        StreamBehavior::Normal,
-        vec![
-            MemberDispatchStreamScript::ReadyAndHoldUntilCancel {
-                session_handle_id: "session-toolbox-fork-source".to_string(),
-                exit_code_on_cancel: 130,
-            },
-            MemberDispatchStreamScript::ExitWithoutReady { exit_code: 73 },
-        ],
-    );
-    wait_for_socket_path(&backend_sock, Duration::from_secs(2));
-    let records = server.records();
-    let (member_turn_submits, proxy_shutdown, proxy_thread) =
-        start_member_turn_intercept_proxy_with_scripts(
-            &proxy_sock,
-            &backend_sock,
-            vec![MemberTurnInterceptScript::GenericReply],
-        );
-
-    let mut repl = PtyRepl::spawn(
-        &project,
-        &home,
-        &substrate_home,
-        &proxy_sock,
-        &[],
-        &["--world"],
-    );
-    repl.wait_for_output("Substrate v", Duration::from_secs(6))
-        .expect("banner");
-    repl.wait_for_prompt(Duration::from_secs(2))
-        .expect("initial prompt");
-    launch_host_runtime_via_targeted_turn(&mut repl, "cli:claude_code-host");
-
-    let orchestration_session_id = load_single_orchestration_session_id(&substrate_home);
-    let toolbox_path = toolbox_transport_path_for_home(&substrate_home, &orchestration_session_id);
-    let toolbox_deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < toolbox_deadline && !toolbox_path.exists() {
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    assert!(
-        toolbox_path.exists(),
-        "internal toolbox transport must exist for the active orchestrator runtime: {}",
-        toolbox_path.display()
-    );
-
-    launch_world_member_via_targeted_turn(&mut repl, &records, "cli:codex-world", "first");
-
-    let live_participants = authoritative_live_participant_manifests_for_session(
-        &substrate_home,
-        &orchestration_session_id,
-    );
-    let orchestrator = authoritative_live_participant_manifest_for_backend(
-        &live_participants,
-        "cli:claude_code-host",
-    );
-    let orchestrator_participant_id = orchestrator
-        .get("participant_id")
-        .and_then(Value::as_str)
-        .expect("orchestrator participant_id")
-        .to_string();
-    let live_members = wait_for_live_world_member_count(
-        &substrate_home,
-        &orchestration_session_id,
-        1,
-        Duration::from_secs(5),
-    );
-    let source_member = &live_members[0];
-    let source_participant_id = source_member
-        .get("participant_id")
-        .and_then(Value::as_str)
-        .expect("source participant_id")
-        .to_string();
-    let world_id = source_member
-        .get("world_id")
-        .and_then(Value::as_str)
-        .expect("source world_id")
-        .to_string();
-    let world_generation = source_member
-        .get("world_generation")
-        .and_then(Value::as_u64)
-        .expect("source world_generation");
-
-    let response = send_internal_toolbox_world_dispatch_request(
-        &toolbox_path,
-        &serde_json::json!({
-            "request_id": "req_toolbox_fork_command",
-            "idempotency_key": "idem_toolbox_fork_command",
-            "orchestration_session_id": orchestration_session_id.clone(),
-            "caller_participant_id": orchestrator_participant_id.clone(),
-            "action": "continue_world_worker",
-            "mode": "retained",
-            "target_backend_id": "cli:codex-world",
-            "target_participant_id": source_participant_id.clone(),
-            "world_id": world_id.clone(),
-            "world_generation": world_generation,
-            "payload": {
-                "payload_kind": "worker_continue_fork_command",
-                "child_prompt": "Investigate the flaky Linux replay trace.",
-                "fork_reason": "parallelize_investigation",
-                "fork_strategy": "exact_source_retained",
-                "thread_id": "thread-fork-command-45"
-            }
-        }),
-    );
-
-    assert_eq!(response.get("ok").and_then(Value::as_bool), Some(false));
-    assert!(
-        response
-            .get("error")
-            .and_then(Value::as_str)
-            .is_some_and(|error| error.contains(
-                "invalid_tool_arguments: tool continue_world_worker received arguments that do not match the frozen contract"
-            )),
-        "unsupported fork-command payloads must fail at the frozen host-tool contract boundary before any bootstrap failure path: {response:#?}"
-    );
-
-    let guard = records.lock().expect("lock records");
-    assert_eq!(
-        guard.member_dispatch_requests.len(),
-        1,
-        "unsupported fork-command payloads must fail before attempting any retained child bootstrap: {guard:#?}"
-    );
-    drop(guard);
-
-    let intercepted_turns = member_turn_submits
-        .lock()
-        .expect("lock intercepted member turn submits");
-    assert_eq!(
-        intercepted_turns.len(),
-        0,
-        "unsupported fork-command payloads must fail before submitting any retained member turn: {intercepted_turns:#?}"
-    );
-    drop(intercepted_turns);
-
-    let live_participants_after = authoritative_live_participant_manifests_for_session(
-        &substrate_home,
-        &orchestration_session_id,
-    );
-    assert_eq!(
-        live_participants_after.len(),
-        2,
-        "pre-registration fork-command failure must not register an additional authoritative participant: {live_participants_after:?}"
-    );
-    let live_members_after = wait_for_live_world_member_count(
-        &substrate_home,
-        &orchestration_session_id,
-        1,
-        Duration::from_secs(3),
-    );
-    assert_eq!(
-        live_members_after
-            .iter()
-            .filter(|manifest| manifest.get("participant_id").and_then(Value::as_str) == Some(source_participant_id.as_str()))
-            .count(),
-        1,
-        "pre-registration fork-command failure must leave only the exact retained source authoritative-live: {live_members_after:?}"
-    );
-
-    let obligations_dir = canonical_obligations_dir(&substrate_home, &orchestration_session_id);
-    let obligation_count = fs::read_dir(&obligations_dir)
-        .ok()
-        .into_iter()
-        .flat_map(|entries| entries.filter_map(Result::ok))
-        .count();
-    assert_eq!(
-        obligation_count, 0,
-        "pre-registration fork-command failure must not persist durable obligations"
-    );
-
-    repl.send_line("exit");
-    let (_code, _out) = repl.shutdown_graceful(Duration::from_secs(3));
-    proxy_shutdown.store(true, Ordering::SeqCst);
-    proxy_thread
-        .join()
-        .expect("join member turn intercept proxy");
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 #[serial]
 fn c3_internal_toolbox_stop_world_worker_rejects_stale_attached_host_owner_before_delivery() {
+    use std::os::unix::fs::MetadataExt;
+    use std::process::{Command, Stdio};
+
+    const HOST: &str = "cli:codex-host";
+    const BACKEND: &str = "cli:codex-world";
+    const INITIAL_PROMPT: &str = "hold the original World controller for one retained worker";
+
     let temp = repl_fixture_dir("substrate-c3-toolbox-stop-stale-attached-owner-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
-    fs::create_dir_all(&home).expect("create home");
-    fs::create_dir_all(&project).expect("create project");
-    fs::create_dir_all(&substrate_home).expect("create substrate home");
-    fs::write(home.join(".substrate/trace.jsonl"), "").expect("seed trace");
+    fs::create_dir_all(&project).expect("create workspace");
+    fs::create_dir_all(&substrate_home).expect("create authority home");
+    fs::set_permissions(&substrate_home, fs::Permissions::from_mode(0o700))
+        .expect("secure fixture install prefix");
+    let trace = substrate_home.join("trace.jsonl");
+    fs::write(&trace, "").expect("seed trace");
     write_profile(&project);
-    let fake_orchestrator = write_fake_claude_script(temp.path());
-    let fake_member = write_fake_codex_script(temp.path());
-    write_orchestrator_and_world_member_runtime_world_config_with_toolbox(
+
+    let release = temp.path().join("complete-original-host");
+    let host = write_c3_stale_stop_host(temp.path(), INITIAL_PROMPT);
+    let attempts = project.join("stale-stop-native-attempts");
+    let native_input = project.join("stale-stop-native-input");
+    let native = write_repl_reuse_native_member(temp.path(), &attempts, &native_input);
+    write_codex_host_and_world_member_runtime_world_config(
         &substrate_home,
-        &fake_orchestrator,
-        &fake_member,
+        &host,
+        &native,
         "auto_restart",
     );
-    write_member_runtime_policy_with_world_dispatch(
-        &substrate_home,
-        WorldDispatchPolicyArgs {
-            require_world: true,
-            member_backend_id: "cli:codex-world",
-            enabled: true,
-            allowed_backends: &["cli:codex-world"],
-            allowed_actions: &["spawn_world_worker", "stop_world_worker"],
-            allowed_modes: &["retained"],
-            max_live_retained_workers: 8,
-            control_directives_allowed: false,
-            progress_acks_allowed: false,
-            fork_commands_allowed: false,
-        },
-    );
-
-    admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
-
-    let sock_temp = short_socket_dir("sub-c3ws-toolbox-stop-stale-attached-owner-");
-    let sock = sock_temp.path().join("world.sock");
-    let server = ReplWorldAgentStub::start_with_member_dispatch_scripts(
-        &sock,
-        StreamBehavior::Normal,
-        vec![MemberDispatchStreamScript::ReadyAndHoldUntilCancel {
-            session_handle_id: "session-toolbox-stop-stale-attached-owner".to_string(),
-            exit_code_on_cancel: 130,
-        }],
-    );
-    let records = server.records();
-
-    let mut repl = PtyRepl::spawn(&project, &home, &substrate_home, &sock, &[], &["--world"]);
-    repl.wait_for_output("Substrate v", Duration::from_secs(6))
-        .expect("banner");
-    repl.wait_for_prompt(Duration::from_secs(2))
-        .expect("initial prompt");
-    launch_host_runtime_via_targeted_turn(&mut repl, "cli:claude_code-host");
-
-    let orchestration_session_id = load_single_orchestration_session_id(&substrate_home);
-    let toolbox_path = toolbox_transport_path_for_home(&substrate_home, &orchestration_session_id);
-    let toolbox_deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < toolbox_deadline && !toolbox_path.exists() {
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    assert!(
-        toolbox_path.exists(),
-        "internal toolbox transport must exist for the active orchestrator runtime: {}",
-        toolbox_path.display()
-    );
-
-    launch_world_member_via_targeted_turn(&mut repl, &records, "cli:codex-world", "first");
-
-    let live_participants = authoritative_live_participant_manifests_for_session(
-        &substrate_home,
-        &orchestration_session_id,
-    );
-    let orchestrator = authoritative_live_participant_manifest_for_backend(
-        &live_participants,
-        "cli:claude_code-host",
-    );
-    let stale_orchestrator_participant_id = orchestrator
-        .get("participant_id")
-        .and_then(Value::as_str)
-        .expect("orchestrator participant_id")
-        .to_string();
-    let live_members = wait_for_live_world_member_count(
-        &substrate_home,
-        &orchestration_session_id,
-        1,
-        Duration::from_secs(5),
-    );
-    let member = &live_members[0];
-    let member_participant_id = member
-        .get("participant_id")
-        .and_then(Value::as_str)
-        .expect("member participant_id")
-        .to_string();
-    let member_orchestrator_participant_id = member
-        .get("orchestrator_participant_id")
-        .and_then(Value::as_str)
-        .expect("member orchestrator_participant_id")
-        .to_string();
-    let world_id = member
-        .get("world_id")
-        .and_then(Value::as_str)
-        .expect("member world_id")
-        .to_string();
-    let world_generation = member
-        .get("world_generation")
-        .and_then(Value::as_u64)
-        .expect("member world_generation");
-    assert_eq!(
-        member_orchestrator_participant_id, stale_orchestrator_participant_id,
-        "stale-owner regression fixture must begin with the retained worker bound to the original attached host"
-    );
-
-    let session_path = orchestration_session_path(&substrate_home, &orchestration_session_id);
-    let mut persisted_session = read_orchestration_session(&session_path);
-    let mut stale_orchestrator =
-        read_participant_manifest(&substrate_home, &stale_orchestrator_participant_id);
-    let successor_participant_id = format!("{stale_orchestrator_participant_id}_successor");
-    let successor_uaa_session_id = "uaa_toolbox_stop_stale_owner_successor";
-
-    let mut successor = stale_orchestrator.clone();
-    successor["participant_id"] = Value::String(successor_participant_id.clone());
-    successor["resumed_from_participant_id"] =
-        Value::String(stale_orchestrator_participant_id.clone());
-    successor["internal"]["uaa_session_id"] = Value::String(successor_uaa_session_id.to_string());
-    successor["internal"]["attached_client_present"] = Value::Bool(true);
-    successor["internal"]["resume_eligible"] = Value::Bool(true);
-
-    stale_orchestrator["internal"]["attached_client_present"] = Value::Bool(false);
-    stale_orchestrator["internal"]["resume_eligible"] = Value::Bool(true);
-
-    persisted_session["active_session_handle_id"] = Value::String(successor_participant_id.clone());
-    persisted_session["attached_participant_id"] = Value::String(successor_participant_id.clone());
-    persisted_session["posture"] = Value::String("active_attached".to_string());
-    if let Some(contract) = persisted_session
-        .get_mut("host_attach_contract")
-        .and_then(Value::as_object_mut)
-    {
-        contract.insert(
-            "continuity_uaa_session_id".to_string(),
-            Value::String(successor_uaa_session_id.to_string()),
-        );
-    }
-
+    let config = substrate_home.join("config.yaml");
+    let text = fs::read_to_string(&config).expect("read Host/World config");
     fs::write(
-        &session_path,
-        serde_json::to_vec_pretty(&persisted_session)
-            .expect("serialize persisted successor session"),
-    )
-    .expect("persist successor session truth");
-    fs::write(
-        canonical_participant_path(
-            &substrate_home,
-            &orchestration_session_id,
-            &stale_orchestrator_participant_id,
+        &config,
+        text.replacen(
+            "agents:\n",
+            "agents:\n  toolbox:\n    enabled: true\n    bind:\n      transport: uds\n",
+            1,
         ),
-        serde_json::to_vec_pretty(&stale_orchestrator)
-            .expect("serialize stale orchestrator participant"),
     )
-    .expect("persist stale orchestrator participant");
+    .expect("enable the real UDS Toolbox");
+    let policy = substrate_home.join("policy.yaml");
+    let text = fs::read_to_string(&policy).expect("read Host/World policy");
     fs::write(
-        canonical_participant_path(
-            &substrate_home,
-            &orchestration_session_id,
-            &successor_participant_id,
+        &policy,
+        text.replacen(
+            "      - \"spawn_world_worker\"\n",
+            "      - \"spawn_world_worker\"\n      - \"stop_world_worker\"\n",
+            1,
         ),
-        serde_json::to_vec_pretty(&successor)
-            .expect("serialize successor orchestrator participant"),
     )
-    .expect("persist successor orchestrator participant");
+    .expect("enable installed Stop policy for the fixture");
+    admit_native_host_fixture(&substrate_home, CODEX_HOST_AND_WORLD);
+    ensure_substrate_built();
 
-    let response = send_internal_toolbox_world_dispatch_request(
-        &toolbox_path,
-        &serde_json::json!({
-            "request_id": "req_toolbox_stop_stale_attached_owner",
-            "idempotency_key": "idem_toolbox_stop_stale_attached_owner",
-            "orchestration_session_id": orchestration_session_id.clone(),
-            "caller_participant_id": stale_orchestrator_participant_id.clone(),
-            "action": "stop_world_worker",
-            "mode": "retained",
-            "target_backend_id": "cli:codex-world",
-            "target_participant_id": member_participant_id.clone(),
-            "world_id": world_id.clone(),
-            "world_generation": world_generation,
-            "payload": {
-                "payload_kind": "worker_stop"
+    let command = || {
+        let mut command = Command::new(binary_path());
+        command
+            .arg("--install-prefix")
+            .arg(&substrate_home)
+            .args(["--uncaged", "--shim-skip", "agent"])
+            .current_dir(&project)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("SUBSTRATE_HOME", &substrate_home)
+            .env(
+                "SUBSTRATE_WORLD_DEPS_GUEST_BIN_DIR",
+                substrate_home.join("world-deps-bin"),
+            )
+            .env("SUBSTRATE_MANAGER_MANIFEST", manager_manifest_path())
+            .env("SUBSTRATE_WORLD_SOCKET", "/run/substrate.sock")
+            .env("SHIM_TRACE_LOG", &trace);
+        command
+    };
+    let start = command()
+        .args([
+            "start",
+            "--scope",
+            "world",
+            "--backend",
+            BACKEND,
+            "--prompt",
+            INITIAL_PROMPT,
+            "--json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start the real installed World controller");
+    let mut start = C3StaleStopStart {
+        child: Some(start),
+        release: &release,
+    };
+    let original_endpoint = temp.path().join("fake-claude-toolbox-endpoint");
+    let authority_path = substrate_home.join("authority-v1/state-root-v1.json");
+    let startup_deadline = Instant::now() + Duration::from_secs(45);
+    let attached_root = loop {
+        if original_endpoint.exists() && authority_path.exists() {
+            let root = read_repl_authority_root(&substrate_home);
+            if root["start_transaction_map"]
+                .as_object()
+                .is_some_and(|transactions| {
+                    transactions.len() == 1
+                        && transactions.values().all(|transaction| {
+                            transaction["state"]["kind"] == "ContinuationRegistered"
+                        })
+                })
+            {
+                break root;
             }
+        }
+        assert!(
+            Instant::now() < startup_deadline,
+            "original Host never registered its genuine continuation"
+        );
+        if start.child.as_mut().unwrap().try_wait().unwrap().is_some() {
+            panic!("original Host exited before attach: {:?}", start.finish());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let (session, active) = single_repl_session_authority(&attached_root);
+    let tx = attached_root["start_transaction_map"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap();
+    assert_eq!(tx["backend_id"], HOST);
+    assert_eq!(tx["public_backend_id"], BACKEND);
+    assert_eq!(tx["public_scope"], "world");
+    assert_eq!(active["lifecycle_posture"]["kind"], "ActiveAttached");
+    let original = active["active_authoritative_participant_id"]
+        .as_str()
+        .expect("original attached Host ID");
+    assert_eq!(tx["authoritative_participant_id"], original);
+    let world = &active["world_binding"];
+    let world_id = world["world_id"].as_str().expect("exact original World");
+    let cgroup = Path::new("/sys/fs/cgroup/substrate").join(world_id);
+    let cgroup_inode = fs::metadata(&cgroup)
+        .expect("original physical World")
+        .ino();
+    let toolbox = toolbox_transport_path_for_home(&substrate_home, session);
+    wait_for_socket_path(&toolbox, Duration::from_secs(5));
+
+    let mut spawn = start_internal_toolbox_world_dispatch_request(
+        &toolbox,
+        &serde_json::json!({
+            "request_id": "req_toolbox_establish_stale_stop_worker",
+            "action": "spawn_world_worker",
+            "target_backend_id": BACKEND,
+            "payload": {"payload_kind": "worker_spawn", "prompt": "first"}
         }),
     );
+    spawn
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(240)))
+        .expect("bound genuine active Toolbox Spawn");
+    let result = read_internal_toolbox_world_dispatch_result(&mut spawn);
+    assert_eq!(result["ok"], true, "{result:#?}");
+    drop(spawn);
+    let retained = read_c3_terminal_retained_member(&substrate_home, session);
+    let participant = &retained["registration"]["retained_participant_id"];
+    assert_eq!(result["outcome"]["target_participant_id"], *participant);
+    assert_eq!(result["outcome"]["orchestrator_participant_id"], original);
+    assert_eq!(retained["registration"]["world_binding"], *world);
+    assert_eq!(retained["admission"]["state"]["state"], "routable");
+    let native_receipt = fs::read_to_string(&native_input).expect("actual native input");
+    assert_eq!(native_receipt, format!("0::/substrate/{world_id}\nfirst\n"));
+    let native_attempts = fs::read_to_string(&attempts).expect("actual native attempts");
+    assert_eq!(native_attempts.lines().count(), 1);
+    let admission_path =
+        substrate_home.join("authority-v1/retained-worker-admission-v1/registry-v1.json");
+    let admission_before = fs::read(&admission_path).expect("read exact retained admission");
+    let original_admission: Value = serde_json::from_slice(&admission_before).unwrap();
+    assert!(original_admission["ordinary_stops_v1"].is_null());
 
-    assert_eq!(response.get("ok").and_then(Value::as_bool), Some(false));
+    fs::write(&release, "").expect("let the original Host complete through its native protocol");
+    let started = start.finish();
     assert!(
-        response
-            .get("error")
-            .and_then(Value::as_str)
-            .is_some_and(|error| error.starts_with("caller_not_authoritative:")),
-        "stale attached-host owner rejection must preserve the stale-authority wording floor: {response:#?}"
+        started.status.success(),
+        "public World Start did not complete: {started:?}"
     );
-    assert_eq!(
-        response.get("error").and_then(Value::as_str),
-        Some(
-            format!(
-                "caller_not_authoritative: orchestration session {} authoritative orchestrator participant is {} not {}",
-                orchestration_session_id,
-                successor_participant_id,
-                stale_orchestrator_participant_id
-            )
-            .as_str()
+    let completed = String::from_utf8_lossy(&started.stdout)
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("public Start JSON"))
+        .find(|frame| frame["kind"] == "completed")
+        .expect("public World Start completion");
+    assert_eq!(completed["orchestration_session_id"], session);
+    assert_eq!(completed["session_posture"], "detached_reattachable");
+    let parked_root = read_repl_authority_root(&substrate_home);
+    let (parked_session, parked) = single_repl_session_authority(&parked_root);
+    assert_eq!(parked_session, session);
+    assert!(
+        matches!(
+            parked["lifecycle_posture"]["kind"].as_str(),
+            Some("ParkedResumable" | "AwaitingAttention")
         ),
-        "stale attached-host owner stop requests must fail at the authoritative caller gate"
+        "{parked:#?}"
     );
+    assert_eq!(parked["active_authoritative_participant_id"], original);
+    assert_eq!(
+        parked["authoritative_participant_lineage"],
+        serde_json::json!([original, participant])
+    );
+    assert_eq!(parked["world_binding"], *world);
     assert!(
-        response
-            .get("error")
-            .and_then(Value::as_str)
-            .is_some_and(|error| !error.contains("owner_unreachable")),
-        "stale attached-host owner rejection must stay explanation-ready instead of collapsing into generic transport handling: {response:#?}"
+        !toolbox.exists(),
+        "the original owner removed its private ingress"
     );
 
-    let live_members_after = wait_for_live_world_member_count(
-        &substrate_home,
-        &orchestration_session_id,
-        1,
-        Duration::from_secs(3),
-    );
-    assert_eq!(
-        live_members_after[0]
-            .get("participant_id")
-            .and_then(Value::as_str),
-        Some(member_participant_id.as_str()),
-        "stale attached-host owner rejection must leave the exact retained worker authoritative-live"
-    );
-    let member_after = read_participant_manifest(&substrate_home, &member_participant_id);
-    assert_eq!(
-        member_after.get("state").and_then(Value::as_str),
-        Some("ready"),
-        "pre-delivery stale owner rejection must not stop the retained worker: {member_after:?}"
-    );
+    let reattach = command()
+        .args(["reattach", "--session", session, "--json"])
+        .output()
+        .expect("reattach the exact parked session through the public CLI");
     assert!(
-        member_after
-            .pointer("/internal/termination_reason")
-            .is_none_or(Value::is_null),
-        "pre-delivery stale owner rejection must not persist stop closeout state: {member_after:?}"
+        reattach.status.success(),
+        "genuine Attach refused: {reattach:?}"
     );
+    let attached: Value = serde_json::from_slice(&reattach.stdout).expect("Attach result");
+    assert_eq!(attached["orchestration_session_id"], session);
+    assert_eq!(attached["state"], "active");
+    let successor = attached["participant_id"]
+        .as_str()
+        .expect("new attached Host");
+    assert_ne!(successor, original);
+    let successor_root = read_repl_authority_root(&substrate_home);
+    let (_, current) = single_repl_session_authority(&successor_root);
+    assert_eq!(current["lifecycle_posture"]["kind"], "ActiveAttached");
+    assert_eq!(current["active_authoritative_participant_id"], successor);
+    assert_eq!(
+        current["authoritative_participant_lineage"],
+        serde_json::json!([original, participant, successor])
+    );
+    assert_eq!(current["world_binding"], *world);
 
-    repl.send_line("exit");
-    let (_code, _out) = repl.shutdown_graceful(Duration::from_secs(3));
+    // startup_toolbox_dispatches_retained_spawn_once_before_provider_readiness
+    // exercises the stale queued-request gate. Here the former installed owner
+    // has already removed its Toolbox endpoint before any new Stop can enter.
+    assert_eq!(
+        UnixStream::connect(&toolbox)
+            .expect_err("the former Host's private Toolbox stays revoked")
+            .raw_os_error(),
+        Some(libc::ENOENT)
+    );
+    assert_eq!(read_repl_authority_root(&substrate_home), successor_root);
+    assert_eq!(fs::read(&admission_path).unwrap(), admission_before);
+    assert_eq!(
+        read_c3_terminal_retained_member(&substrate_home, session),
+        retained
+    );
+    assert_eq!(
+        fs::metadata(&cgroup).expect("same physical World").ino(),
+        cgroup_inode
+    );
+    assert_eq!(fs::read_to_string(&attempts).unwrap(), native_attempts);
+    assert_eq!(fs::read_to_string(&native_input).unwrap(), native_receipt);
+
+    let stop = command()
+        .args(["stop", "--session", session, "--json"])
+        .output()
+        .expect("close the exact reattached Host through normal public Stop");
+    assert!(stop.status.success(), "clean up reattached Host: {stop:?}");
+}
+
+#[cfg(target_os = "linux")]
+struct C3StaleStopStart<'a> {
+    child: Option<std::process::Child>,
+    release: &'a Path,
+}
+
+#[cfg(target_os = "linux")]
+impl C3StaleStopStart<'_> {
+    fn finish(&mut self) -> std::process::Output {
+        self.child
+            .take()
+            .expect("owned public World Start child")
+            .wait_with_output()
+            .expect("join public World Start")
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for C3StaleStopStart<'_> {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = fs::write(self.release, "");
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn write_c3_stale_stop_host(temp: &Path, initial_prompt: &str) -> PathBuf {
+    let binary = temp.join("stale-stop-host-native");
+    let quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
+    let script = r#"#!/bin/sh
+set -eu
+case "${1-}" in
+    --version) printf 'codex-cli 0.88.0\n'; exit 0 ;;
+    --help) printf 'Usage: --add-dir --allow-dangerously-skip-permissions\n'; exit 0 ;;
+    features) printf '{"features":["add_dir"]}\n'; exit 0 ;;
+esac
+prompt=$(cat)
+test "$(printf '%s\n' "$prompt" | tail -n 1)" = __INITIAL_PROMPT__
+printf '%s\n' "${SUBSTRATE_AGENT_TOOLBOX_ENDPOINT:?}" > "${0%/*}/fake-claude-toolbox-endpoint"
+printf '{"type":"thread.started","thread_id":"c3-stale-stop-original-host"}\n'
+printf '{"type":"turn.started","thread_id":"c3-stale-stop-original-host","turn_id":"turn-1"}\n'
+while [ ! -e "${0%/*}/complete-original-host" ]; do sleep 0.02; done
+printf '{"type":"item.completed","thread_id":"c3-stale-stop-original-host","turn_id":"turn-1","item_id":"msg-1","status":"completed","item_type":"agent_message","content":{"text":"parked original Host"}}\n'
+printf '{"type":"turn.completed","thread_id":"c3-stale-stop-original-host","turn_id":"turn-1","last_item_id":"msg-1"}\n'
+"#;
+    fs::write(
+        &binary,
+        script.replace("__INITIAL_PROMPT__", &quote(initial_prompt)),
+    )
+    .expect("write genuine native Host fixture");
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))
+        .expect("make native Host fixture executable");
+    binary
 }
 
 #[cfg(target_os = "linux")]
@@ -6862,216 +6905,12 @@ fn c3_internal_toolbox_stop_world_worker_rejects_stale_attached_host_owner_befor
 #[serial]
 fn c3_internal_toolbox_stop_world_worker_treats_disappearing_private_stop_delivery_as_fail_closed()
 {
-    let temp = repl_fixture_dir("substrate-c3-toolbox-stop-disappearing-private-delivery-");
-    let home = temp.path().join("home");
-    let project = temp.path().join("project");
-    let substrate_home = home.join(".substrate");
-    fs::create_dir_all(&home).expect("create home");
-    fs::create_dir_all(&project).expect("create project");
-    fs::create_dir_all(&substrate_home).expect("create substrate home");
-    fs::write(home.join(".substrate/trace.jsonl"), "").expect("seed trace");
-    write_profile(&project);
-    let fake_orchestrator = write_fake_claude_script(temp.path());
-    let fake_member = write_fake_codex_script(temp.path());
-    write_orchestrator_and_world_member_runtime_world_config_with_toolbox(
-        &substrate_home,
-        &fake_orchestrator,
-        &fake_member,
-        "auto_restart",
+    assert_c3_installed_stop_transport_fault(
+        "substrate-c3-toolbox-stop-disappearing-private-delivery-",
+        "req_toolbox_stop_disappearing_private_delivery",
+        C3InstalledStopFault::Missing,
+        false,
     );
-    write_member_runtime_policy_with_world_dispatch(
-        &substrate_home,
-        WorldDispatchPolicyArgs {
-            require_world: true,
-            member_backend_id: "cli:codex-world",
-            enabled: true,
-            allowed_backends: &["cli:codex-world"],
-            allowed_actions: &["spawn_world_worker", "stop_world_worker"],
-            allowed_modes: &["retained"],
-            max_live_retained_workers: 8,
-            control_directives_allowed: false,
-            progress_acks_allowed: false,
-            fork_commands_allowed: false,
-        },
-    );
-
-    admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
-
-    let sock_temp = short_socket_dir("sub-c3ws-toolbox-stop-disappearing-private-delivery-");
-    let sock = sock_temp.path().join("world.sock");
-    let server = ReplWorldAgentStub::start_with_member_dispatch_scripts(
-        &sock,
-        StreamBehavior::Normal,
-        vec![MemberDispatchStreamScript::ReadyAndHoldUntilCancel {
-            session_handle_id: "session-toolbox-stop-disappearing-private-delivery".to_string(),
-            exit_code_on_cancel: 130,
-        }],
-    );
-    let records = server.records();
-
-    let mut repl = PtyRepl::spawn(&project, &home, &substrate_home, &sock, &[], &["--world"]);
-    repl.wait_for_output("Substrate v", Duration::from_secs(6))
-        .expect("banner");
-    repl.wait_for_prompt(Duration::from_secs(2))
-        .expect("initial prompt");
-    launch_host_runtime_via_targeted_turn(&mut repl, "cli:claude_code-host");
-
-    let orchestration_session_id = load_single_orchestration_session_id(&substrate_home);
-    let toolbox_path = toolbox_transport_path_for_home(&substrate_home, &orchestration_session_id);
-    let toolbox_deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < toolbox_deadline && !toolbox_path.exists() {
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    assert!(
-        toolbox_path.exists(),
-        "internal toolbox transport must exist for the active orchestrator runtime: {}",
-        toolbox_path.display()
-    );
-
-    launch_world_member_via_targeted_turn(&mut repl, &records, "cli:codex-world", "first");
-
-    let live_participants = authoritative_live_participant_manifests_for_session(
-        &substrate_home,
-        &orchestration_session_id,
-    );
-    let orchestrator = authoritative_live_participant_manifest_for_backend(
-        &live_participants,
-        "cli:claude_code-host",
-    );
-    let orchestrator_participant_id = orchestrator
-        .get("participant_id")
-        .and_then(Value::as_str)
-        .expect("orchestrator participant_id")
-        .to_string();
-    let live_members = wait_for_live_world_member_count(
-        &substrate_home,
-        &orchestration_session_id,
-        1,
-        Duration::from_secs(5),
-    );
-    let member = &live_members[0];
-    let member_participant_id = member
-        .get("participant_id")
-        .and_then(Value::as_str)
-        .expect("member participant_id")
-        .to_string();
-    let world_id = member
-        .get("world_id")
-        .and_then(Value::as_str)
-        .expect("member world_id")
-        .to_string();
-    let world_generation = member
-        .get("world_generation")
-        .and_then(Value::as_u64)
-        .expect("member world_generation");
-
-    let stop_transport_path = private_stop_transport_path_for_home(
-        &substrate_home,
-        &orchestration_session_id,
-        &member_participant_id,
-    );
-    wait_for_socket_path(&stop_transport_path, Duration::from_secs(3));
-    fs::remove_file(&stop_transport_path).unwrap_or_else(|_| {
-        panic!(
-            "remove disappearing private stop transport fixture {}",
-            stop_transport_path.display()
-        )
-    });
-    assert!(
-        !stop_transport_path.exists(),
-        "disappearing private stop delivery fixture must remove the published socket path"
-    );
-
-    let response = send_internal_toolbox_world_dispatch_request(
-        &toolbox_path,
-        &serde_json::json!({
-            "request_id": "req_toolbox_stop_disappearing_private_delivery",
-            "idempotency_key": "idem_toolbox_stop_disappearing_private_delivery",
-            "orchestration_session_id": orchestration_session_id.clone(),
-            "caller_participant_id": orchestrator_participant_id.clone(),
-            "action": "stop_world_worker",
-            "mode": "retained",
-            "target_backend_id": "cli:codex-world",
-            "target_participant_id": member_participant_id.clone(),
-            "world_id": world_id.clone(),
-            "world_generation": world_generation,
-            "payload": {
-                "payload_kind": "worker_stop"
-            }
-        }),
-    );
-
-    assert_eq!(response.get("ok").and_then(Value::as_bool), Some(false));
-    let error = response
-        .get("error")
-        .and_then(Value::as_str)
-        .expect("disappearing private stop delivery must surface an error");
-    assert!(
-        response
-            .get("error")
-            .and_then(Value::as_str)
-            .is_some_and(|error| error.contains("missing_transport:")),
-        "disappearing private stop delivery must surface the stable missing_transport wording: {response:#?}"
-    );
-    assert!(
-        error.contains(
-            format!(
-                "owner_unreachable: recovery_failed: failed to deliver stop_world_worker to retained worker {}",
-                member_participant_id
-            )
-            .as_str()
-        ),
-        "disappearing private stop delivery must stay fail-closed instead of claiming durable stop success: {response:#?}"
-    );
-    assert!(
-        error.contains("failed to connect to private stop transport"),
-        "disappearing private stop delivery must preserve the missing-transport wording floor: {response:#?}"
-    );
-    assert!(
-        error.contains("No such file or directory"),
-        "disappearing private stop delivery must keep the path-missing transport explanation distinct from refused transport: {response:#?}"
-    );
-    assert!(
-        error.contains("durable stop closeout was not observed"),
-        "disappearing private stop delivery must explain that durable stopped proof never arrived: {response:#?}"
-    );
-
-    let live_members_after = wait_for_live_world_member_count(
-        &substrate_home,
-        &orchestration_session_id,
-        1,
-        Duration::from_secs(3),
-    );
-    assert_eq!(
-        live_members_after[0]
-            .get("participant_id")
-            .and_then(Value::as_str),
-        Some(member_participant_id.as_str()),
-        "failed private stop delivery must leave the exact retained worker authoritative-live"
-    );
-    let member_after = read_participant_manifest(&substrate_home, &member_participant_id);
-    assert_eq!(
-        member_after.get("state").and_then(Value::as_str),
-        Some("ready"),
-        "disappearing private stop delivery must not mark the retained worker stopped: {member_after:?}"
-    );
-    assert!(
-        member_after
-            .pointer("/internal/termination_reason")
-            .is_none_or(Value::is_null),
-        "failed private stop delivery must not persist durable stop closeout state: {member_after:?}"
-    );
-
-    let guard = records.lock().expect("lock records");
-    assert_eq!(
-        guard.execute_cancel_requests.len(),
-        0,
-        "disappearing private stop delivery must not fabricate downstream cancel delivery as durable stop success: {guard:#?}"
-    );
-    drop(guard);
-
-    repl.send_line("exit");
-    let (_code, _out) = repl.shutdown_graceful(Duration::from_secs(3));
 }
 
 #[cfg(target_os = "linux")]
@@ -7079,190 +6918,15 @@ fn c3_internal_toolbox_stop_world_worker_treats_disappearing_private_stop_delive
 #[serial]
 fn c3_internal_toolbox_stop_world_worker_keeps_refused_transport_text_distinct_from_missing_transport(
 ) {
-    let temp = repl_fixture_dir("substrate-c3-toolbox-stop-refused-private-delivery-");
-    let home = temp.path().join("home");
-    let project = temp.path().join("project");
-    let substrate_home = home.join(".substrate");
-    fs::create_dir_all(&home).expect("create home");
-    fs::create_dir_all(&project).expect("create project");
-    fs::create_dir_all(&substrate_home).expect("create substrate home");
-    fs::write(home.join(".substrate/trace.jsonl"), "").expect("seed trace");
-    write_profile(&project);
-    let fake_orchestrator = write_fake_claude_script(temp.path());
-    let fake_member = write_fake_codex_script(temp.path());
-    write_orchestrator_and_world_member_runtime_world_config_with_toolbox(
-        &substrate_home,
-        &fake_orchestrator,
-        &fake_member,
-        "auto_restart",
+    // The old per-member transport could observe detached durable closeout
+    // after a refused connection. The installed service owns retirement and
+    // its checked acknowledgment is required before reporting closeout.
+    assert_c3_installed_stop_transport_fault(
+        "substrate-c3-toolbox-stop-refused-private-delivery-",
+        "req_toolbox_stop_refused_private_delivery",
+        C3InstalledStopFault::Refused,
+        false,
     );
-    write_member_runtime_policy_with_world_dispatch(
-        &substrate_home,
-        WorldDispatchPolicyArgs {
-            require_world: true,
-            member_backend_id: "cli:codex-world",
-            enabled: true,
-            allowed_backends: &["cli:codex-world"],
-            allowed_actions: &["spawn_world_worker", "stop_world_worker"],
-            allowed_modes: &["retained"],
-            max_live_retained_workers: 8,
-            control_directives_allowed: false,
-            progress_acks_allowed: false,
-            fork_commands_allowed: false,
-        },
-    );
-
-    admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
-
-    let sock_temp = short_socket_dir("sub-c3ws-toolbox-stop-refused-private-delivery-");
-    let sock = sock_temp.path().join("world.sock");
-    let server = ReplWorldAgentStub::start_with_member_dispatch_scripts(
-        &sock,
-        StreamBehavior::Normal,
-        vec![MemberDispatchStreamScript::ReadyAndHoldUntilCancel {
-            session_handle_id: "session-toolbox-stop-refused-private-delivery".to_string(),
-            exit_code_on_cancel: 130,
-        }],
-    );
-    let records = server.records();
-
-    let mut repl = PtyRepl::spawn(&project, &home, &substrate_home, &sock, &[], &["--world"]);
-    repl.wait_for_output("Substrate v", Duration::from_secs(6))
-        .expect("banner");
-    repl.wait_for_prompt(Duration::from_secs(2))
-        .expect("initial prompt");
-    launch_host_runtime_via_targeted_turn(&mut repl, "cli:claude_code-host");
-
-    let orchestration_session_id = load_single_orchestration_session_id(&substrate_home);
-    let toolbox_path = toolbox_transport_path_for_home(&substrate_home, &orchestration_session_id);
-    let toolbox_deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < toolbox_deadline && !toolbox_path.exists() {
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    assert!(
-        toolbox_path.exists(),
-        "internal toolbox transport must exist for the active orchestrator runtime: {}",
-        toolbox_path.display()
-    );
-
-    launch_world_member_via_targeted_turn(&mut repl, &records, "cli:codex-world", "first");
-
-    let live_participants = authoritative_live_participant_manifests_for_session(
-        &substrate_home,
-        &orchestration_session_id,
-    );
-    let orchestrator = authoritative_live_participant_manifest_for_backend(
-        &live_participants,
-        "cli:claude_code-host",
-    );
-    let orchestrator_participant_id = orchestrator
-        .get("participant_id")
-        .and_then(Value::as_str)
-        .expect("orchestrator participant_id")
-        .to_string();
-    let live_members = wait_for_live_world_member_count(
-        &substrate_home,
-        &orchestration_session_id,
-        1,
-        Duration::from_secs(5),
-    );
-    let member = &live_members[0];
-    let member_participant_id = member
-        .get("participant_id")
-        .and_then(Value::as_str)
-        .expect("member participant_id")
-        .to_string();
-    let world_id = member
-        .get("world_id")
-        .and_then(Value::as_str)
-        .expect("member world_id")
-        .to_string();
-    let world_generation = member
-        .get("world_generation")
-        .and_then(Value::as_u64)
-        .expect("member world_generation");
-
-    let stop_transport_path = private_stop_transport_path_for_home(
-        &substrate_home,
-        &orchestration_session_id,
-        &member_participant_id,
-    );
-    wait_for_socket_path(&stop_transport_path, Duration::from_secs(3));
-    fs::remove_file(&stop_transport_path).unwrap_or_else(|_| {
-        panic!(
-            "unlink live stop transport before refused-transport fixture {}",
-            stop_transport_path.display()
-        )
-    });
-    let stale_listener = UnixListener::bind(&stop_transport_path).unwrap_or_else(|_| {
-        panic!(
-            "bind refused-transport stale stop socket fixture {}",
-            stop_transport_path.display()
-        )
-    });
-    drop(stale_listener);
-    assert!(
-        stop_transport_path.exists(),
-        "refused-transport fixture must leave a stale socket path behind"
-    );
-
-    let response = send_internal_toolbox_world_dispatch_request(
-        &toolbox_path,
-        &serde_json::json!({
-            "request_id": "req_toolbox_stop_refused_private_delivery",
-            "idempotency_key": "idem_toolbox_stop_refused_private_delivery",
-            "orchestration_session_id": orchestration_session_id.clone(),
-            "caller_participant_id": orchestrator_participant_id.clone(),
-            "action": "stop_world_worker",
-            "mode": "retained",
-            "target_backend_id": "cli:codex-world",
-            "target_participant_id": member_participant_id.clone(),
-            "world_id": world_id.clone(),
-            "world_generation": world_generation,
-            "payload": {
-                "payload_kind": "worker_stop"
-            }
-        }),
-    );
-
-    assert_eq!(response.get("ok").and_then(Value::as_bool), Some(true));
-    assert_eq!(
-        response
-            .pointer("/outcome/outcome_kind")
-            .and_then(Value::as_str),
-        Some("stop_world_worker"),
-        "refused private stop delivery should now complete through detached durable closeout on the exact same-caller stop seam: {response:#?}"
-    );
-    assert_eq!(
-        response
-            .pointer("/outcome/target_participant_id")
-            .and_then(Value::as_str),
-        Some(member_participant_id.as_str())
-    );
-    assert!(
-        response
-            .pointer("/outcome/summary")
-            .and_then(Value::as_str)
-            .is_some_and(|summary| summary.contains("detached durable closeout")),
-        "refused private stop delivery should disclose detached durable closeout after the stale exact-target stop socket refuses: {response:#?}"
-    );
-
-    let member_after = read_participant_manifest(&substrate_home, &member_participant_id);
-    assert_eq!(
-        member_after.get("state").and_then(Value::as_str),
-        Some("stopped"),
-        "refused private stop delivery should persist durable stopped state through detached closeout: {member_after:?}"
-    );
-    assert!(
-        member_after
-            .pointer("/internal/termination_reason")
-            .and_then(Value::as_str)
-            .is_some_and(|reason| reason.contains("stopped")),
-        "refused private stop delivery should persist the detached durable stop closeout proof: {member_after:?}"
-    );
-
-    repl.send_line("exit");
-    let (_code, _out) = repl.shutdown_graceful(Duration::from_secs(3));
 }
 
 #[cfg(target_os = "linux")]
@@ -7270,30 +6934,137 @@ fn c3_internal_toolbox_stop_world_worker_keeps_refused_transport_text_distinct_f
 #[serial]
 fn c3_internal_toolbox_stop_world_worker_keeps_caller_result_failed_when_later_state_reads_stopped()
 {
-    let temp = repl_fixture_dir("substrate-c3-toolbox-stop-missing-terminal-proof-");
+    assert_c3_installed_stop_transport_fault(
+        "substrate-c3-toolbox-stop-missing-terminal-proof-",
+        "req_toolbox_stop_missing_terminal_proof",
+        C3InstalledStopFault::Missing,
+        true,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+enum C3InstalledStopFault {
+    Missing,
+    Refused,
+}
+
+#[cfg(target_os = "linux")]
+impl C3InstalledStopFault {
+    fn command(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Refused => "refused",
+        }
+    }
+
+    fn errno(self) -> i32 {
+        match self {
+            Self::Missing => libc::ENOENT,
+            Self::Refused => libc::ECONNREFUSED,
+        }
+    }
+
+    fn expected_error(self) -> &'static str {
+        match self {
+            Self::Missing => "missing_transport: installed Stop socket missing (No such file or directory). Durable stop closeout was not observed",
+            Self::Refused => "refused_transport: installed Stop socket refused the connection (Connection refused). Durable stop closeout was not observed",
+        }
+    }
+
+    fn opposite_label(self) -> &'static str {
+        match self {
+            Self::Missing => "refused_transport:",
+            Self::Refused => "missing_transport:",
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct C3InstalledStopSocketGuard<'a> {
+    prefix: &'a Path,
+    armed: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl C3InstalledStopSocketGuard<'_> {
+    fn probe(prefix: &Path, mode: &str) -> std::io::Result<()> {
+        let prefix = prefix
+            .to_str()
+            .filter(|path| path.starts_with('/') && !path.contains(['\n', '\r', '\t']))
+            .expect("exact UTF-8 installed fixture prefix");
+        let mut stream = UnixStream::connect("/run/test-install-witness.sock")?;
+        let timeout = Some(Duration::from_secs(5));
+        stream.set_read_timeout(timeout)?;
+        stream.set_write_timeout(timeout)?;
+        writeln!(stream, "stop-probe\t{prefix}\t{mode}")?;
+        let mut response = String::new();
+        BufReader::new(stream).read_line(&mut response)?;
+        if response != "ok\n" {
+            return Err(std::io::Error::other(format!(
+                "Stop probe {mode} refused: {response:?}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn restore(&mut self) -> std::io::Result<()> {
+        if self.armed {
+            Self::probe(self.prefix, "restore")?;
+            self.armed = false;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for C3InstalledStopSocketGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.restore();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn assert_c3_installed_stop_transport_fault(
+    prefix: &str,
+    tool_call_id: &str,
+    fault: C3InstalledStopFault,
+    prove_later_closeout: bool,
+) {
+    use transport_api_types::{
+        OrdinaryGatewayRuntimeIdentityV1, OrdinaryRetainedWorkerStopAcknowledgmentV1,
+        OrdinaryRetainedWorkerStopRequestV1, RetainedBootstrapCompletionV1,
+    };
+
+    const HOST: &str = "cli:claude_code-host";
+    const BACKEND: &str = "cli:codex-world";
+    const SOCKET: &str = "/run/substrate.sock";
+
+    let temp = repl_fixture_dir(prefix);
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
-    fs::create_dir_all(&home).expect("create home");
-    fs::create_dir_all(&project).expect("create project");
-    fs::create_dir_all(&substrate_home).expect("create substrate home");
-    fs::write(home.join(".substrate/trace.jsonl"), "").expect("seed trace");
+    fs::create_dir_all(&project).expect("create workspace");
+    fs::create_dir_all(&substrate_home).expect("create SUBSTRATE_HOME");
+    fs::write(substrate_home.join("trace.jsonl"), "").expect("seed trace");
     write_profile(&project);
-    let fake_orchestrator = write_fake_claude_script(temp.path());
-    let fake_member = write_fake_codex_script(temp.path());
+    let host = write_fake_claude_script(temp.path());
+    let native_attempts = project.join("stop-fault-native-attempts");
+    let native_input = project.join("stop-fault-native-input");
+    let member = write_repl_reuse_native_member(temp.path(), &native_attempts, &native_input);
     write_orchestrator_and_world_member_runtime_world_config_with_toolbox(
         &substrate_home,
-        &fake_orchestrator,
-        &fake_member,
+        &host,
+        &member,
         "auto_restart",
     );
     write_member_runtime_policy_with_world_dispatch(
         &substrate_home,
         WorldDispatchPolicyArgs {
             require_world: true,
-            member_backend_id: "cli:codex-world",
+            member_backend_id: BACKEND,
             enabled: true,
-            allowed_backends: &["cli:codex-world"],
+            allowed_backends: &[BACKEND],
             allowed_actions: &[
                 "spawn_world_worker",
                 "stop_world_worker",
@@ -7306,365 +7077,259 @@ fn c3_internal_toolbox_stop_world_worker_keeps_caller_result_failed_when_later_s
             fork_commands_allowed: false,
         },
     );
-
     admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
 
-    let sock_temp = short_socket_dir("sub-c3ws-toolbox-stop-missing-terminal-proof-");
-    let sock = sock_temp.path().join("world.sock");
-    let server = ReplWorldAgentStub::start_with_member_dispatch_scripts(
-        &sock,
-        StreamBehavior::Normal,
-        vec![MemberDispatchStreamScript::ReadyAndHoldUntilCancel {
-            session_handle_id: "session-toolbox-stop-missing-terminal-proof".to_string(),
-            exit_code_on_cancel: 130,
-        }],
-    );
-    let records = server.records();
-
-    let mut repl = PtyRepl::spawn(&project, &home, &substrate_home, &sock, &[], &["--world"]);
-    repl.wait_for_output("Substrate v", Duration::from_secs(6))
-        .expect("banner");
-    repl.wait_for_prompt(Duration::from_secs(2))
-        .expect("initial prompt");
-    launch_host_runtime_via_targeted_turn(&mut repl, "cli:claude_code-host");
-
-    let orchestration_session_id = load_single_orchestration_session_id(&substrate_home);
-    let toolbox_path = toolbox_transport_path_for_home(&substrate_home, &orchestration_session_id);
-    let toolbox_deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < toolbox_deadline && !toolbox_path.exists() {
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    assert!(
-        toolbox_path.exists(),
-        "internal toolbox transport must exist for the active orchestrator runtime: {}",
-        toolbox_path.display()
-    );
-
-    launch_world_member_via_targeted_turn(&mut repl, &records, "cli:codex-world", "first");
-
-    let live_participants = authoritative_live_participant_manifests_for_session(
+    let mut repl_owner = ScopedLiveTaskRepl(Some(PtyRepl::spawn(
+        &project,
+        &home,
         &substrate_home,
-        &orchestration_session_id,
-    );
-    let orchestrator = authoritative_live_participant_manifest_for_backend(
-        &live_participants,
-        "cli:claude_code-host",
-    );
-    let orchestrator_participant_id = orchestrator
-        .get("participant_id")
-        .and_then(Value::as_str)
-        .expect("orchestrator participant_id")
-        .to_string();
-    let live_members = wait_for_live_world_member_count(
-        &substrate_home,
-        &orchestration_session_id,
-        1,
-        Duration::from_secs(5),
-    );
-    let member = &live_members[0];
-    let member_participant_id = member
-        .get("participant_id")
-        .and_then(Value::as_str)
-        .expect("member participant_id")
-        .to_string();
-    let world_id = member
-        .get("world_id")
-        .and_then(Value::as_str)
-        .expect("member world_id")
-        .to_string();
-    let world_generation = member
-        .get("world_generation")
-        .and_then(Value::as_u64)
-        .expect("member world_generation");
+        Path::new(SOCKET),
+        &[],
+        &["--world"],
+    )));
+    let repl = repl_owner.0.as_mut().expect("installed Stop REPL");
+    repl.wait_for_output("Substrate v", Duration::from_secs(20))
+        .expect("REPL banner");
+    repl.wait_for_prompt(Duration::from_secs(3))
+        .expect("initial REPL prompt");
+    let prompt_count = repl.output_string().matches("substrate> ").count();
+    repl.send_line("printf 'C3_STOP_WORLD='; /bin/cat /proc/self/cgroup");
+    repl.wait_for_output("C3_STOP_WORLD=0::/substrate/", Duration::from_secs(15))
+        .expect("World ran physical probe");
+    wait_for_c3_terminal_member_prompt(repl, prompt_count);
+    launch_host_runtime_via_targeted_turn(repl, HOST);
+    let session = load_single_orchestration_session_id(&substrate_home);
+    let (host_id, world_id, generation) =
+        repl_world_bound_host_caller(&substrate_home, &session, HOST);
+    let toolbox = toolbox_transport_path_for_home(&substrate_home, &session);
+    wait_for_socket_path(&toolbox, Duration::from_secs(5));
+    let cgroup = format!("0::/substrate/{world_id}");
+    assert!(repl
+        .output_string()
+        .contains(&format!("C3_STOP_WORLD={cgroup}")));
+    assert!(!native_attempts.exists());
 
-    let stop_transport_path = private_stop_transport_path_for_home(
-        &substrate_home,
-        &orchestration_session_id,
-        &member_participant_id,
-    );
-    wait_for_socket_path(&stop_transport_path, Duration::from_secs(3));
-    fs::remove_file(&stop_transport_path).unwrap_or_else(|_| {
-        panic!(
-            "remove missing-terminal-proof stop transport fixture {}",
-            stop_transport_path.display()
-        )
-    });
-    assert!(
-        !stop_transport_path.exists(),
-        "missing-terminal-proof fixture must remove the published stop socket path"
-    );
-
-    let response = send_internal_toolbox_world_dispatch_request(
-        &toolbox_path,
-        &serde_json::json!({
-            "request_id": "req_toolbox_stop_missing_terminal_proof",
-            "idempotency_key": "idem_toolbox_stop_missing_terminal_proof",
-            "orchestration_session_id": orchestration_session_id.clone(),
-            "caller_participant_id": orchestrator_participant_id.clone(),
-            "action": "stop_world_worker",
-            "mode": "retained",
-            "target_backend_id": "cli:codex-world",
-            "target_participant_id": member_participant_id.clone(),
-            "world_id": world_id.clone(),
-            "world_generation": world_generation,
-            "payload": {
-                "payload_kind": "worker_stop"
-            }
-        }),
-    );
-
-    assert_eq!(response.get("ok").and_then(Value::as_bool), Some(false));
-    let error = response
-        .get("error")
-        .and_then(Value::as_str)
-        .expect("missing terminal proof must surface an error");
-    assert!(
-        error.contains("owner_unreachable: recovery_failed:"),
-        "missing terminal proof must surface the stable recovery_failed wording: {response:#?}"
-    );
-    assert!(
-        error.contains("durable stop closeout was not observed"),
-        "missing terminal proof must fail closed instead of claiming durable stop success: {response:#?}"
-    );
-
-    let later_ts = "2026-07-03T00:00:00Z";
-    let participant_path = canonical_participant_path(
-        &substrate_home,
-        &orchestration_session_id,
-        &member_participant_id,
-    );
-    let mut later_member = read_participant_manifest(&substrate_home, &member_participant_id);
-    later_member["state"] = Value::String("stopped".to_string());
-    later_member["last_transition_at"] = Value::String(later_ts.to_string());
-    later_member["internal"]["terminal_observed_at"] = Value::String(later_ts.to_string());
-    later_member["internal"]["termination_reason"] =
-        Value::String("later_read_side_stop".to_string());
-    fs::write(
-        participant_path,
-        serde_json::to_vec_pretty(&later_member).expect("serialize later stopped participant"),
+    repl.send_line(&format!("::{BACKEND} first"));
+    repl.wait_for_output(
+        "world-scoped member session is ready via retained attached control ownership",
+        Duration::from_secs(180),
     )
-    .expect("persist later stopped participant");
+    .expect("exact native worker bootstrap");
+    let before = read_c3_terminal_retained_member(&substrate_home, &session);
+    let participant = before["registration"]["retained_participant_id"]
+        .as_str()
+        .expect("the original retained participant");
+    assert_eq!(before["admission"]["state"]["state"], "routable");
+    assert_eq!(before["admission"]["backend_id"], BACKEND);
+    let world = serde_json::json!({"world_id": world_id, "world_generation": generation});
+    assert_eq!(before["registration"]["world_binding"], world);
+    let report: RetainedBootstrapCompletionV1 =
+        serde_json::from_value(before["completion"]["completion"].clone())
+            .expect("native bootstrap report");
+    report.validate().expect("checked native completion");
+    let observation = report.observation();
+    let run_id = before["admission"]["bootstrap_run_id"]
+        .as_str()
+        .expect("original native member run");
+    assert_eq!(
+        observation.runtime,
+        OrdinaryGatewayRuntimeIdentityV1::WorldWorker {
+            orchestration_session_id: session.clone(),
+            caller_participant_id: host_id.clone(),
+            participant_id: participant.to_owned(),
+            backend_id: BACKEND.into(),
+            run_id: run_id.to_owned(),
+            world_id: world_id.clone(),
+            world_generation: generation,
+        }
+    );
+    let attempts = fs::read_to_string(&native_attempts).expect("actual native attempts");
+    assert_eq!(attempts.lines().count(), 1);
+    let input = fs::read_to_string(&native_input).expect("actual native input");
+    let (native_cgroup, prompt) = input
+        .split_once('\n')
+        .expect("native World identity and prompt");
+    assert_eq!(native_cgroup, cgroup);
+    assert_eq!(prompt.trim_end_matches('\n'), "first");
 
-    let later_inspect = send_internal_toolbox_world_dispatch_request(
-        &toolbox_path,
-        &serde_json::json!({
-            "request_id": "req_toolbox_inspect_after_failed_stop",
-            "idempotency_key": "idem_toolbox_inspect_after_failed_stop",
-            "orchestration_session_id": orchestration_session_id.clone(),
-            "caller_participant_id": orchestrator_participant_id,
-            "action": "inspect_world_worker",
-            "mode": "retained",
-            "target_backend_id": "cli:codex-world",
-            "target_participant_id": member_participant_id.clone(),
-            "world_id": world_id,
-            "world_generation": world_generation,
-            "payload": {
-                "payload_kind": "worker_inspect"
-            }
-        }),
+    let registry_path =
+        substrate_home.join("authority-v1/retained-worker-admission-v1/registry-v1.json");
+    let root_path = substrate_home.join("authority-v1/state-root-v1.json");
+    let bound_hsa = fs::read(&root_path).expect("read held Host/World root");
+    let work_sources = || {
+        [
+            "run/agent-hub/world-work-receipt-registry-v1.json",
+            "run/agent-hub/world-work-execution-supervisor-v1.json",
+        ]
+        .map(|path| match fs::read(substrate_home.join(path)) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => panic!("read exact work source {path}: {error}"),
+        })
+    };
+    let work_before = work_sources();
+    let call_tool = |request: &Value| {
+        let mut reader = start_internal_toolbox_world_dispatch_request(&toolbox, request);
+        reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .expect("bound actual Toolbox request");
+        read_internal_toolbox_world_dispatch_result(&mut reader)
+    };
+    let stop = serde_json::json!({
+        "request_id":tool_call_id,
+        "action":"stop_world_worker",
+        "target_participant_id":participant,
+        "payload":{"payload_kind":"worker_stop"}
+    });
+    let canonical_prefix = fs::canonicalize(&substrate_home).expect("exact installed test prefix");
+    let mut socket_fault = C3InstalledStopSocketGuard {
+        prefix: &canonical_prefix,
+        armed: true,
+    };
+    C3InstalledStopSocketGuard::probe(&canonical_prefix, fault.command())
+        .expect("arm isolated installed Stop socket fault");
+    assert_eq!(
+        UnixStream::connect(SOCKET)
+            .expect_err("installed socket must refuse")
+            .raw_os_error(),
+        Some(fault.errno()),
+    );
+    let initial = call_tool(&stop);
+    socket_fault
+        .restore()
+        .expect("restore actual installed Root service socket");
+    assert_eq!(initial["ok"], false, "{initial:#?}");
+    assert!(initial["outcome"].is_null(), "{initial:#?}");
+    let error = initial["error"]
+        .as_str()
+        .expect("caller-visible Stop failure");
+    assert!(error.contains(fault.expected_error()), "{initial:#?}");
+    assert!(!error.contains(fault.opposite_label()), "{initial:#?}");
+    let failed_result = serde_json::to_vec(&initial).expect("first caller-visible failure");
+
+    let pending_registry = read_c3_terminal_retained_json(&registry_path);
+    let stops = pending_registry["ordinary_stops_v1"]["body"]["records_by_session"][&session]
+        .as_object()
+        .expect("authenticated installed Stop intent");
+    assert_eq!(stops.len(), 1, "{stops:#?}");
+    let pending = &stops[participant];
+    let wire: OrdinaryRetainedWorkerStopRequestV1 =
+        serde_json::from_value(pending["request"].clone()).expect("installed Stop request");
+    wire.validate().expect("exact durable Stop shape");
+    assert_eq!(wire.orchestration_session_id, session);
+    assert_eq!(wire.caller_participant_id, host_id);
+    assert_eq!(wire.target_participant_id, participant);
+    assert_eq!(wire.target_backend_id, BACKEND);
+    assert_eq!(wire.world_id, world_id);
+    assert_eq!(wire.world_generation, generation);
+    assert_eq!(
+        wire.registration_id,
+        before["registration"]["registration_id"]
+    );
+    assert_eq!(wire.bootstrap_run_id, run_id);
+    assert_eq!(wire.native_session_id, observation.native_session_id);
+    assert_eq!(
+        wire.worker_cap_ref,
+        observation.activation.immutable_worker_cap_ref
+    );
+    assert!(pending["acknowledgment"].is_null(), "{pending:#?}");
+    assert!(pending["completed_at"].is_null(), "{pending:#?}");
+    assert_eq!(
+        read_c3_terminal_retained_member(&substrate_home, &session),
+        before
     );
     assert_eq!(
-        later_inspect.get("ok").and_then(Value::as_bool),
-        Some(true),
-        "later inspect should surface the changed read-side worker state without reinterpreting the earlier failed stop episode: {later_inspect:#?}"
+        fs::read(&root_path).expect("held authority after failed Stop"),
+        bound_hsa
     );
     assert_eq!(
-        later_inspect
-            .pointer("/outcome/snapshot/participant_state")
-            .and_then(Value::as_str),
-        Some("stopped"),
-        "later inspect must be able to observe a stopped worker after the failed stop episode"
+        work_sources(),
+        work_before,
+        "the failed Stop fabricated no B1 or cancellation evidence"
     );
     assert_eq!(
-        later_inspect
-            .pointer("/outcome/snapshot/authoritative_live")
-            .and_then(Value::as_bool),
-        Some(false),
-        "later inspect must report that the retained worker is no longer authoritative-live"
+        fs::read_to_string(&native_attempts).unwrap(),
+        attempts,
+        "no native resend"
     );
     assert_eq!(
-        response.get("ok").and_then(Value::as_bool),
-        Some(false),
-        "later inspect-state observation must not retroactively convert the earlier caller-visible stop result into success"
+        fs::read_to_string(&native_input).unwrap(),
+        input,
+        "same exact original input"
     );
 
+    if prove_later_closeout {
+        let later = call_tool(&stop);
+        assert_eq!(later["ok"], true, "{later:#?}");
+        assert_eq!(later["outcome"]["outcome_kind"], "stop_world_worker");
+        assert_eq!(later["outcome"]["target_participant_id"], participant);
+        let terminal_registry = read_c3_terminal_retained_json(&registry_path);
+        let stop_rows = terminal_registry["ordinary_stops_v1"]["body"]["records_by_session"]
+            [&session]
+            .as_object()
+            .expect("checked installed Stop records");
+        assert_eq!(stop_rows.len(), 1, "retry must use the same Stop intent");
+        let closed = &stop_rows[participant];
+        assert_eq!(closed["request"], pending["request"]);
+        assert_eq!(closed["admitted_at"], pending["admitted_at"]);
+        let acknowledgment: OrdinaryRetainedWorkerStopAcknowledgmentV1 =
+            serde_json::from_value(closed["acknowledgment"].clone())
+                .expect("actual checked native retirement from restored service");
+        acknowledgment
+            .validate(&wire)
+            .expect("later acknowledgment matches original intent");
+        assert!(closed["completed_at"].is_string());
+        let inspected = call_tool(&serde_json::json!({
+            "request_id":"req_toolbox_inspect_after_failed_stop",
+            "action":"inspect_world_worker",
+            "target_participant_id":participant,
+            "payload":{"payload_kind":"worker_inspect"}
+        }));
+        assert_eq!(inspected["ok"], true, "{inspected:#?}");
+        assert_eq!(inspected["outcome"]["target_participant_id"], participant);
+        let inspected_stop = &inspected["outcome"]["stop_snapshot"];
+        assert_eq!(inspected_stop["request"], closed["request"]);
+        assert_eq!(inspected_stop["acknowledgment"], closed["acknowledgment"]);
+        assert_eq!(inspected_stop["completed_at"], closed["completed_at"]);
+        assert_eq!(serde_json::to_vec(&initial).unwrap(), failed_result);
+        assert_eq!(initial["ok"], false, "the earlier result remains a failure");
+        assert!(initial["outcome"].is_null());
+        assert_eq!(
+            work_sources(),
+            work_before,
+            "completed Stop must not send a worker turn"
+        );
+        assert_eq!(fs::read_to_string(&native_attempts).unwrap(), attempts);
+    }
+
+    let mut repl = repl_owner.0.take().expect("installed Stop REPL");
     repl.send_line("exit");
-    let (_code, _out) = repl.shutdown_graceful(Duration::from_secs(3));
+    let (code, output) = repl.shutdown_graceful(Duration::from_secs(20));
+    assert_eq!(code, 0, "{output}");
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 #[serial]
 fn c3_targeted_world_turn_relaunches_exact_backend_after_world_restart() {
-    let temp = repl_fixture_dir("substrate-c3-targeted-world-relaunch-");
-    let home = temp.path().join("home");
-    let project = temp.path().join("project");
-    let substrate_home = home.join(".substrate");
-    let trace_path = home.join(".substrate/trace.jsonl");
-    fs::create_dir_all(&home).expect("create home");
-    fs::create_dir_all(&project).expect("create project");
-    fs::create_dir_all(&substrate_home).expect("create substrate home");
-    fs::write(&trace_path, "").expect("seed trace");
-    write_profile(&project);
-    let fake_orchestrator = write_fake_claude_script(temp.path());
-    let fake_member = write_fake_codex_script(temp.path());
-    write_orchestrator_and_world_member_runtime_world_config(
-        &substrate_home,
-        &fake_orchestrator,
-        &fake_member,
-        "auto_restart",
+    assert_installed_repl_retained_rollover(
+        "substrate-c3-targeted-world-relaunch-",
+        C3RolloverCase::ExplicitRelaunch,
     );
-
-    admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
-    set_fixture_net_allowed(&substrate_home, &[REPL_DRIFT_DOMAIN]);
-
-    let sock_temp = short_socket_dir("sub-c3ws-targeted-world-relaunch-");
-    let sock = sock_temp.path().join("world.sock");
-    let server = ReplWorldAgentStub::start_with_member_dispatch_scripts(
-        &sock,
-        StreamBehavior::Normal,
-        vec![
-            MemberDispatchStreamScript::ReadyAndHoldUntilCancel {
-                session_handle_id: "session-first-member".to_string(),
-                exit_code_on_cancel: 130,
-            },
-            MemberDispatchStreamScript::ReadyAndHoldUntilCancel {
-                session_handle_id: "session-replacement-member".to_string(),
-                exit_code_on_cancel: 130,
-            },
-        ],
-    );
-    let records = server.records();
-
-    let mut repl = PtyRepl::spawn(&project, &home, &substrate_home, &sock, &[], &["--world"]);
-    repl.wait_for_output("Substrate v", Duration::from_secs(6))
-        .expect("banner");
-    repl.wait_for_prompt(Duration::from_secs(2))
-        .expect("initial prompt");
-    launch_host_runtime_via_targeted_turn(&mut repl, "cli:claude_code-host");
-    let orchestration_session_id = load_single_orchestration_session_id(&substrate_home);
-    let session_path = orchestration_session_path(&substrate_home, &orchestration_session_id);
-    launch_world_member_via_targeted_turn(&mut repl, &records, "cli:codex-world", "first");
-    let first_live_members = wait_for_live_world_member_count(
-        &substrate_home,
-        &orchestration_session_id,
-        1,
-        Duration::from_secs(5),
-    );
-    let first_member = &first_live_members[0];
-    let first_member_id = first_member
-        .get("participant_id")
-        .and_then(Value::as_str)
-        .expect("first member participant_id")
-        .to_string();
-    let orchestrator_participant_id = first_member
-        .get("orchestrator_participant_id")
-        .and_then(Value::as_str)
-        .expect("member orchestrator_participant_id")
-        .to_string();
-
-    set_fixture_net_allowed(&substrate_home, &[]);
-    std::thread::sleep(Duration::from_millis(25));
-
-    repl.send_line("::cli:codex-world second");
-    let alert = wait_for_world_restarted_alert_without_stale_liveness(
-        &trace_path,
-        &substrate_home,
-        &orchestration_session_id,
-        0,
-        Duration::from_secs(30),
-    );
-    wait_for_min_member_dispatch_requests(&records, 2, Duration::from_secs(3));
-    repl.wait_for_prompt(Duration::from_secs(2))
-        .expect("prompt after replacement launch turn");
-
-    let replacement_live_members = wait_for_live_world_member_count(
-        &substrate_home,
-        &orchestration_session_id,
-        1,
-        Duration::from_secs(5),
-    );
-    let replacement = &replacement_live_members[0];
-    let replacement_id = replacement
-        .get("participant_id")
-        .and_then(Value::as_str)
-        .expect("replacement participant_id")
-        .to_string();
-    assert_ne!(
-        replacement_id, first_member_id,
-        "targeted follow-up after restart must relaunch a distinct exact-backend member runtime"
-    );
-    assert_eq!(
-        replacement.get("world_generation").and_then(Value::as_u64),
-        Some(1),
-        "replacement member must bind to the new world generation"
-    );
-    assert_eq!(
-        replacement.get("world_id").and_then(Value::as_str),
-        alert.get("world_id").and_then(Value::as_str),
-        "replacement member must bind to the replacement world id"
-    );
-    assert_eq!(
-        replacement
-            .get("orchestrator_participant_id")
-            .and_then(Value::as_str),
-        Some(orchestrator_participant_id.as_str()),
-        "replacement member must preserve the retained-control seam"
-    );
-    assert_eq!(
-        replacement
-            .get("resumed_from_participant_id")
-            .and_then(Value::as_str),
-        Some(first_member_id.as_str()),
-        "replacement member must preserve lineage to the stale exact-backend runtime"
-    );
-
-    let guard = records.lock().expect("lock records");
-    assert_eq!(
-        guard.persistent_execs.len(),
-        0,
-        "targeted world follow-up must not fall back to shell/persistent exec after restart: {guard:#?}"
-    );
-    assert_eq!(
-        guard.member_dispatch_requests.len(),
-        2,
-        "targeted world follow-up after restart must relaunch the exact backend slot once: {guard:#?}"
-    );
-    assert!(
-        guard.member_turn_submit_requests.is_empty(),
-        "replacement targeted turn should ride launch-time initial_prompt instead of a second typed submit: {guard:#?}"
-    );
-    let replacement_dispatch = guard
-        .member_dispatch_requests
-        .get(1)
-        .and_then(|request| request.member_dispatch.as_ref())
-        .expect("replacement member dispatch request");
-    let replacement_dispatch = replacement_dispatch.common();
-    assert_eq!(replacement_dispatch.initial_prompt, Some("second"));
-    assert_eq!(
-        replacement_dispatch.resolved_runtime.binary_path,
-        replacement
-            .pointer("/internal/resolved_binary_path")
-            .and_then(Value::as_str)
-            .expect("replacement resolved binary path"),
-        "replacement member relaunch must use the retained parity subset for resolved runtime truth"
-    );
-    drop(guard);
-
-    let stale = read_participant_manifest(&substrate_home, &first_member_id);
-    assert_eq!(
-        stale.get("state").and_then(Value::as_str),
-        Some("invalidated"),
-        "stale generation member must remain invalidated after targeted relaunch submit: {stale:?}"
-    );
-    let persisted = read_orchestration_session(&session_path);
-    assert_session_world_binding(&persisted, Some("wld_stub_0002"), Some(1));
-
-    repl.send_line("exit");
-    let (_code, _out) = repl.shutdown_graceful(Duration::from_secs(3));
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn c3_targeted_world_turn_preserves_aliased_exact_backend_identity() {
+    assert_installed_repl_terminal_retained_continuation(
+        "substrate-c3-targeted-world-alias-",
+        false,
+    );
+}
+
+#[cfg(target_os = "macos")]
 #[test]
 #[serial]
 fn c3_targeted_world_turn_preserves_aliased_exact_backend_identity() {
@@ -7858,6 +7523,26 @@ fn c3_targeted_host_turn_resumes_active_orchestrator_backend() {
         .expect("initial prompt");
     launch_host_runtime_via_targeted_turn(&mut repl, "cli:claude_code-host");
 
+    #[cfg(target_os = "linux")]
+    let (session_id, startup_source) = {
+        let session_id = load_single_orchestration_session_id(&substrate_home);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let root = read_repl_authority_root(&substrate_home);
+            let turn = &root["attached_repl_turns"][&session_id];
+            if let Some(terminal) = turn.get("inaugural_terminal") {
+                assert_eq!(terminal["provider_event_kind"], "result.success");
+                assert_eq!(terminal["exit_code"], 0);
+                break (session_id, turn["source"].clone());
+            }
+            assert!(
+                Instant::now() < deadline,
+                "inaugural Host did not settle as attached"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+
     repl.send_line("::cli:claude_code-host resume active host");
     repl.wait_for_output(
         "submitted targeted follow-up turn to cli:claude_code-host",
@@ -7866,11 +7551,52 @@ fn c3_targeted_host_turn_resumes_active_orchestrator_backend() {
     .expect("targeted host submit started");
     repl.wait_for_output(
         "targeted follow-up turn completed for cli:claude_code-host",
-        Duration::from_secs(3),
+        Duration::from_secs(if cfg!(target_os = "linux") { 30 } else { 3 }),
     )
     .expect("targeted host submit completion");
     repl.wait_for_prompt(Duration::from_secs(2))
         .expect("prompt after targeted host submit");
+
+    #[cfg(target_os = "linux")]
+    {
+        let root = read_repl_authority_root(&substrate_home);
+        let (_, authority) = single_repl_session_authority(&root);
+        assert_eq!(authority["lifecycle_posture"]["kind"], "ActiveAttached");
+        let turn = &root["attached_repl_turns"][&session_id];
+        assert_eq!(turn["source"], startup_source);
+        let inputs = turn["inputs"]
+            .as_object()
+            .expect("registered follow-up inputs");
+        assert_eq!(inputs.len(), 1);
+        let recorded = &inputs.values().next().expect("exact fresh input")["state"];
+        assert_eq!(recorded["kind"], "Completed");
+        assert_eq!(recorded["value"]["exit_code"], 0);
+        let count = temp
+            .path()
+            .join("fake-claude-first-session-then-exit.count");
+        assert_eq!(
+            fs::read_to_string(count).expect("Host invocation count"),
+            "2"
+        );
+        let argv = fs::read_to_string(
+            temp.path()
+                .join("fake-claude-first-session-then-exit.count.args.2"),
+        )
+        .expect("exact resumed Host invocation");
+        let argv = argv.lines().collect::<Vec<_>>();
+        assert_eq!(
+            argv.windows(2)
+                .filter(|pair| *pair == ["--resume", "session-test"])
+                .count(),
+            1
+        );
+        assert_eq!(
+            argv.iter()
+                .filter(|arg| **arg == "resume active host")
+                .count(),
+            1
+        );
+    }
 
     let guard = records.lock().expect("lock records");
     assert!(
@@ -7956,213 +7682,614 @@ fn c3_targeted_host_turn_rejects_non_active_orchestrator_backend() {
 #[test]
 #[serial]
 fn c3_same_generation_world_command_reuses_live_member_runtime() {
+    use sha2::{Digest, Sha256};
+    use transport_api_types::{OrdinaryGatewayRuntimeIdentityV1, RetainedBootstrapCompletionV1};
+
+    struct ScopedRepl(Option<PtyRepl>);
+    impl Drop for ScopedRepl {
+        fn drop(&mut self) {
+            if let Some(repl) = self.0.take() {
+                let _ = repl.shutdown();
+            }
+        }
+    }
+
     let temp = repl_fixture_dir("substrate-c3-same-generation-member-reuse-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
-    fs::create_dir_all(&home).expect("create home");
-    fs::create_dir_all(&project).expect("create project");
-    fs::create_dir_all(&substrate_home).expect("create substrate home");
-    fs::write(home.join(".substrate/trace.jsonl"), "").expect("seed trace");
+    fs::create_dir_all(&project).expect("create workspace");
+    fs::create_dir_all(&substrate_home).expect("create SUBSTRATE_HOME");
+    let trace = substrate_home.join("trace.jsonl");
+    fs::write(&trace, "").expect("seed trace");
     write_profile(&project);
     let fake_orchestrator = write_fake_claude_script(temp.path());
-    let fake_member = write_fake_codex_script(temp.path());
+    let attempts = project.join("member-native-attempts");
+    let receipt = project.join("member-native-input");
+    let fake_member = write_repl_reuse_native_member(temp.path(), &attempts, &receipt);
     write_orchestrator_and_world_member_runtime_world_config(
         &substrate_home,
         &fake_orchestrator,
         &fake_member,
         "auto_restart",
     );
-
     admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
 
-    let sock_temp = short_socket_dir("sub-c3ws-member-reuse-");
-    let sock = sock_temp.path().join("world.sock");
-    let server = ReplWorldAgentStub::start_with_member_dispatch_scripts(
-        &sock,
-        StreamBehavior::Normal,
-        vec![
-            MemberDispatchStreamScript::ReadyAndHoldUntilCancel {
-                session_handle_id: "session-first-member".to_string(),
-                exit_code_on_cancel: 130,
-            },
-            MemberDispatchStreamScript::ExitWithoutReady { exit_code: 1 },
-        ],
-    );
-    let records = server.records();
-
-    let mut repl = PtyRepl::spawn(&project, &home, &substrate_home, &sock, &[], &["--world"]);
-    repl.wait_for_output("Substrate v", Duration::from_secs(6))
-        .expect("banner");
-    repl.wait_for_prompt(Duration::from_secs(2))
+    let mut scoped_repl = ScopedRepl(Some(PtyRepl::spawn(
+        &project,
+        &home,
+        &substrate_home,
+        Path::new("/run/substrate.sock"),
+        &[],
+        &["--world"],
+    )));
+    let repl = scoped_repl.0.as_mut().expect("World reuse REPL");
+    repl.wait_for_output("Substrate v", Duration::from_secs(20))
+        .expect("real REPL banner");
+    repl.wait_for_prompt(Duration::from_secs(3))
         .expect("initial prompt");
-    launch_host_runtime_via_targeted_turn(&mut repl, "cli:claude_code-host");
-    let orchestration_session_id = load_single_orchestration_session_id(&substrate_home);
-    launch_world_member_via_targeted_turn(&mut repl, &records, "cli:codex-world", "first");
-    let first_live_members = wait_for_live_world_member_count(
+    let prompt_count = repl.output_string().matches("substrate> ").count();
+    repl.send_line("printf 'RETAINED_REUSE_FIRST_CGROUP='; /bin/cat /proc/self/cgroup");
+    repl.wait_for_output(
+        "RETAINED_REUSE_FIRST_CGROUP=0::/substrate/",
+        Duration::from_secs(15),
+    )
+    .expect("the initial ordinary command ran in a real World");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while repl.output_string().matches("substrate> ").count() == prompt_count {
+        assert!(
+            Instant::now() < deadline,
+            "no prompt after World observation"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    launch_host_runtime_via_targeted_turn(repl, "cli:claude_code-host");
+    let session_id = load_single_orchestration_session_id(&substrate_home);
+    let (host_participant_id, world_id, generation) =
+        repl_world_bound_host_caller(&substrate_home, &session_id, "cli:claude_code-host");
+    assert_eq!(generation, 0);
+    let world = serde_json::json!({"world_id": world_id, "world_generation": generation});
+    let cgroup = format!("0::/substrate/{world_id}");
+    assert!(repl
+        .output_string()
+        .contains(&format!("RETAINED_REUSE_FIRST_CGROUP={cgroup}")));
+    assert!(!temp.path().join("fake-claude-toolbox-endpoint").exists());
+    assert_world_member_absent_for_interval(
         &substrate_home,
-        &orchestration_session_id,
-        1,
-        Duration::from_secs(5),
+        &session_id,
+        Duration::from_millis(50),
     );
-    let first_member_id = first_live_members[0]
-        .get("participant_id")
-        .and_then(Value::as_str)
-        .expect("first member participant_id")
-        .to_string();
+    assert!(
+        !attempts.exists(),
+        "ordinary World command launched a member"
+    );
 
-    repl.send_line("echo second");
-    wait_for_min_records(&records, 1, 1, Duration::from_secs(3));
-    repl.wait_for_output("second", Duration::from_secs(3))
-        .expect("second command output");
-    std::thread::sleep(Duration::from_millis(100));
+    let expected_prompt = "first";
+    let prompt_count = repl.output_string().matches("substrate> ").count();
+    repl.send_line("::cli:codex-world first");
+    repl.wait_for_output(
+        "world-scoped member session is ready via retained attached control ownership",
+        Duration::from_secs(180),
+    )
+    .expect("the real retained member finished bootstrap and became ready");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while repl.output_string().matches("substrate> ").count() == prompt_count {
+        assert!(Instant::now() < deadline, "no prompt after retained Spawn");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let spawn_output = repl.output_string();
+    assert!(
+        !spawn_output.contains("targeted REPL World worker was not registered"),
+        "{spawn_output}"
+    );
 
-    let members = world_member_manifests_for_session(&substrate_home, &orchestration_session_id);
+    let first = read_repl_retained_reuse_state(&substrate_home, &session_id);
+    let participant_id = first["registration"]["retained_participant_id"]
+        .as_str()
+        .expect("one registered retained participant");
+    let registration_id = first["registration"]["registration_id"]
+        .as_str()
+        .expect("authenticated retained registration ID");
     assert_eq!(
-        members.len(),
-        1,
-        "same-generation second command must reuse the existing member instead of creating a sibling: {members:?}"
+        first["registration"]["orchestration_session_id"],
+        session_id
     );
-    let live_members = wait_for_live_world_member_count(
-        &substrate_home,
-        &orchestration_session_id,
-        1,
-        Duration::from_secs(2),
-    );
-    let member = &live_members[0];
+    assert_eq!(first["registration"]["world_binding"], world);
+    assert_eq!(first["origin"]["session_id"], session_id);
+    assert_eq!(first["origin"]["world"], world);
+    assert_eq!(first["origin"]["target_backend_id"], "cli:codex-world");
+    assert_eq!(first["origin"]["operation"]["kind"], "spawn");
     assert_eq!(
-        member.get("participant_id").and_then(Value::as_str),
-        Some(first_member_id.as_str()),
-        "same-generation second command must reuse the live member"
+        first["origin"]["prompt_sha256"],
+        format!("{:x}", Sha256::digest(expected_prompt.as_bytes()))
+    );
+    assert_eq!(first["admission"]["backend_id"], "cli:codex-world");
+    assert_eq!(
+        first["admission"]["retained_participant_id"],
+        participant_id
+    );
+    assert_eq!(first["admission"]["world_binding"], world);
+    assert_eq!(first["admission"]["state"]["state"], "routable");
+    assert_eq!(
+        first["admission"]["state"]["registration"]["registration_id"],
+        registration_id
     );
     assert_eq!(
-        member.get("world_generation").and_then(Value::as_u64),
-        Some(0)
+        first["registration"]["retained_worker_ref"],
+        first["admission"]["state"]["registration"]["retained_worker_ref"]
     );
-    let guard = records.lock().expect("lock records");
+    assert_eq!(first["resume"]["participant_id"], participant_id);
+    assert_eq!(first["resume"]["orchestration_session_id"], session_id);
+    assert_eq!(first["resume"]["backend_id"], "cli:codex-world");
+    let completion: RetainedBootstrapCompletionV1 =
+        serde_json::from_value(first["completion"]["completion"].clone())
+            .expect("authenticated native retained bootstrap completion");
+    completion
+        .validate()
+        .expect("validate native completion commitment");
+    let observation = completion.observation();
+    assert_eq!(observation.native_session_id, "repl-same-generation-member");
     assert_eq!(
-        guard.member_dispatch_requests.len(),
-        1,
-        "same-generation ordinary world commands must preserve the existing member instead of promptlessly relaunching it: {guard:#?}"
+        first["admission"]["issuer_request_id"],
+        observation.activation.request_id
     );
-    drop(guard);
+    let bootstrap_run_id = first["admission"]["bootstrap_run_id"]
+        .as_str()
+        .expect("original bootstrap run ID");
+    assert_eq!(
+        first["resume"]["internal_uaa_session_id"],
+        format!("uaa_{bootstrap_run_id}")
+    );
+    assert_eq!(
+        observation.runtime,
+        OrdinaryGatewayRuntimeIdentityV1::WorldWorker {
+            orchestration_session_id: session_id.clone(),
+            caller_participant_id: host_participant_id.clone(),
+            participant_id: participant_id.to_string(),
+            backend_id: "cli:codex-world".to_string(),
+            run_id: bootstrap_run_id.to_string(),
+            world_id: world_id.clone(),
+            world_generation: generation,
+        },
+    );
+    assert_eq!(
+        first["admission"]["state"]["stream_id"],
+        observation.frame_identity.stream_id
+    );
+    let input = fs::read_to_string(&receipt).expect("read actual native World prompt and cgroup");
+    let (native_cgroup, prompt) = input.split_once('\n').expect("native cgroup and prompt");
+    assert_eq!(native_cgroup, cgroup);
+    assert!(
+        prompt.lines().any(|line| line == expected_prompt),
+        "{prompt:?}"
+    );
+    let native_attempts = fs::read_to_string(&attempts).expect("read attempted native invocations");
+    assert_eq!(native_attempts.lines().count(), 1);
 
+    let prompt_count = repl.output_string().matches("substrate> ").count();
+    repl.send_line(
+        "printf 'RETAINED_REUSE_RESULT='; echo second; printf 'RETAINED_REUSE_SECOND_CGROUP='; /bin/cat /proc/self/cgroup",
+    );
+    repl.wait_for_output("RETAINED_REUSE_RESULT=second", Duration::from_secs(15))
+        .expect("second ordinary World command output");
+    repl.wait_for_output(
+        &format!("RETAINED_REUSE_SECOND_CGROUP={cgroup}"),
+        Duration::from_secs(15),
+    )
+    .expect("second ordinary command remained in the exact physical World");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while repl.output_string().matches("substrate> ").count() == prompt_count {
+        assert!(
+            Instant::now() < deadline,
+            "no prompt after the second command"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(
+        read_repl_retained_reuse_state(&substrate_home, &session_id),
+        first,
+        "same-generation ordinary World commands preserve the original authenticated retained worker"
+    );
+    assert_eq!(
+        fs::read_to_string(&attempts).expect("recheck native invocations"),
+        native_attempts,
+        "ordinary World commands never cold-launch or resend to the member"
+    );
+    assert_eq!(
+        fs::read_to_string(&receipt).expect("recheck native prompt"),
+        input
+    );
+    let root = read_repl_authority_root(&substrate_home);
+    let (active_session, authority) = single_repl_session_authority(&root);
+    assert_eq!(active_session, session_id);
+    assert_eq!(
+        authority["active_authoritative_participant_id"],
+        host_participant_id
+    );
+    assert_eq!(authority["lifecycle_posture"]["kind"], "ActiveAttached");
+    assert_eq!(authority["world_binding"], world);
+    assert_eq!(
+        authority["authoritative_participant_lineage"],
+        serde_json::json!([host_participant_id, participant_id])
+    );
+    assert_eq!(
+        root["start_transaction_map"]
+            .as_object()
+            .expect("Start transactions")
+            .len(),
+        1
+    );
+    assert!(!temp.path().join("fake-claude-toolbox-endpoint").exists());
+
+    let mut repl = scoped_repl.0.take().expect("World reuse REPL");
     repl.send_line("exit");
-    let (_code, _out) = repl.shutdown_graceful(Duration::from_secs(3));
+    let (code, output) = repl.shutdown_graceful(Duration::from_secs(20));
+    assert_eq!(code, 0, "{output}");
+}
+
+#[cfg(target_os = "linux")]
+fn write_repl_reuse_native_member(temp: &Path, attempts: &Path, receipt: &Path) -> PathBuf {
+    let path = temp.join("same-generation-member-codex");
+    let script = r#"#!/bin/sh
+set -eu
+case "${1-}" in
+    --version) printf 'codex-cli 0.88.0\n'; exit 0 ;;
+    --help) printf 'Usage: --add-dir --allow-dangerously-skip-permissions\n'; exit 0 ;;
+    features) printf '{"features":["add_dir"]}\n'; exit 0 ;;
+esac
+printf '%s\n' "$$" >> __NATIVE_ATTEMPTS__
+prompt=$(cat)
+test "$prompt" = first
+cgroup=$(cat /proc/self/cgroup)
+set -C
+printf '%s\n%s\n' "$cgroup" "$prompt" > __NATIVE_RECEIPT__
+printf '{"type":"thread.started","thread_id":"repl-same-generation-member"}\n'
+printf '{"type":"turn.started","thread_id":"repl-same-generation-member","turn_id":"turn-1"}\n'
+printf '{"type":"turn.completed","thread_id":"repl-same-generation-member","turn_id":"turn-1"}\n'
+"#;
+    let quote = |file: &Path| format!("'{}'", file.display().to_string().replace('\'', "'\\''"));
+    fs::write(
+        &path,
+        script
+            .replace("__NATIVE_ATTEMPTS__", &quote(attempts))
+            .replace("__NATIVE_RECEIPT__", &quote(receipt)),
+    )
+    .expect("write real retained synthetic native executable");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+        .expect("make native member executable");
+    path
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_repl_retained_completion(
+    substrate_home: &Path,
+    session_id: &str,
+    participant: &str,
+) -> Value {
+    let path = substrate_home.join("authority-v1/retained-worker-admission-v1/registry-v1.json");
+    let deadline = Instant::now() + Duration::from_secs(45);
+    loop {
+        let registry = read_c3_terminal_retained_json(&path);
+        let completion = &registry["native_lifecycle_v1"]["body"]["completions_by_session"]
+            [session_id][participant];
+        if completion.is_object() {
+            return registry;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no exact native retained bootstrap completion for {session_id}/{participant}",
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_repl_retained_reuse_state(substrate_home: &Path, session_id: &str) -> Value {
+    let root = read_repl_authority_root(substrate_home);
+    let (recorded_session, authority) = single_repl_session_authority(&root);
+    assert_eq!(recorded_session, session_id);
+    let registrations = root["retained_worker_registration_journal"]
+        .as_object()
+        .expect("authenticated retained registrations");
+    assert_eq!(registrations.len(), 1, "{registrations:#?}");
+    let registration = registrations
+        .values()
+        .next()
+        .expect("single retained registration");
+    let participant = registration["retained_participant_id"]
+        .as_str()
+        .expect("participant");
+    assert_eq!(
+        authority["retained_worker_refs"],
+        serde_json::json!([registration["retained_worker_ref"]])
+    );
+    let inputs = root["repl_terminal_world_inputs"]
+        .as_object()
+        .expect("durable explicit terminal input origins");
+    assert_eq!(inputs.len(), 1, "{inputs:#?}");
+    let request_id = registration["issuer_request_id"]
+        .as_str()
+        .expect("retained authority registration request")
+        .strip_prefix("retained-worker-registration:")
+        .expect("registered request must retain the original Spawn request");
+    let origin = inputs
+        .get(request_id)
+        .unwrap_or_else(|| panic!("missing terminal Spawn request {request_id}: {inputs:#?}"));
+    let registry = wait_for_repl_retained_completion(substrate_home, session_id, participant);
+    let admissions = registry["records_by_session"][session_id]
+        .as_object()
+        .expect("one session's retained admission records");
+    assert_eq!(admissions.len(), 1, "{admissions:#?}");
+    let admission = &admissions[participant];
+    assert_eq!(admission["issuer_request_id"], request_id);
+    let completions = registry["native_lifecycle_v1"]["body"]["completions_by_session"][session_id]
+        .as_object()
+        .expect("native retained bootstrap completions");
+    assert_eq!(completions.len(), 1, "{completions:#?}");
+    let completion = &completions[participant];
+    assert_eq!(
+        completion["registration"],
+        admission["state"]["registration"]
+    );
+    let resume_ref = &registration["resume_handle_ref"];
+    let resume_version = resume_ref["schema_version"]
+        .as_u64()
+        .expect("resume schema version");
+    let resume_id = resume_ref["ref_id"]
+        .as_str()
+        .expect("exact resume handle ref");
+    let resume: Value = serde_json::from_slice(
+        &fs::read(substrate_home.join(format!(
+            "authority-v1/objects/resume-handle/v{resume_version}/{resume_id}.obj"
+        )))
+        .expect("read exact retained resume handle object"),
+    )
+    .expect("parse retained resume handle object");
+    serde_json::json!({
+        "registration": registration,
+        "origin": origin,
+        "admission": admission,
+        "completion": completion,
+        "resume": resume,
+    })
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 #[serial]
 fn c3_targeted_codex_world_turn_after_parked_host_mismatch_remains_fail_closed() {
+    const INITIAL_PROMPT: &str = "park the World-bound controller";
+    const TARGETED_INPUT: &str = "::cli:codex-world stay fail closed";
+    const WORLD_PROBE: &str = "C3_PARKED_REPL_WORLD=0::/substrate/";
+
     let temp = repl_fixture_dir("substrate-c3-parked-host-targeted-world-mismatch-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
-    fs::create_dir_all(&home).expect("create home");
     fs::create_dir_all(&project).expect("create project");
-    fs::create_dir_all(&substrate_home).expect("create substrate home");
-    fs::write(home.join(".substrate/trace.jsonl"), "").expect("seed trace");
-    fs::write(project.join("alpha.txt"), "alpha\n").expect("seed project file");
+    fs::create_dir_all(&substrate_home).expect("create authority home");
+    fs::set_permissions(&substrate_home, fs::Permissions::from_mode(0o700))
+        .expect("secure fixture install prefix");
+    let trace = substrate_home.join("trace.jsonl");
+    fs::write(&trace, "").expect("seed trace");
     write_profile(&project);
-    let (fake_host, host_invocation_count_path) =
-        write_fake_codex_script_with_prompt_memory_and_clean_park(temp.path());
-    let fake_member = write_fake_codex_script(temp.path());
+
+    let host = temp.path().join("parked-host-native");
+    let host_attempts = temp.path().join("parked-host-attempts");
+    let member_attempts = project.join("parked-mismatch-member-attempts");
+    let member = write_repl_reuse_native_member(
+        temp.path(),
+        &member_attempts,
+        &project.join("parked-mismatch-member-input"),
+    );
+    let shell_path =
+        |path: &Path| format!("'{}'", path.display().to_string().replace('\'', "'\\''"));
+    let host_script = r#"#!/bin/sh
+set -eu
+case "${1-}" in
+    --version) printf 'codex-cli 0.88.0\n'; exit 0 ;;
+    --help) printf 'Usage: --add-dir --allow-dangerously-skip-permissions\n'; exit 0 ;;
+    features) printf '{"features":["add_dir"]}\n'; exit 0 ;;
+esac
+prompt=$(cat)
+printf '%s\n' "$prompt" >> __HOST_ATTEMPTS__
+test "$prompt" = 'park the World-bound controller'
+printf '{"type":"thread.started","thread_id":"c3-parked-host-thread"}\n'
+printf '{"type":"turn.started","thread_id":"c3-parked-host-thread","turn_id":"turn-1"}\n'
+printf '{"type":"item.completed","thread_id":"c3-parked-host-thread","turn_id":"turn-1","item_id":"msg-1","status":"completed","item_type":"agent_message","content":{"text":"parked"}}\n'
+printf '{"type":"turn.completed","thread_id":"c3-parked-host-thread","turn_id":"turn-1","last_item_id":"msg-1"}\n'
+"#;
+    fs::write(
+        &host,
+        host_script.replace("__HOST_ATTEMPTS__", &shell_path(&host_attempts)),
+    )
+    .expect("write exact native Host fixture");
+    fs::set_permissions(&host, fs::Permissions::from_mode(0o755))
+        .expect("make exact Host fixture executable");
     write_codex_host_and_world_member_runtime_world_config(
         &substrate_home,
-        &fake_host,
-        &fake_member,
+        &host,
+        &member,
         "auto_restart",
     );
-
     admit_native_host_fixture(&substrate_home, CODEX_HOST_AND_WORLD);
 
-    let sock_temp = short_socket_dir("sub-c3ws-parked-host-targeted-world-mismatch-");
-    let sock = sock_temp.path().join("world.sock");
-    let server = ReplWorldAgentStub::start_with_member_dispatch_scripts(
-        &sock,
-        StreamBehavior::Normal,
-        vec![],
-    );
-    let records = server.records();
-
-    let mut repl = PtyRepl::spawn(&project, &home, &substrate_home, &sock, &[], &["--world"]);
-    repl.wait_for_output("Substrate v", Duration::from_secs(6))
-        .expect("banner");
-    repl.wait_for_prompt(Duration::from_secs(2))
-        .expect("initial prompt");
-
-    launch_host_runtime_via_targeted_turn(&mut repl, "cli:codex-host");
-    let orchestration_session_id = load_single_orchestration_session_id(&substrate_home);
-    let parked_session = wait_for_orchestration_session_posture(
-        &substrate_home,
-        &orchestration_session_id,
-        "parked_resumable",
-        Duration::from_secs(5),
-    );
-    let initial_world_id = parked_session
-        .get("world_id")
-        .and_then(Value::as_str)
-        .expect("parked session world_id")
-        .to_string();
-    let initial_world_generation = parked_session
-        .get("world_generation")
-        .and_then(Value::as_u64)
-        .expect("parked session world_generation");
-    let recovered_world_id = format!("wld_targeted_fail_closed_{orchestration_session_id}");
-    server.push_member_dispatch_script(MemberDispatchStreamScript::FailExactWorldIdMismatch {
-        expected_world_id: recovered_world_id.clone(),
-    });
-    server.push_member_dispatch_script(MemberDispatchStreamScript::ReadyAndHoldUntilCancel {
-        session_handle_id: "session-targeted-world-should-not-retry".to_string(),
-        exit_code_on_cancel: 130,
-    });
-
-    repl.send_line("::cli:codex-world stay fail closed");
-    repl.wait_for_output("member_dispatch.world_id mismatch", Duration::from_secs(3))
-        .expect("targeted world turn mismatch output");
-    repl.wait_for_prompt(Duration::from_secs(2))
-        .expect("prompt after targeted world mismatch");
-    std::thread::sleep(Duration::from_millis(150));
-
-    let guard = records.lock().expect("lock records");
-    assert_eq!(
-        guard.member_dispatch_requests.len(),
-        1,
-        "targeted ::cli:codex-world mismatch must fail closed without a retry attempt: {guard:#?}"
-    );
-    assert_eq!(
-        guard.member_turn_submit_requests.len(),
-        0,
-        "targeted ::cli:codex-world mismatch must fail before submit-turn routing: {guard:#?}"
-    );
-    drop(guard);
-
-    let persisted_session = read_orchestration_session(&orchestration_session_path(
-        &substrate_home,
-        &orchestration_session_id,
-    ));
-    assert_session_world_binding(
-        &persisted_session,
-        Some(initial_world_id.as_str()),
-        Some(initial_world_generation),
-    );
-    assert!(
-        authoritative_live_world_member_manifests_for_session(
-            &substrate_home,
-            &orchestration_session_id,
+    ensure_substrate_built();
+    let started = std::process::Command::new(binary_path())
+        .arg("--install-prefix")
+        .arg(&substrate_home)
+        .args([
+            "--uncaged",
+            "--shim-skip",
+            "agent",
+            "start",
+            "--scope",
+            "world",
+            "--backend",
+            "cli:codex-world",
+            "--prompt",
+            INITIAL_PROMPT,
+            "--json",
+        ])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("SUBSTRATE_HOME", &substrate_home)
+        .env(
+            "SUBSTRATE_WORLD_DEPS_GUEST_BIN_DIR",
+            substrate_home.join("world-deps-bin"),
         )
-        .is_empty(),
-        "targeted ::cli:codex-world mismatch must not leave an authoritative live member"
+        .env("SUBSTRATE_MANAGER_MANIFEST", manager_manifest_path())
+        .env("SUBSTRATE_WORLD_SOCKET", "/run/substrate.sock")
+        .env("SHIM_TRACE_LOG", &trace)
+        .output()
+        .expect("run the actual installed public World Start");
+    let stdout = String::from_utf8_lossy(&started.stdout);
+    assert!(
+        started.status.success(),
+        "public Start did not settle: {stdout}\n{}",
+        String::from_utf8_lossy(&started.stderr)
     );
-    assert_eq!(
-        read_invocation_count(&host_invocation_count_path),
-        1,
-        "targeted world mismatch must not relaunch the parked host backend"
-    );
+    let completed = stdout
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("public Start JSON envelope"))
+        .find(|frame| frame["kind"] == "completed")
+        .expect("actual public Start completion");
+    assert_eq!(completed["action"], "start");
+    assert_eq!(completed["backend_id"], "cli:codex-world");
+    assert_eq!(completed["session_posture"], "detached_reattachable");
+    let root_path = substrate_home.join("authority-v1/state-root-v1.json");
+    let baseline = fs::read(&root_path).expect("capture exact parked HSA bytes");
+    let parked: Value = serde_json::from_slice(&baseline).expect("decode parked HSA");
+    assert_eq!(parked["schema_version"], 3);
+    let (session, authority) = single_repl_session_authority(&parked);
+    assert_eq!(completed["orchestration_session_id"], session);
+    assert_eq!(authority["lifecycle_posture"]["kind"], "ParkedResumable");
+    assert!(authority["retained_worker_refs"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(parked["retained_worker_registration_journal"]
+        .as_object()
+        .unwrap()
+        .is_empty());
+    assert!(parked["repl_terminal_world_inputs"].is_null());
+    let world = &authority["world_binding"];
+    let parked_world_id = world["world_id"].as_str().expect("original parked World");
+    let parked_generation = world["world_generation"]
+        .as_u64()
+        .expect("original parked generation");
+    let host_id = authority["active_authoritative_participant_id"]
+        .as_str()
+        .expect("parked Host");
+    let transactions = parked["start_transaction_map"]
+        .as_object()
+        .expect("typed Start");
+    assert_eq!(transactions.len(), 1);
+    let start = transactions.values().next().expect("original Start");
+    assert_eq!(start["orchestration_session_id"], session);
+    assert_eq!(start["authoritative_participant_id"], host_id);
+    assert_eq!(start["backend_id"], "cli:codex-host");
+    assert_eq!(start["public_backend_id"], "cli:codex-world");
+    assert_eq!(start["public_scope"], "world");
+    assert_eq!(start["state"]["kind"], "PublicResponseDelivered");
+    assert_eq!(start["world_id"], parked_world_id);
+    assert_eq!(start["world_generation"], parked_generation);
+    let cgroups = Path::new("/sys/fs/cgroup/substrate");
+    let parked_cgroup =
+        fs::metadata(cgroups.join(parked_world_id)).expect("parked binding is a real World cgroup");
+    let host_log = fs::read(&host_attempts).expect("one native Host invocation");
+    assert_eq!(host_log, format!("{INITIAL_PROMPT}\n").as_bytes());
 
+    let b1_path = substrate_home.join("run/agent-hub/world-work-receipt-registry-v1.json");
+    let read_b1 = || match fs::read(&b1_path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => panic!("read B1 source: {error}"),
+    };
+    let b1_before = read_b1();
+    if let Some(bytes) = b1_before.as_ref() {
+        let registry: Value = serde_json::from_slice(bytes).expect("B1 baseline");
+        let enrollment = &registry["sessions_by_id"][session];
+        for field in ["proposals_by_request_id", "records_by_acceptance_record_id"] {
+            assert!(
+                enrollment.is_null()
+                    || enrollment[field]
+                        .as_object()
+                        .is_some_and(|map| map.is_empty()),
+                "parked Start must establish no B1 work: {registry:#?}"
+            );
+        }
+    }
+
+    struct ScopedParkedMismatchRepl(Option<PtyRepl>);
+    impl Drop for ScopedParkedMismatchRepl {
+        fn drop(&mut self) {
+            if let Some(repl) = self.0.take() {
+                let _ = repl.shutdown();
+            }
+        }
+    }
+    let mut repl_owner = ScopedParkedMismatchRepl(Some(PtyRepl::spawn(
+        &project,
+        &home,
+        &substrate_home,
+        Path::new("/run/substrate.sock"),
+        &[],
+        &["--world"],
+    )));
+    let repl = repl_owner.0.as_mut().expect("fresh REPL");
+    repl.wait_for_output("Substrate v", Duration::from_secs(20))
+        .expect("fresh installed REPL banner");
+    repl.wait_for_prompt(Duration::from_secs(3))
+        .expect("fresh REPL prompt");
+    let prompt_count = repl.output_string().matches("substrate> ").count();
+    repl.send_line("printf 'C3_PARKED_REPL_WORLD='; /bin/cat /proc/self/cgroup");
+    repl.wait_for_output(WORLD_PROBE, Duration::from_secs(15))
+        .expect("probe ran in a real World");
+    wait_for_c3_terminal_member_prompt(repl, prompt_count);
+    let probe_output = repl.output_string();
+    let (_, after_marker) = probe_output
+        .split_once(WORLD_PROBE)
+        .expect("kernel cgroup witness");
+    let fresh_world_id = after_marker
+        .split(|byte: char| !byte.is_ascii_alphanumeric() && byte != '_' && byte != '-')
+        .next()
+        .expect("World ID from cgroup membership");
+    assert!(fresh_world_id.starts_with("wld_"), "{probe_output}");
+    assert_ne!(fresh_world_id, parked_world_id);
+    let fresh_cgroup = fs::metadata(cgroups.join(fresh_world_id)).expect("distinct real cgroup");
+    use std::os::unix::fs::MetadataExt;
+    assert_ne!(
+        (parked_cgroup.dev(), parked_cgroup.ino()),
+        (fresh_cgroup.dev(), fresh_cgroup.ino())
+    );
+    assert_eq!(fs::read(&root_path).expect("HSA before dispatch"), baseline);
+
+    // The old transport observed one stale DTO. The installed lane refuses
+    // before transmission because this REPL has no attached Host for the parked World.
+    let prompt_count = repl.output_string().matches("substrate> ").count();
+    repl.send_line(TARGETED_INPUT);
+    repl.wait_for_output(
+        "no exact targeted-turn backend match for 'cli:codex-world'",
+        Duration::from_secs(15),
+    )
+    .expect("target rejected before dispatch or shell fallback");
+    wait_for_c3_terminal_member_prompt(repl, prompt_count);
+    let mut repl = repl_owner.0.take().expect("fresh REPL");
     repl.send_line("exit");
-    let (_code, _out) = repl.shutdown_graceful(Duration::from_secs(3));
+    let (exit, output) = repl.shutdown_graceful(Duration::from_secs(20));
+    assert_eq!(exit, 0, "{output}");
+    assert_eq!(
+        fs::read(&root_path).expect("parked HSA after refusal"),
+        baseline
+    );
+    assert_eq!(read_b1(), b1_before, "no new proposal, acceptance or retry");
+    assert_eq!(fs::read(&host_attempts).expect("Host native log"), host_log);
+    assert!(
+        !member_attempts.exists(),
+        "no World member launch or native retry"
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -8399,96 +8526,234 @@ fn c3_startup_drift_before_first_command_retains_persisted_startup_context() {
 #[test]
 #[serial]
 fn c3_parent_binding_persists_before_world_restarted_publishes() {
+    use chrono::{DateTime, Utc};
+
+    struct ScopedRepl(Option<PtyRepl>);
+    impl Drop for ScopedRepl {
+        fn drop(&mut self) {
+            if let Some(repl) = self.0.take() {
+                let _ = repl.shutdown();
+            }
+        }
+    }
+
     let temp = repl_fixture_dir("substrate-c3-world-restarted-binding-");
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
-    let trace_path = home.join(".substrate/trace.jsonl");
-    fs::create_dir_all(&home).expect("create home");
-    fs::create_dir_all(&project).expect("create project");
-    fs::create_dir_all(&substrate_home).expect("create substrate home");
+    let trace_path = substrate_home.join("trace.jsonl");
+    fs::create_dir_all(&project).expect("create workspace");
+    fs::create_dir_all(&substrate_home).expect("create SUBSTRATE_HOME");
     fs::write(&trace_path, "").expect("seed trace");
     write_profile(&project);
-    let fake_codex = write_fake_codex_script(temp.path());
+    let (fake_codex, host_count, _, _) =
+        write_fake_codex_script_with_invocation_log_and_stdio_capture(temp.path());
     write_orchestrator_runtime_world_config(&substrate_home, &fake_codex, "auto_restart");
-
+    let unexpected_member = project.join("unexpected-codex-member.sh");
+    let member_attempts = project.join("unexpected-member-attempt");
+    fs::write(
+        &unexpected_member,
+        format!(
+            "#!/bin/sh\nprintf 'unexpected\\n' > '{}'\nexit 1\n",
+            member_attempts.display(),
+        ),
+    )
+    .expect("write fail-on-launch World backend fixture");
+    fs::set_permissions(&unexpected_member, fs::Permissions::from_mode(0o755))
+        .expect("make World backend fixture executable");
+    fs::write(
+        substrate_home.join("agents/codex.yaml"),
+        runtime_agent_inventory_yaml(
+            "codex",
+            "codex",
+            &[("host", &fake_codex), ("world", &unexpected_member)],
+        ),
+    )
+    .expect("write exact Host and World backend fixture selections");
     admit_native_host_fixture(&substrate_home, CODEX_HOST_AND_WORLD);
     set_fixture_net_allowed(&substrate_home, &[REPL_DRIFT_DOMAIN]);
 
-    let sock_temp = short_socket_dir("sub-c3ws-world-restarted-binding-");
-    let sock = sock_temp.path().join("world.sock");
-    let server = ReplWorldAgentStub::start(&sock, StreamBehavior::Normal);
-    let records = server.records();
-
-    let mut repl = PtyRepl::spawn(&project, &home, &substrate_home, &sock, &[], &["--world"]);
-
-    repl.wait_for_output("Substrate v", Duration::from_secs(6))
+    let mut session = ScopedRepl(Some(PtyRepl::spawn(
+        &project,
+        &home,
+        &substrate_home,
+        Path::new("/run/substrate.sock"),
+        &[],
+        &["--world"],
+    )));
+    let repl = session.0.as_mut().expect("installed REPL");
+    repl.wait_for_output("Substrate v", Duration::from_secs(20))
         .expect("banner");
-    repl.wait_for_prompt(Duration::from_secs(2))
-        .expect("initial prompt");
-    launch_host_runtime_via_targeted_turn(&mut repl, "cli:codex-host");
-    let orchestration_session_id = load_single_orchestration_session_id(&substrate_home);
-    let session_path = orchestration_session_path(&substrate_home, &orchestration_session_id);
-    repl.send_line("echo first");
-    wait_for_min_records(&records, 1, 1, Duration::from_secs(3));
-    repl.wait_for_output("first", Duration::from_secs(3))
-        .expect("first command output");
+    launch_host_runtime_via_targeted_turn(repl, "cli:codex-host");
+    let session_id = load_single_orchestration_session_id(&substrate_home);
+    let (participant, previous_world_id, previous_generation) =
+        repl_world_bound_host_caller(&substrate_home, &session_id, "cli:codex-host");
+    assert_eq!(previous_generation, 0);
+
+    let cgroup_root = Path::new("/sys/fs/cgroup/substrate");
+    let previous_cgroup = cgroup_root.join(&previous_world_id);
+    assert!(fs::metadata(&previous_cgroup)
+        .expect("original physical World cgroup")
+        .is_dir());
+    repl.send_line("printf 'ORIGINAL_REPL_CGROUP='; /bin/cat /proc/self/cgroup; echo first");
+    repl.wait_for_output(
+        &format!("ORIGINAL_REPL_CGROUP=0::/substrate/{previous_world_id}"),
+        Duration::from_secs(15),
+    )
+    .expect("first command ran in the HSA-bound World");
+    let before = read_repl_authority_root(&substrate_home);
+    let (_, original_authority) = single_repl_session_authority(&before);
+    assert!(before["repl_world_replacements"].is_null());
+    assert_eq!(read_invocation_count(&host_count), 1);
 
     set_fixture_net_allowed(&substrate_home, &[]);
-    std::thread::sleep(Duration::from_millis(25));
-
-    repl.send_line("echo second");
+    repl.send_line(
+        "printf 'REPLACEMENT_REPL_CGROUP='; /bin/cat /proc/self/cgroup; \
+         /bin/date -u '+REPLACEMENT_REPL_EXEC_TIME=%s.%N'; echo second",
+    );
     repl.wait_for_output(
         "[shell] world restarted due to policy snapshot drift",
-        Duration::from_secs(5),
+        Duration::from_secs(90),
     )
-    .expect("world_restarted alert output");
+    .expect("installed service replacement produced the operator-visible alert");
 
-    let persisted = read_orchestration_session(&session_path);
-    assert_session_world_binding(&persisted, Some("wld_stub_0002"), Some(1));
+    let at_alert = read_repl_authority_root(&substrate_home);
+    let (current_session_id, authority) = single_repl_session_authority(&at_alert);
+    assert_eq!(current_session_id, session_id);
+    assert_eq!(authority["lifecycle_posture"]["kind"], "ActiveAttached");
+    assert_eq!(
+        authority["active_authoritative_participant_id"],
+        participant
+    );
+    assert_eq!(
+        authority["authoritative_participant_lineage"],
+        original_authority["authoritative_participant_lineage"],
+    );
+    assert_eq!(
+        at_alert["start_transaction_map"], before["start_transaction_map"],
+        "the original installed Host Start and continuation registration are immutable",
+    );
+    assert_eq!(
+        authority["authority_revision"].as_u64(),
+        original_authority["authority_revision"]
+            .as_u64()
+            .and_then(|revision| revision.checked_add(1)),
+    );
+    let binding = &authority["world_binding"];
+    let next_world_id = binding["world_id"].as_str().expect("successor World ID");
+    assert_ne!(next_world_id, previous_world_id);
+    assert_eq!(binding["world_generation"], previous_generation + 1);
+    assert_eq!(
+        fs::metadata(&previous_cgroup)
+            .expect_err("old World kernel cgroup is absent by alert publication")
+            .kind(),
+        std::io::ErrorKind::NotFound,
+    );
+    assert!(fs::metadata(cgroup_root.join(next_world_id))
+        .expect("successor physical World cgroup")
+        .is_dir());
 
-    repl.wait_for_output("second", Duration::from_secs(3))
-        .expect("second command output");
+    let replacements = at_alert["repl_world_replacements"]
+        .as_object()
+        .expect("durable replacement history");
+    assert_eq!(replacements.len(), 1);
+    let (operation, edge) = replacements.iter().next().expect("one replacement edge");
+    assert_eq!(edge["session_id"], session_id);
+    assert_eq!(edge["participant_id"], participant);
+    assert_eq!(edge["previous"], original_authority["world_binding"]);
+    assert_eq!(edge["next"], *binding);
+    assert_eq!(
+        edge["previous_policy"],
+        original_authority["current_policy_ref"]
+    );
+    assert_eq!(edge["state"]["kind"], "Committed");
+    assert_eq!(
+        edge["state"]["value"]["policy"],
+        authority["current_policy_ref"]
+    );
+    assert_eq!(authority["current_policy_revision"], *operation);
+    assert_ne!(edge["previous_policy_hash"], edge["next_policy_hash"]);
+    let policy_id = authority["current_policy_ref"]["ref_id"]
+        .as_str()
+        .expect("committed Policy reference");
+    let policy: Value = serde_json::from_slice(
+        &fs::read(substrate_home.join(format!("authority-v1/objects/policy/v1/{policy_id}.obj")))
+            .expect("read committed replacement Policy"),
+    )
+    .expect("parse committed replacement Policy");
+    assert_eq!(policy["policy_revision"], *operation);
+    assert_eq!(
+        policy["canonical_policy_snapshot_sha256"],
+        edge["next_policy_hash"]
+    );
+
+    repl.wait_for_output(
+        &format!("REPLACEMENT_REPL_CGROUP=0::/substrate/{next_world_id}"),
+        Duration::from_secs(15),
+    )
+    .expect("second command ran in the successor World");
+    repl.wait_for_output("REPLACEMENT_REPL_EXEC_TIME=", Duration::from_secs(3))
+        .expect("successor command timing output");
     repl.send_line("exit");
-    let (_code, _out) = repl.shutdown_graceful(Duration::from_secs(3));
-
+    let (exit, output) = session
+        .0
+        .take()
+        .expect("installed REPL")
+        .shutdown_graceful(Duration::from_secs(6));
+    assert_eq!(exit, 0, "{output}");
+    assert!(
+        output.lines().any(|line| line.trim() == "second"),
+        "{output}"
+    );
+    let actual_exec_at = output
+        .lines()
+        .filter_map(|line| line.split_once("REPLACEMENT_REPL_EXEC_TIME="))
+        .find_map(|(_, value)| {
+            let (seconds, nanos) = value.trim().split_once('.')?;
+            DateTime::<Utc>::from_timestamp(seconds.parse().ok()?, nanos.parse().ok()?)
+        })
+        .expect("the real successor command returned a wall-clock time");
+    let committed_at = DateTime::parse_from_rfc3339(
+        edge["state"]["value"]["committed_at"]
+            .as_str()
+            .expect("durable commit time"),
+    )
+    .expect("parse commit time");
     let events = read_trace(&trace_path);
     let alerts = alert_rows_by_code(&events, "world_restarted");
-    assert_eq!(
-        alerts.len(),
-        1,
-        "expected one world_restarted alert: {alerts:?}"
-    );
+    assert_eq!(alerts.len(), 1, "expected one world_restarted alert");
     let alert = alerts[0];
+    assert_eq!(alert["orchestration_session_id"], session_id);
+    assert_eq!(alert["world_id"], next_world_id);
+    assert_eq!(alert["world_generation"], previous_generation + 1);
+    assert_eq!(alert["data"]["previous_world_id"], previous_world_id);
     assert_eq!(
-        alert
-            .get("orchestration_session_id")
-            .and_then(Value::as_str),
-        Some(orchestration_session_id.as_str()),
-        "world_restarted alert must retain the authoritative orchestration_session_id: {alert:?}"
+        alert["data"]["previous_world_generation"],
+        previous_generation
     );
+    assert_eq!(alert["data"]["new_world_id"], next_world_id);
     assert_eq!(
-        alert.get("world_id").and_then(Value::as_str),
-        Some("wld_stub_0002"),
-        "world_restarted alert must publish the replacement world binding: {alert:?}"
+        alert["data"]["new_world_generation"],
+        previous_generation + 1
     );
-    assert_eq!(
-        alert.get("world_generation").and_then(Value::as_u64),
-        Some(1),
-        "world_restarted alert must publish the replacement world generation: {alert:?}"
+    let published_at = DateTime::parse_from_rfc3339(alert["ts"].as_str().expect("alert time"))
+        .expect("parse alert time");
+    assert!(committed_at <= published_at);
+    assert!(published_at.with_timezone(&Utc) <= actual_exec_at);
+    assert_eq!(read_invocation_count(&host_count), 1);
+    assert!(
+        !member_attempts.exists(),
+        "restart unexpectedly ran a native member"
     );
-    assert_eq!(
-        alert
-            .pointer("/data/previous_world_id")
-            .and_then(Value::as_str),
-        Some("wld_stub_0001"),
-        "world_restarted alert must retain the previous world_id: {alert:?}"
-    );
-    assert_eq!(
-        alert.pointer("/data/new_world_id").and_then(Value::as_str),
-        Some("wld_stub_0002"),
-        "world_restarted alert must retain the replacement world_id: {alert:?}"
-    );
+    let final_root = read_repl_authority_root(&substrate_home);
+    assert!(final_root["retained_worker_registration_request_index"]
+        .as_object()
+        .expect("retained launch authority index")
+        .is_empty());
+    assert!(final_root["retained_worker_registration_journal"]
+        .as_object()
+        .expect("retained registration journal")
+        .is_empty());
 }
 
 #[cfg(target_os = "linux")]
@@ -8592,569 +8857,640 @@ fn c3_fail_closed_drift_repersists_binding_before_world_restart_required_publish
 #[test]
 #[serial]
 fn c3_world_restart_invalidates_stale_member_generation_before_publish() {
-    let temp = repl_fixture_dir("substrate-c3-world-restart-invalidates-stale-members-");
+    assert_installed_repl_retained_rollover(
+        "substrate-c3-world-restart-invalidates-stale-members-",
+        C3RolloverCase::InvalidateStale,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+enum C3RolloverCase {
+    InvalidateStale,
+    ExplicitRelaunch,
+    OrdinaryWithoutRelaunch,
+    SuccessorOnly,
+    ProgrammedFailure,
+    MissingSuccessor,
+}
+
+#[cfg(target_os = "linux")]
+const C3_ROLLOVER_MEMBER_READY_TIMEOUT: Duration = Duration::from_secs(240);
+
+#[cfg(target_os = "linux")]
+fn wait_for_c3_rollover_output(
+    repl: &mut PtyRepl,
+    needle: &str,
+    count: usize,
+    timeout: Duration,
+) -> anyhow::Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let output = repl.output_string();
+        if output.matches(needle).count() >= count {
+            return Ok(());
+        }
+        if repl.try_wait()? {
+            anyhow::bail!(
+                "installed REPL exited before {needle:?}:\n{}",
+                repl.output_string()
+            );
+        }
+        if Instant::now() >= deadline {
+            anyhow::bail!("timed out waiting for {count} occurrence(s) of {needle:?}:\n{output}");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn assert_installed_repl_retained_rollover(prefix: &str, case: C3RolloverCase) {
+    use chrono::DateTime;
+    use sha2::{Digest, Sha256};
+    use transport_api_types::{OrdinaryGatewayRuntimeIdentityV1, RetainedBootstrapCompletionV1};
+
+    struct ScopedRepl(Option<PtyRepl>);
+    impl Drop for ScopedRepl {
+        fn drop(&mut self) {
+            if let Some(repl) = self.0.take() {
+                let _ = repl.shutdown();
+            }
+        }
+    }
+
+    let temp = repl_fixture_dir(prefix);
     let home = temp.path().join("home");
     let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
-    let trace_path = home.join(".substrate/trace.jsonl");
-    fs::create_dir_all(&home).expect("create home");
-    fs::create_dir_all(&project).expect("create project");
-    fs::create_dir_all(&substrate_home).expect("create substrate home");
-    fs::write(&trace_path, "").expect("seed trace");
+    let trace = substrate_home.join("trace.jsonl");
+    fs::create_dir_all(&project).expect("create workspace");
+    fs::create_dir_all(&substrate_home).expect("create SUBSTRATE_HOME");
+    fs::write(&trace, "").expect("seed trace");
     write_profile(&project);
-    let fake_codex = write_fake_codex_script(temp.path());
-    write_orchestrator_runtime_world_config(&substrate_home, &fake_codex, "auto_restart");
-
-    admit_native_host_fixture(&substrate_home, CODEX_HOST_AND_WORLD);
+    let host = write_fake_claude_script(temp.path());
+    let native_attempts = project.join("retained-rollover-native-attempts");
+    let native_log = project.join("retained-rollover-native-inputs");
+    let programmed_failure = project.join("retained-rollover-programmed-failure");
+    let worker = write_c3_rollover_member(
+        temp.path(),
+        &native_attempts,
+        &native_log,
+        &programmed_failure,
+        case,
+    );
+    let ordinary_restart = !matches!(case, C3RolloverCase::ExplicitRelaunch);
+    let relaunch = matches!(
+        case,
+        C3RolloverCase::ExplicitRelaunch | C3RolloverCase::SuccessorOnly
+    );
+    write_orchestrator_and_world_member_runtime_world_config(
+        &substrate_home,
+        &host,
+        &worker,
+        "auto_restart",
+    );
+    admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
     set_fixture_net_allowed(&substrate_home, &[REPL_DRIFT_DOMAIN]);
 
-    let sock_temp = short_socket_dir("sub-c3ws-world-restart-invalidates-stale-members-");
-    let sock = sock_temp.path().join("world.sock");
-    let server = ReplWorldAgentStub::start(&sock, StreamBehavior::Normal);
-    let records = server.records();
-
-    let mut repl = PtyRepl::spawn(&project, &home, &substrate_home, &sock, &[], &["--world"]);
-    repl.wait_for_output("Substrate v", Duration::from_secs(6))
-        .expect("banner");
-    repl.wait_for_prompt(Duration::from_secs(2))
-        .expect("initial prompt");
-    launch_host_runtime_via_targeted_turn(&mut repl, "cli:codex-host");
-    repl.send_line("echo first");
-    wait_for_min_records(&records, 1, 1, Duration::from_secs(3));
-    repl.wait_for_output("first", Duration::from_secs(3))
-        .expect("first command output");
-
-    let orchestration_session_id = load_single_orchestration_session_id(&substrate_home);
-    let session_path = orchestration_session_path(&substrate_home, &orchestration_session_id);
-    let initial_session = read_orchestration_session(&session_path);
-    let world_id = initial_session
-        .get("world_id")
-        .and_then(Value::as_str)
-        .expect("initial world_id")
-        .to_string();
-    let orchestrator_participant_id = initial_session
-        .get("active_session_handle_id")
-        .and_then(Value::as_str)
-        .expect("active_session_handle_id")
-        .to_string();
-
-    let stale_member_ids = (0..256)
-        .map(|idx| format!("ash_member_stale_{idx:03}"))
-        .collect::<Vec<_>>();
-    for participant_id in &stale_member_ids {
-        write_live_world_member_manifest(
-            &substrate_home,
-            &orchestration_session_id,
-            participant_id,
-            &orchestrator_participant_id,
-            &world_id,
-            0,
-        );
-    }
-
-    set_fixture_net_allowed(&substrate_home, &[]);
-    std::thread::sleep(Duration::from_millis(25));
-
-    repl.send_line("echo second");
-    let alert = wait_for_world_restarted_alert_without_stale_liveness(
-        &trace_path,
+    let mut scope = ScopedRepl(Some(PtyRepl::spawn(
+        &project,
+        &home,
         &substrate_home,
-        &orchestration_session_id,
-        0,
-        Duration::from_secs(30),
+        Path::new("/run/substrate.sock"),
+        &[],
+        &["--world"],
+    )));
+    let repl = scope.0.as_mut().expect("installed REPL");
+    repl.wait_for_output("Substrate v", Duration::from_secs(20))
+        .expect("banner");
+    launch_host_runtime_via_targeted_turn(repl, "cli:claude_code-host");
+    let session_id = load_single_orchestration_session_id(&substrate_home);
+    let (parent, old_world_id, old_generation) =
+        repl_world_bound_host_caller(&substrate_home, &session_id, "cli:claude_code-host");
+    assert_eq!(old_generation, 0);
+    let cgroup_root = Path::new("/sys/fs/cgroup/substrate");
+    let old_cgroup = cgroup_root.join(&old_world_id);
+    assert!(fs::metadata(&old_cgroup)
+        .expect("old kernel cgroup")
+        .is_dir());
+
+    let ready = "world-scoped member session is ready via retained attached control ownership";
+    repl.send_line("::cli:codex-world first");
+    wait_for_c3_rollover_output(repl, ready, 1, C3_ROLLOVER_MEMBER_READY_TIMEOUT)
+        .expect("real original retained bootstrap");
+    let old = read_repl_retained_reuse_state(&substrate_home, &session_id);
+    let old_participant = old["registration"]["retained_participant_id"]
+        .as_str()
+        .expect("exact original member");
+    let old_registration = old["registration"]["registration_id"]
+        .as_str()
+        .expect("old registration ID");
+    let before = read_repl_authority_root(&substrate_home);
+    let (_, previous) = single_repl_session_authority(&before);
+    assert_eq!(
+        old["registration"]["world_binding"],
+        previous["world_binding"]
+    );
+    assert_eq!(old["admission"]["state"]["state"], "routable");
+    let first_completion: RetainedBootstrapCompletionV1 =
+        serde_json::from_value(old["completion"]["completion"].clone())
+            .expect("checked original native bootstrap receipt");
+    first_completion
+        .validate()
+        .expect("original bootstrap commitment");
+    assert_eq!(
+        first_completion.observation().runtime,
+        OrdinaryGatewayRuntimeIdentityV1::WorldWorker {
+            orchestration_session_id: session_id.clone(),
+            caller_participant_id: parent.clone(),
+            participant_id: old_participant.to_owned(),
+            backend_id: "cli:codex-world".to_owned(),
+            run_id: old["admission"]["bootstrap_run_id"]
+                .as_str()
+                .expect("original run")
+                .to_owned(),
+            world_id: old_world_id.clone(),
+            world_generation: old_generation,
+        },
+        "original retained worker must belong to the same Host control seam",
     );
     assert_eq!(
-        alert.get("world_generation").and_then(Value::as_u64),
-        Some(1),
-        "world_restarted alert must publish replacement generation: {alert:?}"
+        c3_rollover_current_world_members(&substrate_home, &before, &session_id),
+        vec![first_completion.observation().runtime.clone()],
+    );
+    let old_input = format!("0::/substrate/{old_world_id}\tfirst\n");
+    assert_eq!(
+        fs::read_to_string(&native_log).expect("old native input"),
+        old_input
+    );
+    assert_eq!(
+        fs::read_to_string(&native_attempts)
+            .expect("old native attempt")
+            .lines()
+            .count(),
+        1
     );
 
-    repl.wait_for_output("second", Duration::from_secs(3))
-        .expect("second command output");
-    repl.send_line("exit");
-    let (_code, _out) = repl.shutdown_graceful(Duration::from_secs(3));
+    set_fixture_net_allowed(&substrate_home, &[]);
+    if ordinary_restart {
+        repl.send_line(
+            "printf 'ROLLOVER_REPL_OUTPUT='; echo second; \
+             printf 'ROLLOVER_REPL_CGROUP='; /bin/cat /proc/self/cgroup",
+        );
+    } else {
+        repl.send_line("::cli:codex-world second");
+    }
+    wait_for_c3_rollover_output(
+        repl,
+        "[shell] world restarted due to policy snapshot drift",
+        1,
+        Duration::from_secs(160),
+    )
+    .expect("committed installed replacement alert");
+    let events = read_trace_lenient(&trace);
+    let alerts = alert_rows_by_code(&events, "world_restarted");
+    assert_eq!(alerts.len(), 1, "one replacement alert");
+    let alert = alerts[0];
+    assert_eq!(alert["orchestration_session_id"], session_id);
+    assert_eq!(alert["data"]["previous_world_id"], old_world_id);
+    assert_eq!(alert["data"]["previous_world_generation"], old_generation);
+    let next_world_id = alert["world_id"].as_str().expect("successor World");
+    let next_generation = old_generation + 1;
+    assert_ne!(next_world_id, old_world_id);
+    assert_eq!(alert["world_generation"], next_generation);
+    assert_eq!(alert["data"]["new_world_id"], next_world_id);
+    assert_eq!(alert["data"]["new_world_generation"], next_generation);
+    assert_eq!(
+        fs::metadata(&old_cgroup)
+            .expect_err("old kernel cgroup retired")
+            .kind(),
+        std::io::ErrorKind::NotFound,
+    );
+    assert!(fs::metadata(cgroup_root.join(next_world_id))
+        .expect("successor kernel cgroup")
+        .is_dir());
 
-    let persisted = read_orchestration_session(&session_path);
-    assert_session_world_binding(&persisted, Some("wld_stub_0002"), Some(1));
+    let at_alert = read_repl_authority_root(&substrate_home);
+    let (active, authority) = single_repl_session_authority(&at_alert);
+    assert_eq!(active, session_id);
+    assert_eq!(authority["active_authoritative_participant_id"], parent);
+    assert_eq!(authority["lifecycle_posture"]["kind"], "ActiveAttached");
+    let binding = &authority["world_binding"];
+    assert_eq!(binding["world_id"], next_world_id);
+    assert_eq!(binding["world_generation"], next_generation);
+    assert_eq!(
+        at_alert["start_transaction_map"],
+        before["start_transaction_map"]
+    );
+    let history = at_alert["repl_world_replacements"]
+        .as_object()
+        .expect("replacement proof");
+    assert_eq!(history.len(), 1);
+    let edge = history.values().next().expect("committed replacement");
+    assert_eq!(edge["state"]["kind"], "Committed");
+    assert_eq!(edge["previous"], previous["world_binding"]);
+    assert_eq!(edge["next"], *binding);
+    let commit_at = DateTime::parse_from_rfc3339(
+        edge["state"]["value"]["committed_at"]
+            .as_str()
+            .expect("commit timestamp"),
+    )
+    .expect("parse commit time");
+    let alert_at = DateTime::parse_from_rfc3339(alert["ts"].as_str().expect("alert timestamp"))
+        .expect("parse alert time");
     assert!(
-        live_world_member_generations_for_session(&substrate_home, &orchestration_session_id)
-            .is_empty(),
-        "stale generation members must not remain authoritative-live after restart"
+        commit_at <= alert_at,
+        "committed invalidation must precede alert"
     );
-    for participant_id in &stale_member_ids {
-        let manifest = read_participant_manifest(&substrate_home, participant_id);
-        assert_eq!(
-            manifest.get("state").and_then(Value::as_str),
-            Some("invalidated"),
-            "stale member must be invalidated: {manifest:?}"
+    assert_eq!(
+        at_alert["retained_worker_registration_journal"][old_registration], old["registration"],
+        "first-generation ownership remains historical authority",
+    );
+    assert!(authority["retained_worker_refs"]
+        .as_array()
+        .expect("retained membership history")
+        .contains(&old["registration"]["retained_worker_ref"]));
+    let members_at_alert =
+        c3_rollover_current_world_members(&substrate_home, &at_alert, &session_id);
+    assert!(
+        members_at_alert.iter().all(|runtime| matches!(
+            runtime,
+            OrdinaryGatewayRuntimeIdentityV1::WorldWorker {
+                participant_id, world_id, world_generation, ..
+            } if participant_id != old_participant && world_id == next_world_id
+                && *world_generation == next_generation
+        )),
+        "the published alert must expose no stale World member: {members_at_alert:#?}",
+    );
+
+    if ordinary_restart {
+        repl.wait_for_output("ROLLOVER_REPL_OUTPUT=second", Duration::from_secs(15))
+            .expect("ordinary command output");
+        repl.wait_for_output(
+            &format!("ROLLOVER_REPL_CGROUP=0::/substrate/{next_world_id}"),
+            Duration::from_secs(15),
+        )
+        .expect("ordinary command used the replacement World");
+        assert!(members_at_alert.is_empty(), "{members_at_alert:#?}");
+        let after_command = read_repl_authority_root(&substrate_home);
+        assert!(
+            c3_rollover_current_world_members(&substrate_home, &after_command, &session_id)
+                .is_empty(),
+            "the ordinary command must leave no current World worker authority",
         );
         assert_eq!(
-            manifest
-                .pointer("/internal/termination_reason")
-                .and_then(Value::as_str),
-            Some("world generation invalidated by replacement binding"),
-            "stale member invalidation reason must explain generation rollover: {manifest:?}"
+            read_repl_retained_reuse_state(&substrate_home, &session_id),
+            old,
+            "the historical worker keeps its exact original admission and native receipt",
+        );
+        assert_eq!(
+            fs::read_to_string(&native_log).expect("only the old native invocation"),
+            old_input,
+            "ordinary post-rollover commands cannot cold-launch a retained worker",
+        );
+        assert_eq!(
+            at_alert["repl_terminal_world_inputs"],
+            before["repl_terminal_world_inputs"]
+        );
+        assert_eq!(
+            at_alert["retained_worker_registration_journal"],
+            before["retained_worker_registration_journal"],
         );
     }
+
+    if relaunch {
+        if ordinary_restart {
+            repl.send_line("::cli:codex-world second");
+        }
+        wait_for_c3_rollover_output(repl, ready, 2, C3_ROLLOVER_MEMBER_READY_TIMEOUT)
+            .expect("new exact backend must register");
+        assert_eq!(repl.output_string().matches(ready).count(), 2);
+        let state = read_repl_authority_root(&substrate_home);
+        let (_, current_authority) = single_repl_session_authority(&state);
+        assert_eq!(
+            current_authority["active_authoritative_participant_id"],
+            parent
+        );
+        let registrations = state["retained_worker_registration_journal"]
+            .as_object()
+            .expect("old and new registrations");
+        assert_eq!(registrations.len(), 2);
+        assert_eq!(registrations[old_registration], old["registration"]);
+        let mut successors = registrations
+            .values()
+            .filter(|entry| entry["world_binding"] == *binding);
+        let next = successors.next().expect("new retained registration");
+        assert!(successors.next().is_none());
+        let current_participant = next["retained_participant_id"]
+            .as_str()
+            .expect("successor participant");
+        assert_ne!(current_participant, old_participant);
+        let activation_id = next["issuer_request_id"]
+            .as_str()
+            .expect("start issuer")
+            .strip_prefix("retained-worker-registration:")
+            .expect("exact Spawn origin");
+        let inputs = state["repl_terminal_world_inputs"]
+            .as_object()
+            .expect("terminal input origins");
+        assert_eq!(inputs.len(), 2);
+        let input = &inputs[activation_id];
+        assert_eq!(input["target_backend_id"], "cli:codex-world");
+        assert_eq!(input["operation"]["kind"], "spawn");
+        assert_eq!(input["world"], *binding);
+        assert_eq!(
+            input["prompt_sha256"],
+            format!("{:x}", Sha256::digest(b"second"))
+        );
+        assert_eq!(input["resumed_from_participant_id"], old_participant);
+
+        let registry =
+            wait_for_repl_retained_completion(&substrate_home, &session_id, current_participant);
+        let records = registry["records_by_session"][&session_id]
+            .as_object()
+            .expect("retained worker admissions");
+        let admission = &records[current_participant];
+        assert_eq!(admission["state"]["state"], "routable");
+        assert_eq!(admission["world_binding"], *binding);
+        assert_eq!(
+            records[old_participant]["world_binding"],
+            previous["world_binding"]
+        );
+        let completions =
+            &registry["native_lifecycle_v1"]["body"]["completions_by_session"][&session_id];
+        let completion: RetainedBootstrapCompletionV1 =
+            serde_json::from_value(completions[current_participant]["completion"].clone())
+                .expect("checked native bootstrap of replacement");
+        completion.validate().expect("matched bootstrap receipt");
+        let observed = completion.observation();
+        assert_eq!(observed.activation.request_id, activation_id);
+        assert_eq!(observed.native_session_id, "repl-rollover-successor");
+        assert_eq!(
+            observed.runtime,
+            OrdinaryGatewayRuntimeIdentityV1::WorldWorker {
+                orchestration_session_id: session_id.clone(),
+                caller_participant_id: parent.clone(),
+                participant_id: current_participant.to_owned(),
+                backend_id: "cli:codex-world".to_owned(),
+                run_id: admission["bootstrap_run_id"]
+                    .as_str()
+                    .expect("bootstrap run")
+                    .to_owned(),
+                world_id: next_world_id.to_owned(),
+                world_generation: next_generation,
+            }
+        );
+        assert_eq!(
+            c3_rollover_current_world_members(&substrate_home, &state, &session_id),
+            vec![observed.runtime.clone()],
+            "only the exact new generation's registered native runtime is current",
+        );
+        assert_eq!(
+            fs::read_to_string(&native_log).expect("two exact native inputs"),
+            format!("{old_input}0::/substrate/{next_world_id}\tsecond\n"),
+        );
+    }
+
+    repl.send_line("exit");
+    let (exit, output) = scope
+        .0
+        .take()
+        .expect("installed REPL")
+        .shutdown_graceful(Duration::from_secs(20));
+    assert_eq!(exit, 0, "{output}");
+    assert_eq!(
+        fs::read_to_string(&native_attempts)
+            .expect("native invocation witness from before provider input")
+            .lines()
+            .count(),
+        if relaunch { 2 } else { 1 },
+    );
+    if matches!(case, C3RolloverCase::ProgrammedFailure) {
+        assert!(
+            !programmed_failure.exists(),
+            "ordinary restart must never attempt the programmed failing replacement",
+        );
+    }
+    let events = read_trace(&trace);
+    let stop = events
+        .iter()
+        .find(|row| row["event_type"] == "repl_status" && row["stage"] == "stop")
+        .expect("ordinary REPL stop trace");
+    let expected_shell_commands = u64::from(ordinary_restart);
+    assert_eq!(
+        stop["metrics"]["commands_executed"], expected_shell_commands,
+        "an explicitly targeted replacement turn must never fall back to shell execution",
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn write_c3_rollover_member(
+    directory: &Path,
+    native_attempts: &Path,
+    native_log: &Path,
+    programmed_failure: &Path,
+    case: C3RolloverCase,
+) -> PathBuf {
+    let worker = directory.join("retained-rollover-codex");
+    let script = r#"#!/bin/sh
+set -eu
+case "${1-}" in
+    --version) printf 'codex-cli 0.88.0\n'; exit 0 ;;
+    --help) printf 'Usage: --add-dir --allow-dangerously-skip-permissions\n'; exit 0 ;;
+    features) printf '{"features":["add_dir"]}\n'; exit 0 ;;
+esac
+later=false
+if [ -s __NATIVE_ATTEMPTS__ ]; then later=true; fi
+printf '%s\n' "$$" >> __NATIVE_ATTEMPTS__
+if [ "$later" = true ]; then
+    __LATER_ATTEMPT__
+fi
+prompt=$(cat)
+cgroup=$(cat /proc/self/cgroup)
+printf '%s\t%s\n' "$cgroup" "$prompt" >> __NATIVE_LOG__
+case "$prompt" in
+    first) thread=repl-rollover-original ;;
+    second) thread=repl-rollover-successor ;;
+    *) exit 2 ;;
+esac
+printf '{"type":"thread.started","thread_id":"%s"}\n' "$thread"
+printf '{"type":"turn.started","thread_id":"%s","turn_id":"turn-1"}\n' "$thread"
+printf '{"type":"turn.completed","thread_id":"%s","turn_id":"turn-1"}\n' "$thread"
+"#;
+    let quote = |path: &Path| format!("'{}'", path.display().to_string().replace('\'', "'\\''"));
+    let later_attempt = match case {
+        C3RolloverCase::InvalidateStale
+        | C3RolloverCase::ExplicitRelaunch
+        | C3RolloverCase::OrdinaryWithoutRelaunch
+        | C3RolloverCase::SuccessorOnly => ":".to_owned(),
+        C3RolloverCase::ProgrammedFailure => format!(
+            "printf 'replacement launched without a session handle\\n' > {}; exit 23",
+            quote(programmed_failure)
+        ),
+        C3RolloverCase::MissingSuccessor => "exit 64".to_owned(),
+    };
+    fs::write(
+        &worker,
+        script
+            .replace("__NATIVE_ATTEMPTS__", &quote(native_attempts))
+            .replace("__NATIVE_LOG__", &quote(native_log))
+            .replace("__LATER_ATTEMPT__", &later_attempt),
+    )
+    .expect("write native worker");
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).expect("native worker mode");
+    worker
+}
+
+#[cfg(target_os = "linux")]
+fn c3_rollover_current_world_members(
+    substrate_home: &Path,
+    root: &Value,
+    session_id: &str,
+) -> Vec<transport_api_types::OrdinaryGatewayRuntimeIdentityV1> {
+    use transport_api_types::{OrdinaryGatewayRuntimeIdentityV1, RetainedBootstrapCompletionV1};
+
+    let session = &root["session_namespace_map"][session_id];
+    assert_eq!(session["kind"], "Authority");
+    let authority = &session["value"];
+    assert_eq!(authority["orchestration_session_id"], session_id);
+    assert_eq!(authority["lifecycle_posture"]["kind"], "ActiveAttached");
+    let world = &authority["world_binding"];
+    let caller = authority["active_authoritative_participant_id"]
+        .as_str()
+        .expect("current Host caller");
+    let references = authority["retained_worker_refs"]
+        .as_array()
+        .expect("retained worker reference set");
+    let journal = root["retained_worker_registration_journal"]
+        .as_object()
+        .expect("retained HSA registration journal");
+    let registry = read_c3_terminal_retained_json(
+        &substrate_home.join("authority-v1/retained-worker-admission-v1/registry-v1.json"),
+    );
+    let admissions = &registry["records_by_session"][session_id];
+    let completions =
+        &registry["native_lifecycle_v1"]["body"]["completions_by_session"][session_id];
+
+    let mut current = Vec::new();
+    for reference in references {
+        let mut registrations = journal.values().filter(|entry| {
+            entry["orchestration_session_id"] == session_id
+                && entry["retained_worker_ref"] == *reference
+        });
+        let registration = registrations
+            .next()
+            .expect("same-session retained registration");
+        assert!(registrations.next().is_none());
+        if registration["world_binding"] != *world {
+            let replacements = root["repl_world_replacements"]
+                .as_object()
+                .expect("historical registration requires its committed replacement");
+            assert!(replacements.values().any(|record| {
+                record["session_id"] == session_id
+                    && record["previous"] == registration["world_binding"]
+                    && record["next"] == *world
+                    && record["state"]["kind"] == "Committed"
+            }));
+            continue;
+        }
+        let participant = registration["retained_participant_id"]
+            .as_str()
+            .expect("registered participant");
+        let admission = &admissions[participant];
+        if admission["state"]["state"] != "routable" {
+            continue;
+        }
+        let completion = &completions[participant];
+        if completion.is_null() {
+            continue;
+        }
+        assert_eq!(admission["world_binding"], *world);
+        assert_eq!(
+            admission["state"]["registration"]["registration_id"],
+            registration["registration_id"],
+        );
+        assert_eq!(
+            admission["state"]["registration"]["retained_worker_ref"],
+            *reference,
+        );
+        assert_eq!(
+            completion["registration"],
+            admission["state"]["registration"]
+        );
+        let native: RetainedBootstrapCompletionV1 =
+            serde_json::from_value(completion["completion"].clone())
+                .expect("typed native retained completion");
+        native
+            .validate()
+            .expect("native retained completion commitment");
+        let observation = native.observation();
+        assert_eq!(
+            observation.activation.request_id,
+            admission["issuer_request_id"]
+        );
+        let expected = OrdinaryGatewayRuntimeIdentityV1::WorldWorker {
+            orchestration_session_id: session_id.to_owned(),
+            caller_participant_id: caller.to_owned(),
+            participant_id: participant.to_owned(),
+            backend_id: admission["backend_id"]
+                .as_str()
+                .expect("exact backend")
+                .to_owned(),
+            run_id: admission["bootstrap_run_id"]
+                .as_str()
+                .expect("retained run")
+                .to_owned(),
+            world_id: world["world_id"]
+                .as_str()
+                .expect("current World")
+                .to_owned(),
+            world_generation: world["world_generation"]
+                .as_u64()
+                .expect("current generation"),
+        };
+        assert_eq!(observation.runtime, expected);
+        current.push(observation.runtime.clone());
+    }
+    current
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 #[serial]
 fn c3_world_restart_launches_live_member_replacement_on_new_generation() {
-    let temp = repl_fixture_dir("substrate-c3-world-restart-live-member-replacement-");
-    let home = temp.path().join("home");
-    let project = temp.path().join("project");
-    let substrate_home = home.join(".substrate");
-    let trace_path = home.join(".substrate/trace.jsonl");
-    fs::create_dir_all(&home).expect("create home");
-    fs::create_dir_all(&project).expect("create project");
-    fs::create_dir_all(&substrate_home).expect("create substrate home");
-    fs::write(&trace_path, "").expect("seed trace");
-    write_profile(&project);
-    let fake_orchestrator = write_fake_claude_script(temp.path());
-    let fake_member = write_fake_codex_script(temp.path());
-    write_orchestrator_and_world_member_runtime_world_config(
-        &substrate_home,
-        &fake_orchestrator,
-        &fake_member,
-        "auto_restart",
+    assert_installed_repl_retained_rollover(
+        "substrate-c3-world-restart-live-member-replacement-",
+        C3RolloverCase::OrdinaryWithoutRelaunch,
     );
-
-    admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
-    set_fixture_net_allowed(&substrate_home, &[REPL_DRIFT_DOMAIN]);
-
-    let sock_temp = short_socket_dir("sub-c3ws-live-member-replacement-");
-    let sock = sock_temp.path().join("world.sock");
-    let server = ReplWorldAgentStub::start_with_member_dispatch_scripts(
-        &sock,
-        StreamBehavior::Normal,
-        vec![
-            MemberDispatchStreamScript::ReadyAndHoldUntilCancel {
-                session_handle_id: "session-first-member".to_string(),
-                exit_code_on_cancel: 130,
-            },
-            MemberDispatchStreamScript::ReadyAndHoldUntilCancel {
-                session_handle_id: "session-replacement-member".to_string(),
-                exit_code_on_cancel: 130,
-            },
-        ],
-    );
-    let records = server.records();
-
-    let mut repl = PtyRepl::spawn(&project, &home, &substrate_home, &sock, &[], &["--world"]);
-    repl.wait_for_output("Substrate v", Duration::from_secs(6))
-        .expect("banner");
-    repl.wait_for_prompt(Duration::from_secs(2))
-        .expect("initial prompt");
-    launch_host_runtime_via_targeted_turn(&mut repl, "cli:claude_code-host");
-    let orchestration_session_id = load_single_orchestration_session_id(&substrate_home);
-    let session_path = orchestration_session_path(&substrate_home, &orchestration_session_id);
-
-    launch_world_member_via_targeted_turn(&mut repl, &records, "cli:codex-world", "first");
-    let first_live_members = wait_for_live_world_member_count(
-        &substrate_home,
-        &orchestration_session_id,
-        1,
-        Duration::from_secs(5),
-    );
-    let first_member = &first_live_members[0];
-    let first_member_id = first_member
-        .get("participant_id")
-        .and_then(Value::as_str)
-        .expect("first member participant_id")
-        .to_string();
-    let orchestrator_participant_id = first_member
-        .get("orchestrator_participant_id")
-        .and_then(Value::as_str)
-        .expect("member orchestrator_participant_id")
-        .to_string();
-
-    set_fixture_net_allowed(&substrate_home, &[]);
-    std::thread::sleep(Duration::from_millis(25));
-
-    repl.send_line("echo second");
-    let alert = wait_for_world_restarted_alert_without_stale_liveness(
-        &trace_path,
-        &substrate_home,
-        &orchestration_session_id,
-        0,
-        Duration::from_secs(30),
-    );
-    wait_for_min_records(&records, 1, 2, Duration::from_secs(3));
-    repl.wait_for_output("second", Duration::from_secs(3))
-        .expect("second command output");
-
-    let guard = records.lock().expect("lock records");
-    assert_eq!(
-        guard.member_dispatch_requests.len(),
-        1,
-        "ordinary restart must not cold-launch a replacement member runtime on the ordinary command lane: {guard:#?}"
-    );
-    assert_eq!(
-        guard.persistent_execs.len(),
-        1,
-        "ordinary restart should only execute the follow-up world command after the replacement world starts: {guard:#?}"
-    );
-    drop(guard);
-
-    let replacement_live_members = wait_for_live_world_member_count(
-        &substrate_home,
-        &orchestration_session_id,
-        0,
-        Duration::from_secs(5),
-    );
-    assert!(
-        replacement_live_members.is_empty(),
-        "ordinary restart must leave honest absence until a later targeted world turn resumes member continuity"
-    );
-
-    let stale = read_participant_manifest(&substrate_home, &first_member_id);
-    assert_eq!(
-        stale.get("state").and_then(Value::as_str),
-        Some("invalidated"),
-        "previous generation member must be invalidated after restart even when no replacement member is auto-launched: {stale:?}"
-    );
-    assert_eq!(
-        stale
-            .get("orchestrator_participant_id")
-            .and_then(Value::as_str),
-        Some(orchestrator_participant_id.as_str()),
-        "stale member invalidation must preserve the retained-control seam identity: {stale:?}"
-    );
-    assert_eq!(
-        alert.get("world_id").and_then(Value::as_str),
-        Some("wld_stub_0002"),
-        "restart alert must still publish the replacement world binding: {alert:?}"
-    );
-    assert_eq!(
-        alert.get("world_generation").and_then(Value::as_u64),
-        Some(1),
-        "restart alert must still publish the replacement world generation: {alert:?}"
-    );
-
-    let persisted = read_orchestration_session(&session_path);
-    assert_session_world_binding(&persisted, Some("wld_stub_0002"), Some(1));
-
-    repl.send_line("exit");
-    let (_code, _out) = repl.shutdown_graceful(Duration::from_secs(3));
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 #[serial]
 fn c3_world_restart_failed_member_replacement_leaves_honest_absence() {
-    let temp = repl_fixture_dir("substrate-c3-world-restart-failed-member-replacement-");
-    let home = temp.path().join("home");
-    let project = temp.path().join("project");
-    let substrate_home = home.join(".substrate");
-    let trace_path = home.join(".substrate/trace.jsonl");
-    fs::create_dir_all(&home).expect("create home");
-    fs::create_dir_all(&project).expect("create project");
-    fs::create_dir_all(&substrate_home).expect("create substrate home");
-    fs::write(&trace_path, "").expect("seed trace");
-    write_profile(&project);
-    let fake_orchestrator = write_fake_claude_script(temp.path());
-    let fake_member =
-        write_fake_codex_script_first_success_then_fail_without_session_handle(temp.path());
-    write_orchestrator_and_world_member_runtime_world_config(
-        &substrate_home,
-        &fake_orchestrator,
-        &fake_member,
-        "auto_restart",
+    assert_installed_repl_retained_rollover(
+        "substrate-c3-world-restart-failed-member-replacement-",
+        C3RolloverCase::ProgrammedFailure,
     );
-
-    admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
-    set_fixture_net_allowed(&substrate_home, &[REPL_DRIFT_DOMAIN]);
-
-    let sock_temp = short_socket_dir("sub-c3ws-failed-member-replacement-");
-    let sock = sock_temp.path().join("world.sock");
-    let server = ReplWorldAgentStub::start_with_member_dispatch_scripts(
-        &sock,
-        StreamBehavior::Normal,
-        vec![
-            MemberDispatchStreamScript::ReadyAndHoldUntilCancel {
-                session_handle_id: "session-first-member".to_string(),
-                exit_code_on_cancel: 130,
-            },
-            MemberDispatchStreamScript::ExitWithoutReady { exit_code: 1 },
-        ],
-    );
-    let records = server.records();
-
-    let mut repl = PtyRepl::spawn(&project, &home, &substrate_home, &sock, &[], &["--world"]);
-    repl.wait_for_output("Substrate v", Duration::from_secs(6))
-        .expect("banner");
-    repl.wait_for_prompt(Duration::from_secs(2))
-        .expect("initial prompt");
-    launch_host_runtime_via_targeted_turn(&mut repl, "cli:claude_code-host");
-    let orchestration_session_id = load_single_orchestration_session_id(&substrate_home);
-    let session_path = orchestration_session_path(&substrate_home, &orchestration_session_id);
-
-    launch_world_member_via_targeted_turn(&mut repl, &records, "cli:codex-world", "first");
-    let first_live_members = wait_for_live_world_member_count(
-        &substrate_home,
-        &orchestration_session_id,
-        1,
-        Duration::from_secs(5),
-    );
-    let first_member_id = first_live_members[0]
-        .get("participant_id")
-        .and_then(Value::as_str)
-        .expect("first member participant_id")
-        .to_string();
-
-    set_fixture_net_allowed(&substrate_home, &[]);
-    std::thread::sleep(Duration::from_millis(25));
-
-    repl.send_line("echo second");
-    let _alert = wait_for_world_restarted_alert_without_stale_liveness(
-        &trace_path,
-        &substrate_home,
-        &orchestration_session_id,
-        0,
-        Duration::from_secs(15),
-    );
-    repl.wait_for_output("second", Duration::from_secs(3))
-        .expect("second command output");
-    repl.send_line("exit");
-    let (_code, _out) = repl.shutdown_graceful(Duration::from_secs(3));
-
-    let guard = records.lock().expect("lock records");
-    assert_eq!(
-        guard.persistent_execs.len(),
-        1,
-        "ordinary restart must still execute the second world command without attempting a replacement member bootstrap: {guard:#?}"
-    );
-    assert!(
-        guard.persistent_start_sessions.len() >= 2,
-        "world restart should still allocate the replacement world before continuing ordinary world execution: {guard:#?}"
-    );
-    assert_eq!(
-        guard.member_dispatch_requests.len(),
-        1,
-        "ordinary restart must not attempt a second member_dispatch even when the next member bootstrap would fail: {guard:#?}"
-    );
-    drop(guard);
-
-    let live_members = wait_for_live_world_member_count(
-        &substrate_home,
-        &orchestration_session_id,
-        0,
-        Duration::from_secs(5),
-    );
-    assert!(
-        live_members.is_empty(),
-        "replacement failure must leave no authoritative-live world member"
-    );
-    let stale = read_participant_manifest(&substrate_home, &first_member_id);
-    assert_eq!(
-        stale.get("state").and_then(Value::as_str),
-        Some("invalidated"),
-        "ordinary restart must not resurrect the stale member: {stale:?}"
-    );
-    assert!(
-        world_member_manifests_for_session(&substrate_home, &orchestration_session_id)
-            .into_iter()
-            .all(|manifest| !participant_is_authoritative_live(&manifest)),
-        "ordinary restart must leave honest absence rather than any authoritative-live member"
-    );
-    let persisted = read_orchestration_session(&session_path);
-    assert_session_world_binding(&persisted, Some("wld_stub_0002"), Some(1));
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 #[serial]
 fn c3_world_restart_missing_member_replacement_leaves_absence() {
-    let temp = repl_fixture_dir("substrate-c3-world-restart-member-absence-");
-    let home = temp.path().join("home");
-    let project = temp.path().join("project");
-    let substrate_home = home.join(".substrate");
-    let trace_path = home.join(".substrate/trace.jsonl");
-    fs::create_dir_all(&home).expect("create home");
-    fs::create_dir_all(&project).expect("create project");
-    fs::create_dir_all(&substrate_home).expect("create substrate home");
-    fs::write(&trace_path, "").expect("seed trace");
-    write_profile(&project);
-    let fake_codex = write_fake_codex_script(temp.path());
-    write_orchestrator_runtime_world_config(&substrate_home, &fake_codex, "auto_restart");
-
-    admit_native_host_fixture(&substrate_home, CODEX_HOST_AND_WORLD);
-    set_fixture_net_allowed(&substrate_home, &[REPL_DRIFT_DOMAIN]);
-
-    let sock_temp = short_socket_dir("sub-c3ws-world-restart-member-absence-");
-    let sock = sock_temp.path().join("world.sock");
-    let server = ReplWorldAgentStub::start(&sock, StreamBehavior::Normal);
-    let records = server.records();
-
-    let mut repl = PtyRepl::spawn(&project, &home, &substrate_home, &sock, &[], &["--world"]);
-    repl.wait_for_output("Substrate v", Duration::from_secs(6))
-        .expect("banner");
-    repl.wait_for_prompt(Duration::from_secs(2))
-        .expect("initial prompt");
-    launch_host_runtime_via_targeted_turn(&mut repl, "cli:codex-host");
-    repl.send_line("echo first");
-    wait_for_min_records(&records, 1, 1, Duration::from_secs(3));
-    repl.wait_for_output("first", Duration::from_secs(3))
-        .expect("first command output");
-
-    let orchestration_session_id = load_single_orchestration_session_id(&substrate_home);
-    let session_path = orchestration_session_path(&substrate_home, &orchestration_session_id);
-    let initial_session = read_orchestration_session(&session_path);
-    write_live_world_member_manifest(
-        &substrate_home,
-        &orchestration_session_id,
-        "ash_member_stale_only",
-        initial_session
-            .get("active_session_handle_id")
-            .and_then(Value::as_str)
-            .expect("active_session_handle_id"),
-        initial_session
-            .get("world_id")
-            .and_then(Value::as_str)
-            .expect("initial world_id"),
-        0,
+    assert_installed_repl_retained_rollover(
+        "substrate-c3-world-restart-member-absence-",
+        C3RolloverCase::MissingSuccessor,
     );
-
-    set_fixture_net_allowed(&substrate_home, &[]);
-    std::thread::sleep(Duration::from_millis(25));
-
-    repl.send_line("echo second");
-    let _alert = wait_for_world_restarted_alert_without_stale_liveness(
-        &trace_path,
-        &substrate_home,
-        &orchestration_session_id,
-        0,
-        Duration::from_secs(5),
-    );
-    assert!(
-        live_world_member_generations_for_session(&substrate_home, &orchestration_session_id)
-            .is_empty(),
-        "missing member replacement must leave absence rather than stale liveness"
-    );
-
-    repl.wait_for_output("second", Duration::from_secs(3))
-        .expect("second command output");
-    repl.send_line("exit");
-    let (_code, _out) = repl.shutdown_graceful(Duration::from_secs(3));
-
-    let stale = read_participant_manifest(&substrate_home, "ash_member_stale_only");
-    assert_eq!(
-        stale.get("state").and_then(Value::as_str),
-        Some("invalidated"),
-        "stale member must remain invalidated when no replacement is created: {stale:?}"
-    );
-    let persisted = read_orchestration_session(&session_path);
-    assert_session_world_binding(&persisted, Some("wld_stub_0002"), Some(1));
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 #[serial]
 fn c3_world_restart_replacement_generation_becomes_only_live_generation() {
-    let temp = repl_fixture_dir("substrate-c3-world-restart-member-replacement-");
-    let home = temp.path().join("home");
-    let project = temp.path().join("project");
-    let substrate_home = home.join(".substrate");
-    let trace_path = home.join(".substrate/trace.jsonl");
-    fs::create_dir_all(&home).expect("create home");
-    fs::create_dir_all(&project).expect("create project");
-    fs::create_dir_all(&substrate_home).expect("create substrate home");
-    fs::write(&trace_path, "").expect("seed trace");
-    write_profile(&project);
-    let fake_codex = write_fake_codex_script(temp.path());
-    write_orchestrator_runtime_world_config(&substrate_home, &fake_codex, "auto_restart");
-
-    admit_native_host_fixture(&substrate_home, CODEX_HOST_AND_WORLD);
-    set_fixture_net_allowed(&substrate_home, &[REPL_DRIFT_DOMAIN]);
-
-    let sock_temp = short_socket_dir("sub-c3ws-world-restart-member-replacement-");
-    let sock = sock_temp.path().join("world.sock");
-    let server = ReplWorldAgentStub::start(&sock, StreamBehavior::Normal);
-    let records = server.records();
-
-    let mut repl = PtyRepl::spawn(&project, &home, &substrate_home, &sock, &[], &["--world"]);
-    repl.wait_for_output("Substrate v", Duration::from_secs(6))
-        .expect("banner");
-    repl.wait_for_prompt(Duration::from_secs(2))
-        .expect("initial prompt");
-    launch_host_runtime_via_targeted_turn(&mut repl, "cli:codex-host");
-    repl.send_line("echo first");
-    wait_for_min_records(&records, 1, 1, Duration::from_secs(3));
-    repl.wait_for_output("first", Duration::from_secs(3))
-        .expect("first command output");
-
-    let orchestration_session_id = load_single_orchestration_session_id(&substrate_home);
-    let session_path = orchestration_session_path(&substrate_home, &orchestration_session_id);
-    let initial_session = read_orchestration_session(&session_path);
-    let orchestrator_participant_id = initial_session
-        .get("active_session_handle_id")
-        .and_then(Value::as_str)
-        .expect("active_session_handle_id")
-        .to_string();
-    write_live_world_member_manifest(
-        &substrate_home,
-        &orchestration_session_id,
-        "ash_member_old_generation",
-        &orchestrator_participant_id,
-        initial_session
-            .get("world_id")
-            .and_then(Value::as_str)
-            .expect("initial world_id"),
-        0,
-    );
-
-    set_fixture_net_allowed(&substrate_home, &[]);
-    std::thread::sleep(Duration::from_millis(25));
-
-    repl.send_line("echo second");
-    let alert = wait_for_world_restarted_alert_without_stale_liveness(
-        &trace_path,
-        &substrate_home,
-        &orchestration_session_id,
-        0,
-        Duration::from_secs(5),
-    );
-    let replacement_world_id = alert
-        .get("world_id")
-        .and_then(Value::as_str)
-        .expect("replacement world_id")
-        .to_string();
-    let replacement_generation = alert
-        .get("world_generation")
-        .and_then(Value::as_u64)
-        .expect("replacement world_generation");
-    write_live_world_member_manifest(
-        &substrate_home,
-        &orchestration_session_id,
-        "ash_member_new_generation",
-        &orchestrator_participant_id,
-        &replacement_world_id,
-        replacement_generation,
-    );
-    assert_eq!(
-        live_world_member_generations_for_session(&substrate_home, &orchestration_session_id),
-        vec![("ash_member_new_generation".to_string(), 1)],
-        "replacement generation must become the only authoritative-live world member generation"
-    );
-
-    repl.wait_for_output("second", Duration::from_secs(3))
-        .expect("second command output");
-    repl.send_line("exit");
-    let (_code, _out) = repl.shutdown_graceful(Duration::from_secs(3));
-
-    let stale = read_participant_manifest(&substrate_home, "ash_member_old_generation");
-    assert_eq!(
-        stale.get("state").and_then(Value::as_str),
-        Some("invalidated"),
-        "stale generation must not remain live after replacement is present: {stale:?}"
-    );
-    let persisted = read_orchestration_session(&session_path);
-    assert_session_world_binding(
-        &persisted,
-        Some(replacement_world_id.as_str()),
-        Some(replacement_generation),
+    assert_installed_repl_retained_rollover(
+        "substrate-c3-world-restart-member-replacement-",
+        C3RolloverCase::SuccessorOnly,
     );
 }
 
@@ -9162,122 +9498,379 @@ fn c3_world_restart_replacement_generation_becomes_only_live_generation() {
 #[test]
 #[serial]
 fn c3_world_restart_keeps_same_agent_members_in_other_sessions_isolated() {
+    use std::os::unix::fs::MetadataExt;
+    use transport_api_types::{OrdinaryGatewayRuntimeIdentityV1, RetainedBootstrapCompletionV1};
+
+    struct ScopedRepl(Option<PtyRepl>);
+    impl Drop for ScopedRepl {
+        fn drop(&mut self) {
+            if let Some(repl) = self.0.take() {
+                let _ = repl.shutdown();
+            }
+        }
+    }
+
     let temp = repl_fixture_dir("substrate-c3-world-restart-cross-session-isolation-");
     let home = temp.path().join("home");
-    let project = temp.path().join("project");
     let substrate_home = home.join(".substrate");
-    let trace_path = home.join(".substrate/trace.jsonl");
-    fs::create_dir_all(&home).expect("create home");
-    fs::create_dir_all(&project).expect("create project");
-    fs::create_dir_all(&substrate_home).expect("create substrate home");
-    fs::write(&trace_path, "").expect("seed trace");
-    write_profile(&project);
-    let fake_codex = write_fake_codex_script(temp.path());
-    write_orchestrator_runtime_world_config(&substrate_home, &fake_codex, "auto_restart");
+    let trace = substrate_home.join("trace.jsonl");
+    let project = temp.path().join("current-project");
+    let other_project = temp.path().join("other-project");
+    fs::create_dir_all(&substrate_home).expect("create the shared installed actor home");
+    fs::write(&trace, "").expect("seed trace");
+    for workspace in [&project, &other_project] {
+        write_workspace_marker(workspace);
+        write_profile(workspace);
+        fs::write(
+            workspace.join(".substrate/policy.yaml"),
+            format!("net_allowed: [{REPL_DRIFT_DOMAIN}]\n"),
+        )
+        .expect("write independently owned workspace policy");
+    }
 
-    admit_native_host_fixture(&substrate_home, CODEX_HOST_AND_WORLD);
-    set_fixture_net_allowed(&substrate_home, &[REPL_DRIFT_DOMAIN]);
-
-    let sock_temp = short_socket_dir("sub-c3ws-cross-session-isolation-");
-    let sock = sock_temp.path().join("world.sock");
-    let server = ReplWorldAgentStub::start(&sock, StreamBehavior::Normal);
-    let records = server.records();
-
-    let mut repl = PtyRepl::spawn(&project, &home, &substrate_home, &sock, &[], &["--world"]);
-    repl.wait_for_output("Substrate v", Duration::from_secs(6))
-        .expect("banner");
-    repl.wait_for_prompt(Duration::from_secs(2))
-        .expect("initial prompt");
-    launch_host_runtime_via_targeted_turn(&mut repl, "cli:codex-host");
-    repl.send_line("echo first");
-    wait_for_min_records(&records, 1, 1, Duration::from_secs(3));
-    repl.wait_for_output("first", Duration::from_secs(3))
-        .expect("first command output");
-
-    let orchestration_session_id = load_single_orchestration_session_id(&substrate_home);
-    let session_path = orchestration_session_path(&substrate_home, &orchestration_session_id);
-    let initial_session = read_orchestration_session(&session_path);
-    let orchestrator_participant_id = initial_session
-        .get("active_session_handle_id")
-        .and_then(Value::as_str)
-        .expect("active_session_handle_id")
-        .to_string();
-    let initial_world_id = initial_session
-        .get("world_id")
-        .and_then(Value::as_str)
-        .expect("initial world_id")
-        .to_string();
-
-    write_live_world_member_manifest(
+    let host = temp.path().join("cross-session-native-host");
+    fs::write(
+        &host,
+        r#"#!/bin/sh
+case "${1-}" in
+    --version) printf '2.0.0 (Claude Code)\n'; exit 0 ;;
+esac
+session="cross-session-host-$$"
+printf '{"type":"system","subtype":"init","session_id":"%s"}\n' "$session"
+printf '{"type":"result","subtype":"success","session_id":"%s","is_error":false}\n' "$session"
+"#,
+    )
+    .expect("write Host fixture with independent native histories");
+    fs::set_permissions(&host, fs::Permissions::from_mode(0o755)).expect("Host fixture mode");
+    // Each provider writes inside its actual World workspace, where the
+    // installed runtime permits writes. The fixture parent is outside both.
+    let native_attempts = Path::new("cross-session-native-attempts");
+    let native_inputs = Path::new("cross-session-native-inputs");
+    let worker = write_c3_rollover_member(
+        temp.path(),
+        native_attempts,
+        native_inputs,
+        Path::new("unexpected-programmed-failure"),
+        C3RolloverCase::SuccessorOnly,
+    );
+    write_orchestrator_and_world_member_runtime_world_config(
         &substrate_home,
-        &orchestration_session_id,
-        "ash_member_current_session",
-        &orchestrator_participant_id,
-        &initial_world_id,
-        0,
+        &host,
+        &worker,
+        "auto_restart",
+    );
+    admit_native_host_fixture(&substrate_home, CLAUDE_HOST_AND_CODEX_WORLD);
+
+    let start_repl = |workspace: &Path| {
+        ScopedRepl(Some(PtyRepl::spawn(
+            workspace,
+            &home,
+            &substrate_home,
+            Path::new("/run/substrate.sock"),
+            &[],
+            &["--world"],
+        )))
+    };
+    let wait_member = |repl: &mut PtyRepl, prompt: &str, timeout: Duration| {
+        repl.send_line(&format!("::cli:codex-world {prompt}"));
+        wait_for_c3_rollover_output(
+            repl,
+            "world-scoped member session is ready via retained attached control ownership",
+            1,
+            timeout,
+        )
+        .expect("actual installed retained member ready");
+    };
+
+    let mut current_scope = start_repl(&project);
+    let repl = current_scope.0.as_mut().expect("first installed REPL");
+    repl.wait_for_output("Substrate v", Duration::from_secs(20))
+        .expect("first banner");
+    launch_host_runtime_via_targeted_turn(repl, "cli:claude_code-host");
+    let current_session = load_single_orchestration_session_id(&substrate_home);
+    wait_member(repl, "first", C3_ROLLOVER_MEMBER_READY_TIMEOUT);
+    let current_member = read_c3_cross_session_retained(&substrate_home, &current_session);
+
+    let mut other_scope = start_repl(&other_project);
+    let other_repl = other_scope.0.as_mut().expect("second installed REPL");
+    other_repl
+        .wait_for_output("Substrate v", Duration::from_secs(20))
+        .expect("second banner");
+    launch_host_runtime_via_targeted_turn(other_repl, "cli:claude_code-host");
+    let before = read_repl_authority_root(&substrate_home);
+    let sessions = before["session_namespace_map"]
+        .as_object()
+        .expect("shared HSA session namespace");
+    assert_eq!(
+        sessions.len(),
+        2,
+        "both real Hosts must share the same actor authority root"
+    );
+    let other_session = sessions
+        .keys()
+        .find(|id| *id != &current_session)
+        .expect("different Host session");
+    assert_ne!(current_session, *other_session);
+    // The second authenticated bootstrap validates both retained histories.
+    wait_member(other_repl, "second", Duration::from_secs(360));
+    let other_member = read_c3_cross_session_retained(&substrate_home, other_session);
+    assert_eq!(other_member["admission"]["max_live_retained_workers"], 8);
+    let current_binding = &current_member["authority"]["world_binding"];
+    let other_binding = &other_member["authority"]["world_binding"];
+    let world_id = current_binding["world_id"].as_str().expect("current World");
+    let other_world_id = other_binding["world_id"].as_str().expect("other World");
+    assert_ne!(world_id, other_world_id);
+    assert_eq!(current_binding["world_generation"], 0);
+    assert_eq!(other_binding["world_generation"], 0);
+
+    let read_native_inputs = || {
+        [&project, &other_project].map(|workspace| {
+            fs::read_to_string(workspace.join(native_inputs))
+                .expect("actual workspace native input")
+        })
+    };
+    let native_history = read_native_inputs();
+    assert_eq!(
+        native_history,
+        [
+            format!("0::/substrate/{world_id}\tfirst\n"),
+            format!("0::/substrate/{other_world_id}\tsecond\n"),
+        ],
+    );
+    for (session, member, native_session_id) in [
+        (
+            current_session.as_str(),
+            &current_member,
+            "repl-rollover-original",
+        ),
+        (
+            other_session.as_str(),
+            &other_member,
+            "repl-rollover-successor",
+        ),
+    ] {
+        let completed: RetainedBootstrapCompletionV1 =
+            serde_json::from_value(member["completion"]["completion"].clone())
+                .expect("typed retained native completion");
+        completed.validate().expect("native completion commitment");
+        let observation = completed.observation();
+        assert_eq!(observation.native_session_id, native_session_id);
+        assert_eq!(
+            observation.runtime,
+            OrdinaryGatewayRuntimeIdentityV1::WorldWorker {
+                orchestration_session_id: session.to_owned(),
+                caller_participant_id: member["authority"]["active_authoritative_participant_id"]
+                    .as_str()
+                    .expect("same retained Host parent")
+                    .to_owned(),
+                participant_id: member["registration"]["retained_participant_id"]
+                    .as_str()
+                    .expect("retained member ID")
+                    .to_owned(),
+                backend_id: "cli:codex-world".to_owned(),
+                run_id: member["admission"]["bootstrap_run_id"]
+                    .as_str()
+                    .expect("native run ID")
+                    .to_owned(),
+                world_id: member["authority"]["world_binding"]["world_id"]
+                    .as_str()
+                    .expect("member World ID")
+                    .to_owned(),
+                world_generation: 0,
+            }
+        );
+    }
+
+    let before_rollover = read_repl_authority_root(&substrate_home);
+    let current_before =
+        c3_rollover_current_world_members(&substrate_home, &before_rollover, &current_session);
+    let other_before =
+        c3_rollover_current_world_members(&substrate_home, &before_rollover, other_session);
+    for (current, member) in [
+        (&current_before, &current_member),
+        (&other_before, &other_member),
+    ] {
+        let receipt: RetainedBootstrapCompletionV1 =
+            serde_json::from_value(member["completion"]["completion"].clone())
+                .expect("exact session member completion");
+        assert_eq!(current.as_slice(), &[receipt.observation().runtime.clone()]);
+    }
+
+    let cgroups = Path::new("/sys/fs/cgroup/substrate");
+    assert!(fs::metadata(cgroups.join(world_id))
+        .expect("original cgroup")
+        .is_dir());
+    let other_cgroup = cgroups.join(other_world_id);
+    let owned_other_cgroup = fs::metadata(&other_cgroup).expect("other physical cgroup");
+    let local_policy = project.join(".substrate");
+    set_fixture_net_allowed(&local_policy, &[]);
+
+    repl.send_line(
+        "printf 'CROSS_ROLLOVER_RESULT='; echo second; \
+         printf 'CROSS_ROLLOVER_CGROUP='; /bin/cat /proc/self/cgroup",
+    );
+    wait_for_c3_rollover_output(
+        repl,
+        "[shell] world restarted due to policy snapshot drift",
+        1,
+        Duration::from_secs(160),
+    )
+    .expect("current session published its genuine replacement alert");
+    let events = read_trace_lenient(&trace);
+    let alerts = alert_rows_by_code(&events, "world_restarted");
+    assert_eq!(
+        alerts.len(),
+        1,
+        "only the drifting workspace should restart"
+    );
+    let alert = alerts[0];
+    assert_eq!(alert["orchestration_session_id"], current_session);
+    assert_eq!(alert["data"]["previous_world_id"], world_id);
+    assert_eq!(alert["world_generation"], 1);
+    let successor = alert["world_id"].as_str().expect("successor World ID");
+    assert_ne!(successor, world_id);
+    assert_ne!(successor, other_world_id);
+    assert_eq!(
+        fs::metadata(cgroups.join(world_id))
+            .expect_err("old cgroup retired")
+            .kind(),
+        std::io::ErrorKind::NotFound,
+    );
+    assert!(fs::metadata(cgroups.join(successor))
+        .expect("successor cgroup")
+        .is_dir());
+    let current_other_cgroup =
+        fs::metadata(&other_cgroup).expect("other World cgroup still present");
+    assert_eq!(
+        (current_other_cgroup.dev(), current_other_cgroup.ino()),
+        (owned_other_cgroup.dev(), owned_other_cgroup.ino()),
     );
 
-    let other_orchestration_session_id = "orch_other_same_agent";
-    write_live_world_member_manifest(
-        &substrate_home,
-        other_orchestration_session_id,
-        "ash_member_other_session",
-        "ash_other_orchestrator",
-        "wld_other_0001",
-        0,
+    let at_alert = read_repl_authority_root(&substrate_home);
+    let next = &at_alert["session_namespace_map"][&current_session]["value"];
+    assert_eq!(
+        next["active_authoritative_participant_id"],
+        current_member["authority"]["active_authoritative_participant_id"]
+    );
+    assert_eq!(next["world_binding"]["world_id"], successor);
+    assert_eq!(next["world_binding"]["world_generation"], 1);
+    let registration_id = current_member["registration"]["registration_id"]
+        .as_str()
+        .expect("historical registration ID");
+    assert_eq!(
+        at_alert["retained_worker_registration_journal"][registration_id],
+        current_member["registration"]
     );
     assert_eq!(
-        live_world_member_generations_for_session(&substrate_home, other_orchestration_session_id),
-        vec![("ash_member_other_session".to_string(), 0)],
-        "fixture must start with an independently live same-agent member in the other session"
+        read_c3_cross_session_retained(&substrate_home, other_session),
+        other_member,
+        "another session's exact authority, admission and receipt must remain unchanged",
     );
-
-    set_fixture_net_allowed(&substrate_home, &[]);
-    std::thread::sleep(Duration::from_millis(25));
-
-    repl.send_line("echo second");
-    let alert = wait_for_world_restarted_alert_without_stale_liveness(
-        &trace_path,
-        &substrate_home,
-        &orchestration_session_id,
-        0,
-        Duration::from_secs(5),
+    assert!(
+        c3_rollover_current_world_members(&substrate_home, &at_alert, &current_session).is_empty(),
+        "the drifting session has no current member while its original registration is preserved",
     );
     assert_eq!(
-        alert.get("world_generation").and_then(Value::as_u64),
-        Some(1),
-        "restart must still advance the active session generation: {alert:?}"
+        c3_rollover_current_world_members(&substrate_home, &at_alert, other_session),
+        other_before,
+        "the other session retains its original current member",
     );
 
+    repl.wait_for_output("CROSS_ROLLOVER_RESULT=second", Duration::from_secs(15))
+        .expect("current ordinary command continued");
+    repl.wait_for_output(
+        &format!("CROSS_ROLLOVER_CGROUP=0::/substrate/{successor}"),
+        Duration::from_secs(15),
+    )
+    .expect("current command entered the successor cgroup");
+    other_repl.send_line("printf 'UNAFFECTED_REPL_CGROUP='; /bin/cat /proc/self/cgroup");
+    other_repl
+        .wait_for_output(
+            &format!("UNAFFECTED_REPL_CGROUP=0::/substrate/{other_world_id}"),
+            Duration::from_secs(15),
+        )
+        .expect("the independent session still executes in its original World");
+    assert!(!other_repl.output_string().contains("world restarted"));
     assert_eq!(
-        live_world_member_generations_for_session(&substrate_home, &orchestration_session_id),
-        Vec::<(String, u64)>::new(),
-        "current-session stale members must be suppressed after restart"
+        read_c3_cross_session_retained(&substrate_home, other_session),
+        other_member,
     );
-    assert_eq!(
-        live_world_member_generations_for_session(&substrate_home, other_orchestration_session_id),
-        vec![("ash_member_other_session".to_string(), 0)],
-        "same-agent members in other orchestration sessions must stay isolated from current-session invalidation"
-    );
+    assert_eq!(read_native_inputs(), native_history);
+    for workspace in [&project, &other_project] {
+        assert_eq!(
+            fs::read_to_string(workspace.join(native_attempts))
+                .expect("exact workspace native attempt")
+                .lines()
+                .count(),
+            1
+        );
+    }
 
-    repl.wait_for_output("second", Duration::from_secs(3))
-        .expect("second command output");
-    repl.send_line("exit");
-    let (_code, _out) = repl.shutdown_graceful(Duration::from_secs(3));
+    for scope in [&mut current_scope, &mut other_scope] {
+        let mut repl = scope.0.take().expect("actual installed REPL");
+        repl.send_line("exit");
+        let (code, output) = repl.shutdown_graceful(Duration::from_secs(20));
+        assert_eq!(code, 0, "{output}");
+    }
+}
 
-    let current = read_participant_manifest(&substrate_home, "ash_member_current_session");
-    assert_eq!(
-        current.get("state").and_then(Value::as_str),
-        Some("invalidated"),
-        "current-session stale member must be invalidated by the restart: {current:?}"
-    );
+#[cfg(target_os = "linux")]
+fn read_c3_cross_session_retained(substrate_home: &Path, session_id: &str) -> Value {
+    let root = read_repl_authority_root(substrate_home);
+    let session = &root["session_namespace_map"][session_id];
+    assert_eq!(session["kind"], "Authority");
+    let authority = &session["value"];
+    assert_eq!(authority["orchestration_session_id"], session_id);
+    assert_eq!(authority["lifecycle_posture"]["kind"], "ActiveAttached");
 
-    let other = read_participant_manifest(&substrate_home, "ash_member_other_session");
+    let mut registrations = root["retained_worker_registration_journal"]
+        .as_object()
+        .expect("HSA retained journal")
+        .values()
+        .filter(|row| row["orchestration_session_id"] == session_id);
+    let registration = registrations
+        .next()
+        .expect("one exact retained registration");
+    assert!(registrations.next().is_none());
+    let participant = registration["retained_participant_id"]
+        .as_str()
+        .expect("member identity");
     assert_eq!(
-        other.get("state").and_then(Value::as_str),
-        Some("ready"),
-        "same-agent member from another orchestration session must stay live: {other:?}"
+        authority["retained_worker_refs"],
+        serde_json::json!([registration["retained_worker_ref"]])
     );
+    assert_eq!(registration["world_binding"], authority["world_binding"]);
+    let registry = wait_for_repl_retained_completion(substrate_home, session_id, participant);
+    let admissions = registry["records_by_session"][session_id]
+        .as_object()
+        .expect("exact retained admissions");
+    assert_eq!(admissions.len(), 1);
+    let admission = &admissions[participant];
+    assert_eq!(admission["state"]["state"], "routable");
+    assert_eq!(admission["world_binding"], authority["world_binding"]);
+    let completions = registry["native_lifecycle_v1"]["body"]["completions_by_session"][session_id]
+        .as_object()
+        .expect("native retained completions");
+    assert_eq!(completions.len(), 1);
+    let completion = &completions[participant];
+    assert_eq!(
+        completion["registration"],
+        admission["state"]["registration"]
+    );
+    let start = root["start_transaction_map"]
+        .as_object()
+        .expect("typed Start transactions")
+        .values()
+        .find(|row| row["orchestration_session_id"] == session_id)
+        .expect("exact typed Host Start");
+    assert_eq!(start["state"]["kind"], "ContinuationRegistered");
+    serde_json::json!({
+        "authority": authority,
+        "start": start,
+        "registration": registration,
+        "admission": admission,
+        "completion": completion,
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -9298,22 +9891,44 @@ fn c3_bootstrap_failure_after_attach_cleans_up_world_and_parent_session_state() 
 
     admit_native_host_fixture(&substrate_home, CODEX_HOST_AND_WORLD);
 
-    let sock_temp = short_socket_dir("sub-c3ws-startup-bootstrap-cleanup-");
-    let sock = sock_temp.path().join("world.sock");
-    let server = ReplWorldAgentStub::start(&sock, StreamBehavior::Normal);
-    let records = server.records();
-
-    let mut repl = PtyRepl::spawn(&project, &home, &substrate_home, &sock, &[], &["--world"]);
+    let mut repl = PtyRepl::spawn(
+        &project,
+        &home,
+        &substrate_home,
+        Path::new("/run/substrate.sock"),
+        &[],
+        &["--world"],
+    );
 
     repl.wait_for_output("Substrate v", Duration::from_secs(6))
         .expect("banner");
     repl.wait_for_prompt(Duration::from_secs(2))
         .expect("initial prompt");
+    repl.send_line("printf 'BOOTSTRAP_CGROUP='; cat /proc/self/cgroup");
+    repl.wait_for_output(
+        "BOOTSTRAP_CGROUP=0::/substrate/wld_",
+        Duration::from_secs(6),
+    )
+    .expect("real persistent World cgroup");
+    let output = repl.output_string();
+    let world_id = output
+        .lines()
+        .find_map(|line| {
+            line.split_once("BOOTSTRAP_CGROUP=0::/substrate/")
+                .map(|(_, id)| id.trim())
+                .filter(|id| id.starts_with("wld_"))
+        })
+        .expect("actual World ID from kernel membership");
+    let cgroup = Path::new("/sys/fs/cgroup/substrate").join(world_id);
+    assert!(fs::metadata(&cgroup)
+        .expect("physical cgroup before bootstrap")
+        .is_dir());
+    repl.wait_for_prompt(Duration::from_secs(3))
+        .expect("prompt after World command");
     repl.send_line("::cli:codex-host bootstrap should fail");
-    wait_for_min_start_sessions_with_output(&repl, &records, 1, Duration::from_secs(3));
 
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(15) {
+    while start.elapsed() < Duration::from_secs(35) {
         if repl.try_wait().expect("try_wait") {
             break;
         }
@@ -9335,25 +9950,40 @@ fn c3_bootstrap_failure_after_attach_cleans_up_world_and_parent_session_state() 
             || out.contains("failed to establish attached control ownership"),
         "expected bootstrap failure output after world attach; output:\n{out}"
     );
+    assert_eq!(
+        fs::read_to_string(temp.path().join("bootstrap-native-invocations"))
+            .expect("inaugural native invocation"),
+        "native-initial\n",
+    );
+    assert!(
+        fs::read_to_string(temp.path().join("bootstrap-native-prompt"))
+            .expect("inaugural native input")
+            .contains("bootstrap should fail")
+    );
+    assert_eq!(
+        fs::metadata(&cgroup)
+            .expect_err("retired World cgroup must be absent")
+            .kind(),
+        std::io::ErrorKind::NotFound,
+    );
 
     let root = read_repl_authority_root(&substrate_home);
-    let sessions = root["session_namespace_map"]
+    let (session_id, session) = single_repl_session_authority(&root);
+    assert_eq!(session["orchestration_session_id"], session_id);
+    assert_eq!(session["lifecycle_posture"]["kind"], "Terminal");
+    assert_eq!(session.get("world_binding"), Some(&Value::Null));
+    let transactions = root["start_transaction_map"]
         .as_object()
-        .expect("HSA sessions");
-    assert!(sessions.len() <= 1, "at most one failed REPL session");
-    if let Some((session_id, entry)) = sessions.iter().next() {
-        let session = &entry["value"];
-        assert_eq!(session["orchestration_session_id"], session_id.as_str());
-        match entry["kind"].as_str() {
-            Some("Authority") => assert_eq!(
-                session.get("world_binding"),
-                Some(&Value::Null),
-                "failed bootstrap left a World binding on parent {session_id}"
-            ),
-            Some("StartTombstone") => (),
-            kind => panic!("failed bootstrap left unresolved session {session_id}: {kind:?}"),
-        }
-    }
+        .expect("HSA Start transactions");
+    assert_eq!(transactions.len(), 1);
+    let transaction = transactions.values().next().expect("applied Start");
+    assert_eq!(transaction["orchestration_session_id"], session_id);
+    assert_eq!(transaction["world_id"], world_id);
+    assert_eq!(transaction["world_generation"], 0);
+    assert_eq!(
+        transaction["state"]["kind"],
+        "PromptSubmissionIndeterminate"
+    );
 }
 
 #[test]

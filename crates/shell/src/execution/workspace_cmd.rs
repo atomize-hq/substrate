@@ -859,21 +859,23 @@ fn apply_execute_bits(path: &Path, source_mode: u32) -> Result<()> {
 pub(crate) fn run_workspace_sync_for_auto_sync(
     args: &WorkspaceSyncArgs,
     cli: &Cli,
+    repl_world: Option<transport_api_types::OrdinaryReplWorkspaceSyncTargetV1>,
 ) -> Result<(i32, Option<String>)> {
     let mut failure_reason: Option<String> = None;
-    let exit_code = run_workspace_sync_impl(args, cli, &mut failure_reason)?;
+    let exit_code = run_workspace_sync_impl(args, cli, &mut failure_reason, repl_world)?;
     Ok((exit_code, failure_reason))
 }
 
 fn run_workspace_sync(args: &WorkspaceSyncArgs, cli: &Cli) -> Result<i32> {
     let mut ignored_reason: Option<String> = None;
-    run_workspace_sync_impl(args, cli, &mut ignored_reason)
+    run_workspace_sync_impl(args, cli, &mut ignored_reason, None)
 }
 
 fn run_workspace_sync_impl(
     args: &WorkspaceSyncArgs,
     cli: &Cli,
     failure_reason: &mut Option<String>,
+    repl_world: Option<transport_api_types::OrdinaryReplWorkspaceSyncTargetV1>,
 ) -> Result<i32> {
     macro_rules! errln {
         ($($arg:tt)*) => {{
@@ -988,6 +990,11 @@ fn run_workspace_sync_impl(
                 return Ok(3);
             }
         };
+
+    let client = match repl_world {
+        Some(target) => client.with_ordinary_repl_workspace_sync_target(target)?,
+        None => client,
+    };
 
     let rt = tokio::runtime::Runtime::new().context("failed to initialize tokio runtime")?;
     let caps = match rt.block_on(async { client.capabilities().await }) {

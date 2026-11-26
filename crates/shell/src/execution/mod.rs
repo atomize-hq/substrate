@@ -5,6 +5,8 @@ pub(crate) mod agent_inventory;
 pub(crate) mod agent_runtime;
 pub(crate) mod agent_selection;
 mod agents_cmd;
+#[cfg(target_os = "linux")]
+pub(crate) use agents_cmd::verify_public_world_turn_completion;
 mod auto_sync;
 mod cli;
 mod config_cmd;
@@ -34,6 +36,8 @@ pub(crate) mod policy_snapshot;
 pub(crate) mod prompt_fulfillment;
 mod pty;
 pub mod repl_persistent_session;
+#[cfg(target_os = "linux")]
+pub(crate) mod repl_terminal_world_policy;
 mod routing;
 mod settings;
 pub(crate) use settings::resolve_world_root;
@@ -51,7 +55,7 @@ pub(crate) mod workspace_read_cut;
 
 pub(crate) use agents_cmd::handle_agent_command;
 pub(crate) use agents_cmd::handle_agents_command;
-pub(crate) use auto_sync::run_auto_sync_if_enabled;
+pub(crate) use auto_sync::{run_auto_sync_if_enabled, run_auto_sync_with_repl_world};
 pub use cli::*;
 pub(crate) use config_cmd::handle_config_command;
 pub(crate) use env_scripts::{

@@ -62,6 +62,14 @@ pub(crate) fn run_auto_sync_if_enabled(
     config: &ShellConfig,
     effective_config: &SubstrateConfig,
 ) -> Result<i32> {
+    run_auto_sync_with_repl_world(config, effective_config, None)
+}
+
+pub(crate) fn run_auto_sync_with_repl_world(
+    config: &ShellConfig,
+    effective_config: &SubstrateConfig,
+    repl_world: Option<transport_api_types::OrdinaryReplWorkspaceSyncTargetV1>,
+) -> Result<i32> {
     if !effective_config.sync.auto_sync {
         return Ok(0);
     }
@@ -84,7 +92,7 @@ pub(crate) fn run_auto_sync_if_enabled(
         verbose: false,
     };
 
-    match workspace_cmd::run_workspace_sync_for_auto_sync(&sync_args, &cli) {
+    match workspace_cmd::run_workspace_sync_for_auto_sync(&sync_args, &cli, repl_world) {
         Ok((code, failure_reason)) => {
             if code != 0 {
                 let reason = failure_reason

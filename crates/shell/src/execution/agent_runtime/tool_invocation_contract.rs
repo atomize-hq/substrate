@@ -2303,6 +2303,120 @@ pub(crate) fn translate_host_tool_invocation_request_to_internal_dispatch_reques
     })
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn translate_ordinary_host_tool_invocation_request_v1(
+    store: &AgentRuntimeStateStore,
+    metadata: &HostToolRuntimeDispatchMetadataV1,
+    world_binding: &HostToolRuntimeWorldBindingV1,
+    selection: &super::native_launch_context::AuthenticatedOrdinarySelectionV1,
+    request: HostToolInvocationRequestEnvelopeV1,
+) -> anyhow::Result<TranslatedHostToolInvocationV1> {
+    use super::host_session_authority::schema::{AgentExecutionScopeV1, HostSessionPostureV1};
+    use transport_api_types::AgentSelectionPlacementV1;
+
+    if request.version != host_tool_contract_version_v1() {
+        return translate_host_tool_invocation_request_to_internal_dispatch_request_v1(
+            store,
+            metadata,
+            world_binding,
+            request,
+        );
+    }
+
+    let tool_name = HostToolNameV1::from_str(&request.tool_name)?;
+    let (handle, payload, dispatch_policy_narrowing) = match tool_name {
+        HostToolNameV1::ContinueWorldWorker => decode_follow_up_arguments_v1(
+            tool_name,
+            request.arguments,
+            WorldDispatchPayloadV1::WorkerContinue,
+        )?,
+        HostToolNameV1::StopWorldWorker => decode_follow_up_arguments_v1(
+            tool_name,
+            request.arguments,
+            WorldDispatchPayloadV1::WorkerStop,
+        )?,
+        HostToolNameV1::InspectWorldWorker => decode_follow_up_arguments_v1(
+            tool_name,
+            request.arguments,
+            WorldDispatchPayloadV1::WorkerInspect,
+        )?,
+        _ => {
+            return translate_host_tool_invocation_request_to_internal_dispatch_request_v1(
+                store,
+                metadata,
+                world_binding,
+                request,
+            );
+        }
+    };
+    let (target_participant_id, exact_target) = match handle {
+        HostToolFollowUpHandleV1::RetainedWorker(handle) => (Some(handle.participant_id), None),
+        HostToolFollowUpHandleV1::ExactTarget(target) => (None, Some(target)),
+        HostToolFollowUpHandleV1::ActiveTask(_) => {
+            let dispatch_request = translate_follow_up_tool_with_policy_narrowing_v1(
+                store,
+                metadata,
+                tool_name,
+                handle,
+                payload,
+                dispatch_policy_narrowing,
+            )?;
+            return Ok(TranslatedHostToolInvocationV1 {
+                tool_name,
+                dispatch_request,
+                tool_call_id: canonicalize_handle_value(
+                    "tool_call_id",
+                    request.tool_call_id.as_deref(),
+                )?,
+            });
+        }
+    };
+
+    // The held Start projects the dispatch identity. The operation still checks
+    // the selected participant against retained authority before a Continue,
+    // Inspect, or Stop can affect or report a World worker.
+    let dispatch_request = selection.with_ordinary_inspection_sources_v1(|context, facts| {
+        let current = &facts.current;
+        let world = current.authority.world_binding.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("missing_world_binding: ordinary retained control current World absent")
+        })?;
+        if current.authority.lifecycle_posture != HostSessionPostureV1::ActiveAttached
+            || metadata.orchestration_session_id != context.orchestration_session_id
+            || metadata.caller_participant_id != current.caller.participant_id
+            || context.selections.native.placement != AgentSelectionPlacementV1::Host
+            || context.selections.requested.placement != AgentSelectionPlacementV1::World
+            || current.caller.descriptor.execution_scope != AgentExecutionScopeV1::Host
+            || current.caller.descriptor.agent_id != context.selections.native.realized_agent_id
+            || current.caller.descriptor.backend_id != context.selections.native.backend_id
+            || current.caller.descriptor.protocol != context.descriptor.protocol
+            || current.caller.descriptor.backend_kind != context.descriptor.backend_kind
+            || world_binding.world_id != world.world_id
+            || world_binding.world_generation != world.world_generation
+        {
+            bail!("stale_linkage: ordinary retained control caller, roles, or World changed");
+        }
+        build_dispatch_request_v1(
+            metadata,
+            world_binding,
+            BuildDispatchRequestArgsV1 {
+                tool_name,
+                mode: WorldDispatchModeV1::Retained,
+                target_backend_id: context.selections.requested.backend_id.clone(),
+                task_run_id: None,
+                target_participant_id,
+                exact_target,
+                dispatch_policy_narrowing,
+                payload,
+            },
+        )
+    })?;
+    Ok(TranslatedHostToolInvocationV1 {
+        tool_name,
+        dispatch_request,
+        tool_call_id: canonicalize_handle_value("tool_call_id", request.tool_call_id.as_deref())?,
+    })
+}
+
 pub(crate) fn normalize_host_tool_invocation_outcome_v1(
     tool_name: HostToolNameV1,
     outcome: &WorldDispatchOutcomeV1,
@@ -2410,6 +2524,30 @@ fn translate_follow_up_arguments_v1<P>(
 where
     P: for<'de> Deserialize<'de> + Serialize,
 {
+    let (handle, payload, dispatch_policy_narrowing) =
+        decode_follow_up_arguments_v1(tool_name, arguments, payload_builder)?;
+    translate_follow_up_tool_with_policy_narrowing_v1(
+        store,
+        metadata,
+        tool_name,
+        handle,
+        payload,
+        dispatch_policy_narrowing,
+    )
+}
+
+fn decode_follow_up_arguments_v1<P>(
+    tool_name: HostToolNameV1,
+    arguments: Value,
+    payload_builder: impl FnOnce(P) -> WorldDispatchPayloadV1,
+) -> anyhow::Result<(
+    HostToolFollowUpHandleV1,
+    WorldDispatchPayloadV1,
+    Option<transport_api_types::DispatchPolicyNarrowingPatchV1>,
+)>
+where
+    P: for<'de> Deserialize<'de> + Serialize,
+{
     let call = decode_tool_arguments_v1::<HostToolFollowUpArgumentsV1<P>>(tool_name, arguments)?;
     let handle = tool_name
         .contract()
@@ -2425,14 +2563,11 @@ where
                 tool_name.as_str()
             )
         })?;
-    translate_follow_up_tool_with_policy_narrowing_v1(
-        store,
-        metadata,
-        tool_name,
+    Ok((
         handle,
         payload_builder(call.payload),
         call.dispatch_policy_narrowing,
-    )
+    ))
 }
 
 fn ensure_tool_accepts_follow_up_handle(

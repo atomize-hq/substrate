@@ -49,6 +49,15 @@ use crate::runtime_replay::{
 use crate::service::RuntimeEventStreamProducer;
 
 #[cfg(target_os = "linux")]
+fn is_terminal_repl_turn(request: &MemberTurnSubmitRequestV1) -> bool {
+    use substrate_shell::ReplTerminalWorldInputLookupV1;
+
+    ReplTerminalWorldInputLookupV1::is_terminal_request_id(&request.run_id)
+        || request.acceptance_context.as_ref().is_some_and(|context| {
+            ReplTerminalWorldInputLookupV1::is_terminal_request_id(&context.request_id)
+        })
+}
+
 fn ordinary_turn_prelaunch_refusal(error: anyhow::Error) -> anyhow::Error {
     if error.is::<world::session::ExistingWorldCustodyMetadataMismatchV1>() {
         return MemberTurnJoinError::FailedBeforeLaunch {
@@ -2960,7 +2969,33 @@ impl MemberRuntimeManager {
         &self,
         req: transport_api_types::OrdinaryMemberTurnSubmitRequestV1,
     ) -> Result<Response> {
+        self.submit_ordinary_turn_inner(req, None).await
+    }
+
+    pub(crate) async fn submit_ordinary_repl_turn(
+        &self,
+        req: transport_api_types::OrdinaryMemberTurnSubmitRequestV1,
+        verify_live: impl for<'a> Fn(substrate_shell::ReplTerminalWorldProducerIdentityV1<'a>) -> Result<()>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Result<Response> {
+        self.submit_ordinary_turn_inner(req, Some(Arc::new(verify_live)))
+            .await
+    }
+
+    async fn submit_ordinary_turn_inner(
+        &self,
+        req: transport_api_types::OrdinaryMemberTurnSubmitRequestV1,
+        terminal_producer: Option<Arc<crate::service::InstalledReplTerminalProducerCheckV1>>,
+    ) -> Result<Response> {
         let req = req.into_request();
+        if is_terminal_repl_turn(&req) != terminal_producer.is_some() {
+            return Err(crate::service::BadRequestError::new(
+                "member turn requires its matching installed request plane",
+            )
+            .into());
+        }
         let active = self.find_submit_target(&req)?;
         let bootstrap_effect = active.ordinary_effect.as_ref().ok_or_else(|| {
             crate::service::BadRequestError::new(
@@ -2971,7 +3006,7 @@ impl MemberRuntimeManager {
         // authenticated E2 cap under configured current authority. The route
         // and zero-capable decoder cannot select or manufacture admission.
         let effect = bootstrap_effect
-            .prepare_turn(&req)
+            .prepare_turn_with_terminal_producer(&req, terminal_producer)
             .map_err(ordinary_turn_prelaunch_refusal)?;
         let caller = authenticated_ordinary_turn_caller(active.as_ref(), &effect)?;
         validate_submit_turn_request(
@@ -3014,6 +3049,12 @@ impl MemberRuntimeManager {
     pub(crate) async fn submit_turn(&self, req: MemberTurnSubmitRequestV1) -> Result<Response> {
         req.validate()
             .map_err(crate::service::BadRequestError::new)?;
+        if is_terminal_repl_turn(&req) {
+            return Err(crate::service::BadRequestError::new(
+                "terminal member turn requires the installed REPL request plane",
+            )
+            .into());
+        }
         if req.policy_snapshot_carrier.is_some() && req.acceptance_context.is_some() {
             if let Some(response) = self.replay_existing_e2_turn(&req)? {
                 return Ok(response);

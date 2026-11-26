@@ -345,7 +345,7 @@ impl HostSessionAuthority {
         let workspace = TrustedWorkspaceRoot::open_exact(&request.workspace_binding.workspace_root)
             .map_err(protocol_error)?;
         workspace.revalidate().map_err(protocol_error)?;
-        let current = self.ensure_a12a_root(request)?;
+        let (exact, current) = self.ensure_a12a_root(request)?;
         if let Some(joined) = exact_issuance_join(&current, request)? {
             workspace.revalidate().map_err(protocol_error)?;
             verify_joined_objects(self, &current, request, &joined)?;
@@ -370,7 +370,7 @@ impl HostSessionAuthority {
         )
         .map_err(protocol_error)?;
         let descriptor = self.prepare_generated_start_object(
-            &current,
+            &exact,
             AuthorityObjectKindV1::AgentDescriptor,
             &descriptor_bytes,
             None,
@@ -383,7 +383,7 @@ impl HostSessionAuthority {
         )
         .map_err(protocol_error)?;
         let policy = self.prepare_generated_start_object(
-            &current,
+            &exact,
             AuthorityObjectKindV1::Policy,
             &policy_bytes,
             None,
@@ -410,7 +410,7 @@ impl HostSessionAuthority {
         )
         .map_err(protocol_error)?;
         let attach = self.prepare_generated_start_object(
-            &current,
+            &exact,
             AuthorityObjectKindV1::HostAttachContract,
             &attach_bytes,
             None,
@@ -418,7 +418,7 @@ impl HostSessionAuthority {
         stop_at(crash_point, IssueCrashPointV1::AttachPublished)?;
 
         let lease = self.prepare_generated_start_object(
-            &current,
+            &exact,
             AuthorityObjectKindV1::LeaseToken,
             &request.target_participant_lease_token,
             Some(&object_context),
@@ -426,7 +426,7 @@ impl HostSessionAuthority {
         stop_at(crash_point, IssueCrashPointV1::LeasePublished)?;
         let transition_input = match request.transition_input.as_deref() {
             Some(bytes) => Some(self.prepare_generated_start_object(
-                &current,
+                &exact,
                 AuthorityObjectKindV1::TransitionInput,
                 bytes,
                 Some(&object_context),
@@ -462,7 +462,12 @@ impl HostSessionAuthority {
             post_turn_disposition: None,
         };
         let transport_bytes = canonical_json::to_vec(&transport_value).map_err(protocol_error)?;
-        let transport_ref = store::allocate_sensitive_object_ref_v2_opened(
+        let allocate_transport_ref = if matches!(&exact, VersionedStateRoot::V3(_)) {
+            store::allocate_sensitive_object_ref_v3_opened
+        } else {
+            store::allocate_sensitive_object_ref_v2_opened
+        };
+        let transport_ref = allocate_transport_ref(
             self.trusted_root(),
             current.root_revision,
             AuthorityObjectKindV1::TransitionTransportPayload,
@@ -550,7 +555,12 @@ impl HostSessionAuthority {
                 intent.clone(),
             ))),
         };
-        store::prepare_typed_object_v2_opened(
+        let prepare_transport = if matches!(&exact, VersionedStateRoot::V3(_)) {
+            store::prepare_typed_object_v3_opened
+        } else {
+            store::prepare_typed_object_v2_opened
+        };
+        prepare_transport(
             self.trusted_root(),
             current.root_revision,
             &transport_ref,
@@ -624,18 +634,7 @@ impl HostSessionAuthority {
             )?;
         }
         workspace.revalidate().map_err(protocol_error)?;
-        proposed.validate().map_err(protocol_error)?;
-        store::commit_v2_root_exact_current_opened(
-            self.trusted_root(),
-            &current,
-            &proposed,
-            || {
-                workspace
-                    .revalidate()
-                    .map_err(|_| store::BootstrapError::transition_guard())
-            },
-        )
-        .map_err(protocol_error)?;
+        self.commit_preserved_start_root(&exact, &proposed, &workspace)?;
         stop_at(crash_point, IssueCrashPointV1::RootCommitted)?;
         workspace.revalidate().map_err(protocol_error)?;
         Ok(TransitionIssueOutcomeV1::Issued(intent))
@@ -667,7 +666,7 @@ impl HostSessionAuthority {
         if claim_lease_seconds <= 0 || claim_lease_seconds > MAX_CLAIM_LEASE_SECONDS {
             return Err(error("transition claim lease is outside the V1 bound"));
         }
-        let current = self.read_a12a_root()?;
+        let (exact, current) = self.read_start_roots()?;
         let intent = exact_transition_attempt(
             &current,
             &request.intent_id,
@@ -753,19 +752,8 @@ impl HostSessionAuthority {
             claim_expires_at,
         };
         next.updated_at = claimed_at;
-        proposed.validate().map_err(protocol_error)?;
         workspace.revalidate().map_err(protocol_error)?;
-        store::commit_v2_root_exact_current_opened(
-            self.trusted_root(),
-            &current,
-            &proposed,
-            || {
-                workspace
-                    .revalidate()
-                    .map_err(|_| store::BootstrapError::transition_guard())
-            },
-        )
-        .map_err(protocol_error)?;
+        self.commit_preserved_start_root(&exact, &proposed, &workspace)?;
         workspace.revalidate().map_err(protocol_error)?;
         let committed = proposed.transition_intent_map[&request.intent_id].clone();
         if reclaimed {
@@ -807,7 +795,7 @@ impl HostSessionAuthority {
         applied_at: TimestampV1,
         crash_point: Option<ApplicationCrashPointV1>,
     ) -> Result<TransitionApplicationOutcomeV1, TransitionProtocolError> {
-        let current = self.read_a12a_root()?;
+        let (exact, current) = self.read_start_roots()?;
         let intent = exact_transition_attempt(
             &current,
             &request.intent_id,
@@ -863,7 +851,12 @@ impl HostSessionAuthority {
         verify_start_reservation(&current, &intent)?;
         verify_start_intent_objects(self, &current, &intent)?;
 
-        let attach_bytes = store::read_typed_object_v2_opened(
+        let read_start_object = if matches!(&exact, VersionedStateRoot::V3(_)) {
+            store::read_typed_object_v2_or_v3_opened
+        } else {
+            store::read_typed_object_v2_opened
+        };
+        let attach_bytes = read_start_object(
             self.trusted_root(),
             current.root_revision,
             &intent.host_attach_contract_ref,
@@ -872,7 +865,7 @@ impl HostSessionAuthority {
         .map_err(protocol_error)?;
         let attach: HostAttachContractHashInputV1 =
             canonical_json::from_slice(&attach_bytes).map_err(protocol_error)?;
-        let policy_bytes = store::read_typed_object_v2_opened(
+        let policy_bytes = read_start_object(
             self.trusted_root(),
             current.root_revision,
             &attach.contract.policy_ref,
@@ -933,7 +926,7 @@ impl HostSessionAuthority {
         .map_err(protocol_error)?;
         workspace.revalidate().map_err(protocol_error)?;
         let application = self.prepare_generated_start_object(
-            &current,
+            &exact,
             AuthorityObjectKindV1::ApplicationResult,
             &application_bytes,
             None,
@@ -994,19 +987,8 @@ impl HostSessionAuthority {
             AuthorityObjectKindV1::ApplicationResult,
             application.byte_length,
         )?;
-        proposed.validate().map_err(protocol_error)?;
         workspace.revalidate().map_err(protocol_error)?;
-        store::commit_v2_root_exact_current_opened(
-            self.trusted_root(),
-            &current,
-            &proposed,
-            || {
-                workspace
-                    .revalidate()
-                    .map_err(|_| store::BootstrapError::transition_guard())
-            },
-        )
-        .map_err(protocol_error)?;
+        self.commit_preserved_start_root(&exact, &proposed, &workspace)?;
         stop_application_at(crash_point, ApplicationCrashPointV1::RootCommitted)?;
         workspace.revalidate().map_err(protocol_error)?;
         Ok(TransitionApplicationOutcomeV1::Applied(
@@ -1046,7 +1028,7 @@ impl HostSessionAuthority {
         expired_at: TimestampV1,
         crash_point: Option<ExpiryCrashPointV1>,
     ) -> Result<TransitionTerminalOutcomeV1, TransitionProtocolError> {
-        let current = self.read_a12a_root()?;
+        let (exact, current) = self.read_start_roots()?;
         let intent = exact_transition_attempt(
             &current,
             &request.intent_id,
@@ -1105,7 +1087,7 @@ impl HostSessionAuthority {
         )
         .map_err(protocol_error)?;
         let terminal = self.prepare_generated_start_object(
-            &current,
+            &exact,
             AuthorityObjectKindV1::TerminalHandoff,
             &terminal_bytes,
             None,
@@ -1154,19 +1136,8 @@ impl HostSessionAuthority {
             AuthorityObjectKindV1::TerminalHandoff,
             terminal.byte_length,
         )?;
-        proposed.validate().map_err(protocol_error)?;
         workspace.revalidate().map_err(protocol_error)?;
-        store::commit_v2_root_exact_current_opened(
-            self.trusted_root(),
-            &current,
-            &proposed,
-            || {
-                workspace
-                    .revalidate()
-                    .map_err(|_| store::BootstrapError::transition_guard())
-            },
-        )
-        .map_err(protocol_error)?;
+        self.commit_preserved_start_root(&exact, &proposed, &workspace)?;
         stop_expiry_at(crash_point, ExpiryCrashPointV1::RootCommitted)?;
         workspace.revalidate().map_err(protocol_error)?;
         Ok(TransitionTerminalOutcomeV1::Expired(
@@ -4023,8 +3994,8 @@ impl HostSessionAuthority {
     fn ensure_a12a_root(
         &self,
         request: &IssueHostSessionTransitionRequestV1,
-    ) -> Result<StateRootV2, TransitionProtocolError> {
-        if let Ok(root) = self.read_a12a_root() {
+    ) -> Result<(VersionedStateRoot, StateRootV2), TransitionProtocolError> {
+        if let Ok(root) = self.read_start_roots() {
             return Ok(root);
         }
         let v1 = self.read_root().map_err(protocol_error)?;
@@ -4038,19 +4009,86 @@ impl HostSessionAuthority {
             ));
         }
         store::upgrade_greenfield_root_opened(self.trusted_root()).map_err(protocol_error)?;
-        self.read_a12a_root()
+        self.read_start_roots()
+    }
+
+    fn read_start_roots(
+        &self,
+    ) -> Result<(VersionedStateRoot, StateRootV2), TransitionProtocolError> {
+        let exact =
+            store::read_opened_root_v2_or_v3(self.trusted_root()).map_err(protocol_error)?;
+        let start = match &exact {
+            VersionedStateRoot::V2(root) => root.clone(),
+            VersionedStateRoot::V3(root) => root.preserved_v2_view(),
+            VersionedStateRoot::V1(_) => {
+                return Err(error("Start requires an upgraded authority root"))
+            }
+        };
+        Ok((exact, start))
+    }
+
+    fn commit_preserved_start_root(
+        &self,
+        exact: &VersionedStateRoot,
+        proposed: &StateRootV2,
+        workspace: &TrustedWorkspaceRoot,
+    ) -> Result<(), TransitionProtocolError> {
+        let guard = || {
+            workspace
+                .revalidate()
+                .map_err(|_| store::BootstrapError::transition_guard())
+        };
+        match exact {
+            VersionedStateRoot::V2(current) => {
+                proposed.validate().map_err(protocol_error)?;
+                store::commit_v2_root_exact_current_opened(
+                    self.trusted_root(),
+                    current,
+                    proposed,
+                    guard,
+                )
+                .map_err(protocol_error)?;
+            }
+            VersionedStateRoot::V3(current) => {
+                // Start changes only these preserved fields. The exact V3 root
+                // and all its other authority are checked again at publication.
+                let mut candidate = current.clone();
+                candidate.root_revision = proposed.root_revision;
+                candidate.session_namespace_map = proposed.session_namespace_map.clone();
+                candidate.transition_intent_map = proposed.transition_intent_map.clone();
+                candidate.issuer_request_index = proposed.issuer_request_index.clone();
+                candidate.application_journal = proposed.application_journal.clone();
+                candidate.object_index = proposed.object_index.clone();
+                store::commit_v3_root_exact_current_opened(
+                    self.trusted_root(),
+                    current,
+                    &candidate,
+                    guard,
+                )
+                .map_err(protocol_error)?;
+            }
+            VersionedStateRoot::V1(_) => {
+                return Err(error("Start requires an upgraded authority root"))
+            }
+        }
+        Ok(())
     }
 
     fn prepare_generated_start_object(
         &self,
-        root: &StateRootV2,
+        root: &VersionedStateRoot,
         kind: AuthorityObjectKindV1,
         bytes: &[u8],
         context: Option<&ObjectVerificationContextV1>,
     ) -> Result<GeneratedObjectV1, TransitionProtocolError> {
-        store::prepare_generated_object_v2_opened(
+        let prepare = if matches!(root, VersionedStateRoot::V3(_)) {
+            store::prepare_generated_object_v3_opened
+        } else {
+            store::prepare_generated_object_v2_opened
+        };
+        prepare(
             self.trusted_root(),
-            root.root_revision,
+            root.root_revision(),
             kind,
             bytes,
             context,
@@ -5636,7 +5674,7 @@ fn verify_joined_objects(
         run_id: intent.run_id.clone(),
         parent_intent: None,
     };
-    let lease = store::read_typed_object_v2_opened(
+    let lease = store::read_typed_object_v2_or_v3_opened(
         authority.trusted_root(),
         root.root_revision,
         &intent.target_participant_lease_token_ref,
@@ -5650,7 +5688,7 @@ fn verify_joined_objects(
     }
     match (&request.transition_input, &intent.transition_input_ref) {
         (Some(expected), Some(reference)) => {
-            let actual = store::read_typed_object_v2_opened(
+            let actual = store::read_typed_object_v2_or_v3_opened(
                 authority.trusted_root(),
                 root.root_revision,
                 reference,
@@ -5675,14 +5713,14 @@ fn verify_joined_objects(
             intent.clone(),
         ))),
     };
-    store::read_typed_object_v2_opened(
+    store::read_typed_object_v2_or_v3_opened(
         authority.trusted_root(),
         root.root_revision,
         &intent.transport_payload_ref,
         Some(&parent),
     )
     .map_err(protocol_error)?;
-    let descriptor_bytes = store::read_typed_object_v2_opened(
+    let descriptor_bytes = store::read_typed_object_v2_or_v3_opened(
         authority.trusted_root(),
         root.root_revision,
         &intent.descriptor_ref,
@@ -5696,7 +5734,7 @@ fn verify_joined_objects(
             "descriptor projection does not match stored issuance",
         ));
     }
-    let attach_bytes = store::read_typed_object_v2_opened(
+    let attach_bytes = store::read_typed_object_v2_or_v3_opened(
         authority.trusted_root(),
         root.root_revision,
         &intent.host_attach_contract_ref,
@@ -5705,7 +5743,7 @@ fn verify_joined_objects(
     .map_err(protocol_error)?;
     let attach: HostAttachContractHashInputV1 =
         canonical_json::from_slice(&attach_bytes).map_err(protocol_error)?;
-    let policy_bytes = store::read_typed_object_v2_opened(
+    let policy_bytes = store::read_typed_object_v2_or_v3_opened(
         authority.trusted_root(),
         root.root_revision,
         &attach.contract.policy_ref,
@@ -5873,7 +5911,7 @@ fn verify_terminal_start(
         } => (terminal_handoff_ref, expired_at),
         _ => return Err(error("Start transition is not expired")),
     };
-    let bytes = store::read_typed_object_v2_opened(
+    let bytes = store::read_typed_object_v2_or_v3_opened(
         authority.trusted_root(),
         root.root_revision,
         terminal_handoff_ref,
@@ -6422,6 +6460,73 @@ mod host_lane_terminal_snapshot_tests {
             transition_input: None,
             post_turn_disposition: None,
         }
+    }
+
+    #[test]
+    fn start_in_existing_v3_preserves_the_first_exact_authority_and_rejoins() {
+        let (_parent, authority, binding) = host_lane_authority();
+        let first = host_lane_start_request(binding);
+        let application = host_lane_issue_and_claim_start(&authority, &first);
+        let applied_at = host_lane_timestamp("2026-07-14T12:01:10.000000000Z");
+        authority
+            .apply_start_at(&application, applied_at.clone())
+            .unwrap();
+        let before = authority.read_a12b_root().unwrap();
+
+        let mut second = first.clone();
+        second.intent_id = "intent-start-2".into();
+        second.issuer_request_id = "request-start-2".into();
+        second.orchestration_session_id = "session-start-2".into();
+        second.shell_trace_session_id = "trace-start-2".into();
+        second.run_id = "run-start-2".into();
+        second.target_authoritative_participant_id = "participant-start-2".into();
+        second.target_participant_lease_token = b"lease-start-2".to_vec();
+        second.resulting_authoritative_lineage =
+            vec![second.target_authoritative_participant_id.clone()];
+        let application = host_lane_issue_and_claim_start(&authority, &second);
+        let applied = authority
+            .apply_start_at(&application, applied_at.clone())
+            .unwrap();
+        assert!(matches!(
+            applied,
+            TransitionApplicationOutcomeV1::Applied(_)
+        ));
+
+        let after = authority.read_a12b_root().unwrap();
+        assert_eq!(after.root_revision, before.root_revision + 3);
+        assert_eq!(
+            after.session_namespace_map[&first.orchestration_session_id],
+            before.session_namespace_map[&first.orchestration_session_id]
+        );
+        assert_eq!(
+            after.transition_intent_map[&first.intent_id],
+            before.transition_intent_map[&first.intent_id]
+        );
+        assert_eq!(
+            after.application_journal[&first.intent_id],
+            before.application_journal[&first.intent_id]
+        );
+        let resolved = authority
+            .resolve_current_exact(&second.orchestration_session_id, None)
+            .unwrap();
+        assert_eq!(
+            resolved.caller.participant_id,
+            second.target_authoritative_participant_id
+        );
+        let issued = authority
+            .issue_start_at(
+                &second,
+                host_lane_timestamp("2026-07-14T12:00:00.000000000Z"),
+                300,
+            )
+            .unwrap();
+        assert!(matches!(issued, TransitionIssueOutcomeV1::Joined(_)));
+        let rejoined = authority.apply_start_at(&application, applied_at).unwrap();
+        assert!(matches!(
+            rejoined,
+            TransitionApplicationOutcomeV1::Joined(_)
+        ));
+        assert_eq!(authority.read_a12b_root().unwrap(), after);
     }
 
     #[test]

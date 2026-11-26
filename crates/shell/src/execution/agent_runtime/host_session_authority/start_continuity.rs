@@ -257,7 +257,8 @@ impl HostSessionAuthority {
         proposed
             .start_transaction_map
             .insert(record.transaction_id.clone(), record.clone());
-        proposed.validate().map_err(start_error)?;
+        super::facade::validate_v3_schema_with_external_exact_authority_history(&proposed)
+            .map_err(start_error)?;
         store::commit_v3_root_exact_current_opened(
             self.trusted_root(),
             &current,
@@ -327,7 +328,8 @@ impl HostSessionAuthority {
         next.state = StartTransactionStateV1::PromptSubmissionNoReplayBarrier {
             barrier_committed_at,
         };
-        proposed.validate().map_err(start_error)?;
+        super::facade::validate_v3_schema_with_external_exact_authority_history(&proposed)
+            .map_err(start_error)?;
         store::commit_v3_root_exact_current_opened(
             self.trusted_root(),
             &current,
@@ -382,7 +384,8 @@ impl HostSessionAuthority {
             barrier_committed_at,
             declared_at,
         };
-        proposed.validate().map_err(start_error)?;
+        super::facade::validate_v3_schema_with_external_exact_authority_history(&proposed)
+            .map_err(start_error)?;
         store::commit_v3_root_exact_current_opened(
             self.trusted_root(),
             &current,
@@ -709,7 +712,8 @@ impl HostSessionAuthority {
             registered_at: request.observed_at.clone(),
         };
         insert_present(&mut proposed, &reference, bytes.len())?;
-        proposed.validate().map_err(start_error)?;
+        super::facade::validate_v3_schema_with_external_exact_authority_history(&proposed)
+            .map_err(start_error)?;
         store::commit_v3_root_exact_current_opened(
             self.trusted_root(),
             &current,
@@ -1864,7 +1868,7 @@ fn authority_commitment(
     Ok(AuthorityObjectCommitmentV1::CanonicalSha256 { digest_hex })
 }
 
-fn insert_present(
+pub(super) fn insert_present(
     root: &mut StateRootV3,
     reference: &AuthorityObjectRefV1,
     byte_length: usize,

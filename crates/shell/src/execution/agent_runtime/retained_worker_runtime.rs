@@ -1033,6 +1033,7 @@ impl RetainedWorkerRuntime {
         validate_admission_policy_against_resolved(
             &current_plan.policy_and_admission_cap,
             &policy,
+            reservation_proof,
         )?;
         let storage =
             super::host_session_authority::store::retained_worker_admission_storage_for_authority(
@@ -1374,6 +1375,7 @@ impl RetainedWorkerRuntime {
                 validate_admission_policy_against_resolved(
                     &current_plan.policy_and_admission_cap,
                     &policy,
+                    reservation_proof,
                 ),
                 &mut semantic_failure,
             )?;
@@ -1381,6 +1383,12 @@ impl RetainedWorkerRuntime {
             let unclassified_forks = retain_semantic_error(validate_admission_e2_population(&registry, &population), &mut semantic_failure)?;
             #[cfg(not(target_os = "linux"))]
             let unclassified_forks = 0;
+            #[cfg(target_os = "linux")]
+            let superseded = unreleased_physically_superseded_population(
+                transaction.authority_root(), &registry, &population,
+            );
+            #[cfg(not(target_os = "linux"))]
+            let superseded = 0;
             let slot = retain_semantic_error(
                 reserve_slot_in_registry(
                     &mut registry,
@@ -1394,6 +1402,7 @@ impl RetainedWorkerRuntime {
                     bootstrap_run_entropy,
                     typed_history.as_ref(),
                     unclassified_forks,
+                    superseded,
                 ),
                 &mut semantic_failure,
             )?;
@@ -2524,6 +2533,9 @@ impl RetainedWorkerRuntime {
                 .values()
                 .flat_map(BTreeMap::values)
             {
+                if !admission_has_current_occupancy(transaction.authority_root(), record) {
+                    continue;
+                }
                 let registration = if let Some(registration) = admission_registration(&record.state)
                 {
                     Some(registration.clone())
@@ -3706,8 +3718,23 @@ impl RetainedWorkerRuntime {
 fn validate_admission_policy_against_resolved(
     expected: &CanonicalPolicyAndAdmissionCapV1,
     policy: &substrate_broker::Policy,
+    reservation_proof: Option<&AuthenticatedFreshSpawnReservationProofV1>,
 ) -> Result<(), RetainedWorkerRuntimeError> {
-    let actual = policy.world_dispatch_policy();
+    #[cfg(target_os = "linux")]
+    let terminal = reservation_proof.and_then(|proof| proof.repl_terminal_input());
+    #[cfg(target_os = "linux")]
+    let actual = match terminal {
+        Some(proof) => {
+            crate::execution::repl_terminal_world_policy::terminal_world_steering(policy, proof)
+                .map_err(|error| RetainedWorkerRuntimeError(error.to_string()))?
+        }
+        None => policy.world_dispatch_policy(),
+    };
+    #[cfg(not(target_os = "linux"))]
+    let actual = {
+        let _ = reservation_proof;
+        policy.world_dispatch_policy()
+    };
     if expected.dispatch_enabled != actual.enabled
         || expected.allowed_backends != actual.allowed_backends
         || expected.allowed_actions != actual.allowed_actions
@@ -3972,6 +3999,11 @@ fn prepare_registration_head_in_registry(
         .and_then(|records| records.get(retained_participant_id))
         .cloned()
         .ok_or_else(|| RetainedWorkerRuntimeError("admission slot is absent".into()))?;
+    if !admission_has_current_occupancy(authority_root, &record) {
+        return Err(RetainedWorkerRuntimeError(
+            "admission World was physically retired before registration".into(),
+        ));
+    }
     validate_reservation_proof_identities(reservation_proof, &record)?;
     validate_supplied_admission_authority(
         root.as_ref(),
@@ -4013,10 +4045,11 @@ fn prepare_registration_head_in_registry(
         .into_iter()
         .flat_map(BTreeMap::values)
         .any(|candidate| {
-            matches!(
-                candidate.state,
-                RetainedWorkerAdmissionStateV1::AuthorityRegistrationHead { .. }
-            )
+            admission_has_current_occupancy(authority_root, candidate)
+                && matches!(
+                    candidate.state,
+                    RetainedWorkerAdmissionStateV1::AuthorityRegistrationHead { .. }
+                )
         })
     {
         return Ok((AdmissionHeadPreparationV1::Queued, false));
@@ -4026,6 +4059,7 @@ fn prepare_registration_head_in_registry(
         .get(&record.orchestration_session_id)
         .into_iter()
         .flat_map(BTreeMap::values)
+        .filter(|candidate| admission_has_current_occupancy(authority_root, candidate))
         .filter_map(|candidate| match candidate.state {
             RetainedWorkerAdmissionStateV1::SlotReserved { slot_sequence, .. } => {
                 Some((slot_sequence, candidate.retained_participant_id.as_str()))
@@ -6008,6 +6042,9 @@ fn validate_complete_post_r0_registry_graphs(
         .values()
         .flat_map(BTreeMap::values)
     {
+        if !admission_has_current_occupancy(authority_root, record) {
+            continue;
+        }
         let registration = if let Some(registration) = admission_registration(&record.state) {
             Some(registration.clone())
         } else if matches!(
@@ -6112,6 +6149,7 @@ fn reserve_slot_in_registry(
     bootstrap_run_entropy: [u8; 16],
     typed_history: Option<&BTreeMap<u64, ResolvedSessionAuthorityV1>>,
     unclassified_forks: u64,
+    superseded: u64,
 ) -> Result<RetainedWorkerAdmissionSlotV1, RetainedWorkerRuntimeError> {
     let reservation_proof = admission_validation.reservation_proof;
     validate_admission_plan(authority_root, current_plan, admission_validation)?;
@@ -6228,6 +6266,7 @@ fn reserve_slot_in_registry(
     let live_count = live_count
         .checked_sub(retired_spawns)
         .and_then(|count| count.checked_sub(retired_forks))
+        .and_then(|count| count.checked_sub(superseded))
         .ok_or_else(|| {
             RetainedWorkerRuntimeError("initial retirement population accounting conflicts".into())
         })?;
@@ -6859,6 +6898,24 @@ fn admission_state_is_live(state: &RetainedWorkerAdmissionStateV1) -> bool {
     )
 }
 
+fn admission_has_current_occupancy(
+    root: &VersionedStateRoot,
+    record: &RetainedWorkerAdmissionRecordV1,
+) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        !root.is_physically_superseded_repl_world(
+            &record.orchestration_session_id,
+            &record.world_binding,
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (root, record);
+        true
+    }
+}
+
 fn admission_registration(
     state: &RetainedWorkerAdmissionStateV1,
 ) -> Option<&RetainedWorkerAdmissionRegistrationV1> {
@@ -6878,6 +6935,58 @@ fn admission_registration(
         | RetainedWorkerAdmissionStateV1::RejectedBeforeRegistration { .. }
         | RetainedWorkerAdmissionStateV1::CancelledBeforeRegistration { .. } => None,
     }
+}
+
+#[cfg(target_os = "linux")]
+fn retained_binding_in_current_world(
+    root: &VersionedStateRoot,
+    session: &str,
+    world: &WorldBindingV1,
+    candidate: &WorldBindingV1,
+) -> Result<bool, RetainedWorkerRuntimeError> {
+    if candidate == world {
+        return Ok(true);
+    }
+    let expected_is_current = matches!(root, VersionedStateRoot::V3(root)
+        if matches!(root.session_namespace_map.get(session),
+            Some(SessionNamespaceRecordV1::Authority(authority))
+                if authority.world_binding.as_ref() == Some(world)));
+    if expected_is_current && root.is_physically_superseded_repl_world(session, candidate) {
+        return Ok(false);
+    }
+    Err(RetainedWorkerRuntimeError(
+        "retained admission World is outside the authenticated replacement history".into(),
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn activation_world(
+    activation: &transport_api_types::E2MemberLaunchActivationCarrierV1,
+) -> WorldBindingV1 {
+    WorldBindingV1 {
+        world_id: activation.target_world.world_id.clone(),
+        world_generation: activation.target_world.world_generation,
+    }
+}
+
+/// Caller has authenticated the full registry and joined checked Stop and E2
+/// sources. This is authority for projection only, never a native effect.
+#[cfg(target_os = "linux")]
+fn has_exact_completed_retained_stop(
+    registry: &RetainedWorkerAdmissionRegistryV1,
+    session: &str,
+    target: &str,
+    world: &WorldBindingV1,
+) -> bool {
+    registry
+        .ordinary_stops_v1
+        .as_ref()
+        .and_then(|stops| stops.record(session, target))
+        .is_some_and(|stop| {
+            stop.acknowledgment.is_some()
+                && stop.request.world_id == world.world_id
+                && stop.request.world_generation == world.world_generation
+        })
 }
 
 /// Non-reconciling source interpretation for the World completion owner. Use
@@ -6992,6 +7101,12 @@ fn decode_held_retained_admission_source(
     {
         return Err(fail());
     }
+    if root.is_physically_superseded_repl_world(session_id, world) {
+        return Err(fail());
+    }
+    let in_current_world = |candidate: &WorldBindingV1| {
+        retained_binding_in_current_world(&root, session_id, world, candidate)
+    };
     let registry = registry_bytes
         .map(|bytes| {
             decode_canonical::<RetainedWorkerAdmissionRegistryV1>(
@@ -7050,10 +7165,9 @@ fn decode_held_retained_admission_source(
             continue;
         }
         if request.orchestration_session_id == session_id {
-            if &request.world_binding != world {
-                return Err(fail());
+            if in_current_world(&request.world_binding)? {
+                unclassified.push(request.retained_participant_id.clone());
             }
-            unclassified.push(request.retained_participant_id.clone());
         }
         unclassified_registration_ids.insert(request.registration_id.clone());
     }
@@ -7076,8 +7190,8 @@ fn decode_held_retained_admission_source(
             .into_iter()
             .flat_map(BTreeMap::values)
         {
-            if &record.world_binding != world {
-                return Err(fail());
+            if !in_current_world(&record.world_binding)? {
+                continue;
             }
             match registry.native_lifecycle_v1.as_ref().and_then(|lifecycle| {
                 lifecycle.native_completion_for(session_id, &record.retained_participant_id)
@@ -7088,16 +7202,24 @@ fn decode_held_retained_admission_source(
         }
         if let Some(forks) = &registry.ordinary_forks_v1 {
             let (completed_forks, unresolved_forks) =
-                forks.world_controller_bootstraps(session_id, world)?;
+                forks.world_controller_bootstraps(&root, session_id, world)?;
             completed_bootstraps.extend(completed_forks);
             unresolved.extend(unresolved_forks);
         }
         // A checked bootstrap is not the terminal acknowledgment of an
         // admitted logical Stop. Keep that separate intent unresolved.
         if let Some(receivers) = &registry.ordinary_bootstrap_receivers_v1 {
-            retired_bootstraps = receivers.retired_activations(session_id);
+            for activation in receivers.retired_activations(session_id) {
+                if in_current_world(&activation_world(&activation))? {
+                    retired_bootstraps.push(activation);
+                }
+            }
             unresolved.retain(|target| receivers.retirement_for(session_id, target).is_none());
             for target in receivers.initial_stop_targets(session_id) {
+                let activation = population.member_for(session_id, target).ok_or_else(fail)?;
+                if !in_current_world(&activation_world(activation))? {
+                    continue;
+                }
                 let already_retired = receivers.retirement_for(session_id, target).is_some()
                     || registry
                         .ordinary_stops_v1
@@ -7111,10 +7233,12 @@ fn decode_held_retained_admission_source(
         }
         if let Some(stops) = &registry.ordinary_stops_v1 {
             for (target, record) in stops.records_for_session(session_id) {
-                if record.request.world_id != world.world_id
-                    || record.request.world_generation != world.world_generation
-                {
-                    return Err(fail());
+                let stop_world = WorldBindingV1 {
+                    world_id: record.request.world_id.clone(),
+                    world_generation: record.request.world_generation,
+                };
+                if !in_current_world(&stop_world)? {
+                    continue;
                 }
                 if record.acknowledgment.is_none() && !unresolved.contains(target) {
                     unresolved.push(target.clone());
@@ -7192,9 +7316,17 @@ fn world_lane_resolve_admission_target_from_sources_v1(
     let (reservations, commitments) =
         decode_world_controller_e2_session_sources(snapshot, session, world)
             .map_err(|error| anyhow::anyhow!("{error}"))?;
-    let members = population
-        .world_lane_session_members(session)
-        .collect::<Vec<_>>();
+    let mut members = Vec::new();
+    for activation in population.world_lane_session_members(session) {
+        let binding = activation_world(activation);
+        anyhow::ensure!(
+            &binding == world || facts.is_physically_superseded_repl_world(&binding),
+            "retained activation World is outside the authenticated replacement history"
+        );
+        if &binding == world {
+            members.push(activation);
+        }
+    }
     let mut unknown = !sources.unclassified_hsa_retained_participant_ids.is_empty();
 
     // Reservations remain as immutable history after publication. A selected
@@ -7255,7 +7387,7 @@ fn world_lane_resolve_admission_target_from_sources_v1(
             .get(session)
             .into_iter()
             .flat_map(BTreeMap::values)
-            .filter(|record| record.backend_id == backend)
+            .filter(|record| record.backend_id == backend && &record.world_binding == world)
         {
             if !members.iter().any(|activation| {
                 activation.retained_participant_id == record.retained_participant_id
@@ -7340,9 +7472,10 @@ fn world_lane_resolve_admission_target_from_sources_v1(
         });
         match (registrations.next(), registrations.next()) {
             (Some(registration), None)
-                if members.iter().any(|activation| {
-                    activation.retained_participant_id == registration.retained_participant_id
-                }) => {}
+                if facts.is_physically_superseded_repl_world(&registration.world_binding)
+                    || members.iter().any(|activation| {
+                        activation.retained_participant_id == registration.retained_participant_id
+                    }) => {}
             _ => unknown = true,
         }
     }
@@ -7351,6 +7484,19 @@ fn world_lane_resolve_admission_target_from_sources_v1(
         .into_iter()
         .filter(|activation| activation.target_backend_id == backend)
     {
+        let retired = registry.as_ref().is_some_and(|registry| {
+            has_exact_completed_retained_stop(
+                registry,
+                session,
+                &activation.retained_participant_id,
+                world,
+            )
+        });
+        if retired {
+            // Complete source decoding joined this Stop to the exact checked
+            // native bootstrap and HSA registration for this participant.
+            continue;
+        }
         let candidate = (|| -> anyhow::Result<String> {
             anyhow::ensure!(
                 activation.target_world.world_id == world.world_id
@@ -7498,7 +7644,12 @@ impl RetainedWorkerRuntime {
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("current World absent"))?;
                 anyhow::ensure!(
-                    context.original_world_binding.as_ref() == Some(world),
+                    context
+                        .original_world_binding
+                        .as_ref()
+                        .is_some_and(|original| {
+                            original == world || facts.is_physically_superseded_repl_world(original)
+                        }),
                     "original World binding differs"
                 );
                 let target = facts
@@ -7584,6 +7735,11 @@ pub(crate) fn read_ordinary_retained_worker_from_sources_v1(
         .get(session_id)
         .and_then(|records| records.get(participant))
     {
+        if &record.world_binding != world {
+            return Err(RetainedWorkerRuntimeError(
+                "retained inspection target is outside the exact current World".into(),
+            ));
+        }
         let completion = registry
             .native_lifecycle_v1
             .as_ref()
@@ -7620,6 +7776,11 @@ pub(crate) fn read_ordinary_retained_worker_from_sources_v1(
         .as_ref()
         .and_then(|forks| forks.inspection_record(session_id, participant))
     {
+        if &activation_world(&record.activation) != world {
+            return Err(RetainedWorkerRuntimeError(
+                "retained inspection Fork is outside the exact current World".into(),
+            ));
+        }
         if record.start != *expected_start {
             return Err(RetainedWorkerRuntimeError(
                 "inspection Fork original Start differs".into(),
@@ -7876,7 +8037,8 @@ fn validate_admission_registry(
                     authority_revision_expected,
                     ..
                 } => {
-                    head_count += 1;
+                    head_count +=
+                        usize::from(admission_has_current_occupancy(authority_root, record));
                     if *authority_revision_expected == 0 {
                         return Err(RetainedWorkerRuntimeError(
                             "admission registration head revision is invalid".into(),
@@ -17051,15 +17213,65 @@ pub(crate) fn count_existing_ordinary_retained_population(
         .ordinary_bootstrap_receivers_v1
         .as_ref()
         .map_or((0, 0), |receivers| receivers.retirement_counts());
+    let superseded = unreleased_physically_superseded_population(root, &registry, population);
     spawn
         .checked_sub(closed_spawns)
         .and_then(|count| count.checked_add(population.fork_count()))
         .and_then(|count| count.checked_sub(closed_forks))
         .and_then(|count| count.checked_sub(retired_spawns))
         .and_then(|count| count.checked_sub(retired_forks))
+        .and_then(|count| count.checked_sub(superseded))
         .ok_or_else(|| {
             RetainedWorkerRuntimeError("retained population closeout accounting conflicts".into())
         })
+}
+
+/// These old allocations still appear in capacity's gross counts. Release a
+/// slot only once, and only for its exact independently retired World.
+#[cfg(target_os = "linux")]
+fn unreleased_physically_superseded_population(
+    root: &VersionedStateRoot,
+    registry: &RetainedWorkerAdmissionRegistryV1,
+    population: &super::dispatch_policy_commitment::OrdinaryBootstrapPopulationV1,
+) -> u64 {
+    let VersionedStateRoot::V3(v3) = root else {
+        return 0;
+    };
+    let superseded_and_counted = |session: &str, participant: &str, world: &WorldBindingV1| {
+        root.is_physically_superseded_repl_world(session, world)
+            && !has_exact_completed_retained_stop(registry, session, participant, world)
+            && registry
+                .ordinary_bootstrap_receivers_v1
+                .as_ref()
+                .is_none_or(|receivers| receivers.retirement_for(session, participant).is_none())
+    };
+    let spawns = registry
+        .records_by_session
+        .values()
+        .flat_map(BTreeMap::values)
+        .filter(|record| {
+            admission_state_is_live(&record.state)
+                && superseded_and_counted(
+                    &record.orchestration_session_id,
+                    &record.retained_participant_id,
+                    &record.world_binding,
+                )
+        })
+        .count() as u64;
+    let forks = v3
+        .session_namespace_map
+        .keys()
+        .flat_map(|session| population.world_lane_session_members(session))
+        .filter(|activation| {
+            activation.launch_kind == transport_api_types::E2MemberLaunchKindV1::Fork
+                && superseded_and_counted(
+                    &activation.orchestration_session_id,
+                    &activation.retained_participant_id,
+                    &activation_world(activation),
+                )
+        })
+        .count() as u64;
+    spawns + forks
 }
 
 #[cfg(target_os = "linux")]

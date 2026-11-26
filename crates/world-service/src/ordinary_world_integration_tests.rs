@@ -80,6 +80,7 @@ async fn ordinary_configured_service_worker() {
         runtime_replay: replay,
         member_turn_join,
         pending_diff_origin: Arc::new(RwLock::new(HashMap::new())),
+        repl_world_producers: Arc::new(Mutex::new(HashMap::new())),
         privileged_child_exclusion: exclusion,
         worlds: Arc::new(RwLock::new(HashMap::new())),
         budgets: Arc::new(RwLock::new(HashMap::new())),

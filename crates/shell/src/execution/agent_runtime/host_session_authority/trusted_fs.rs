@@ -2286,8 +2286,26 @@ mod platform {
             &self,
             name: &str,
         ) -> Result<TrustedFile, TrustedFsError> {
+            self.create_owned_registry_temp(name, "admission-registry--")
+        }
+
+        /// Stage a Task receiver publication with the owner of its held B1 directory.
+        #[cfg(target_os = "linux")]
+        pub(in crate::execution::agent_runtime::host_session_authority) fn create_world_work_receipt_registry_temp(
+            &self,
+            name: &str,
+        ) -> Result<TrustedFile, TrustedFsError> {
+            self.create_owned_registry_temp(name, "world-work-receipt-registry-v1--")
+        }
+
+        #[cfg(target_os = "linux")]
+        fn create_owned_registry_temp(
+            &self,
+            name: &str,
+            prefix: &str,
+        ) -> Result<TrustedFile, TrustedFsError> {
             if !name
-                .strip_prefix("admission-registry--")
+                .strip_prefix(prefix)
                 .and_then(|suffix| suffix.strip_suffix(".tmp"))
                 .is_some_and(|nonce| {
                     nonce.len() == 32
@@ -2296,9 +2314,7 @@ mod platform {
                             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
                 })
             {
-                return Err(TrustedFsError::new(
-                    "invalid lifecycle registry temporary name",
-                ));
+                return Err(TrustedFsError::new("invalid registry temporary name"));
             }
             validate_open_directory(&self.file, self.device_id, self.owner_uid, true)?;
             let file = openat_file(

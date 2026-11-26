@@ -1,3 +1,4 @@
+use super::super::super::trusted_fs::TrustedFsError;
 use super::super::LegacyStateStoreDirectoryEntryV1;
 use super::legacy::ObservedLegacyDirectory;
 use super::*;
@@ -2939,6 +2940,7 @@ impl std::fmt::Debug for WorldWorkReceiptRegistryStorageV1 {
 pub(crate) struct WorldWorkReceiptRegistryTransactionV1<'storage> {
     root: &'storage TrustedAuthorityRoot,
     authority_store_id: &'storage str,
+    existing_only: bool,
     locked_root: VersionedStateRoot,
     authority_entry: DirectoryEntry,
     authority: TrustedDirectory,
@@ -3015,6 +3017,23 @@ impl WorldWorkReceiptRegistryStorageV1 {
         begin_world_work_receipt_registry_transaction_with_publication(
             &self.inner.root,
             &self.inner.authority_store_id,
+            false,
+            Some(publication),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::execution::agent_runtime::host_session_authority::store) fn begin_service_task_receiver_transaction<
+        'source,
+    >(
+        root: &'source TrustedAuthorityRoot,
+        authority_store_id: &'source str,
+        publication: &crate::execution::agent_runtime::host_session_authority::world_bound_controller::AuthenticatedOrdinaryWorldPublicationV1,
+    ) -> Result<WorldWorkReceiptRegistryTransactionV1<'source>, BootstrapError> {
+        begin_world_work_receipt_registry_transaction_with_publication(
+            root,
+            authority_store_id,
+            true,
             Some(publication),
         )
     }
@@ -4441,19 +4460,51 @@ impl WorldWorkReceiptRegistryTransactionV1<'_> {
                     &self.locked_root, admission, &keys, session, target)
                     .map_err(|_| BootstrapError("ordinary_retained_stop_pending_or_closed: new retained work refused"))?;
                 }
-                self.replace_registry_with_source_guard(bytes, verify)
+                self.replace_registry_with_source_guard(
+                    bytes,
+                    verify,
+                    TrustedDirectory::create_file,
+                )
             },
         )
     }
 
     pub(crate) fn replace_registry(&mut self, bytes: &[u8]) -> Result<(), BootstrapError> {
-        self.replace_registry_with_source_guard(bytes, &|| Ok(()))
+        self.replace_registry_with_source_guard(bytes, &|| Ok(()), TrustedDirectory::create_file)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn replace_registry_for_service_task_receiver(
+        &self,
+        preimage: &[u8],
+        bytes: &[u8],
+        publication: &crate::execution::agent_runtime::host_session_authority::world_bound_controller::AuthenticatedOrdinaryWorldPublicationV1,
+    ) -> Result<(), BootstrapError> {
+        if !self.existing_only {
+            return Err(BootstrapError(
+                "service Task receiver requires existing B1 transaction",
+            ));
+        }
+        self.replace_registry_with_source_guard(
+            bytes,
+            &|| {
+                publication.verify_locked_ordinary_world_publication(&self.locked_root)?;
+                if read_world_work_receipt_registry(&self.agent_hub)?.as_deref() != Some(preimage) {
+                    return Err(BootstrapError(
+                        "B1 Task receiver registry changed during publication",
+                    ));
+                }
+                Ok(())
+            },
+            TrustedDirectory::create_world_work_receipt_registry_temp,
+        )
     }
 
     fn replace_registry_with_source_guard(
         &self,
         bytes: &[u8],
         verify_sources: &dyn Fn() -> Result<(), BootstrapError>,
+        create_temp: impl FnOnce(&TrustedDirectory, &str) -> Result<TrustedFile, TrustedFsError>,
     ) -> Result<(), BootstrapError> {
         use rand::RngCore as _;
 
@@ -4466,9 +4517,7 @@ impl WorldWorkReceiptRegistryTransactionV1<'_> {
             "{WORLD_WORK_RECEIPT_REGISTRY_TEMP_PREFIX}{}{WORLD_WORK_RECEIPT_REGISTRY_TEMP_SUFFIX}",
             nonce(nonce_bytes)
         );
-        let mut temp = self
-            .agent_hub
-            .create_file(&temp_name)
+        let mut temp = create_temp(&self.agent_hub, &temp_name)
             .map_err(|_| BootstrapError("create B1 receipt-registry temp"))?;
         let staged = (|| {
             temp.write_all(bytes)
@@ -4520,7 +4569,7 @@ impl WorldWorkReceiptRegistryTransactionV1<'_> {
 
     fn verify_scope(&self) -> Result<(), BootstrapError> {
         self.verify_named_root_lock_scope()?;
-        let layout = StoreLayout::open(self.root.directory())
+        let layout = open_world_work_receipt_layout(self.root.directory(), self.existing_only)
             .map_err(|_| BootstrapError("open B1 receipt authority layout"))?;
         layout
             .validate_closed_layout()
@@ -4881,6 +4930,7 @@ fn begin_world_work_receipt_registry_transaction<'storage>(
     begin_world_work_receipt_registry_transaction_with_publication(
         root,
         expected_authority_store_id,
+        false,
         #[cfg(target_os = "linux")]
         None,
     )
@@ -4889,6 +4939,7 @@ fn begin_world_work_receipt_registry_transaction<'storage>(
 fn begin_world_work_receipt_registry_transaction_with_publication<'storage>(
     root: &'storage TrustedAuthorityRoot,
     expected_authority_store_id: &'storage str,
+    existing_only: bool,
     #[cfg(target_os = "linux")]
     publication: Option<&crate::execution::agent_runtime::host_session_authority::world_bound_controller::AuthenticatedOrdinaryWorldPublicationV1>,
 ) -> Result<WorldWorkReceiptRegistryTransactionV1<'storage>, BootstrapError> {
@@ -4921,7 +4972,7 @@ fn begin_world_work_receipt_registry_transaction_with_publication<'storage>(
         &root_lock_entry,
     )?;
 
-    let layout = StoreLayout::open(root.directory())
+    let layout = open_world_work_receipt_layout(root.directory(), existing_only)
         .map_err(|_| BootstrapError("open locked B1 receipt authority layout"))?;
     #[cfg(target_os = "linux")]
     if let Some(publication) = publication {
@@ -4933,9 +4984,11 @@ fn begin_world_work_receipt_registry_transaction_with_publication<'storage>(
     layout
         .validate_temps()
         .map_err(|_| BootstrapError("validate B1 receipt authority temps"))?;
-    layout
-        .reconcile_temps()
-        .map_err(|_| BootstrapError("reconcile B1 receipt authority temps"))?;
+    if !existing_only {
+        layout
+            .reconcile_temps()
+            .map_err(|_| BootstrapError("reconcile B1 receipt authority temps"))?;
+    }
     layout
         .validate_closed_layout()
         .map_err(|_| BootstrapError("validate B1 receipt authority layout"))?;
@@ -4965,12 +5018,14 @@ fn begin_world_work_receipt_registry_transaction_with_publication<'storage>(
     {
         return Err(BootstrapError("B1 receipt authority scope mismatch"));
     }
-    match &locked_root {
-        VersionedStateRoot::V1(value) => layout.reconcile_after_preflight(value),
-        VersionedStateRoot::V2(value) => layout.reconcile_after_preflight_v2(value),
-        VersionedStateRoot::V3(value) => layout.reconcile_after_preflight_v3(value),
+    if !existing_only {
+        match &locked_root {
+            VersionedStateRoot::V1(value) => layout.reconcile_after_preflight(value),
+            VersionedStateRoot::V2(value) => layout.reconcile_after_preflight_v2(value),
+            VersionedStateRoot::V3(value) => layout.reconcile_after_preflight_v3(value),
+        }
+        .map_err(|_| BootstrapError("reconcile B1 receipt authority store"))?;
     }
-    .map_err(|_| BootstrapError("reconcile B1 receipt authority store"))?;
     let reconciled = layout
         .read_existing_versioned_without_reconciliation(root.identity())
         .map_err(|_| BootstrapError("revalidate reconciled B1 authority store"))?;
@@ -4987,13 +5042,22 @@ fn begin_world_work_receipt_registry_transaction_with_publication<'storage>(
         &lock_directory,
         &root_lock_entry,
     )?;
-    let (run_entry, run) = open_or_create_world_work_receipt_directory(root.directory(), "run")?;
-    let (agent_hub_entry, agent_hub) =
-        open_or_create_world_work_receipt_directory(&run, "agent-hub")?;
-    reconcile_world_work_receipt_registry_namespace(&agent_hub)?;
+    let open_directory = if existing_only {
+        open_existing_world_work_receipt_directory
+    } else {
+        open_or_create_world_work_receipt_directory
+    };
+    let (run_entry, run) = open_directory(root.directory(), "run")?;
+    let (agent_hub_entry, agent_hub) = open_directory(&run, "agent-hub")?;
+    if existing_only {
+        validate_world_work_receipt_registry_namespace(&agent_hub)?;
+    } else {
+        reconcile_world_work_receipt_registry_namespace(&agent_hub)?;
+    }
     let transaction = WorldWorkReceiptRegistryTransactionV1 {
         root,
         authority_store_id: expected_authority_store_id,
+        existing_only,
         locked_root,
         authority_entry,
         authority,
@@ -5010,6 +5074,17 @@ fn begin_world_work_receipt_registry_transaction_with_publication<'storage>(
     };
     transaction.verify_scope()?;
     Ok(transaction)
+}
+
+fn open_world_work_receipt_layout(
+    root: &TrustedDirectory,
+    existing_only: bool,
+) -> Result<StoreLayout<'_>, StoreError> {
+    if existing_only {
+        StoreLayoutLockScope::open_existing_activated(root)?.finish()
+    } else {
+        StoreLayout::open(root)
+    }
 }
 
 fn begin_world_work_execution_supervisor_transaction<'storage>(

@@ -18,6 +18,7 @@ use world_api::{
 };
 
 const SESSION_METADATA_FILE_NAME: &str = "session.json";
+const REPL_REPLACEMENT_MARKER_PREFIX: &str = "repl replacement ";
 const EXACT_BOUND_WORLD_ADOPTION_TEMP_FILE_NAME: &str =
     ".session.json.exact-bound-world-adoption-v1.tmp";
 
@@ -63,6 +64,7 @@ impl Drop for SharedRootDirOverrideGuard {
 enum SessionWorldOwnerMode {
     #[default]
     Generic,
+    ReplReserved,
     SharedOrchestration,
 }
 
@@ -94,11 +96,15 @@ struct SessionWorldMetadata {
     world_fs_mode: Option<WorldFsMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_restart_reason: Option<String>,
+    /// Preserves REPL overlay custody after exact shared adoption.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    repl_overlay_origin: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SessionWorldOwnership {
     Generic,
+    ReplReserved,
     Shared(SharedWorldBindingSnapshot),
 }
 
@@ -119,6 +125,7 @@ pub struct SessionWorld {
     policy_snapshot_hash: Option<String>,
     exact_adoption_policy_ref_id: Option<String>,
     last_restart_reason: Option<String>,
+    repl_overlay_origin: bool,
     /// Persistent overlay mount for this session (writable or read-only).
     overlay: Option<OverlayFs>,
     overlay_mode: Option<WorldFsMode>,
@@ -240,6 +247,10 @@ impl SessionWorld {
         root_dir: PathBuf,
         world_id: Option<String>,
     ) -> Result<Self> {
+        let reserved = matches!(spec.reuse_mode, world_api::WorldReuseMode::ReplReserved);
+        if reserved && (!spec.reuse_session || world_binding.is_some()) {
+            anyhow::bail!("a reserved REPL World requires persistent storage and no shared owner");
+        }
         let world_id = world_id.unwrap_or_else(|| format!("wld_{}", uuid::Uuid::now_v7()));
         let shared_binding = match world_binding {
             Some(mut binding) => {
@@ -264,15 +275,120 @@ impl SessionWorld {
             policy_snapshot_hash: None,
             exact_adoption_policy_ref_id: None,
             last_restart_reason,
+            repl_overlay_origin: reserved,
             overlay: None,
             overlay_mode: None,
         };
 
-        world.setup()?;
-        if world.should_persist_metadata() {
-            world.persist_metadata()?;
+        if reserved {
+            world.start_repl_reservation(|| Ok(()))?;
+        } else {
+            world.setup()?;
+            if world.should_persist_metadata() {
+                world.persist_metadata()?;
+            }
         }
         Ok(world)
+    }
+
+    fn start_repl_reservation(&mut self, before_sync: impl FnOnce() -> Result<()>) -> Result<()> {
+        fs::create_dir_all(&self.root_dir).context("create REPL World root")?;
+        let root = Self::lock_shared_root_for_ownership(&self.root_dir)?;
+        let bound_root = Self::descriptor_directory_path(&root)?;
+        let metadata_dir = Self::metadata_dir(&self.root_dir, &self.id);
+        fs::create_dir(bound_root.join(&self.id)).context("reserve fresh REPL World directory")?;
+        let directory = Self::open_bound_world_directory(&root, &self.id)?;
+        let mut cgroup_created = false;
+        let mut cgroup = None;
+
+        let startup = (|| {
+            self.create_repl_reservation_cgroup()?;
+            cgroup_created = true;
+            let held = fs::File::open(&self.cgroup_path).context("hold fresh REPL World cgroup")?;
+            Self::validate_bound_directory_identity(&self.cgroup_path, &held)?;
+            cgroup = Some(held);
+            self.ensure_cgroup_attach_target()?;
+            self.setup_after_directories()?;
+            Self::validate_bound_directory_identity(&self.root_dir, &root)?;
+            Self::validate_bound_directory_identity(&metadata_dir, &directory)?;
+            self.persist_metadata()?;
+            before_sync()?;
+            Self::validate_bound_directory_identity(&metadata_dir, &directory)?;
+            Self::sync_directory_handle(&directory, &metadata_dir)?;
+            Self::sync_directory_handle(&root, &self.root_dir)
+        })();
+        if let Err(startup_error) = startup {
+            if cgroup_created && cgroup.is_none() {
+                return Err(startup_error.context(format!(
+                    "REPL World {} startup left an unverified cgroup at {}",
+                    self.id,
+                    self.cgroup_path.display()
+                )));
+            }
+            if let Err(cleanup_error) =
+                self.rollback_repl_reservation(&root, &directory, cgroup.as_ref())
+            {
+                return Err(startup_error.context(format!(
+                    "REPL World {} startup rollback unresolved: {cleanup_error:#}",
+                    self.id
+                )));
+            }
+            return Err(startup_error);
+        }
+        Ok(())
+    }
+
+    fn create_repl_reservation_cgroup(&mut self) -> Result<()> {
+        let create = |path: &Path| -> std::io::Result<()> {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::create_dir(path)
+        };
+        match create(&self.cgroup_path) {
+            Ok(()) => {}
+            Err(err)
+                if current_uid() != 0
+                    && matches!(
+                        err.kind(),
+                        std::io::ErrorKind::PermissionDenied
+                            | std::io::ErrorKind::ReadOnlyFilesystem
+                    ) =>
+            {
+                self.cgroup_path = self.fallback_cgroup_path();
+                create(&self.cgroup_path).context("reserve fresh fallback REPL World cgroup")?;
+            }
+            Err(err) => return Err(err).context("reserve fresh REPL World cgroup"),
+        }
+        Ok(())
+    }
+
+    fn rollback_repl_reservation(
+        &self,
+        root: &fs::File,
+        directory: &fs::File,
+        cgroup: Option<&fs::File>,
+    ) -> Result<()> {
+        Self::validate_bound_directory_identity(&self.root_dir, root)?;
+        let metadata_dir = Self::metadata_dir(&self.root_dir, &self.id);
+        Self::validate_bound_directory_identity(&metadata_dir, directory)?;
+        let durable_dir = Self::descriptor_directory_path(directory)?;
+        let mut marker_present = false;
+        for entry in fs::read_dir(&durable_dir)? {
+            let entry = entry?;
+            if entry.file_name() != SESSION_METADATA_FILE_NAME || !entry.file_type()?.is_file() {
+                anyhow::bail!("REPL World startup directory contains unverified evidence");
+            }
+            if Self::read_canonical_metadata(&entry.path())? != self.to_metadata()? {
+                anyhow::bail!("REPL World startup marker does not match the reserved producer");
+            }
+            marker_present = true;
+        }
+        if let Some(cgroup) = cgroup {
+            Self::validate_bound_directory_identity(&self.cgroup_path, cgroup)?;
+            self.remove_repl_reservation_cgroup()?;
+        }
+        self.remove_repl_reservation_directory(root, directory, marker_present)
     }
 
     /// Determine whether this world can be reused for the requested spec.
@@ -284,7 +400,16 @@ impl SessionWorld {
     }
 
     pub(crate) fn is_generic_reusable_with(&self, spec: &WorldSpec) -> bool {
-        self.shared_binding.is_none() && self.compatible_with(spec)
+        self.shared_binding.is_none()
+            && matches!(
+                self.spec.reuse_mode,
+                world_api::WorldReuseMode::GenericCompatible
+            )
+            && matches!(
+                spec.reuse_mode,
+                world_api::WorldReuseMode::GenericCompatible
+            )
+            && self.compatible_with(spec)
     }
 
     pub(crate) fn is_shared_owner_reusable_with(
@@ -299,7 +424,14 @@ impl SessionWorld {
             })
     }
 
-    pub(crate) fn shared_binding(&self) -> Option<SharedWorldBindingSnapshot> {
+    /// Observe the shared binding of this exact held World.
+    ///
+    /// ```no_run
+    /// # fn observe(world: &world::session::SessionWorld) {
+    /// let _binding = world.shared_binding();
+    /// # }
+    /// ```
+    pub fn shared_binding(&self) -> Option<SharedWorldBindingSnapshot> {
         self.shared_binding.clone()
     }
 
@@ -345,7 +477,13 @@ impl SessionWorld {
         root_dir: &Path,
         spec: &WorldSpec,
     ) -> Result<Option<Self>> {
-        if !spec.reuse_session || !root_dir.is_dir() {
+        if !spec.reuse_session
+            || !matches!(
+                spec.reuse_mode,
+                world_api::WorldReuseMode::GenericCompatible
+            )
+            || !root_dir.is_dir()
+        {
             return Ok(None);
         }
 
@@ -378,6 +516,9 @@ impl SessionWorld {
         }
         let shared_binding = match Self::ownership_from_metadata(&metadata)? {
             SessionWorldOwnership::Generic => None,
+            SessionWorldOwnership::ReplReserved => {
+                anyhow::bail!("a reserved REPL World requires its live persistent producer");
+            }
             SessionWorldOwnership::Shared(binding) => Some(binding),
         };
         let world = Self::from_metadata(root_dir, spec, metadata, shared_binding);
@@ -554,8 +695,40 @@ impl SessionWorld {
                 })?;
                 Ok(Some(world))
             }
-            SessionWorldOwnership::Shared(_) => Ok(None),
+            SessionWorldOwnership::ReplReserved | SessionWorldOwnership::Shared(_) => Ok(None),
         }
+    }
+
+    pub(crate) fn has_authoritative_repl_replacement(
+        root_dir: &Path,
+        orchestration_session_id: &str,
+    ) -> Result<bool> {
+        let Some(entries) = read_session_root_dir(root_dir)? else {
+            return Ok(false);
+        };
+        for entry in entries {
+            let metadata_path = entry?.path().join(SESSION_METADATA_FILE_NAME);
+            if !Self::is_real_file(&metadata_path) {
+                continue;
+            }
+            let Ok(metadata) = Self::read_metadata(&metadata_path) else {
+                continue;
+            };
+            if metadata.orchestration_session_id.as_deref() == Some(orchestration_session_id)
+                && Self::has_repl_replacement_marker(&metadata)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn has_repl_replacement_marker(metadata: &SessionWorldMetadata) -> bool {
+        metadata.repl_overlay_origin
+            && metadata
+                .last_restart_reason
+                .as_deref()
+                .is_some_and(|reason| reason.starts_with(REPL_REPLACEMENT_MARKER_PREFIX))
     }
 
     fn recover_shared_from_metadata_path(
@@ -565,14 +738,14 @@ impl SessionWorld {
         owner_spec: &SharedWorldOwnerSpec,
     ) -> Result<Option<Self>> {
         let metadata = Self::read_metadata(metadata_path)?;
-        if !Self::metadata_matches_spec(&metadata, spec) {
-            return Ok(None);
-        }
-        if !Self::metadata_is_usable(&metadata, metadata_path) {
+        if Self::has_repl_replacement_marker(&metadata)
+            || !Self::metadata_matches_spec(&metadata, spec)
+            || !Self::metadata_is_usable(&metadata, metadata_path)
+        {
             return Ok(None);
         }
         match Self::ownership_from_metadata(&metadata)? {
-            SessionWorldOwnership::Generic => Ok(None),
+            SessionWorldOwnership::Generic | SessionWorldOwnership::ReplReserved => Ok(None),
             SessionWorldOwnership::Shared(binding)
                 if binding.orchestration_session_id == owner_spec.orchestration_session_id =>
             {
@@ -678,15 +851,20 @@ impl SessionWorld {
             || metadata.world_generation.is_some()
             || metadata.binding_state.is_some();
         match metadata.owner_mode {
-            SessionWorldOwnerMode::Generic => {
+            SessionWorldOwnerMode::Generic | SessionWorldOwnerMode::ReplReserved => {
                 if owner_fields_present {
-                    Err(anyhow!(
-                        "generic session metadata {} includes shared owner fields",
+                    return Err(anyhow!(
+                        "unowned session metadata {} includes shared owner fields",
                         metadata.world_id
-                    ))
-                } else {
-                    Ok(SessionWorldOwnership::Generic)
+                    ));
                 }
+                Ok(
+                    if metadata.owner_mode == SessionWorldOwnerMode::ReplReserved {
+                        SessionWorldOwnership::ReplReserved
+                    } else {
+                        SessionWorldOwnership::Generic
+                    },
+                )
             }
             SessionWorldOwnerMode::SharedOrchestration => {
                 let orchestration_session_id = metadata
@@ -743,6 +921,8 @@ impl SessionWorld {
             policy_snapshot_hash: metadata.policy_snapshot_hash,
             exact_adoption_policy_ref_id: metadata.exact_adoption_policy_ref_id,
             last_restart_reason: metadata.last_restart_reason,
+            repl_overlay_origin: metadata.repl_overlay_origin
+                || metadata.owner_mode == SessionWorldOwnerMode::ReplReserved,
             overlay: None,
             overlay_mode: None,
         }
@@ -772,12 +952,24 @@ impl SessionWorld {
                     Some(binding.world_generation),
                     Some(binding.binding_state.clone()),
                 ),
-                None => (SessionWorldOwnerMode::Generic, None, None, None),
+                None => {
+                    let mode = if matches!(
+                        self.spec.reuse_mode,
+                        world_api::WorldReuseMode::ReplReserved
+                    ) {
+                        SessionWorldOwnerMode::ReplReserved
+                    } else {
+                        SessionWorldOwnerMode::Generic
+                    };
+                    (mode, None, None, None)
+                }
             };
         let exact_world_spec_commitment = Self::exact_world_spec_commitment(&self.spec).ok();
         if self.exact_adoption_policy_ref_id.is_some() && exact_world_spec_commitment.is_none() {
             anyhow::bail!("exact adopted world physical spec can no longer be proven");
         }
+        let repl_overlay_origin =
+            self.repl_overlay_origin && owner_mode != SessionWorldOwnerMode::ReplReserved;
         Ok(SessionWorldMetadata {
             world_id: self.id.clone(),
             project_dir: self.project_dir.clone(),
@@ -795,6 +987,7 @@ impl SessionWorld {
             exact_adoption_policy_ref_id: self.exact_adoption_policy_ref_id.clone(),
             world_fs_mode: Some(self.spec.fs_mode),
             last_restart_reason: self.last_restart_reason.clone(),
+            repl_overlay_origin,
         })
     }
 
@@ -866,6 +1059,256 @@ impl SessionWorld {
         self.adopt_exact_bound_world_ownership_impl(adoption, None)
     }
 
+    pub(crate) fn adopt_repl_reserved_world_ownership(
+        &mut self,
+        adoption: &crate::ExactBoundWorldOwnershipAdoptionV1,
+    ) -> Result<()> {
+        if !matches!(
+            self.spec.reuse_mode,
+            world_api::WorldReuseMode::ReplReserved
+        ) && self.shared_binding.is_none()
+        {
+            anyhow::bail!("exact REPL World adoption requires a reserved producer");
+        }
+        self.adopt_exact_bound_world_ownership_unified(
+            adoption,
+            SessionWorldOwnerMode::ReplReserved,
+            |_| false,
+        )
+    }
+
+    pub(crate) fn repl_workspace_world_incarnation(&self) -> &str {
+        &self.custody_incarnation
+    }
+
+    pub(crate) fn verify_live_repl_workspace_world(
+        &self,
+        root: &fs::File,
+        original_spec: &WorldSpec,
+        original_policy_hash: &str,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            matches!(
+                original_spec.reuse_mode,
+                world_api::WorldReuseMode::ReplReserved
+            ) && self.current_spec_exactly_matches_target(original_spec),
+            "live REPL World physical spec changed"
+        );
+        match (&self.spec.reuse_mode, &self.shared_binding) {
+            (world_api::WorldReuseMode::ReplReserved, None) => {}
+            (world_api::WorldReuseMode::SharedOrchestration(owner), Some(binding))
+                if binding.binding_state == SharedWorldBindingState::Active
+                    && binding.world_id == self.id
+                    && binding.orchestration_session_id == owner.orchestration_session_id
+                    && self.policy_snapshot_hash.as_deref() == Some(original_policy_hash)
+                    && self.exact_adoption_policy_ref_id.is_some() => {}
+            _ => anyhow::bail!("live REPL World changed ownership or policy"),
+        }
+        Self::validate_bound_directory_identity(&self.root_dir, root)?;
+        let directory = Self::open_bound_world_directory(root, &self.id)?;
+        let metadata_dir = Self::metadata_dir(&self.root_dir, &self.id);
+        Self::validate_bound_directory_identity(&metadata_dir, &directory)?;
+        let durable_dir = Self::descriptor_directory_path(&directory)?;
+        let metadata_path = durable_dir.join(SESSION_METADATA_FILE_NAME);
+        Self::reject_unrecognized_metadata_temps(&durable_dir)?;
+        match fs::symlink_metadata(durable_dir.join(EXACT_BOUND_WORLD_ADOPTION_TEMP_FILE_NAME)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => anyhow::bail!("live REPL World has unresolved ownership publication"),
+        }
+        anyhow::ensure!(
+            Self::is_real_file(&metadata_path)
+                && Self::read_canonical_metadata(&metadata_path)? == self.to_metadata()?,
+            "live REPL World durable metadata changed"
+        );
+        Self::validate_bound_directory_identity(&metadata_dir, &directory)?;
+        Self::validate_bound_directory_identity(&self.root_dir, root)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn retire_repl_world_for_replacement(
+        &mut self,
+        replacement: &crate::ExactLiveReplWorldReplacementV1<'_>,
+        remove_idle_cgroup: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let root = Self::lock_shared_root_for_ownership(&self.root_dir)?;
+        self.verify_live_repl_workspace_world(
+            &root,
+            replacement.previous_spec,
+            replacement.previous_policy_hash,
+        )?;
+        anyhow::ensure!(
+            self.shared_binding.as_ref().is_some_and(|binding| {
+                binding.orchestration_session_id == replacement.orchestration_session_id
+                    && binding.world_id == replacement.previous_world_id
+                    && binding.world_generation == replacement.previous_world_generation
+                    && binding.binding_state == SharedWorldBindingState::Active
+            }),
+            "REPL World replacement old shared binding changed"
+        );
+        anyhow::ensure!(
+            !self.spec.isolate_network
+                && self.net_namespace.is_none()
+                && self.network_filter.is_none(),
+            "REPL World replacement cannot verify the old isolated network cleanup"
+        );
+        let absent_netns = Path::new("/var/run/netns").join(format!("substrate-{}", self.id));
+        anyhow::ensure!(
+            matches!(
+                fs::symlink_metadata(&absent_netns),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            ),
+            "REPL World replacement could not verify old network namespace absence"
+        );
+        anyhow::ensure!(
+            self.repl_reservation_upper_is_empty()?,
+            "REPL World replacement requires an empty old overlay upper"
+        );
+        let directory = Self::open_bound_world_directory(&root, &self.id)?;
+        let directory_path = Self::metadata_dir(&self.root_dir, &self.id);
+        let marker = format!(
+            "{REPL_REPLACEMENT_MARKER_PREFIX}{} {}",
+            replacement.operation_id, replacement.next_world_id
+        );
+        self.set_shared_binding_state(SharedWorldBindingState::Replacing, Some(marker.clone()))?;
+        Self::sync_directory_handle(&directory, &directory_path)?;
+        remove_idle_cgroup()?;
+        anyhow::ensure!(
+            matches!(
+                fs::symlink_metadata(&self.cgroup_path),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            ),
+            "REPL World replacement did not retire the old kernel cgroup"
+        );
+        anyhow::ensure!(
+            self.repl_reservation_upper_is_empty()?,
+            "old REPL World overlay changed during writer retirement"
+        );
+        self.clear_pending_diff()?;
+        self.set_shared_binding_state(SharedWorldBindingState::Replaced, Some(marker))?;
+        Self::validate_bound_directory_identity(&directory_path, &directory)?;
+        Self::sync_directory_handle(&directory, &directory_path)?;
+        Self::validate_bound_directory_identity(&self.root_dir, &root)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn reserve_repl_replacement_in_root(
+        root: PathBuf,
+        spec: WorldSpec,
+        world_id: String,
+    ) -> Result<Self> {
+        Self::ensure_started_with_binding_at_root(spec, None, None, root, Some(world_id))
+    }
+
+    pub(crate) fn release_unadopted_repl_reservation(&mut self) -> Result<bool> {
+        if !matches!(
+            self.spec.reuse_mode,
+            world_api::WorldReuseMode::ReplReserved
+        ) || self.shared_binding.is_some()
+        {
+            return Ok(false);
+        }
+
+        let root = Self::lock_shared_root_for_ownership(&self.root_dir)?;
+        let directory = Self::open_bound_world_directory(&root, &self.id)?;
+        let metadata_dir = Self::metadata_dir(&self.root_dir, &self.id);
+        let durable_dir = Self::descriptor_directory_path(&directory)?;
+        let metadata_path = durable_dir.join(SESSION_METADATA_FILE_NAME);
+        Self::validate_bound_directory_identity(&self.root_dir, &root)?;
+        Self::validate_bound_directory_identity(&metadata_dir, &directory)?;
+        if !Self::is_real_file(&metadata_path) {
+            anyhow::bail!("durable REPL World reservation metadata is missing");
+        }
+        let current = Self::read_canonical_metadata(&metadata_path)?;
+        match Self::ownership_from_metadata(&current)? {
+            SessionWorldOwnership::Shared(_) => return Ok(false),
+            SessionWorldOwnership::ReplReserved
+                if current.world_id == self.id
+                    && current.project_dir == self.project_dir
+                    && current.cgroup_path == self.cgroup_path
+                    && current.started_at_unix_millis
+                        == self.to_metadata()?.started_at_unix_millis => {}
+            _ => anyhow::bail!(
+                "durable REPL World reservation no longer matches the cached producer"
+            ),
+        }
+        Self::reject_unrecognized_metadata_temps(&durable_dir)?;
+        match fs::symlink_metadata(durable_dir.join(EXACT_BOUND_WORLD_ADOPTION_TEMP_FILE_NAME)) {
+            Ok(_) => return Ok(false),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err).context("failed to inspect REPL World adoption evidence"),
+        }
+
+        if !self.repl_reservation_upper_is_empty()? {
+            return Ok(false);
+        }
+        // A kernel cgroup cannot be removed while it still contains workers.
+        // Do this before deleting the overlay, and check the upper again.
+        self.remove_repl_reservation_cgroup()?;
+        if !self.repl_reservation_upper_is_empty()? {
+            return Ok(false);
+        }
+        self.clear_pending_diff()?;
+        self.remove_repl_reservation_directory(&root, &directory, true)?;
+        Ok(true)
+    }
+
+    fn repl_reservation_upper_is_empty(&self) -> Result<bool> {
+        let Some(overlay) = &self.overlay else {
+            return Ok(true);
+        };
+        let upper = overlay.upper_dir_path();
+        match fs::symlink_metadata(upper) {
+            Ok(metadata) if metadata.is_dir() => {}
+            _ => anyhow::bail!("REPL World overlay upper directory cannot be verified"),
+        }
+        // The user-facing diff elides some upper-directory entries. Any
+        // physical entry could represent pending user data or metadata.
+        fs::read_dir(upper)
+            .and_then(|mut entries| entries.next().transpose())
+            .map(|first| first.is_none())
+            .context("failed to inspect REPL World overlay before release")
+    }
+
+    fn remove_repl_reservation_cgroup(&self) -> Result<()> {
+        if !self.cgroup_path.starts_with(Path::new("/sys/fs/cgroup")) {
+            match fs::remove_file(self.cgroup_path.join("cgroup.procs")) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(err).context("failed to remove REPL World cgroup surrogate")
+                }
+            }
+        }
+        match fs::remove_dir(&self.cgroup_path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err).context("failed to remove REPL World cgroup"),
+        }
+    }
+
+    fn remove_repl_reservation_directory(
+        &self,
+        root: &fs::File,
+        directory: &fs::File,
+        marker_present: bool,
+    ) -> Result<()> {
+        let metadata_dir = Self::metadata_dir(&self.root_dir, &self.id);
+        Self::validate_bound_directory_identity(&metadata_dir, directory)?;
+        if marker_present {
+            let durable_dir = Self::descriptor_directory_path(directory)?;
+            Self::unlink_metadata_at(
+                directory,
+                SESSION_METADATA_FILE_NAME,
+                &durable_dir.join(SESSION_METADATA_FILE_NAME),
+            )?;
+            Self::sync_directory_handle(directory, &durable_dir)?;
+        }
+        let bound_root = Self::descriptor_directory_path(root)?;
+        fs::remove_dir(bound_root.join(&self.id))
+            .context("failed to remove REPL World directory")?;
+        Self::sync_directory_handle(root, &bound_root)
+    }
+
     #[cfg(test)]
     fn adopt_exact_bound_world_ownership_with_fault(
         &mut self,
@@ -880,12 +1323,17 @@ impl SessionWorld {
         adoption: &crate::ExactBoundWorldOwnershipAdoptionV1,
         fault: Option<ExactBoundWorldAdoptionPublicationPoint>,
     ) -> Result<()> {
-        self.adopt_exact_bound_world_ownership_unified(adoption, |point| fault == Some(point))
+        self.adopt_exact_bound_world_ownership_unified(
+            adoption,
+            SessionWorldOwnerMode::Generic,
+            |point| fault == Some(point),
+        )
     }
 
     fn adopt_exact_bound_world_ownership_unified<F>(
         &mut self,
         adoption: &crate::ExactBoundWorldOwnershipAdoptionV1,
+        expected_unowned_mode: SessionWorldOwnerMode,
         mut should_fail: F,
     ) -> Result<()>
     where
@@ -920,10 +1368,15 @@ impl SessionWorld {
         let durable_temp_path =
             durable_metadata_dir.join(EXACT_BOUND_WORLD_ADOPTION_TEMP_FILE_NAME);
         Self::reject_unrecognized_metadata_temps(&durable_metadata_dir)?;
-        Self::validate_no_other_shared_owner(&durable_root_path, adoption)?;
+        Self::validate_no_other_shared_owner(
+            &durable_root_path,
+            adoption,
+            expected_unowned_mode == SessionWorldOwnerMode::ReplReserved,
+        )?;
 
         let current = Self::read_canonical_metadata(&durable_metadata_path)?;
-        let desired = Self::exact_bound_world_adoption_metadata(&current, adoption)?;
+        let desired =
+            Self::exact_bound_world_adoption_metadata(&current, adoption, &expected_unowned_mode)?;
         if current != desired || durable_temp_path.exists() {
             self.advance_custody_revision()?;
         }
@@ -982,8 +1435,11 @@ impl SessionWorld {
                         self.apply_exact_adopted_metadata(adoption, desired)?;
                         return Ok(());
                     }
-                    let expected_from_final =
-                        Self::exact_bound_world_adoption_metadata(&final_metadata, adoption)?;
+                    let expected_from_final = Self::exact_bound_world_adoption_metadata(
+                        &final_metadata,
+                        adoption,
+                        &expected_unowned_mode,
+                    )?;
                     if expected_from_final != temp_metadata {
                         anyhow::bail!("conflicting exact bound-world adoption temp/final evidence");
                     }
@@ -1019,7 +1475,8 @@ impl SessionWorld {
         }
 
         let current = Self::read_canonical_metadata(&durable_metadata_path)?;
-        let desired = Self::exact_bound_world_adoption_metadata(&current, adoption)?;
+        let desired =
+            Self::exact_bound_world_adoption_metadata(&current, adoption, &expected_unowned_mode)?;
         if current == desired {
             if should_fail(ExactBoundWorldAdoptionPublicationPoint::BeforeExactFinalFileSync) {
                 anyhow::bail!("injected adoption publication crash before exact final fsync");
@@ -1085,6 +1542,7 @@ impl SessionWorld {
     fn exact_bound_world_adoption_metadata(
         current: &SessionWorldMetadata,
         adoption: &crate::ExactBoundWorldOwnershipAdoptionV1,
+        expected_unowned_mode: &SessionWorldOwnerMode,
     ) -> Result<SessionWorldMetadata> {
         if current.world_id != adoption.world_id
             || !Self::metadata_exactly_matches_physical_spec(current, &adoption.target_spec)
@@ -1093,9 +1551,12 @@ impl SessionWorld {
         }
 
         match Self::ownership_from_metadata(current)? {
-            SessionWorldOwnership::Generic => {
+            SessionWorldOwnership::Generic | SessionWorldOwnership::ReplReserved => {
+                if &current.owner_mode != expected_unowned_mode {
+                    anyhow::bail!("exact bound-world adoption producer mode mismatch");
+                }
                 if current.exact_adoption_policy_ref_id.is_some() {
-                    anyhow::bail!("generic exact bound-world metadata includes adoption policy");
+                    anyhow::bail!("unowned exact bound-world metadata includes adoption policy");
                 }
                 if current
                     .policy_snapshot_hash
@@ -1105,6 +1566,8 @@ impl SessionWorld {
                     anyhow::bail!("exact bound-world adoption policy conflict");
                 }
                 let mut desired = current.clone();
+                desired.repl_overlay_origin |=
+                    current.owner_mode == SessionWorldOwnerMode::ReplReserved;
                 desired.owner_mode = SessionWorldOwnerMode::SharedOrchestration;
                 desired.orchestration_session_id = Some(adoption.orchestration_session_id.clone());
                 desired.world_generation = Some(adoption.world_generation);
@@ -1141,7 +1604,7 @@ impl SessionWorld {
         }
         let binding = match Self::ownership_from_metadata(&metadata)? {
             SessionWorldOwnership::Shared(binding) => binding,
-            SessionWorldOwnership::Generic => {
+            SessionWorldOwnership::Generic | SessionWorldOwnership::ReplReserved => {
                 anyhow::bail!("exact bound-world adoption did not publish shared ownership")
             }
         };
@@ -1149,6 +1612,7 @@ impl SessionWorld {
         self.policy_snapshot_hash = metadata.policy_snapshot_hash;
         self.exact_adoption_policy_ref_id = metadata.exact_adoption_policy_ref_id;
         self.last_restart_reason = metadata.last_restart_reason;
+        self.repl_overlay_origin |= metadata.repl_overlay_origin;
         self.spec = adoption.target_spec.clone();
         Ok(())
     }
@@ -1189,9 +1653,11 @@ impl SessionWorld {
     fn validate_no_other_shared_owner(
         root_dir: &Path,
         adoption: &crate::ExactBoundWorldOwnershipAdoptionV1,
+        allow_repl_replacement: bool,
     ) -> Result<()> {
         let entries = fs::read_dir(root_dir)
             .with_context(|| format!("failed to inspect session root {}", root_dir.display()))?;
+        let mut retired = Vec::new();
         for entry in entries {
             let entry = entry.with_context(|| {
                 format!("failed to inspect session root {}", root_dir.display())
@@ -1217,9 +1683,41 @@ impl SessionWorld {
                     Self::ownership_from_metadata(&metadata)?
                 {
                     if binding.orchestration_session_id == adoption.orchestration_session_id {
-                        anyhow::bail!(
+                        anyhow::ensure!(
+                            allow_repl_replacement
+                                && binding.binding_state == SharedWorldBindingState::Replaced
+                                && Self::has_repl_replacement_marker(&metadata)
+                                && path
+                                    .file_name()
+                                    .is_some_and(|name| name == binding.world_id.as_str())
+                                && matches!(
+                                    fs::symlink_metadata(&metadata.cgroup_path),
+                                    Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                                ),
                             "orchestration session already has a different shared world owner"
                         );
+                        let mut marker_fields = metadata
+                            .last_restart_reason
+                            .as_deref()
+                            .and_then(|reason| reason.strip_prefix(REPL_REPLACEMENT_MARKER_PREFIX))
+                            .unwrap_or_default()
+                            .split(' ');
+                        let operation_id = marker_fields
+                            .next()
+                            .filter(|id| Self::is_canonical_repl_replacement_uuid(id))
+                            .context("invalid retired REPL World replacement operation id")?;
+                        let successor = marker_fields
+                            .next()
+                            .filter(|id| {
+                                id.strip_prefix("wld_")
+                                    .is_some_and(Self::is_canonical_repl_replacement_uuid)
+                            })
+                            .context("invalid retired REPL World successor id")?;
+                        anyhow::ensure!(
+                            marker_fields.next().is_none(),
+                            "invalid retired REPL World replacement marker"
+                        );
+                        retired.push((binding, operation_id.to_owned(), successor.to_owned()));
                     }
                 }
             }
@@ -1239,7 +1737,30 @@ impl SessionWorld {
                 }
             }
         }
+        retired.sort_unstable_by_key(|(binding, _, _)| binding.world_generation);
+        for ((previous, _, successor), (following, _, _)) in
+            retired.iter().zip(retired.iter().skip(1))
+        {
+            anyhow::ensure!(
+                previous.world_generation.checked_add(1) == Some(following.world_generation)
+                    && successor == &following.world_id,
+                "retired REPL World history is incomplete or nonconsecutive"
+            );
+        }
+        if let Some((previous, operation_id, successor)) = retired.last() {
+            anyhow::ensure!(
+                previous.world_generation.checked_add(1) == Some(adoption.world_generation)
+                    && successor == &adoption.world_id
+                    && operation_id == &adoption.adoption_correlation_id,
+                "REPL World adoption differs from the exact retired predecessor"
+            );
+        }
         Ok(())
+    }
+
+    pub(crate) fn is_canonical_repl_replacement_uuid(value: &str) -> bool {
+        uuid::Uuid::parse_str(value)
+            .is_ok_and(|id| id.get_version_num() == 7 && id.to_string() == value)
     }
 
     #[cfg(target_os = "linux")]
@@ -1543,7 +2064,10 @@ impl SessionWorld {
         tracing::info!("world.setup: creating directories");
         self.create_directories()
             .context("create_directories failed")?;
+        self.setup_after_directories()
+    }
 
+    fn setup_after_directories(&mut self) -> Result<()> {
         #[cfg(target_os = "linux")]
         {
             // Lightweight Linux setup for PTY: avoid unsharing/pivoting the current process.
@@ -1952,7 +2476,14 @@ impl SessionWorld {
     }
 
     /// Ensure the overlay is mounted and return the merged root for reuse across entry points.
-    pub(crate) fn ensure_overlay_root(&mut self) -> Result<PathBuf> {
+    ///
+    /// ```no_run
+    /// # fn overlay(world: &mut world::SessionWorld) -> anyhow::Result<()> {
+    /// let merged_root = world.ensure_overlay_root()?;
+    /// # let _ = merged_root;
+    /// # Ok(()) }
+    /// ```
+    pub fn ensure_overlay_root(&mut self) -> Result<PathBuf> {
         self.ensure_overlay_mounted()
     }
 
@@ -1983,7 +2514,11 @@ impl SessionWorld {
     /// Ensure a persistent overlay mount is available for this session and return the merged root.
     fn ensure_overlay_mounted(&mut self) -> Result<PathBuf> {
         if self.overlay.is_none() {
-            self.overlay = Some(OverlayFs::new(&self.id)?);
+            let mut overlay = OverlayFs::new(&self.id)?;
+            if self.repl_overlay_origin {
+                overlay.retain_repl_backing_on_drop();
+            }
+            self.overlay = Some(overlay);
         }
 
         let desired_mode = self.spec.fs_mode;
@@ -2106,7 +2641,10 @@ fn exit_code_from_status(status: ExitStatus) -> i32 {
 impl Drop for SessionWorld {
     fn drop(&mut self) {
         if let Some(ref mut overlay) = self.overlay {
-            let _ = overlay.cleanup();
+            if self.repl_overlay_origin {
+                overlay.retain_repl_backing_on_drop();
+            }
+            let _ = overlay.cleanup_on_drop();
         }
         self.overlay_mode = None;
     }
@@ -2500,9 +3038,139 @@ mod tests {
             policy_snapshot_hash: None,
             exact_adoption_policy_ref_id: None,
             last_restart_reason: None,
+            repl_overlay_origin: false,
             overlay: None,
             overlay_mode: None,
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn repl_start_rolls_back_exact_resources_after_metadata_publication() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut world = test_world(&temp, false);
+        world.spec.reuse_session = true;
+        world.spec.reuse_mode = world_api::WorldReuseMode::ReplReserved;
+        let metadata = SessionWorld::metadata_path(&world.root_dir, &world.id);
+        let cgroup = world.cgroup_path.clone();
+        let error = world
+            .start_repl_reservation(|| {
+                assert!(metadata.is_file());
+                assert!(cgroup.join("cgroup.procs").is_file());
+                anyhow::bail!("injected reserved World directory sync failure")
+            })
+            .unwrap_err();
+
+        assert!(error.to_string().contains("injected reserved World"));
+        assert!(!metadata.parent().unwrap().exists());
+        assert!(!cgroup.exists());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn repl_release_preserves_pending_overlay_data() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut world = test_world(&temp, false);
+        world.id = format!("wld_{}", uuid::Uuid::now_v7());
+        world.spec.reuse_session = true;
+        world.spec.reuse_mode = world_api::WorldReuseMode::ReplReserved;
+        world.repl_overlay_origin = true;
+        world.start_repl_reservation(|| Ok(())).unwrap();
+        let mut overlay = OverlayFs::for_directory(&world.id, temp.path().join("overlay"));
+        overlay.retain_repl_backing_on_drop();
+        let upper = overlay.upper_dir_path().to_path_buf();
+        fs::create_dir_all(&upper).unwrap();
+        let pending = upper.join("unsynchronized");
+        fs::write(&pending, b"preserve this").unwrap();
+        world.overlay = Some(overlay);
+        let metadata = SessionWorld::metadata_path(&world.root_dir, &world.id);
+        let original_metadata = fs::read(&metadata).unwrap();
+
+        assert!(!world.release_unadopted_repl_reservation().unwrap());
+        assert_eq!(fs::read(&pending).unwrap(), b"preserve this");
+        assert_eq!(fs::read(&metadata).unwrap(), original_metadata);
+        assert!(world.cgroup_path.is_dir());
+
+        fs::remove_file(pending).unwrap();
+        assert!(world.release_unadopted_repl_reservation().unwrap());
+        assert!(!metadata.exists());
+        assert!(!upper.exists());
+        assert!(!world.cgroup_path.exists());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn repl_replacement_requires_the_exact_physically_retired_predecessor() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut old = test_world(&temp, false);
+        old.id = format!("wld_{}", uuid::Uuid::now_v7());
+        old.spec.reuse_session = true;
+        let owner = SharedWorldOwnerSpec {
+            orchestration_session_id: "orch-replacement".to_owned(),
+            action: world_api::SharedWorldOwnerAction::AttachOrCreate,
+        };
+        old.spec.reuse_mode = world_api::WorldReuseMode::SharedOrchestration(owner.clone());
+        old.shared_binding = Some(SharedWorldBindingSnapshot {
+            orchestration_session_id: owner.orchestration_session_id.clone(),
+            world_id: old.id.clone(),
+            world_generation: 4,
+            binding_state: SharedWorldBindingState::Active,
+        });
+        let policy = "a".repeat(64);
+        old.policy_snapshot_hash = Some(policy.clone());
+        old.exact_adoption_policy_ref_id = Some("policy-before-replacement".to_owned());
+        old.repl_overlay_origin = true;
+        old.create_directories().unwrap();
+        old.persist_metadata().unwrap();
+        let mut replacement = crate::ExactBoundWorldOwnershipAdoptionV1 {
+            orchestration_session_id: owner.orchestration_session_id.clone(),
+            world_id: format!("wld_{}", uuid::Uuid::now_v7()),
+            world_generation: 5,
+            participant_id: "registered-host".to_owned(),
+            policy_ref_id: "policy-after-replacement".to_owned(),
+            policy_revision: "b".repeat(64),
+            policy_snapshot_hash: "b".repeat(64),
+            target_spec: old.spec.clone(),
+            adoption_correlation_id: uuid::Uuid::now_v7().to_string(),
+        };
+        let marker = format!(
+            "{REPL_REPLACEMENT_MARKER_PREFIX}{} {}",
+            replacement.adoption_correlation_id, replacement.world_id
+        );
+        old.set_shared_binding_state(SharedWorldBindingState::Replacing, Some(marker.clone()))
+            .unwrap();
+        assert!(
+            SessionWorld::recover_shared_active_from_root(&old.root_dir, &old.spec, &owner)
+                .unwrap()
+                .is_none()
+        );
+        assert!(SessionWorld::has_authoritative_repl_replacement(
+            &old.root_dir,
+            &owner.orchestration_session_id,
+        )
+        .unwrap());
+        assert!(
+            SessionWorld::validate_no_other_shared_owner(&old.root_dir, &replacement, true)
+                .is_err()
+        );
+
+        old.set_shared_binding_state(SharedWorldBindingState::Replaced, Some(marker))
+            .unwrap();
+        assert!(
+            SessionWorld::validate_no_other_shared_owner(&old.root_dir, &replacement, true)
+                .is_err()
+        );
+        old.remove_repl_reservation_cgroup().unwrap();
+        SessionWorld::validate_no_other_shared_owner(&old.root_dir, &replacement, true).unwrap();
+        assert!(
+            SessionWorld::validate_no_other_shared_owner(&old.root_dir, &replacement, false)
+                .is_err()
+        );
+        replacement.adoption_correlation_id = uuid::Uuid::now_v7().to_string();
+        assert!(
+            SessionWorld::validate_no_other_shared_owner(&old.root_dir, &replacement, true)
+                .is_err()
+        );
     }
 
     #[test]
@@ -2556,6 +3224,7 @@ mod tests {
             policy_snapshot_hash: None,
             exact_adoption_policy_ref_id: None,
             last_restart_reason: None,
+            repl_overlay_origin: false,
             overlay: None,
             overlay_mode: None,
         };
@@ -2624,6 +3293,7 @@ mod tests {
             policy_snapshot_hash: None,
             exact_adoption_policy_ref_id: None,
             last_restart_reason: None,
+            repl_overlay_origin: false,
             overlay: None,
             overlay_mode: None,
         };
@@ -2714,6 +3384,7 @@ mod tests {
             policy_snapshot_hash: None,
             exact_adoption_policy_ref_id: None,
             last_restart_reason: None,
+            repl_overlay_origin: false,
             overlay: None,
             overlay_mode: None,
         };
@@ -2808,6 +3479,7 @@ mod tests {
             policy_snapshot_hash: None,
             exact_adoption_policy_ref_id: None,
             last_restart_reason: None,
+            repl_overlay_origin: false,
             overlay: None,
             overlay_mode: None,
         };
@@ -2913,6 +3585,7 @@ mod tests {
             policy_snapshot_hash: None,
             exact_adoption_policy_ref_id: None,
             last_restart_reason: None,
+            repl_overlay_origin: false,
             overlay: None,
             overlay_mode: None,
         };
@@ -3003,6 +3676,7 @@ mod tests {
             policy_snapshot_hash: None,
             exact_adoption_policy_ref_id: None,
             last_restart_reason: Some("restart".into()),
+            repl_overlay_origin: false,
             overlay: None,
             overlay_mode: None,
         };
@@ -3067,6 +3741,7 @@ mod tests {
             policy_snapshot_hash: None,
             exact_adoption_policy_ref_id: None,
             last_restart_reason: Some("restart".into()),
+            repl_overlay_origin: false,
             overlay: None,
             overlay_mode: None,
         };
@@ -3093,6 +3768,7 @@ mod tests {
             policy_snapshot_hash: None,
             exact_adoption_policy_ref_id: None,
             last_restart_reason: Some("restart".into()),
+            repl_overlay_origin: false,
             overlay: None,
             overlay_mode: None,
         };
@@ -3139,6 +3815,7 @@ mod tests {
             exact_adoption_policy_ref_id: None,
             world_fs_mode: None,
             last_restart_reason: None,
+            repl_overlay_origin: false,
         };
         std::fs::write(
             stale_dir.join(SESSION_METADATA_FILE_NAME),
@@ -3242,6 +3919,7 @@ mod tests {
             exact_adoption_policy_ref_id: None,
             world_fs_mode: Some(WorldFsMode::Writable),
             last_restart_reason: Some("restart".into()),
+            repl_overlay_origin: false,
         };
         std::fs::write(
             metadata_dir.join(SESSION_METADATA_FILE_NAME),
@@ -3301,6 +3979,7 @@ mod tests {
             exact_adoption_policy_ref_id: None,
             world_fs_mode: Some(WorldFsMode::Writable),
             last_restart_reason: None,
+            repl_overlay_origin: false,
         };
         std::fs::write(
             metadata_dir.join(SESSION_METADATA_FILE_NAME),
@@ -3385,6 +4064,7 @@ mod tests {
             policy_snapshot_hash: None,
             exact_adoption_policy_ref_id: None,
             last_restart_reason: None,
+            repl_overlay_origin: false,
             overlay: None,
             overlay_mode: None,
         };
@@ -3441,6 +4121,7 @@ mod tests {
             policy_snapshot_hash: None,
             exact_adoption_policy_ref_id: None,
             last_restart_reason: None,
+            repl_overlay_origin: false,
             overlay: None,
             overlay_mode: None,
         };
@@ -3606,6 +4287,67 @@ mod tests {
             adoption_correlation_id: "adopt_corr_no_prompt_marker".into(),
         };
         (world, adoption)
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn repl_origin_preserves_overlay_on_drop_before_and_after_adoption() {
+        for adopt in [false, true] {
+            let temp = tempdir().unwrap();
+            let (mut world, adoption) = exact_bound_world_adoption_fixture(&temp);
+            let metadata = SessionWorld::metadata_path(&world.root_dir, &world.id);
+            let root = world.root_dir.clone();
+            assert!(!fs::read_to_string(&metadata)
+                .unwrap()
+                .contains("repl_overlay_origin"));
+
+            world.spec.reuse_mode = world_api::WorldReuseMode::ReplReserved;
+            world.persist_metadata().unwrap();
+            let reservation = SessionWorld::read_canonical_metadata(&metadata).unwrap();
+            let mut world = SessionWorld::from_metadata(&root, &world.spec, reservation, None);
+            let overlay_dir = temp.path().join("overlay");
+            let overlay = OverlayFs::for_directory(&world.id, overlay_dir.clone());
+            let pending = overlay.upper_dir_path().join("pending.txt");
+            let work_file = overlay_dir.join("work").join("held");
+            fs::create_dir_all(pending.parent().unwrap()).unwrap();
+            fs::create_dir_all(work_file.parent().unwrap()).unwrap();
+            fs::write(&pending, b"user changes").unwrap();
+            fs::write(&work_file, b"work metadata").unwrap();
+            world.overlay = Some(overlay);
+
+            if adopt {
+                world
+                    .adopt_repl_reserved_world_ownership(&adoption)
+                    .unwrap();
+                let adopted_metadata = fs::read(&metadata).unwrap();
+                assert!(
+                    SessionWorld::read_canonical_metadata(&metadata)
+                        .unwrap()
+                        .repl_overlay_origin
+                );
+                world
+                    .adopt_repl_reserved_world_ownership(&adoption)
+                    .unwrap();
+                assert_eq!(fs::read(&metadata).unwrap(), adopted_metadata);
+            }
+            drop(world);
+            assert_eq!(fs::read(&pending).unwrap(), b"user changes");
+            assert_eq!(fs::read(&work_file).unwrap(), b"work metadata");
+
+            if adopt {
+                let mut recovered = SessionWorld::recover_exact_bound_world_from_root(
+                    &root,
+                    &adoption.target_spec,
+                    &adoption.world_id,
+                )
+                .unwrap()
+                .unwrap();
+                recovered.overlay = Some(OverlayFs::for_directory(&recovered.id, overlay_dir));
+                drop(recovered);
+                assert_eq!(fs::read(&pending).unwrap(), b"user changes");
+                assert_eq!(fs::read(&work_file).unwrap(), b"work metadata");
+            }
+        }
     }
 
     #[test]
@@ -3961,15 +4703,19 @@ mod tests {
             let mut replaced = false;
 
             let error = world
-                .adopt_exact_bound_world_ownership_unified(&adoption, |point| {
-                    if point == replacement_point && !replaced {
-                        std::fs::rename(&metadata_dir, &displaced).unwrap();
-                        std::fs::create_dir(&metadata_dir).unwrap();
-                        std::fs::write(&metadata_path, &original).unwrap();
-                        replaced = true;
-                    }
-                    false
-                })
+                .adopt_exact_bound_world_ownership_unified(
+                    &adoption,
+                    SessionWorldOwnerMode::Generic,
+                    |point| {
+                        if point == replacement_point && !replaced {
+                            std::fs::rename(&metadata_dir, &displaced).unwrap();
+                            std::fs::create_dir(&metadata_dir).unwrap();
+                            std::fs::write(&metadata_path, &original).unwrap();
+                            replaced = true;
+                        }
+                        false
+                    },
+                )
                 .expect_err("directory replacement must prevent successful adoption");
 
             assert!(error
@@ -3999,17 +4745,22 @@ mod tests {
         let mut replaced = false;
 
         let error = world
-            .adopt_exact_bound_world_ownership_unified(&adoption, |point| {
-                if point == ExactBoundWorldAdoptionPublicationPoint::AfterTrustedDirectoryBinding
-                    && !replaced
-                {
-                    std::fs::rename(&original_root, &displaced_root).unwrap();
-                    std::fs::create_dir_all(replacement_metadata.parent().unwrap()).unwrap();
-                    std::fs::write(&replacement_metadata, &original_metadata).unwrap();
-                    replaced = true;
-                }
-                false
-            })
+            .adopt_exact_bound_world_ownership_unified(
+                &adoption,
+                SessionWorldOwnerMode::Generic,
+                |point| {
+                    if point
+                        == ExactBoundWorldAdoptionPublicationPoint::AfterTrustedDirectoryBinding
+                        && !replaced
+                    {
+                        std::fs::rename(&original_root, &displaced_root).unwrap();
+                        std::fs::create_dir_all(replacement_metadata.parent().unwrap()).unwrap();
+                        std::fs::write(&replacement_metadata, &original_metadata).unwrap();
+                        replaced = true;
+                    }
+                    false
+                },
+            )
             .expect_err("root replacement must prevent successful adoption");
 
         assert!(error
@@ -4041,9 +4792,12 @@ mod tests {
         let current = SessionWorld::read_metadata(&metadata_path).unwrap();
         let mut conflicting_adoption = adoption.clone();
         conflicting_adoption.world_generation += 1;
-        let conflicting_temp =
-            SessionWorld::exact_bound_world_adoption_metadata(&current, &conflicting_adoption)
-                .expect_err("already-adopted ownership must reject conflicting projection");
+        let conflicting_temp = SessionWorld::exact_bound_world_adoption_metadata(
+            &current,
+            &conflicting_adoption,
+            &SessionWorldOwnerMode::Generic,
+        )
+        .expect_err("already-adopted ownership must reject conflicting projection");
         assert!(conflicting_temp.to_string().contains("ownership conflict"));
 
         let mut forged_temp = current;
@@ -4079,8 +4833,12 @@ mod tests {
 
         std::fs::remove_file(&ambiguous_temp).unwrap();
         let current = SessionWorld::read_metadata(&metadata_path).unwrap();
-        let desired = SessionWorld::exact_bound_world_adoption_metadata(&current, &adoption)
-            .expect("desired metadata");
+        let desired = SessionWorld::exact_bound_world_adoption_metadata(
+            &current,
+            &adoption,
+            &SessionWorldOwnerMode::Generic,
+        )
+        .expect("desired metadata");
         let mut unknown_temp = serde_json::to_value(&desired).unwrap();
         unknown_temp["request_marker"] = serde_json::json!("REQUEST_MUST_NOT_PERSIST");
         let unknown_temp_bytes = serde_json::to_vec_pretty(&unknown_temp).unwrap();
@@ -4249,16 +5007,21 @@ mod tests {
         let mut replaced = false;
 
         let error = world
-            .adopt_exact_bound_world_ownership_unified(&adoption, |point| {
-                if point == ExactBoundWorldAdoptionPublicationPoint::AfterRenameBeforeDirectorySync
-                    && !replaced
-                {
-                    std::fs::rename(&project_dir, &displaced).unwrap();
-                    std::fs::create_dir(&project_dir).unwrap();
-                    replaced = true;
-                }
-                false
-            })
+            .adopt_exact_bound_world_ownership_unified(
+                &adoption,
+                SessionWorldOwnerMode::Generic,
+                |point| {
+                    if point
+                        == ExactBoundWorldAdoptionPublicationPoint::AfterRenameBeforeDirectorySync
+                        && !replaced
+                    {
+                        std::fs::rename(&project_dir, &displaced).unwrap();
+                        std::fs::create_dir(&project_dir).unwrap();
+                        replaced = true;
+                    }
+                    false
+                },
+            )
             .expect_err("project identity replacement must prevent successful adoption");
 
         assert!(error

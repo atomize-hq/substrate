@@ -5049,6 +5049,103 @@ fn mixed_start_continuation_and_r0_ancestry_resolves_every_exact_revision() {
         .unwrap();
     assert_eq!(revision_3.authority.authority_revision, 3);
 
+    // An independent Start in the same store must authenticate the existing
+    // registration graph while publishing its own no-replay and continuation.
+    let before_second_start = authority.read_a12b_root().unwrap();
+    let mut second = request.clone();
+    second.intent_id = "intent-second-start".into();
+    second.issuer_request_id = "request-second-start".into();
+    second.orchestration_session_id = "session-second-start".into();
+    second.shell_trace_session_id = "trace-second-start".into();
+    second.target_authoritative_participant_id = "participant-second-start".into();
+    second.target_participant_lease_token = b"lease-second-start".to_vec();
+    second.run_id = "run-second-start".into();
+    second.resulting_authoritative_lineage =
+        vec![second.target_authoritative_participant_id.clone()];
+    second.world_binding.as_mut().unwrap().world_id = "wld_second_start".into();
+    let application = issue_and_claim_start(&authority, &second);
+    let TransitionApplicationOutcomeV1::Applied(applied) = authority
+        .apply_start_at(&application, timestamp("2026-07-14T12:01:10.000000000Z"))
+        .unwrap()
+    else {
+        panic!("second Start must commit independently");
+    };
+    let HostSessionTransitionIntentStateV2::Applied {
+        application_result_ref,
+        ..
+    } = applied.state
+    else {
+        panic!("second Start must retain its application result");
+    };
+    let second_registration = EstablishStartContinuationRequestV1 {
+        start_transaction_id: "stx_second_start".into(),
+        request_key_sha256: "e".repeat(64),
+        orchestration_session_id: second.orchestration_session_id.clone(),
+        intent_id: second.intent_id.clone(),
+        issuer_request_id: second.issuer_request_id.clone(),
+        payload_commitment: applied.payload_commitment,
+        application_result_ref,
+        run_id: second.run_id.clone(),
+        authoritative_participant_id: second.target_authoritative_participant_id.clone(),
+        exchange_id: "exchange-second-start".into(),
+        internal_uaa_session_id: "uaa-session-second-start".into(),
+        ..registration.clone()
+    };
+    let second_transaction = StartTransactionRecordV1 {
+        transaction_id: second_registration.start_transaction_id.clone(),
+        request_key_sha256: second_registration.request_key_sha256.clone(),
+        orchestration_session_id: second.orchestration_session_id,
+        shell_trace_session_id: second.shell_trace_session_id,
+        authoritative_participant_id: second_registration.authoritative_participant_id.clone(),
+        world_id: second.world_binding.map(|world| world.world_id),
+        start_intent_id: second_registration.intent_id.clone(),
+        start_issuer_request_id: second_registration.issuer_request_id.clone(),
+        start_payload_commitment: second_registration.payload_commitment.clone(),
+        start_application_result_ref: second_registration.application_result_ref.clone(),
+        start_run_id: second_registration.run_id.clone(),
+        state: StartTransactionStateV1::PromptNotSubmitted,
+        updated_at: before_second_start.start_transaction_map[&registration.start_transaction_id]
+            .created_at
+            .clone(),
+        ..before_second_start.start_transaction_map[&registration.start_transaction_id].clone()
+    };
+    assert!(matches!(
+        authority
+            .begin_start_transaction(&second_transaction)
+            .unwrap(),
+        StartTransactionBeginOutcomeV1::Applied(_)
+    ));
+    let barrier = timestamp("2026-07-14T12:01:15.000000000Z");
+    let set_barrier = |at| {
+        authority.mark_start_prompt_submission_no_replay_barrier(
+            &second_transaction.transaction_id,
+            &second_transaction.request_key_sha256,
+            at,
+        )
+    };
+    let first_barrier = set_barrier(barrier.clone()).unwrap();
+    assert_eq!(set_barrier(barrier).unwrap(), first_barrier);
+    assert!(set_barrier(timestamp("2026-07-14T12:01:16.000000000Z")).is_err());
+    assert!(matches!(
+        authority
+            .establish_start_continuation(&second_registration)
+            .unwrap(),
+        StartContinuationOutcomeV1::Applied(_)
+    ));
+    let after_second_start = authority.read_a12b_root().unwrap();
+    assert_eq!(
+        after_second_start.session_namespace_map[&request.orchestration_session_id],
+        before_second_start.session_namespace_map[&request.orchestration_session_id]
+    );
+    assert_eq!(
+        after_second_start.start_transaction_map[&registration.start_transaction_id],
+        before_second_start.start_transaction_map[&registration.start_transaction_id]
+    );
+    assert_eq!(
+        after_second_start.retained_worker_registration_journal,
+        before_second_start.retained_worker_registration_journal
+    );
+
     let first_registered_at = authority
         .read_a12b_root()
         .unwrap()

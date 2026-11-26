@@ -269,6 +269,8 @@ pub struct WorldService {
     #[cfg(target_os = "linux")]
     pending_diff_origin: Arc<RwLock<HashMap<String, PendingDiffOriginTracker>>>,
     #[cfg(target_os = "linux")]
+    repl_world_producers: Arc<Mutex<HashMap<String, ReplWorldProducer>>>,
+    #[cfg(target_os = "linux")]
     privileged_child_exclusion: Arc<E3PrivilegedChildExclusionV1>,
     #[allow(dead_code)]
     worlds: Arc<RwLock<HashMap<String, WorldHandle>>>,
@@ -276,6 +278,190 @@ pub struct WorldService {
     last_policy_resolution_mode: Arc<AtomicU8>,
     last_netfilter_requested: Arc<AtomicU8>,
     last_netfilter_failure_reason: Arc<RwLock<Option<String>>>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+struct ReplWorldProducer {
+    identity: ReplWorldProducerIdentity,
+    original_spec: WorldSpec,
+    incarnation: world::LiveReplWorkspaceWorldIncarnationV1,
+    cgroup: Option<Arc<crate::pty::ReservedReplCgroup>>,
+    adopted: bool,
+    replacement: Option<PreparedReplReplacement>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+struct PreparedReplReplacement {
+    session_id: String,
+    operation_id: String,
+    generation: u64,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+struct ReplWorldProducerIdentity {
+    peer_uid: u32,
+    session_nonce: String,
+    policy_hash: String,
+}
+
+#[cfg(target_os = "linux")]
+impl ReplWorldProducerIdentity {
+    fn matches(&self, peer_uid: u32, session_nonce: &str, policy_hash: &str) -> bool {
+        self.peer_uid == peer_uid
+            && self.session_nonce == session_nonce
+            && self.policy_hash == policy_hash
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct ReservedReplWorld {
+    world_id: String,
+    producer: ReplWorldProducer,
+    producers: Arc<Mutex<HashMap<String, ReplWorldProducer>>>,
+    backend: Arc<world::LinuxLocalBackend>,
+    registered: bool,
+    retiring_bootstrap: bool,
+    replacement_announced: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl ReservedReplWorld {
+    pub(crate) fn register(&mut self, cgroup: Arc<crate::pty::ReservedReplCgroup>) -> Result<()> {
+        let mut producers = self
+            .producers
+            .lock()
+            .map_err(|_| anyhow!("REPL World producer registry is unavailable"))?;
+        let std::collections::hash_map::Entry::Vacant(entry) =
+            producers.entry(self.world_id.clone())
+        else {
+            anyhow::bail!("REPL World already has a live producer");
+        };
+        self.producer.cgroup = Some(cgroup);
+        entry.insert(self.producer.clone());
+        self.registered = true;
+        Ok(())
+    }
+
+    pub(crate) fn require_executable(&self) -> Result<()> {
+        let producers = self
+            .producers
+            .lock()
+            .map_err(|_| anyhow!("REPL World producer registry is unavailable"))?;
+        let current = producers
+            .get(&self.world_id)
+            .ok_or_else(|| anyhow!("REPL World producer is no longer registered"))?;
+        anyhow::ensure!(
+            current.identity.matches(
+                self.producer.identity.peer_uid,
+                &self.producer.identity.session_nonce,
+                &self.producer.identity.policy_hash,
+            ) && (current.replacement.is_none() || current.adopted),
+            "REPL World is fenced or its replacement has not acquired shared custody"
+        );
+        self.backend.with_live_repl_workspace_world(
+            &self.world_id,
+            &current.incarnation,
+            &current.original_spec,
+            &current.identity.policy_hash,
+            |_| Ok(()),
+        )
+    }
+
+    pub(crate) fn preserve_announced_replacement(&mut self) {
+        self.replacement_announced = self.producer.replacement.is_some();
+    }
+
+    pub(crate) fn unregister(&mut self) {
+        if self.registered {
+            self.producers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.world_id);
+            self.registered = false;
+        }
+    }
+
+    pub(crate) fn revoke_bootstrap_producer(
+        &mut self,
+        world_id: &str,
+        session_nonce: &str,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.registered
+                && self.producer.replacement.is_none()
+                && self.world_id == world_id
+                && self.producer.identity.session_nonce == session_nonce,
+            "bootstrap World retirement target differs from the live producer"
+        );
+        let mut producers = self
+            .producers
+            .lock()
+            .map_err(|_| anyhow!("REPL World producer registry is unavailable"))?;
+        let current = producers
+            .get(world_id)
+            .ok_or_else(|| anyhow!("bootstrap World producer is absent"))?;
+        anyhow::ensure!(
+            current.identity.matches(
+                self.producer.identity.peer_uid,
+                session_nonce,
+                &self.producer.identity.policy_hash,
+            ),
+            "bootstrap World retirement producer changed"
+        );
+        anyhow::ensure!(!current.adopted, "bootstrap World is already adopted");
+        producers.remove(world_id);
+        self.registered = false;
+        self.retiring_bootstrap = true;
+        Ok(())
+    }
+
+    pub(crate) fn retire_revoked_bootstrap(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.retiring_bootstrap,
+            "bootstrap World retirement lacks a revoked producer"
+        );
+        anyhow::ensure!(
+            !self.producer.original_spec.isolate_network,
+            "bootstrap World retirement cannot verify isolated network filter cleanup"
+        );
+        self.require_bootstrap_netns_absent()?;
+        anyhow::ensure!(
+            self.backend.release_reserved_repl_world(&self.world_id)?,
+            "exact bootstrap World is absent, dirty, or no longer an unowned reservation"
+        );
+        self.require_bootstrap_netns_absent()
+    }
+
+    fn require_bootstrap_netns_absent(&self) -> Result<()> {
+        let path = Path::new("/var/run/netns").join(format!("substrate-{}", self.world_id));
+        match std::fs::symlink_metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).context("inspect bootstrap World network namespace"),
+            Ok(_) => anyhow::bail!(
+                "bootstrap World retirement cannot verify named network namespace cleanup"
+            ),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ReservedReplWorld {
+    fn drop(&mut self) {
+        self.unregister();
+        // A consumed retirement request already owns teardown. Keep any
+        // unresolved reservation when strict physical retirement did not prove removal.
+        // After a successor Ready may have reached HSA, preserving its exact ID is safer
+        // than releasing it on a lost response or an interruption before adoption.
+        if self.retiring_bootstrap || self.replacement_announced {
+            return;
+        }
+        if let Err(error) = self.backend.release_reserved_repl_world(&self.world_id) {
+            tracing::warn!(world_id = %self.world_id, %error, "failed to release reserved REPL World");
+        }
+    }
 }
 
 /// Owned ordinary effect context. It retains no credential, request-selected
@@ -315,6 +501,11 @@ impl std::fmt::Debug for OrdinaryWorldEffectContextV1 {
         formatter.write_str("OrdinaryWorldEffectContextV1([redacted])")
     }
 }
+
+#[cfg(target_os = "linux")]
+pub(crate) type InstalledReplTerminalProducerCheckV1 = dyn for<'a> Fn(substrate_shell::ReplTerminalWorldProducerIdentityV1<'a>) -> Result<()>
+    + Send
+    + Sync;
 
 #[cfg(target_os = "linux")]
 impl OrdinaryWorldEffectContextV1 {
@@ -519,7 +710,20 @@ impl OrdinaryWorldEffectContextV1 {
         self: &Arc<Self>,
         request: &MemberTurnSubmitRequestV1,
     ) -> Result<Arc<Self>> {
-        let admitted = Arc::new(self.bootstrap.prepare_turn(request)?);
+        self.prepare_turn_with_terminal_producer(request, None)
+    }
+
+    pub(crate) fn prepare_turn_with_terminal_producer(
+        self: &Arc<Self>,
+        request: &MemberTurnSubmitRequestV1,
+        terminal_producer: Option<Arc<InstalledReplTerminalProducerCheckV1>>,
+    ) -> Result<Arc<Self>> {
+        let admitted = Arc::new(match terminal_producer {
+            Some(verify) => self
+                .bootstrap
+                .prepare_installed_repl_terminal_turn(request, move |identity| verify(identity))?,
+            None => self.bootstrap.prepare_turn(request)?,
+        });
         let snapshot = request
             .policy_snapshot_carrier
             .as_ref()
@@ -1010,6 +1214,7 @@ impl WorldService {
             runtime_replay,
             member_turn_join,
             pending_diff_origin: Arc::new(RwLock::new(HashMap::new())),
+            repl_world_producers: Arc::new(Mutex::new(HashMap::new())),
             privileged_child_exclusion,
             worlds: Arc::new(RwLock::new(HashMap::new())),
             budgets: Arc::new(RwLock::new(HashMap::new())),
@@ -1084,6 +1289,268 @@ impl WorldService {
         let world = self.linux_backend.ensure_session(spec)?;
         let merged = self.linux_backend.ensure_overlay_root(&world)?;
         Ok((world, merged))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn reserve_repl_world_overlay(
+        &self,
+        mut spec: WorldSpec,
+        peer_uid: u32,
+        session_nonce: &str,
+        snapshot: &transport_api_types::PolicySnapshotV3,
+        replacement: Option<&transport_api_types::OrdinaryReplWorldReplacementRequestV1>,
+    ) -> Result<(WorldHandle, PathBuf, ReservedReplWorld)> {
+        spec.reuse_mode = WorldReuseMode::ReplReserved;
+        let identity = ReplWorldProducerIdentity {
+            peer_uid,
+            session_nonce: session_nonce.to_owned(),
+            policy_hash: canonical_policy_snapshot_sha256(snapshot)?,
+        };
+        let world = if let Some(request) = replacement {
+            self.reserve_replacement_repl_world(spec.clone(), &identity, request)?
+        } else {
+            self.linux_backend.ensure_session(&spec)?
+        };
+        let incarnation = self
+            .linux_backend
+            .capture_live_repl_workspace_world_incarnation(&world.id, &identity.policy_hash)
+            .inspect_err(|_| {
+                if let Err(error) = self.linux_backend.release_reserved_repl_world(&world.id) {
+                    tracing::warn!(world_id = %world.id, %error, "failed to release reserved REPL World");
+                }
+            })?;
+        let reservation = ReservedReplWorld {
+            world_id: world.id.clone(),
+            producer: ReplWorldProducer {
+                identity,
+                original_spec: spec,
+                incarnation,
+                cgroup: None,
+                adopted: false,
+                replacement: replacement.map(|request| PreparedReplReplacement {
+                    session_id: request.start.original_session_id.clone(),
+                    operation_id: request.operation_id.clone(),
+                    generation: request.next_world_generation,
+                }),
+            },
+            producers: Arc::clone(&self.repl_world_producers),
+            backend: Arc::clone(&self.linux_backend),
+            registered: false,
+            retiring_bootstrap: false,
+            replacement_announced: false,
+        };
+        let merged = self.linux_backend.ensure_overlay_root(&world)?;
+        Ok((world, merged, reservation))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn reserve_replacement_repl_world(
+        &self,
+        next_spec: WorldSpec,
+        next_identity: &ReplWorldProducerIdentity,
+        request: &transport_api_types::OrdinaryReplWorldReplacementRequestV1,
+    ) -> Result<WorldHandle> {
+        request.validate().map_err(BadRequestError::new)?;
+        let selection = self.authenticate_ordinary_start_selection(&request.start)?;
+        anyhow::ensure!(
+            matches!(selection.native_principal(), transport_api_types::PlatformPrincipalV1::Unix { uid, .. } if *uid == next_identity.peer_uid),
+            "REPL World replacement principal changed"
+        );
+        selection.with_installed_ordinary_repl_world_replacement_v1(request, |source| {
+            anyhow::ensure!(
+                source.session_id == request.start.original_session_id
+                    && source.next_policy_hash == next_identity.policy_hash
+                    && next_spec.project_dir.canonicalize()?
+                        == Path::new(source.workspace_root).canonicalize()?
+                    && next_spec.fs_mode == source.next_fs_mode
+                    && next_spec.isolate_network == source.next_isolate_network
+                    && next_spec.allowed_domains.as_slice() == source.next_allowed_domains,
+                "REPL World replacement physical specification or policy changed"
+            );
+            let mut producers = self
+                .repl_world_producers
+                .lock()
+                .map_err(|_| anyhow!("REPL World producer registry is unavailable"))?;
+            let old = producers
+                .get(&request.previous_world_id)
+                .cloned()
+                .ok_or_else(|| anyhow!("REPL World replacement has no live old producer"))?;
+            anyhow::ensure!(
+                old.adopted
+                    && old.identity.matches(
+                        next_identity.peer_uid,
+                        &request.previous_session_nonce,
+                        source.previous_policy_hash,
+                    )
+                    && !producers.contains_key(&request.next_world_id),
+                "REPL World replacement old producer or successor identity changed"
+            );
+            let cgroup = old
+                .cgroup
+                .as_ref()
+                .ok_or_else(|| anyhow!("old REPL World has no pinned kernel cgroup"))?;
+            cgroup.require_idle_for_replacement()?;
+            self.linux_backend
+                .reserve_exact_live_repl_world_replacement(
+                    world::ExactLiveReplWorldReplacementV1 {
+                        orchestration_session_id: source.session_id,
+                        operation_id: &request.operation_id,
+                        previous_world_id: &request.previous_world_id,
+                        previous_world_generation: request.previous_world_generation,
+                        previous_spec: &old.original_spec,
+                        previous_incarnation: &old.incarnation,
+                        previous_policy_hash: source.previous_policy_hash,
+                        next_world_id: &request.next_world_id,
+                        next_spec,
+                    },
+                    || {
+                        producers.remove(&request.previous_world_id);
+                        cgroup.remove_idle_for_replacement()
+                    },
+                )
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn ordinary_repl_workspace_sync(
+        &self,
+        request: transport_api_types::OrdinaryReplWorkspaceSyncRequestV1,
+        peer_uid: u32,
+    ) -> Result<serde_json::Value> {
+        use transport_api_types::OrdinaryReplWorkspaceSyncOperationV1 as Operation;
+
+        request.target.validate().map_err(BadRequestError::new)?;
+        macro_rules! route_fields {
+            ($request:expr) => {
+                (
+                    $request.agent_id.as_str(),
+                    $request.cwd.as_deref(),
+                    $request.env.as_ref(),
+                    &$request.policy_snapshot,
+                    $request.world_network.as_ref(),
+                )
+            };
+        }
+        let (agent_id, cwd, env, policy_snapshot, world_network) = match &request.operation {
+            Operation::PendingDiff(request) => route_fields!(request),
+            Operation::Reconcile(request) => route_fields!(request),
+            Operation::Read(request) => route_fields!(request),
+            Operation::Clear(request) => route_fields!(request),
+        };
+        anyhow::ensure!(
+            !agent_id.is_empty(),
+            BadRequestError::new("agent_id is required for API calls")
+        );
+        let cwd = cwd
+            .map(Path::new)
+            .filter(|cwd| cwd.is_absolute())
+            .ok_or_else(|| BadRequestError::new("REPL World sync requires an absolute cwd"))?;
+        let project_dir = resolve_project_dir(env, Some(cwd))?;
+        anyhow::ensure!(
+            project_dir.is_absolute(),
+            BadRequestError::new("REPL World sync requires an absolute project directory")
+        );
+        let route = resolve_snapshot_routing(policy_snapshot, world_network)
+            .map_err(BadRequestError::new)?;
+        let requested_policy_hash = canonical_policy_snapshot_sha256(&route.snapshot)?;
+
+        let _privileged_child_exclusion_lease = self.acquire_non_e3_helper_operation()?;
+        let producers = self
+            .repl_world_producers
+            .lock()
+            .map_err(|_| anyhow!("REPL World producer registry is unavailable"))?;
+        let producer = producers
+            .get(&request.target.world_id)
+            .ok_or_else(|| anyhow!("REPL World no longer has a live producer"))?;
+        anyhow::ensure!(
+            producer.identity.matches(
+                peer_uid,
+                &request.target.session_nonce,
+                &requested_policy_hash
+            ) && (producer.replacement.is_none() || producer.adopted),
+            "REPL World producer identity, policy, or adoption changed"
+        );
+        let spec = &producer.original_spec;
+        anyhow::ensure!(
+            project_dir.canonicalize()? == spec.project_dir.canonicalize()?
+                && route.fs_mode == spec.fs_mode
+                && route.world_network.isolate_network == spec.isolate_network
+                && route.world_network.allowed_domains == spec.allowed_domains,
+            "REPL World workspace route changed"
+        );
+
+        self.linux_backend.with_live_repl_workspace_world(
+            &request.target.world_id,
+            &producer.incarnation,
+            spec,
+            &producer.identity.policy_hash,
+            |world| {
+                let diff = world.compute_pending_diff()?;
+                anyhow::ensure!(
+                    !diff.truncated,
+                    "REPL World pending diff exceeds sync limits"
+                );
+                match request.operation {
+                    Operation::PendingDiff(_) => Ok(serde_json::to_value(
+                        self.pending_diff_record(&world.id, world.started_at, &diff),
+                    )?),
+                    Operation::Clear(request) => {
+                        let mut cleared = false;
+                        if Self::pending_diff_id_for_diff(&diff) == request.diff_id {
+                            world
+                                .clear_pending_diff()
+                                .context("clear_pending_diff failed")?;
+                            self.remove_pending_diff_origin(&world.id);
+                            cleared = true;
+                        }
+                        Ok(serde_json::to_value(PendingDiffClearResponseV1 {
+                            schema_version: 1,
+                            cleared,
+                        })?)
+                    }
+                    Operation::Reconcile(request) => {
+                        let reconciled = Self::pending_diff_id_for_diff(&diff) == request.diff_id;
+                        let mut discarded = 0;
+                        if reconciled {
+                            let (paths, names) =
+                                parse_pending_diff_discard_paths(&request.discard_paths)?;
+                            let snapshot = Self::normalize_pending_diff_bucket(&diff);
+                            anyhow::ensure!(
+                                names.iter().all(|name| snapshot.writes.contains(name)
+                                    || snapshot.mods.contains(name)
+                                    || snapshot.deletes.contains(name)),
+                                BadRequestError::new("REPL World reconcile paths must be pending"),
+                            );
+                            discarded = world
+                                .discard_pending_paths(&paths)
+                                .context("discard_pending_paths failed")?;
+                            self.remove_reconciled_diff_paths(&world.id, &names);
+                        }
+                        Ok(serde_json::to_value(PendingDiffReconcileResponseV1 {
+                            schema_version: 1,
+                            reconciled,
+                            discarded,
+                        })?)
+                    }
+                    Operation::Read(request) => {
+                        let rel = workspace_relative_path(&request.path, "empty path")?;
+                        let snapshot = Self::normalize_pending_diff_bucket(&diff);
+                        anyhow::ensure!(
+                            snapshot.writes.contains(&rel) || snapshot.mods.contains(&rel),
+                            BadRequestError::new("REPL World read path must be pending"),
+                        );
+                        let root = world
+                            .ensure_overlay_root()
+                            .context("ensure_overlay_root failed")?;
+                        Ok(serde_json::to_value(read_repl_workspace_entry(
+                            &root,
+                            rel,
+                            request.include_contents,
+                        )?)?)
+                    }
+                }
+            },
+        )
     }
 
     #[cfg(target_os = "linux")]
@@ -1436,6 +1903,85 @@ impl WorldService {
         })
     }
 
+    #[cfg(target_os = "linux")]
+    fn pending_diff_record(
+        &self,
+        world_id: &str,
+        started_at: std::time::SystemTime,
+        diff: &substrate_common::FsDiff,
+    ) -> PendingDiffRecordV1 {
+        let snapshot = Self::normalize_pending_diff_bucket(diff);
+        let hex = Self::pending_diff_id_for_snapshot(&snapshot);
+
+        let started_at: chrono::DateTime<chrono::Utc> = started_at.into();
+        let session_started_at =
+            started_at.to_rfc3339_opts(SecondsFormat::Nanos, /* use_z */ true);
+
+        let mut non_pty = PendingDiffBucketV1::default();
+        let mut pty = PendingDiffBucketV1::default();
+
+        let origin_map: Option<HashMap<String, PendingDiffOrigin>> = self
+            .pending_diff_origin
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(world_id).map(|t| t.origin_by_path.clone()));
+
+        let classify = |path: &str| -> PendingDiffOrigin {
+            origin_map
+                .as_ref()
+                .and_then(|m| m.get(path).copied())
+                .unwrap_or(PendingDiffOrigin::NonPty)
+        };
+
+        for item in &snapshot.writes {
+            match classify(item) {
+                PendingDiffOrigin::NonPty => non_pty.writes.push(item.clone()),
+                PendingDiffOrigin::Pty => pty.writes.push(item.clone()),
+            }
+        }
+        for item in &snapshot.mods {
+            match classify(item) {
+                PendingDiffOrigin::NonPty => non_pty.mods.push(item.clone()),
+                PendingDiffOrigin::Pty => pty.mods.push(item.clone()),
+            }
+        }
+        for item in &snapshot.deletes {
+            match classify(item) {
+                PendingDiffOrigin::NonPty => non_pty.deletes.push(item.clone()),
+                PendingDiffOrigin::Pty => pty.deletes.push(item.clone()),
+            }
+        }
+
+        PendingDiffRecordV1 {
+            schema_version: 1,
+            session_started_at,
+            diff_id: hex,
+            non_pty,
+            pty: Some(pty),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn remove_pending_diff_origin(&self, world_id: &str) {
+        if let Ok(mut guard) = self.pending_diff_origin.write() {
+            guard.remove(world_id);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn remove_reconciled_diff_paths(&self, world_id: &str, paths: &[String]) {
+        if !paths.is_empty() {
+            if let Ok(mut guard) = self.pending_diff_origin.write() {
+                if let Some(tracker) = guard.get_mut(world_id) {
+                    for path in paths {
+                        tracker.origin_by_path.remove(path);
+                        tracker.last_seen_paths.remove(path);
+                    }
+                }
+            }
+        }
+    }
+
     /// Retrieve the current session's pending diff record.
     pub async fn pending_diff(&self, req: PendingDiffRequestV1) -> Result<PendingDiffRecordV1> {
         #[cfg(target_os = "linux")]
@@ -1485,55 +2031,7 @@ impl WorldService {
                 .pending_diff(&world)
                 .context("pending_diff failed")?;
 
-            let snapshot = Self::normalize_pending_diff_bucket(&diff);
-            let hex = Self::pending_diff_id_for_snapshot(&snapshot);
-
-            let started_at: chrono::DateTime<chrono::Utc> = started_at.into();
-            let session_started_at =
-                started_at.to_rfc3339_opts(SecondsFormat::Nanos, /* use_z */ true);
-
-            let mut non_pty = PendingDiffBucketV1::default();
-            let mut pty = PendingDiffBucketV1::default();
-
-            let origin_map: Option<HashMap<String, PendingDiffOrigin>> = self
-                .pending_diff_origin
-                .read()
-                .ok()
-                .and_then(|guard| guard.get(&world.id).map(|t| t.origin_by_path.clone()));
-
-            let classify = |path: &str| -> PendingDiffOrigin {
-                origin_map
-                    .as_ref()
-                    .and_then(|m| m.get(path).copied())
-                    .unwrap_or(PendingDiffOrigin::NonPty)
-            };
-
-            for item in &snapshot.writes {
-                match classify(item) {
-                    PendingDiffOrigin::NonPty => non_pty.writes.push(item.clone()),
-                    PendingDiffOrigin::Pty => pty.writes.push(item.clone()),
-                }
-            }
-            for item in &snapshot.mods {
-                match classify(item) {
-                    PendingDiffOrigin::NonPty => non_pty.mods.push(item.clone()),
-                    PendingDiffOrigin::Pty => pty.mods.push(item.clone()),
-                }
-            }
-            for item in &snapshot.deletes {
-                match classify(item) {
-                    PendingDiffOrigin::NonPty => non_pty.deletes.push(item.clone()),
-                    PendingDiffOrigin::Pty => pty.deletes.push(item.clone()),
-                }
-            }
-
-            Ok(PendingDiffRecordV1 {
-                schema_version: 1,
-                session_started_at,
-                diff_id: hex,
-                non_pty,
-                pty: Some(pty),
-            })
+            Ok(self.pending_diff_record(&world.id, started_at, &diff))
         }
 
         #[cfg(not(target_os = "linux"))]
@@ -1607,9 +2105,7 @@ impl WorldService {
                 .clear_pending_diff(&world)
                 .context("clear_pending_diff failed")?;
 
-            if let Ok(mut guard) = self.pending_diff_origin.write() {
-                guard.remove(&world.id);
-            }
+            self.remove_pending_diff_origin(&world.id);
 
             Ok(PendingDiffClearResponseV1 {
                 schema_version: 1,
@@ -1685,53 +2181,15 @@ impl WorldService {
                 });
             }
 
-            let mut rel_paths: Vec<PathBuf> = Vec::new();
-            let mut normalized_for_tracker: Vec<String> = Vec::new();
-            for raw in &req.discard_paths {
-                let mut rel = raw.trim().replace('\\', "/");
-                while let Some(stripped) = rel.strip_prefix("./") {
-                    rel = stripped.to_string();
-                }
-                if rel.is_empty() {
-                    return Err(BadRequestError::new("empty discard path".to_string()).into());
-                }
-                if rel.starts_with('/') {
-                    return Err(BadRequestError::new(format!(
-                        "absolute paths are not allowed: {rel}"
-                    ))
-                    .into());
-                }
-                if rel.len() >= 2 && rel.as_bytes()[1] == b':' {
-                    return Err(BadRequestError::new(format!(
-                        "absolute paths are not allowed: {rel}"
-                    ))
-                    .into());
-                }
-                if rel.split('/').any(|segment| segment == "..") {
-                    return Err(BadRequestError::new(format!(
-                        "path segments must not be '..': {rel}"
-                    ))
-                    .into());
-                }
-                rel_paths.push(PathBuf::from(&rel));
-                normalized_for_tracker.push(rel);
-            }
+            let (rel_paths, normalized_for_tracker) =
+                parse_pending_diff_discard_paths(&req.discard_paths)?;
 
             let removed = self
                 .linux_backend
                 .discard_pending_paths(&world, &rel_paths)
                 .context("discard_pending_paths failed")?;
 
-            if !normalized_for_tracker.is_empty() {
-                if let Ok(mut guard) = self.pending_diff_origin.write() {
-                    if let Some(tracker) = guard.get_mut(&world.id) {
-                        for p in &normalized_for_tracker {
-                            tracker.origin_by_path.remove(p);
-                            tracker.last_seen_paths.remove(p);
-                        }
-                    }
-                }
-            }
+            self.remove_reconciled_diff_paths(&world.id, &normalized_for_tracker);
 
             Ok(PendingDiffReconcileResponseV1 {
                 schema_version: 1,
@@ -1755,28 +2213,7 @@ impl WorldService {
                 anyhow::bail!("agent_id is required for API calls");
             }
 
-            let mut rel = req.path.trim().replace('\\', "/");
-            while let Some(stripped) = rel.strip_prefix("./") {
-                rel = stripped.to_string();
-            }
-            if rel.is_empty() {
-                return Err(BadRequestError::new("empty path".to_string()).into());
-            }
-            if rel.starts_with('/') {
-                return Err(
-                    BadRequestError::new(format!("absolute paths are not allowed: {rel}")).into(),
-                );
-            }
-            if rel.len() >= 2 && rel.as_bytes()[1] == b':' {
-                return Err(
-                    BadRequestError::new(format!("absolute paths are not allowed: {rel}")).into(),
-                );
-            }
-            if rel.split('/').any(|segment| segment == "..") {
-                return Err(
-                    BadRequestError::new(format!("path segments must not be '..': {rel}")).into(),
-                );
-            }
+            let rel = workspace_relative_path(&req.path, "empty path")?;
 
             let _privileged_child_exclusion_lease = self.acquire_non_e3_helper_operation()?;
 
@@ -1827,51 +2264,13 @@ impl WorldService {
                 )
             })?;
 
-            let ft = meta.file_type();
-            let entry_type = if ft.is_file() {
-                WorldFsEntryTypeV1::RegularFile
-            } else if ft.is_dir() {
-                WorldFsEntryTypeV1::Directory
-            } else if ft.is_symlink() {
-                WorldFsEntryTypeV1::Symlink
-            } else if ft.is_socket() {
-                WorldFsEntryTypeV1::Socket
-            } else if ft.is_fifo() {
-                WorldFsEntryTypeV1::Fifo
-            } else if ft.is_block_device() {
-                WorldFsEntryTypeV1::BlockDevice
-            } else if ft.is_char_device() {
-                WorldFsEntryTypeV1::CharDevice
-            } else {
-                WorldFsEntryTypeV1::Unknown
-            };
-
-            let mode = Some(meta.permissions().mode());
-            let size = match entry_type {
-                WorldFsEntryTypeV1::RegularFile => Some(meta.len()),
-                _ => None,
-            };
-
-            let contents_b64 =
-                if req.include_contents && entry_type == WorldFsEntryTypeV1::RegularFile {
-                    let bytes = std::fs::read(&full_path).with_context(|| {
-                        format!(
-                            "failed to read bytes for world fs path {}",
-                            full_path.display()
-                        )
-                    })?;
-                    Some(BASE64.encode(bytes))
-                } else {
-                    None
-                };
-
-            Ok(WorldFsReadResponseV1 {
-                schema_version: 1,
-                path: rel,
-                entry_type,
-                size,
-                mode,
-                contents_b64,
+            describe_workspace_entry(rel, &meta, req.include_contents, || {
+                std::fs::read(&full_path).with_context(|| {
+                    format!(
+                        "failed to read bytes for world fs path {}",
+                        full_path.display()
+                    )
+                })
             })
         }
 
@@ -2036,8 +2435,11 @@ impl WorldService {
     /// Execute a command and stream incremental output frames via NDJSON.
     #[cfg(target_os = "linux")]
     pub async fn execute_stream(&self, req: ExecuteRequest) -> Result<Response> {
+        if Self::is_repl_terminal_spawn_execute(&req) {
+            anyhow::bail!("terminal World Spawn requires the authenticated inherited socket");
+        }
         if req.schema_version != 1 || req.ordinary_start_selection.is_some() {
-            return self.execute_ordinary_member(req).await;
+            return self.execute_ordinary_member(req, None).await;
         }
         if req
             .member_dispatch
@@ -2500,6 +2902,20 @@ impl WorldService {
     }
 
     #[cfg(target_os = "linux")]
+    pub(crate) async fn submit_ordinary_repl_member_turn_stream(
+        &self,
+        req: transport_api_types::OrdinaryMemberTurnSubmitRequestV1,
+        peer_uid: u32,
+    ) -> Result<Response> {
+        self.member_runtime
+            .submit_ordinary_repl_turn(
+                req,
+                self.installed_repl_terminal_producer_verifier(peer_uid),
+            )
+            .await
+    }
+
+    #[cfg(target_os = "linux")]
     pub async fn replay_execute_stream(
         &self,
         req: transport_api_types::ExecuteStreamReplayRequestV1,
@@ -2647,7 +3063,166 @@ impl WorldService {
     }
 
     #[cfg(target_os = "linux")]
-    async fn execute_ordinary_member(&self, req: ExecuteRequest) -> Result<Response> {
+    pub(crate) fn adopt_ordinary_repl_world(
+        &self,
+        request: &transport_api_types::OrdinaryReplWorldAdoptionRequestV1,
+        peer_uid: u32,
+    ) -> Result<()> {
+        let selection = self.authenticate_ordinary_start_selection(&request.start)?;
+        anyhow::ensure!(
+            matches!(selection.native_principal(), transport_api_types::PlatformPrincipalV1::Unix { uid, .. } if *uid == peer_uid),
+            "REPL World adoption principal changed"
+        );
+        selection.with_ordinary_repl_world_custody(|source| {
+            let mut producers = self
+                .repl_world_producers
+                .lock()
+                .map_err(|_| anyhow!("REPL World producer registry is unavailable"))?;
+            let producer = producers
+                .get_mut(&source.world_id)
+                .ok_or_else(|| anyhow!("REPL World no longer has a live producer"))?;
+            anyhow::ensure!(
+                producer
+                    .identity
+                    .matches(peer_uid, &request.session_nonce, &source.policy_hash)
+                    && producer.replacement.as_ref().is_none_or(|replacement| {
+                        replacement.session_id == source.session_id
+                            && replacement.operation_id == source.operation_id
+                            && replacement.generation == source.world_generation
+                    }),
+                "REPL World producer identity or policy changed"
+            );
+            let owner = SharedWorldOwnerSpec {
+                orchestration_session_id: source.session_id.clone(),
+                action: world_api::SharedWorldOwnerAction::AttachOrCreate,
+            };
+            let spec = build_world_spec(
+                source.world_spec.project_dir.clone(),
+                true,
+                source.world_spec.fs_mode,
+                source.world_spec.isolate_network,
+                source.world_spec.allowed_domains.clone(),
+                Some(&owner),
+            );
+            let world = self
+                .linux_backend
+                .adopt_cached_exact_bound_world_ownership(
+                    &world::ExactBoundWorldOwnershipAdoptionV1 {
+                        orchestration_session_id: source.session_id.clone(),
+                        world_id: source.world_id.clone(),
+                        world_generation: source.world_generation,
+                        participant_id: source.participant_id.clone(),
+                        policy_ref_id: source.policy_ref_id.clone(),
+                        policy_revision: source.policy_hash.clone(),
+                        policy_snapshot_hash: source.policy_hash.clone(),
+                        target_spec: spec,
+                        adoption_correlation_id: source.operation_id.clone(),
+                    },
+                )?;
+            let binding = world
+                .shared_binding
+                .as_ref()
+                .ok_or_else(|| anyhow!("REPL World adoption omitted the shared binding"))?;
+            anyhow::ensure!(
+                binding.orchestration_session_id == source.session_id
+                    && binding.world_id == source.world_id
+                    && binding.world_generation == source.world_generation,
+                "REPL World adoption returned different custody"
+            );
+            producer.adopted = true;
+            Ok(())
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn verify_installed_repl_terminal_producer(
+        backend: &world::LinuxLocalBackend,
+        producers: &Mutex<HashMap<String, ReplWorldProducer>>,
+        source: substrate_shell::ReplTerminalWorldProducerIdentityV1<'_>,
+    ) -> Result<()> {
+        let producers = producers
+            .lock()
+            .map_err(|_| anyhow!("REPL World producer registry is unavailable"))?;
+        let producer = producers
+            .get(source.world_id)
+            .ok_or_else(|| anyhow!("terminal REPL World has no live producer"))?;
+        let nonce_hash = format!(
+            "{:x}",
+            Sha256::digest(producer.identity.session_nonce.as_bytes())
+        );
+        anyhow::ensure!(
+            producer.adopted
+                && producer.identity.peer_uid == source.peer_uid
+                && nonce_hash == source.producer_nonce_sha256
+                && producer.identity.policy_hash == source.policy_sha256,
+            "terminal REPL World producer identity, policy, or adoption changed"
+        );
+        let project = &producer.original_spec.project_dir;
+        let workspace = Path::new(source.workspace_root);
+        anyhow::ensure!(
+            workspace.is_absolute() && project.canonicalize()? == workspace.canonicalize()?,
+            "terminal REPL World project changed"
+        );
+        let verified = backend.with_live_repl_workspace_world(
+            source.world_id,
+            &producer.incarnation,
+            &producer.original_spec,
+            &producer.identity.policy_hash,
+            |world| {
+                let binding = world
+                    .shared_binding()
+                    .ok_or_else(|| anyhow!("terminal REPL World lost its shared binding"))?;
+                anyhow::ensure!(
+                    binding.binding_state == SharedWorldBindingState::Active
+                        && binding.world_id == source.world_id
+                        && binding.world_generation == source.world_generation,
+                    "terminal REPL World shared binding changed"
+                );
+                Ok(())
+            },
+        );
+        drop(producers);
+        verified
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn installed_repl_terminal_producer_verifier(
+        &self,
+        peer_uid: u32,
+    ) -> impl for<'a> Fn(substrate_shell::ReplTerminalWorldProducerIdentityV1<'a>) -> Result<()>
+           + Send
+           + Sync
+           + 'static {
+        let backend = Arc::clone(&self.linux_backend);
+        let producers = Arc::clone(&self.repl_world_producers);
+        move |source| {
+            anyhow::ensure!(
+                source.peer_uid == peer_uid,
+                "terminal World carrying peer changed"
+            );
+            Self::verify_installed_repl_terminal_producer(&backend, &producers, source)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn is_repl_terminal_spawn_execute(request: &ExecuteRequest) -> bool {
+        request
+            .member_dispatch
+            .as_ref()
+            .and_then(transport_api_types::MemberDispatchRequest::e2_launch_activation)
+            .is_some_and(|activation| {
+                substrate_shell::ReplTerminalWorldInputLookupV1::is_terminal_request_id(
+                    &activation.request_id,
+                )
+            })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn execute_ordinary_member(
+        &self,
+        req: ExecuteRequest,
+        inherited_peer_uid: Option<u32>,
+    ) -> Result<Response> {
         req.validate().map_err(BadRequestError::new)?;
         if req.agent_id.is_empty() || req.pty {
             anyhow::bail!("ordinary member requires agent_id and non-PTY streaming");
@@ -2656,8 +3231,23 @@ impl WorldService {
             .ordinary_start_selection
             .as_ref()
             .ok_or_else(|| anyhow!("ordinary member omitted immutable Start selection"))?;
+        let terminal = Self::is_repl_terminal_spawn_execute(&req);
         let selected = Arc::new(self.authenticate_ordinary_start_selection(start)?);
-        let admitted = Arc::new(selected.prepare_world_execute(&req)?);
+        let admitted = Arc::new(if terminal {
+            let peer_uid = inherited_peer_uid.ok_or_else(|| {
+                anyhow!("terminal World Spawn requires the authenticated inherited socket")
+            })?;
+            anyhow::ensure!(
+                matches!(selected.native_principal(), transport_api_types::PlatformPrincipalV1::Unix { uid, .. } if *uid == peer_uid),
+                "terminal World Spawn carrying peer differs from the selected principal"
+            );
+            selected.prepare_world_execute_with_installed_repl_producer(
+                &req,
+                self.installed_repl_terminal_producer_verifier(peer_uid),
+            )?
+        } else {
+            selected.prepare_world_execute(&req)?
+        });
         // This authenticates the member/run/current policy/account independently
         // of the still-unimplemented current Host-native-run verifier.
         admitted.revalidate_before_world_effect()?;
@@ -4013,6 +4603,131 @@ fn sh_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
+#[cfg(target_os = "linux")]
+fn workspace_relative_path(path: &str, empty_error: &str) -> Result<String> {
+    let mut rel = path.trim().replace('\\', "/");
+    while let Some(stripped) = rel.strip_prefix("./") {
+        rel = stripped.to_string();
+    }
+    if rel.is_empty() {
+        return Err(BadRequestError::new(empty_error).into());
+    }
+    if rel.starts_with('/') || (rel.len() >= 2 && rel.as_bytes()[1] == b':') {
+        return Err(BadRequestError::new(format!("absolute paths are not allowed: {rel}")).into());
+    }
+    if rel.split('/').any(|segment| segment == "..") {
+        return Err(BadRequestError::new(format!("path segments must not be '..': {rel}")).into());
+    }
+    Ok(rel)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_pending_diff_discard_paths(paths: &[String]) -> Result<(Vec<PathBuf>, Vec<String>)> {
+    let names = paths
+        .iter()
+        .map(|path| workspace_relative_path(path, "empty discard path"))
+        .collect::<Result<Vec<_>>>()?;
+    let relative_paths = names.iter().map(PathBuf::from).collect();
+    Ok((relative_paths, names))
+}
+
+#[cfg(target_os = "linux")]
+fn describe_workspace_entry(
+    path: String,
+    meta: &std::fs::Metadata,
+    include_contents: bool,
+    read_bytes: impl FnOnce() -> Result<Vec<u8>>,
+) -> Result<WorldFsReadResponseV1> {
+    let ft = meta.file_type();
+    let entry_type = if ft.is_file() {
+        WorldFsEntryTypeV1::RegularFile
+    } else if ft.is_dir() {
+        WorldFsEntryTypeV1::Directory
+    } else if ft.is_symlink() {
+        WorldFsEntryTypeV1::Symlink
+    } else if ft.is_socket() {
+        WorldFsEntryTypeV1::Socket
+    } else if ft.is_fifo() {
+        WorldFsEntryTypeV1::Fifo
+    } else if ft.is_block_device() {
+        WorldFsEntryTypeV1::BlockDevice
+    } else if ft.is_char_device() {
+        WorldFsEntryTypeV1::CharDevice
+    } else {
+        WorldFsEntryTypeV1::Unknown
+    };
+
+    let size = (entry_type == WorldFsEntryTypeV1::RegularFile).then(|| meta.len());
+    let contents_b64 = if include_contents && entry_type == WorldFsEntryTypeV1::RegularFile {
+        Some(BASE64.encode(read_bytes()?))
+    } else {
+        None
+    };
+
+    Ok(WorldFsReadResponseV1 {
+        schema_version: 1,
+        path,
+        entry_type,
+        size,
+        mode: Some(meta.permissions().mode()),
+        contents_b64,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn read_repl_workspace_entry(
+    root: &Path,
+    path: String,
+    include_contents: bool,
+) -> Result<WorldFsReadResponseV1> {
+    use std::fs::{File, OpenOptions};
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let root = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(root)
+        .context("open held REPL World overlay directory")?;
+    let relative = std::ffi::CString::new(path.as_bytes())
+        .map_err(|_| BadRequestError::new("REPL World file path contains NUL"))?;
+    // Keep metadata and byte reads bound to the same resolved overlay entry.
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64;
+    how.resolve = libc::RESOLVE_BENEATH
+        | libc::RESOLVE_NO_MAGICLINKS
+        | libc::RESOLVE_NO_SYMLINKS
+        | libc::RESOLVE_NO_XDEV;
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            root.as_raw_fd(),
+            relative.as_ptr(),
+            &how,
+            std::mem::size_of_val(&how),
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error()).context("resolve pending REPL World file");
+    }
+    let entry = unsafe { File::from_raw_fd(fd as i32) };
+    describe_workspace_entry(path, &entry.metadata()?, include_contents, || {
+        // This branch is called only for the already inspected regular inode.
+        let contents = File::open(format!("/proc/self/fd/{}", entry.as_raw_fd()))?;
+        const MAX_PENDING_FILE_BYTES: u64 = 10 * 1024 * 1024;
+        let mut bytes = Vec::new();
+        contents
+            .take(MAX_PENDING_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        anyhow::ensure!(
+            bytes.len() as u64 <= MAX_PENDING_FILE_BYTES,
+            "REPL World file exceeds sync limits",
+        );
+        Ok(bytes)
+    })
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
 pub(crate) struct BadRequestError {
@@ -4887,6 +5602,42 @@ mod tests {
     use super::*;
     use world_api::{SharedWorldOwnerAction, WorldHandle};
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn repl_workspace_read_stays_under_the_bound_overlay() {
+        let overlay = tempfile::tempdir().unwrap();
+        let sibling = tempfile::tempdir().unwrap();
+        std::fs::write(overlay.path().join("entry"), b"pending bytes").unwrap();
+        std::fs::write(sibling.path().join("entry"), b"sibling bytes").unwrap();
+        std::os::unix::fs::symlink(sibling.path(), overlay.path().join("linked")).unwrap();
+        let read = read_repl_workspace_entry(overlay.path(), "entry".into(), true).unwrap();
+        assert_eq!(read.contents_b64, Some(BASE64.encode(b"pending bytes")));
+        assert!(read_repl_workspace_entry(overlay.path(), "linked/entry".into(), true).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn repl_world_producer_requires_exact_peer_nonce_and_original_policy() {
+        let policy = exact_bound_world_policy_snapshot();
+        let mut revised_policy = policy.clone();
+        revised_policy.world_fs.write.enabled = !policy.world_fs.write.enabled;
+        revised_policy.world_fs.fail_closed.routing = true;
+        let revised_hash = canonical_policy_snapshot_sha256(&revised_policy).unwrap();
+        let producer = ReplWorldProducerIdentity {
+            peer_uid: 1000,
+            session_nonce: "0123456789abcdef0123456789abcdef".into(),
+            policy_hash: canonical_policy_snapshot_sha256(&policy).unwrap(),
+        };
+        assert!(producer.matches(1000, &producer.session_nonce, &producer.policy_hash));
+        assert!(!producer.matches(1001, &producer.session_nonce, &producer.policy_hash));
+        assert!(!producer.matches(
+            1000,
+            "fedcba9876543210fedcba9876543210",
+            &producer.policy_hash
+        ));
+        assert!(!producer.matches(1000, &producer.session_nonce, &revised_hash));
+    }
+
     /// Untrusted structural World/Spawn/Fork carriers traverse the real client,
     /// strict HTTP handler and independent service. None is authenticated birth.
     #[cfg(target_os = "linux")]
@@ -4956,6 +5707,7 @@ mod tests {
             runtime_replay: replay,
             member_turn_join: None,
             pending_diff_origin: Arc::new(RwLock::new(HashMap::new())),
+            repl_world_producers: Arc::new(Mutex::new(HashMap::new())),
             privileged_child_exclusion: exclusion,
             worlds: Arc::new(RwLock::new(HashMap::new())),
             budgets: Arc::new(RwLock::new(HashMap::new())),
@@ -5175,6 +5927,7 @@ mod tests {
             runtime_replay: replay,
             member_turn_join: None,
             pending_diff_origin: Arc::new(RwLock::new(HashMap::new())),
+            repl_world_producers: Arc::new(Mutex::new(HashMap::new())),
             privileged_child_exclusion: exclusion,
             worlds: Arc::new(RwLock::new(HashMap::new())),
             budgets: Arc::new(RwLock::new(HashMap::new())),

@@ -55,6 +55,7 @@ pub struct OverlayFs {
     using_fuse: bool,
     #[allow(dead_code)]
     fuse_child: Option<Child>,
+    retain_backing_on_drop: bool,
 }
 
 impl OverlayFs {
@@ -63,12 +64,15 @@ impl OverlayFs {
         let base_dir = layering::choose_base_dir()?;
         std::fs::create_dir_all(&base_dir)?;
 
-        let overlay_dir = base_dir.join(world_id);
+        Ok(Self::for_directory(world_id, base_dir.join(world_id)))
+    }
+
+    pub(super) fn for_directory(world_id: &str, overlay_dir: PathBuf) -> Self {
         let upper_dir = overlay_dir.join("upper");
         let work_dir = overlay_dir.join("work");
         let merged_dir = overlay_dir.join("merged");
 
-        Ok(Self {
+        Self {
             world_id: world_id.to_string(),
             overlay_dir,
             upper_dir,
@@ -81,7 +85,8 @@ impl OverlayFs {
             is_mounted: false,
             using_fuse: false,
             fuse_child: None,
-        })
+            retain_backing_on_drop: false,
+        }
     }
 
     /// Return true if the overlay is currently mounted.
@@ -344,6 +349,20 @@ impl OverlayFs {
         Ok(())
     }
 
+    pub(super) fn retain_repl_backing_on_drop(&mut self) {
+        self.retain_backing_on_drop = true;
+    }
+
+    pub(super) fn cleanup_on_drop(&mut self) -> Result<()> {
+        if self.retain_backing_on_drop {
+            // The process may be shutting down without a verified clean
+            // release. Keep upper and work even if the mount is unreadable.
+            self.unmount()
+        } else {
+            self.cleanup()
+        }
+    }
+
     /// Return true if the current mount is using fuse-overlayfs.
     pub fn is_using_fuse(&self) -> bool {
         self.using_fuse
@@ -564,7 +583,7 @@ impl OverlayFs {
 
 impl Drop for OverlayFs {
     fn drop(&mut self) {
-        let _ = self.cleanup();
+        let _ = self.cleanup_on_drop();
     }
 }
 
@@ -772,11 +791,35 @@ mod tests {
             is_mounted: false,
             using_fuse: false,
             fuse_child: None,
+            retain_backing_on_drop: false,
         };
 
         let diff = overlay.compute_diff().unwrap();
         assert!(!diff.writes.is_empty());
         assert!(!diff.truncated);
+    }
+
+    #[test]
+    fn repl_overlay_drop_preserves_uninspectable_backing() {
+        let temp = TempDir::new().unwrap();
+        let overlay_dir = temp.path().join("overlay");
+        let mut overlay = OverlayFs::for_directory("retained", overlay_dir.clone());
+        overlay.retain_repl_backing_on_drop();
+
+        // A non-directory upper cannot be inspected as an empty overlay.
+        std::fs::create_dir_all(&overlay.work_dir).unwrap();
+        std::fs::write(&overlay.upper_dir, b"unverified upper").unwrap();
+        std::fs::write(overlay.work_dir.join("data"), b"work data").unwrap();
+        drop(overlay);
+
+        assert_eq!(
+            std::fs::read(overlay_dir.join("upper")).unwrap(),
+            b"unverified upper"
+        );
+        assert_eq!(
+            std::fs::read(overlay_dir.join("work/data")).unwrap(),
+            b"work data"
+        );
     }
 
     #[test]
@@ -802,6 +845,7 @@ mod tests {
             is_mounted: false,
             using_fuse: false,
             fuse_child: None,
+            retain_backing_on_drop: false,
         };
 
         overlay.cleanup().unwrap();
@@ -954,6 +998,7 @@ mod tests {
             is_mounted: false,
             using_fuse: false,
             fuse_child: None,
+            retain_backing_on_drop: false,
         };
 
         let mounted = match overlay.mount(&lower_dir) {
@@ -1013,6 +1058,7 @@ mod tests {
             is_mounted: false,
             using_fuse: false,
             fuse_child: None,
+            retain_backing_on_drop: false,
         };
 
         let merged = match overlay.mount(&lower_dir) {

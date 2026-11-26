@@ -770,6 +770,21 @@ pub(crate) fn bind_world_work_receipt_registry_storage(
     WorldWorkReceiptRegistryStorageV1::bind(path, expected_root, expected_authority_store_id)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn begin_ordinary_service_task_receiver_transaction<'source>(
+    selection: &'source super::super::native_launch_context::AuthenticatedOrdinarySelectionV1,
+    publication: &super::world_bound_controller::AuthenticatedOrdinaryWorldPublicationV1,
+) -> Result<WorldWorkReceiptRegistryTransactionV1<'source>, BootstrapError> {
+    selection
+        .require_ordinary_service_home()
+        .map_err(|_| BootstrapError("authenticate installed B1 Task receiver custody"))?;
+    WorldWorkReceiptRegistryStorageV1::begin_service_task_receiver_transaction(
+        selection.held_authority().trusted_root(),
+        selection.authority_store_id(),
+        publication,
+    )
+}
+
 pub(crate) fn bind_world_work_execution_supervisor_storage(
     path: &Path,
     expected_root: &CanonicalDirectoryV1,

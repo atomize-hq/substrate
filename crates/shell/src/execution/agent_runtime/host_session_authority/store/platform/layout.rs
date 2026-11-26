@@ -2131,14 +2131,25 @@ impl<'a> StoreLayout<'a> {
                     "V3 retained worker has no unique registration parent",
                 ));
             };
+            // The exact registration still binds the worker's original policy
+            // and World when the session has since retired that physical World.
+            let replaced_world = authority.world_binding.as_ref().is_some_and(|current| {
+                super::super::super::repl_world_replacement::physically_superseded(
+                    root,
+                    &authority.orchestration_session_id,
+                    &worker.world_binding,
+                    current,
+                )
+            });
             if worker.orchestration_session_id != authority.orchestration_session_id
                 || worker.orchestration_session_id != registration.orchestration_session_id
                 || worker.participant_id != registration.retained_participant_id
                 || !authority
                     .authoritative_participant_lineage
                     .contains(&worker.participant_id)
-                || authority.world_binding.as_ref() != Some(&worker.world_binding)
-                || authority.current_policy_ref.as_ref() != Some(&worker.policy_ref)
+                || (!replaced_world
+                    && (authority.world_binding.as_ref() != Some(&worker.world_binding)
+                        || authority.current_policy_ref.as_ref() != Some(&worker.policy_ref)))
                 || worker.world_binding != registration.world_binding
                 || worker.descriptor_ref != registration.descriptor_ref
                 || worker.resume_handle_ref != registration.resume_handle_ref

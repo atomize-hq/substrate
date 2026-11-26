@@ -126,6 +126,18 @@ pub(crate) struct StateRootV3 {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) start_transaction_map: BTreeMap<String, StartTransactionRecordV1>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) attached_repl_turns:
+        BTreeMap<String, super::repl_attached_turn::AttachedReplTurnLedgerV1>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) repl_bootstrap_worlds:
+        BTreeMap<String, super::repl_bootstrap_world::ReplBootstrapWorldV1>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) repl_terminal_world_inputs:
+        BTreeMap<String, super::terminal_world_input::ReplTerminalWorldInputRecordV1>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) repl_world_replacements:
+        BTreeMap<String, super::repl_world_replacement::ReplWorldReplacementV1>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) stop_transaction_map: BTreeMap<String, HostSessionStopIntentV1>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) fork_successor_allocation_map: BTreeMap<String, ForkSuccessorAllocationRecordV1>,
@@ -256,6 +268,24 @@ pub(crate) enum VersionedStateRoot {
 }
 
 impl VersionedStateRoot {
+    /// Requires a captured root whose exact history has already been validated.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_physically_superseded_repl_world(
+        &self,
+        session: &str,
+        previous: &WorldBindingV1,
+    ) -> bool {
+        let Self::V3(root) = self else { return false };
+        let Some(SessionNamespaceRecordV1::Authority(authority)) =
+            root.session_namespace_map.get(session)
+        else {
+            return false;
+        };
+        authority.world_binding.as_ref().is_some_and(|current| {
+            super::repl_world_replacement::physically_superseded(root, session, previous, current)
+        })
+    }
+
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, StoreSchemaError> {
         let syntax: serde_json::Value = super::canonical_json::from_slice(bytes)
             .map_err(|_| StoreSchemaError("invalid canonical authority root"))?;
@@ -1763,6 +1793,10 @@ impl StateRootV3 {
             successor_issuer_request_index: BTreeMap::new(),
             successor_application_journal: BTreeMap::new(),
             start_transaction_map: BTreeMap::new(),
+            attached_repl_turns: BTreeMap::new(),
+            repl_bootstrap_worlds: BTreeMap::new(),
+            repl_terminal_world_inputs: BTreeMap::new(),
+            repl_world_replacements: BTreeMap::new(),
             stop_transaction_map: BTreeMap::new(),
             fork_successor_allocation_map: BTreeMap::new(),
             object_index: root.object_index.clone(),
@@ -1783,6 +1817,10 @@ impl StateRootV3 {
             || !self.successor_issuer_request_index.is_empty()
             || !self.successor_application_journal.is_empty()
             || !self.start_transaction_map.is_empty()
+            || !self.attached_repl_turns.is_empty()
+            || !self.repl_bootstrap_worlds.is_empty()
+            || !self.repl_terminal_world_inputs.is_empty()
+            || !self.repl_world_replacements.is_empty()
             || !self.stop_transaction_map.is_empty()
             || !self.fork_successor_allocation_map.is_empty()
             || !self.object_index.is_empty()
@@ -1836,6 +1874,12 @@ impl StateRootV3 {
                 _ => None,
             })
             .collect::<std::collections::BTreeSet<_>>();
+        world_sessions.extend(
+            self.repl_world_replacements
+                .values()
+                .filter(|record| record.is_committed())
+                .map(|record| record.session_id().to_owned()),
+        );
         if let Some(histories) = provided_history {
             world_sessions.extend(histories.keys().cloned());
         }
@@ -1995,6 +2039,14 @@ impl StateRootV3 {
         self.validate_fork_successor_allocations()?;
         let preserved = self.preserved_v2_validation_view(provided_history)?;
         preserved.validate()?;
+        super::repl_attached_turn::validate_ledgers(self)
+            .map_err(|_| StoreSchemaError("invalid attached REPL turn ledger"))?;
+        super::repl_bootstrap_world::validate_records(self)
+            .map_err(|_| StoreSchemaError("invalid REPL bootstrap World ledger"))?;
+        super::terminal_world_input::validate_records(self)
+            .map_err(|_| StoreSchemaError("invalid REPL terminal World input ledger"))?;
+        super::repl_world_replacement::validate_records(self)
+            .map_err(|_| StoreSchemaError("invalid REPL World replacement ledger"))?;
         let mut active_request_keys = std::collections::BTreeSet::new();
         for (key, transaction) in &self.start_transaction_map {
             if key != &transaction.transaction_id
@@ -2078,6 +2130,20 @@ impl StateRootV3 {
                 .ok_or(StoreSchemaError(
                     "Start transaction references no authority",
                 ))?;
+            let attached_idle = self
+                .attached_repl_turns
+                .get(&transaction.orchestration_session_id)
+                .is_some_and(|ledger| ledger.binds_registration(transaction));
+            let replaced_repl_world = self.repl_world_replacements.values().any(|record| {
+                record.session_id() == transaction.orchestration_session_id && record.is_committed()
+            }) && matches!(
+                transaction.state,
+                StartTransactionStateV1::ContinuationRegistered { .. }
+            );
+            let retired_bootstrap = self
+                .repl_bootstrap_worlds
+                .get(&transaction.orchestration_session_id)
+                .is_some_and(|record| record.retires_transaction(transaction));
             let (expected_revision, expected_ref, expected_posture, settled) =
                 match &transaction.state {
                     StartTransactionStateV1::PromptNotSubmitted
@@ -2121,6 +2187,10 @@ impl StateRootV3 {
                         true,
                     ),
                 };
+            // The attached REPL has its own checked inaugural terminal. Its
+            // registration remains historical after later authority revisions,
+            // with the original V2 Registered handle still required.
+            let historical = settled || attached_idle || replaced_repl_world;
             let world_history;
             let authority = if let Some(histories) = provided_history {
                 histories
@@ -2129,19 +2199,30 @@ impl StateRootV3 {
                     .ok_or(StoreSchemaError(
                         "Start transaction has no authenticated authority prefix",
                     ))?
-            } else if self.has_world_controller_start(authority) && !settled {
+            } else if self.has_world_controller_start(authority) && !historical {
                 world_history = self.reconstruct_world_controller_authority_history(authority)?;
                 &world_history
                     .get(&expected_revision)
                     .ok_or(StoreSchemaError("World Start transaction prefix is absent"))?
                     .authority
+            } else if retired_bootstrap {
+                world_history = self.reconstruct_origin_start_authority_history(authority)?;
+                &world_history
+                    .get(&expected_revision)
+                    .ok_or(StoreSchemaError(
+                        "retired REPL Start transaction prefix is absent",
+                    ))?
+                    .authority
             } else {
                 authority
             };
-            let authority_state_mismatch = if settled {
+            let authority_state_mismatch = if historical {
                 authority.authority_revision < expected_revision
                     || (authority.authority_revision == expected_revision
-                        && authority.lifecycle_posture != expected_posture)
+                        && (authority.lifecycle_posture != expected_posture
+                            || ((attached_idle || replaced_repl_world)
+                                && authority.active_authoritative_participant_id.as_deref()
+                                    != Some(transaction.authoritative_participant_id.as_str()))))
             } else {
                 authority.authority_revision != expected_revision
                     || authority.active_authoritative_participant_id.as_deref()
@@ -2150,8 +2231,9 @@ impl StateRootV3 {
             };
             if authority_state_mismatch
                 || expected_ref.is_some_and(|reference| {
-                    (!settled && authority.internal_resume_handle_refs.last() != Some(reference))
-                        || (settled && !authority.internal_resume_handle_refs.contains(reference))
+                    (!historical && authority.internal_resume_handle_refs.last() != Some(reference))
+                        || (historical
+                            && !authority.internal_resume_handle_refs.contains(reference))
                         || reference.object_kind != AuthorityObjectKindV1::ResumeHandle
                         || (reference.schema_version != 2
                             && !(settled && reference.schema_version == 3))
@@ -3623,6 +3705,11 @@ impl StateRootV3 {
             ));
         }
         let mut history = BTreeMap::new();
+        let first_replacement = super::repl_world_replacement::origin_replacement(
+            self,
+            &current_authority.orchestration_session_id,
+            intent.world_binding.as_ref(),
+        );
         let initial = reconstruct_authority_state(DurableSessionAuthorityV1 {
             schema_version: 1,
             orchestration_session_id: current_authority.orchestration_session_id.clone(),
@@ -3634,13 +3721,26 @@ impl StateRootV3 {
                 intent.target_authoritative_participant_id.clone(),
             ),
             workspace_binding: current_authority.workspace_binding.clone(),
-            world_binding: current_authority.world_binding.clone(),
+            world_binding: if first_replacement.is_some()
+                || self
+                    .repl_bootstrap_worlds
+                    .get(&current_authority.orchestration_session_id)
+                    .is_some_and(|record| record.is_retired())
+            {
+                intent.world_binding.clone()
+            } else {
+                current_authority.world_binding.clone()
+            },
             host_attach_contract_ref: current_authority.host_attach_contract_ref.clone(),
             retained_worker_refs: Vec::new(),
             internal_resume_handle_refs: Vec::new(),
             lifecycle_posture: HostSessionPostureV1::ActiveAttached,
-            current_policy_ref: current_authority.current_policy_ref.clone(),
-            current_policy_revision: current_authority.current_policy_revision.clone(),
+            current_policy_ref: first_replacement
+                .map(|edge| edge.previous_policy().0.clone())
+                .or_else(|| current_authority.current_policy_ref.clone()),
+            current_policy_revision: first_replacement
+                .map(|edge| edge.previous_policy().1.to_owned())
+                .or_else(|| current_authority.current_policy_revision.clone()),
             updated_at: journal.initial_application.applied_at.clone(),
         })?;
         if initial.authority_record_commitment
@@ -4055,10 +4155,83 @@ impl StateRootV3 {
         self.reconstruct_v2_runtime_authority_history(current_authority)
     }
 
+    fn reconstruct_repl_replacement_history(
+        &self,
+        current: &DurableSessionAuthorityV1,
+    ) -> Result<BTreeMap<u64, ReconstructedAuthorityStateV1>, StoreSchemaError> {
+        let session = &current.orchestration_session_id;
+        let err =
+            || StoreSchemaError("REPL World replacement authority ancestry is not contiguous");
+        let mut history = self.reconstruct_origin_start_authority_history(current)?;
+        let transaction = self
+            .repl_bootstrap_worlds
+            .get(session)
+            .ok_or_else(err)?
+            .transaction(self, session)
+            .map_err(|_| err())?;
+        let StartTransactionStateV1::ContinuationRegistered {
+            registration_ref,
+            authority_revision_after,
+            registered_at,
+        } = &transaction.state
+        else {
+            return Err(err());
+        };
+        if *authority_revision_after != 2 {
+            return Err(err());
+        }
+
+        let mut registered = history.get(&1).ok_or_else(err)?.authority.clone();
+        registered.authority_revision = *authority_revision_after;
+        registered
+            .internal_resume_handle_refs
+            .push(registration_ref.clone());
+        registered.updated_at = registered_at.clone();
+        history.insert(
+            *authority_revision_after,
+            reconstruct_authority_state(registered)?,
+        );
+
+        let mut replacements = self
+            .repl_world_replacements
+            .values()
+            .filter(|entry| entry.session_id() == session && entry.is_committed())
+            .collect::<Vec<_>>();
+        replacements.sort_unstable_by_key(|entry| entry.predecessor_revision());
+        let mut registrations = 0;
+        for replacement in replacements {
+            registrations += self.extend_contiguous_retained_history(&mut history, session)?;
+            let (_, before) = history.last_key_value().ok_or_else(err)?;
+            let (next, commitment) = replacement
+                .reproduce_shaped(&before.authority)
+                .map_err(|_| err())?
+                .ok_or_else(err)?;
+            let next = reconstruct_authority_state(next)?;
+            if &next.authority_record_commitment != commitment
+                || history
+                    .insert(next.authority.authority_revision, next)
+                    .is_some()
+            {
+                return Err(err());
+            }
+        }
+        registrations += self.extend_contiguous_retained_history(&mut history, session)?;
+        if registrations != self.retained_registration_count(session) {
+            return Err(err());
+        }
+        Ok(history)
+    }
+
     fn reconstruct_v2_runtime_authority_history(
         &self,
         current_authority: &DurableSessionAuthorityV1,
     ) -> Result<BTreeMap<u64, ReconstructedAuthorityStateV1>, StoreSchemaError> {
+        if self.repl_world_replacements.values().any(|record| {
+            record.session_id() == current_authority.orchestration_session_id
+                && record.is_committed()
+        }) {
+            return self.reconstruct_repl_replacement_history(current_authority);
+        }
         let mut history = self.reconstruct_v2_authority_history(current_authority)?;
         let DurableSessionAuthorityOriginV1::StartIntent { intent_id, .. } =
             &current_authority.origin;
@@ -4086,6 +4259,33 @@ impl StateRootV3 {
             .ok_or(StoreSchemaError(
                 "V3 runtime V2 history has no origin Start journal",
             ))?;
+        if let Some(record) = self
+            .repl_bootstrap_worlds
+            .get(&current_authority.orchestration_session_id)
+            .filter(|record| record.is_retired())
+        {
+            if !matches!(
+                startup_ownership.as_ref(),
+                HostSessionStartupOwnershipApplicationV1::Pending { .. }
+            ) || journal.startup_terminal_application.is_some()
+            {
+                return Err(StoreSchemaError(
+                    "retired REPL Start already has startup ownership evidence",
+                ));
+            }
+            let (terminal, expected_commitment) = record
+                .reproduce_retirement(&latest.authority, &latest.authority_record_commitment)
+                .map_err(|_| StoreSchemaError("invalid REPL World retirement history"))?
+                .ok_or(StoreSchemaError("missing REPL World retirement edge"))?;
+            let reconciled = reconstruct_authority_state(terminal)?;
+            if &reconciled.authority_record_commitment != expected_commitment {
+                return Err(StoreSchemaError(
+                    "REPL World retirement successor commitment changed",
+                ));
+            }
+            history.insert(reconciled.authority.authority_revision, reconciled);
+            return Ok(history);
+        }
         match (
             startup_ownership.as_ref(),
             journal.startup_terminal_application.as_ref(),
@@ -4400,7 +4600,7 @@ fn validate_applied_registration_request(
     validate_registration_commitment(&journal.authoritative_lineage_commitment_after)
 }
 
-fn authority_record_commitment(
+pub(super) fn authority_record_commitment(
     authority: &DurableSessionAuthorityV1,
 ) -> Result<AuthorityObjectCommitmentV1, StoreSchemaError> {
     super::hash::canonical_sha256(&DurableSessionAuthorityHashInputV1 {

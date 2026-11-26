@@ -16,6 +16,8 @@ pub enum WorldReuseMode {
     /// Use the legacy compatibility lookup rules for generic reusable worlds.
     #[default]
     GenericCompatible,
+    /// Allocate a fresh persistent World reserved for an ordinary REPL producer.
+    ReplReserved,
     /// Use the explicit shared-world ownership contract.
     SharedOrchestration(SharedWorldOwnerSpec),
 }
@@ -23,7 +25,7 @@ pub enum WorldReuseMode {
 impl WorldReuseMode {
     pub fn shared_owner(&self) -> Option<&SharedWorldOwnerSpec> {
         match self {
-            Self::GenericCompatible => None,
+            Self::GenericCompatible | Self::ReplReserved => None,
             Self::SharedOrchestration(owner) => Some(owner),
         }
     }
@@ -160,7 +162,7 @@ pub struct MemberDispatchRequestV1 {
 pub struct WorldSpec {
     /// Whether to reuse an existing session world.
     pub reuse_session: bool,
-    /// Whether to use generic compatibility reuse or explicit shared-world ownership.
+    /// Selects generic reuse, a reserved REPL producer, or explicit shared ownership.
     #[serde(default)]
     pub reuse_mode: WorldReuseMode,
     /// Whether to isolate network access.

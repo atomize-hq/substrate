@@ -10,10 +10,13 @@ use anyhow::{anyhow, Context, Result};
 use http_body_util::{BodyExt, Full};
 use hyper::{body::Bytes, Method, Request, Response, StatusCode};
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "linux")]
+use transport_api_types::OrdinaryReplWorkspaceSyncRequestV1;
 use transport_api_types::{
     ApiError, ExecuteCancelRequestV1, ExecuteCancelResponseV1, ExecuteRequest, ExecuteResponse,
     ExecuteStreamReplayRequestV1, GatewayLifecycleRequestV1, GatewayLifecycleResponseV1,
-    MemberTurnSubmitRequestV1, PendingDiffClearRequestV1, PendingDiffClearResponseV1,
+    MemberTurnSubmitRequestV1, OrdinaryReplWorkspaceSyncOperationV1,
+    OrdinaryReplWorkspaceSyncTargetV1, PendingDiffClearRequestV1, PendingDiffClearResponseV1,
     PendingDiffReconcileRequestV1, PendingDiffReconcileResponseV1, PendingDiffRecordV1,
     PendingDiffRequestV1, WorldDoctorReportV1, WorldFsReadRequestV1, WorldFsReadResponseV1,
 };
@@ -38,6 +41,7 @@ struct OrdinaryMemberTurnRefusal<'a> {
 pub struct AgentClient {
     transport: Transport,
     connector: Arc<dyn Connector>,
+    repl_workspace_sync_target: Option<OrdinaryReplWorkspaceSyncTargetV1>,
 }
 
 // Each Host operation owns its own HTTP client and opens its own Unix stream.
@@ -319,6 +323,7 @@ impl AgentClient {
         Ok(Self {
             transport,
             connector: Arc::from(connector),
+            repl_workspace_sync_target: None,
         })
     }
 
@@ -481,6 +486,62 @@ impl AgentClient {
         ))
     }
 
+    /// Adopt the exact World already attached to an ordinary REPL Host Start.
+    /// The installed service authenticates the Start and verifies current custody.
+    ///
+    /// ```no_run
+    /// # async fn adopt(adoption: &transport_api_types::OrdinaryReplWorldAdoptionRequestV1) -> anyhow::Result<()> {
+    /// let client = transport_api_client::AgentClient::unix_socket("/run/substrate.sock")?;
+    /// client.adopt_ordinary_repl_world(adoption).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn adopt_ordinary_repl_world(
+        &self,
+        adoption: &transport_api_types::OrdinaryReplWorldAdoptionRequestV1,
+    ) -> Result<()> {
+        if !cfg!(target_os = "linux")
+            || !matches!(&self.transport,
+                Transport::UnixSocket { path } if path == Path::new("/run/substrate.sock"))
+        {
+            return Err(anyhow!(
+                "ordinary_repl_world_adopt_unsupported_configuration"
+            ));
+        }
+        adoption
+            .validate()
+            .map_err(|_| anyhow!("ordinary_repl_world_adopt_invalid_request"))?;
+        #[cfg(target_os = "linux")]
+        {
+            let mut builder =
+                hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new());
+            builder
+                .pool_max_idle_per_host(0)
+                .retry_canceled_requests(false);
+            let client = builder.build(HostGatewayInstanceConnectorV3);
+            let bytes = serde_json::to_vec(adoption)
+                .map_err(|_| anyhow!("ordinary_repl_world_adopt_invalid_request"))?;
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri("http://localhost/v1/ordinary/repl/world/adopt")
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(bytes)))
+                .map_err(|_| anyhow!("ordinary_repl_world_adopt_invalid_request"))?;
+            let response = client
+                .request(request)
+                .await
+                .map_err(|_| anyhow!("ordinary_repl_world_adopt_transport_unknown"))?;
+            if response.status() != StatusCode::NO_CONTENT {
+                return Err(anyhow!("ordinary_repl_world_adopt_refused_or_unknown"));
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        Err(anyhow!(
+            "ordinary_repl_world_adopt_unsupported_configuration"
+        ))
+    }
+
     /// Replay one accepted execution from the exact durable host cursor and continue live frames.
     pub async fn replay_execute_stream(
         &self,
@@ -559,7 +620,49 @@ impl AgentClient {
             .post("/v1/ordinary/member_turn/stream", &request)
             .await
             .context("Failed to initiate member turn submit stream")?;
+        Self::check_ordinary_member_turn_response(response).await
+    }
 
+    /// Submit an explicit terminal turn over a fresh, authenticated installed service connection.
+    ///
+    /// ```no_run
+    /// # #[cfg(target_os = "linux")]
+    /// # async fn submit(request: transport_api_types::OrdinaryMemberTurnSubmitRequestV1) -> anyhow::Result<()> {
+    /// let client = transport_api_client::AgentClient::unix_socket("/run/substrate.sock")?;
+    /// let _response = client.submit_ordinary_repl_member_turn_stream(request).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[cfg(target_os = "linux")]
+    pub async fn submit_ordinary_repl_member_turn_stream(
+        &self,
+        request: transport_api_types::OrdinaryMemberTurnSubmitRequestV1,
+    ) -> Result<Response<hyper::body::Incoming>> {
+        anyhow::ensure!(
+            matches!(&self.transport, Transport::UnixSocket { path } if path == Path::new("/run/substrate.sock")),
+            "explicit REPL World turn requires the installed service socket"
+        );
+        let mut builder =
+            hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new());
+        builder
+            .pool_max_idle_per_host(0)
+            .retry_canceled_requests(false);
+        let client = builder.build(HostGatewayInstanceConnectorV3);
+        let outgoing = Request::builder()
+            .method(Method::POST)
+            .uri("http://localhost/v1/ordinary/repl/member_turn/stream")
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(serde_json::to_vec(&request)?)))?;
+        let response = client
+            .request(outgoing)
+            .await
+            .context("explicit REPL World turn transport failed")?;
+        Self::check_ordinary_member_turn_response(response).await
+    }
+
+    async fn check_ordinary_member_turn_response(
+        response: Response<hyper::body::Incoming>,
+    ) -> Result<Response<hyper::body::Incoming>> {
         if response.status().is_success() {
             return Ok(response);
         }
@@ -591,14 +694,38 @@ impl AgentClient {
         self.parse_response(response).await
     }
 
+    /// Scope workspace sync requests to the actual installed-service REPL World.
+    ///
+    /// ```no_run
+    /// # fn bind(target: transport_api_types::OrdinaryReplWorkspaceSyncTargetV1) -> anyhow::Result<()> {
+    /// let _client = transport_api_client::AgentClient::unix_socket("/run/substrate.sock")?
+    ///     .with_ordinary_repl_workspace_sync_target(target)?;
+    /// # Ok(()) }
+    /// ```
+    pub fn with_ordinary_repl_workspace_sync_target(
+        mut self,
+        target: OrdinaryReplWorkspaceSyncTargetV1,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            cfg!(target_os = "linux")
+                && matches!(&self.transport,
+                    Transport::UnixSocket { path } if path == Path::new("/run/substrate.sock")),
+            "ordinary REPL workspace sync requires the installed Linux service"
+        );
+        target.validate().map_err(anyhow::Error::msg)?;
+        self.repl_workspace_sync_target = Some(target);
+        Ok(self)
+    }
+
     /// Retrieve the current session's pending diff record (`POST /v1/pending_diff`).
     pub async fn pending_diff(&self, request: PendingDiffRequestV1) -> Result<PendingDiffRecordV1> {
-        let response = self
-            .post("/v1/pending_diff", &request)
-            .await
-            .context("Failed to request pending diff")?;
-
-        self.parse_response(response).await
+        self.workspace_sync_request(
+            "/v1/pending_diff",
+            request,
+            OrdinaryReplWorkspaceSyncOperationV1::PendingDiff,
+        )
+        .await
+        .context("Failed to request pending diff")
     }
 
     /// Conditionally clear the current session's pending diff snapshot (`POST /v1/pending_diff/clear`).
@@ -606,12 +733,13 @@ impl AgentClient {
         &self,
         request: PendingDiffClearRequestV1,
     ) -> Result<PendingDiffClearResponseV1> {
-        let response = self
-            .post("/v1/pending_diff/clear", &request)
-            .await
-            .context("Failed to clear pending diff")?;
-
-        self.parse_response(response).await
+        self.workspace_sync_request(
+            "/v1/pending_diff/clear",
+            request,
+            OrdinaryReplWorkspaceSyncOperationV1::Clear,
+        )
+        .await
+        .context("Failed to clear pending diff")
     }
 
     /// Reconcile pending diff paths (host-prefer policy) by discarding overlay upper entries (`POST /v1/pending_diff/reconcile`).
@@ -619,12 +747,13 @@ impl AgentClient {
         &self,
         request: PendingDiffReconcileRequestV1,
     ) -> Result<PendingDiffReconcileResponseV1> {
-        let response = self
-            .post("/v1/pending_diff/reconcile", &request)
-            .await
-            .context("Failed to reconcile pending diff")?;
-
-        self.parse_response(response).await
+        self.workspace_sync_request(
+            "/v1/pending_diff/reconcile",
+            request,
+            OrdinaryReplWorkspaceSyncOperationV1::Reconcile,
+        )
+        .await
+        .context("Failed to reconcile pending diff")
     }
 
     /// Read metadata and (optionally) contents from the current session's overlay (`POST /v1/world_fs/read`).
@@ -632,11 +761,50 @@ impl AgentClient {
         &self,
         request: WorldFsReadRequestV1,
     ) -> Result<WorldFsReadResponseV1> {
-        let response = self
-            .post("/v1/world_fs/read", &request)
-            .await
-            .context("Failed to read world fs path")?;
+        self.workspace_sync_request(
+            "/v1/world_fs/read",
+            request,
+            OrdinaryReplWorkspaceSyncOperationV1::Read,
+        )
+        .await
+        .context("Failed to read world fs path")
+    }
 
+    async fn workspace_sync_request<Req: Serialize, Res: for<'de> Deserialize<'de>>(
+        &self,
+        path: &str,
+        request: Req,
+        ordinary_operation: impl FnOnce(Req) -> OrdinaryReplWorkspaceSyncOperationV1,
+    ) -> Result<Res> {
+        let response = if let Some(target) = &self.repl_workspace_sync_target {
+            #[cfg(target_os = "linux")]
+            {
+                let operation = OrdinaryReplWorkspaceSyncRequestV1 {
+                    target: target.clone(),
+                    operation: ordinary_operation(request),
+                };
+                let mut builder = hyper_util::client::legacy::Client::builder(
+                    hyper_util::rt::TokioExecutor::new(),
+                );
+                builder
+                    .pool_max_idle_per_host(0)
+                    .retry_canceled_requests(false);
+                let client = builder.build(HostGatewayInstanceConnectorV3);
+                let request = Request::post("http://localhost/v1/ordinary/repl/workspace/sync")
+                    .header("content-type", "application/json")
+                    .body(Full::new(Bytes::from(serde_json::to_vec(&operation)?)))?;
+                let response = client.request(request).await?;
+                // Keep the dedicated instance connection alive until its reply is drained.
+                return self.parse_response(response).await;
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (target, ordinary_operation);
+                anyhow::bail!("ordinary REPL workspace sync requires the installed Linux service");
+            }
+        } else {
+            self.post(path, &request).await?
+        };
         self.parse_response(response).await
     }
 
@@ -949,6 +1117,61 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn ordinary_repl_world_adoption_refuses_unqualified_transport_and_invalid_carrier() {
+        let start = transport_api_types::OrdinaryStartSelectionCarrierV1 {
+            schema_version: 1,
+            authority_store_id: "authority-store".to_string(),
+            original_start_intent_id: "start-intent".to_string(),
+            original_start_issuer_request_id: format!("req_{}", "a".repeat(64)),
+            original_session_id: "repl-session".to_string(),
+            context_sha256: "b".repeat(64),
+            native_selection_sha256: "c".repeat(64),
+            requested_selection_sha256: "d".repeat(64),
+        };
+        let adoption = transport_api_types::OrdinaryReplWorldAdoptionRequestV1 {
+            start,
+            session_nonce: "f".repeat(32),
+        };
+        assert!(adoption.validate().is_ok());
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("unqualified.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        for client in [
+            AgentClient::unix_socket(socket).unwrap(),
+            AgentClient::tcp("127.0.0.1", 9).unwrap(),
+        ] {
+            assert_eq!(
+                client
+                    .adopt_ordinary_repl_world(&adoption)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                "ordinary_repl_world_adopt_unsupported_configuration"
+            );
+        }
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        let invalid = transport_api_types::OrdinaryReplWorldAdoptionRequestV1 {
+            session_nonce: "unqualified".into(),
+            ..adoption
+        };
+        let client = AgentClient::unix_socket("/run/substrate.sock").unwrap();
+        assert_eq!(
+            client
+                .adopt_ordinary_repl_world(&invalid)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "ordinary_repl_world_adopt_invalid_request"
+        );
+    }
+
     fn e3a_passthrough_request() -> transport_api_types::ExecuteRequest {
         use transport_api_types::{
             AuthorityObjectKindV1, AuthorityObjectRefV1, ConfigProjectionActivationCarrierV1,
@@ -1205,6 +1428,7 @@ mod tests {
                 path: "/run/substrate.sock".into(),
             },
             connector: Arc::from(build_connector(&transport).unwrap()),
+            repl_workspace_sync_target: None,
         };
         let dispatch = e3a_passthrough_request().member_dispatch.unwrap();
         let carrier = dispatch.config_projection().unwrap().clone();
@@ -1309,6 +1533,7 @@ mod tests {
                 path: "/run/substrate.sock".into(),
             },
             connector: Arc::from(build_connector(&connector_transport).unwrap()),
+            repl_workspace_sync_target: None,
         };
         let error = tokio::time::timeout(
             std::time::Duration::from_secs(2),
@@ -1639,6 +1864,7 @@ mod host_gateway_turn_client_tests {
                 path: "/run/substrate.sock".into(),
             },
             connector: Arc::from(build_connector(&fixture_transport).unwrap()),
+            repl_workspace_sync_target: None,
         };
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -1810,6 +2036,7 @@ mod host_gateway_turn_client_tests {
                 path: "/run/substrate.sock".into(),
             },
             connector: Arc::from(build_connector(&fixture_transport).unwrap()),
+            repl_workspace_sync_target: None,
         };
         let release = release();
         let id = match &release.operation {
@@ -2118,6 +2345,40 @@ impl OrdinaryRetainedStopServiceResponseV1 {
     }
 }
 
+/// The authenticated retained Stop request could not connect to its Unix socket.
+#[cfg(target_os = "linux")]
+#[derive(Debug, thiserror::Error)]
+pub enum OrdinaryRetainedStopConnectErrorV1 {
+    /// The installed service path did not exist at connection time.
+    #[error("installed Stop socket missing (No such file or directory)")]
+    Missing,
+    /// The installed socket was present but did not accept a connection.
+    #[error("installed Stop socket refused the connection (Connection refused)")]
+    Refused,
+}
+
+#[cfg(target_os = "linux")]
+fn classify_ordinary_stop_connect_error(error: hyper_util::client::legacy::Error) -> anyhow::Error {
+    use std::io::ErrorKind;
+
+    if error.is_connect() {
+        let chain = anyhow::Error::new(error);
+        for cause in chain.chain() {
+            let Some(io) = cause.downcast_ref::<std::io::Error>() else {
+                continue;
+            };
+            match io.kind() {
+                ErrorKind::NotFound => return OrdinaryRetainedStopConnectErrorV1::Missing.into(),
+                ErrorKind::ConnectionRefused => {
+                    return OrdinaryRetainedStopConnectErrorV1::Refused.into()
+                }
+                _ => {}
+            }
+        }
+    }
+    anyhow!("ordinary_retained_stop_transport_unknown")
+}
+
 impl AgentClient {
     /// Deliver an admitted initial control request to its exact installed Root
     /// owner. A latched/delivered response is not settlement or retirement.
@@ -2239,7 +2500,7 @@ impl AgentClient {
             let response = client
                 .request(http_request)
                 .await
-                .map_err(|_| anyhow!("ordinary_retained_stop_transport_unknown"))?;
+                .map_err(classify_ordinary_stop_connect_error)?;
             if !response.status().is_success() {
                 return Err(anyhow!("ordinary_retained_stop_refused_or_unknown"));
             }

@@ -21,6 +21,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
+#[path = "attached_host_turn.rs"]
+mod attached_host_turn;
+#[cfg(target_os = "linux")]
+#[path = "terminal_world_turn.rs"]
+mod terminal_world_turn;
+#[cfg(target_os = "linux")]
+use terminal_world_turn::dispatch_ordinary_repl_world_input;
+#[cfg(target_os = "linux")]
 #[path = "ordinary_world_closeout.rs"]
 mod ordinary_world_closeout;
 
@@ -165,13 +173,15 @@ use crate::execution::agent_runtime::retained_worker_runtime::{
 use crate::execution::agent_runtime::session::AgentRuntimeForkParticipantInit;
 use crate::execution::agent_runtime::session::AgentRuntimeReplacementParticipantInit;
 use crate::execution::agent_runtime::state_store::valid_detached_host_continuity_posture;
-#[cfg(target_os = "linux")]
-use crate::execution::agent_runtime::tool_invocation_contract::HostToolNameV1;
 use crate::execution::agent_runtime::tool_invocation_contract::{
     authoritative_world_binding_for_session_v1, normalize_host_tool_invocation_outcome_v1,
     project_ambiguous_cancel_world_work_translation_outcome_v1,
     translate_host_tool_invocation_request_to_internal_dispatch_request_v1,
     HostToolInvocationRequestEnvelopeV1, HostToolRuntimeDispatchMetadataV1,
+};
+#[cfg(target_os = "linux")]
+use crate::execution::agent_runtime::tool_invocation_contract::{
+    translate_ordinary_host_tool_invocation_request_v1, HostToolNameV1,
 };
 #[cfg(all(test, unix))]
 use crate::execution::agent_runtime::tool_invocation_contract::{
@@ -686,6 +696,14 @@ pub(crate) fn run_async_repl(
                 }
             };
         let mut startup_context = None;
+        #[cfg(target_os = "linux")]
+        let reserve_for_ordinary_repl = matches!(
+            dormant_host_launch_plan.as_ref(),
+            Some(DormantHostOrchestratorLaunchPlan::Resolved { resolved, .. })
+                if matches!(&resolved.birth_input, OrdinaryBootstrapAuthorityInputV1::Ordinary { .. })
+        );
+        #[cfg(not(target_os = "linux"))]
+        let reserve_for_ordinary_repl = false;
 
         let mut world_session = if !shared_config.no_world {
             let requested = std::env::current_dir()
@@ -695,6 +713,7 @@ pub(crate) fn run_async_repl(
             match start_world_session(
                 requested,
                 startup_context.as_ref(),
+                reserve_for_ordinary_repl,
                 stdout_cb.clone(),
                 &agent_printer,
                 &mut telemetry,
@@ -913,6 +932,10 @@ pub(crate) fn run_async_repl(
                                 agent_runtime: &mut agent_runtime,
                                 world_session: &mut world_session,
                                 toolbox_request_tx: &toolbox_request_tx,
+                                #[cfg(target_os = "linux")]
+                                toolbox_request_rx: &mut toolbox_request_rx,
+                                #[cfg(target_os = "linux")]
+                                input_id: &cmd_id,
                                 member_runtimes: &mut member_runtimes,
                                 pending_member_replacements: &mut pending_member_replacements,
                                 agent_printer: &agent_printer,
@@ -1490,9 +1513,21 @@ pub(crate) fn run_async_repl(
             } else {
                 let cfg = (*shared_config).clone();
                 let effective = effective_config.clone();
-                task::spawn_blocking(move || crate::execution::run_auto_sync_if_enabled(&cfg, &effective))
-                    .await
-                    .map_err(|e| anyhow!(e))??
+                #[cfg(target_os = "linux")]
+                let repl_world = world_session
+                    .as_ref()
+                    .filter(|world| world.client.uses_installed_service())
+                    .map(|world| transport_api_types::OrdinaryReplWorkspaceSyncTargetV1 {
+                        world_id: world.world_id.clone(),
+                        session_nonce: world.client.ready().session_nonce.clone(),
+                    });
+                #[cfg(not(target_os = "linux"))]
+                let repl_world = None;
+                task::spawn_blocking(move || {
+                    crate::execution::run_auto_sync_with_repl_world(&cfg, &effective, repl_world)
+                })
+                .await
+                .map_err(|e| anyhow!(e))??
             }
         };
 
@@ -1889,6 +1924,10 @@ struct TargetedTurnDispatchContext<'a> {
     agent_runtime: &'a mut Option<AsyncReplAgentRuntime>,
     world_session: &'a mut Option<WorldSession>,
     toolbox_request_tx: &'a InternalToolboxDispatchRequestSender,
+    #[cfg(target_os = "linux")]
+    toolbox_request_rx: &'a mut InternalToolboxDispatchRequestReceiver,
+    #[cfg(target_os = "linux")]
+    input_id: &'a str,
     member_runtimes: &'a mut RetainedMemberRuntimeMap,
     pending_member_replacements: &'a mut PendingMemberReplacementMap,
     agent_printer: &'a ReplPrinter,
@@ -3014,8 +3053,20 @@ fn authoritative_start_turn_phase(
     let Some(registration) = registration else {
         return Ok(None);
     };
+    advance_authoritative_turn_phase(
+        event,
+        &registration.internal_uaa_session_id,
+        lifecycle_state,
+    )
+}
+
+fn advance_authoritative_turn_phase(
+    event: &agent_api::AgentWrapperEvent,
+    expected_session_id: &str,
+    lifecycle_state: &mut Option<AuthoritativeStartLifecycleStateV1>,
+) -> std::result::Result<Option<AuthoritativeStartTerminalEvidenceV1>, String> {
     if let Some(observation) = turn_lifecycle_observation(event.data.as_ref()) {
-        if observation.thread_id != registration.internal_uaa_session_id {
+        if observation.thread_id != expected_session_id {
             return Err(
                 "wrapper turn lifecycle substituted the registered continuation ID".to_string(),
             );
@@ -7003,9 +7054,14 @@ fn prepare_ordinary_public_helper_runtime(
         successor.map(|value| &value.applied_transition),
     )?
     .revalidate_before_effect()?;
+    // An authenticated Attach restores control of the existing binding. Only
+    // Start and ResumeOneTurn own a native World controller completion.
     let ordinary_world_controller = if selection.requested_selection().placement
         == transport_api_types::AgentSelectionPlacementV1::World
-    {
+        && matches!(
+            plan.mode,
+            OwnerHelperMode::Start | OwnerHelperMode::ResumeOneTurn
+        ) {
         Some(Arc::new(
             crate::execution::agent_runtime::host_session_authority::world_bound_controller::AuthenticatedWorldBoundControllerRunV1::authenticate_received_helper(
                 Arc::clone(&selection), plan, successor.map(|value| &value.applied_transition),
@@ -9145,6 +9201,8 @@ async fn start_host_orchestrator_runtime_with_prepared_prompt_and_toolbox_reques
     let mut events = events;
     let (terminal_events_done, terminal_events_ready) = tokio::sync::oneshot::channel();
     let repl_start_cancel = cancel.clone();
+    let repl_attached_idle = Arc::new(AtomicBool::new(false));
+    let repl_attached_idle_for_events = Arc::clone(&repl_attached_idle);
     let event_task = tokio::spawn(async move {
         #[cfg(target_os = "linux")]
         let mut direct_host_settled_result = None;
@@ -9338,6 +9396,22 @@ async fn start_host_orchestrator_runtime_with_prepared_prompt_and_toolbox_reques
                             match start_registration.as_ref() {
                                 Some(registration) => {
                                     match terminal_start_evidence.as_ref() {
+                                        #[cfg(target_os = "linux")]
+                                        Some(terminal) if repl_typed_start && phase == "completed" => {
+                                            match attached_host_turn::record_inaugural_terminal(
+                                                resolved,
+                                                &run_id_for_tasks,
+                                                terminal,
+                                                &terminal_for_events,
+                                            )
+                                            .await
+                                            {
+                                                Ok(()) => {
+                                                    repl_attached_idle_for_events.store(true, Ordering::SeqCst);
+                                                }
+                                                Err(error) => start_continuity_error = Some(error.to_string()),
+                                            }
+                                        }
                                         Some(terminal) => {
                                             let event_id = start_turn_evidence_id(
                                                 registration,
@@ -9931,7 +10005,9 @@ async fn start_host_orchestrator_runtime_with_prepared_prompt_and_toolbox_reques
                 }
                 startup_failure = Some(reason);
             } else if !shutdown_for_events.load(Ordering::SeqCst) && was_live {
-                if native_terminal_failure.is_none()
+                if repl_attached_idle_for_events.load(Ordering::SeqCst) {
+                    orchestration_guard.touch_active();
+                } else if native_terminal_failure.is_none()
                     && !native_helper_closeout
                     && can_park_host_runtime_after_detach(
                         &event_store,
@@ -10243,6 +10319,13 @@ async fn start_host_orchestrator_runtime_with_prepared_prompt_and_toolbox_reques
                         // Preserve invalidation emitted when the attached control boundary ended.
                     } else if manifest_guard.handle.state == AgentRuntimeSessionState::Stopping {
                         apply_runtime_stop_closeout(&mut orchestration_guard, &mut manifest_guard);
+                    } else if !shutdown_requested
+                        && events_joined
+                        && completion.status.success()
+                        && native_terminal.require_checked().is_ok()
+                        && repl_attached_idle.load(Ordering::SeqCst)
+                    {
+                        orchestration_guard.touch_active();
                     } else if native_helper_closeout
                         && events_joined
                         && native_terminal.require_checked().is_ok()
@@ -11526,6 +11609,10 @@ async fn dispatch_targeted_follow_up_turn(
         agent_runtime,
         world_session,
         toolbox_request_tx,
+        #[cfg(target_os = "linux")]
+        toolbox_request_rx,
+        #[cfg(target_os = "linux")]
+        input_id,
         member_runtimes,
         pending_member_replacements,
         agent_printer,
@@ -11619,6 +11706,30 @@ async fn dispatch_targeted_follow_up_turn(
                         AgentExecutionScope::Host,
                     )
                     .map_err(|failure| anyhow!("substrate: error: {}", failure.message))?;
+                    if let Some(world) = world_session
+                        .as_ref()
+                        .filter(|world| world.client.uses_installed_service())
+                    {
+                        let pinned = authority.resolve_current_exact(
+                            &resolved.authority.orchestration_session_id,
+                            None,
+                        )?;
+                        anyhow::ensure!(
+                            pinned.caller == resolved.caller
+                                && pinned.authority.origin == resolved.authority.origin,
+                            "REPL bootstrap authority changed before pinning its producer"
+                        );
+                        let producer_nonce_sha256 = format!(
+                            "{:x}",
+                            Sha256::digest(world.client.ready().session_nonce.as_bytes())
+                        );
+                        authority.pin_repl_bootstrap_world(
+                            &pinned.observation,
+                            &world.world_id,
+                            world.world_generation,
+                            &producer_nonce_sha256,
+                        )?;
+                    }
                     {
                         let participant = &resolved.caller.participant_id;
                         prepared_startup_context
@@ -11672,12 +11783,71 @@ async fn dispatch_targeted_follow_up_turn(
                 };
                 *startup_context = Some(prepared_startup_context);
                 *agent_runtime = Some(runtime);
+                #[cfg(target_os = "linux")]
+                if repl_start {
+                    if let Some(world) = world_session
+                        .as_ref()
+                        .filter(|world| world.client.uses_installed_service())
+                    {
+                        let context = startup_context
+                            .as_ref()
+                            .expect("applied REPL Start context");
+                        let crate::execution::agent_runtime::control::PromptSubmitAuthorityV1::Ordinary(selection) =
+                            ordinary_runtime_authority_input(context)?
+                        else {
+                            anyhow::bail!("registered REPL Start is missing ordinary custody");
+                        };
+                        let request = transport_api_types::OrdinaryReplWorldAdoptionRequestV1 {
+                            start: crate::execution::orchestrator_world_dispatch::ordinary_start_selection_carrier(&selection)?,
+                            session_nonce: world.client.ready().session_nonce.clone(),
+                        };
+                        transport_api_client::AgentClient::unix_socket("/run/substrate.sock")?
+                            .adopt_ordinary_repl_world(&request)
+                            .await?;
+                    }
+                }
             } else {
                 let runtime = agent_runtime.as_mut().ok_or_else(|| {
                     anyhow!(
                         "substrate: error: no active orchestrator runtime is available for targeted follow-up turns"
                     )
                 })?;
+                #[cfg(target_os = "linux")]
+                if matches!(
+                    &runtime.prompt_authority,
+                    crate::execution::agent_runtime::control::PromptSubmitAuthorityV1::Ordinary(_)
+                ) {
+                    let context = startup_context.as_ref().ok_or_else(|| {
+                        anyhow!("ordinary targeted Host lost its current startup authority")
+                    })?;
+                    let result = await_startup_with_toolbox_dispatch(
+                        attached_host_turn::submit(
+                            runtime,
+                            context,
+                            input_id,
+                            targeted_turn.prompt,
+                            agent_printer,
+                        ),
+                        Some(StartupToolboxDispatchState {
+                            request_rx: toolbox_request_rx,
+                            member_runtimes,
+                        }),
+                        Some(context),
+                        agent_printer,
+                        telemetry,
+                    )
+                    .await
+                    .map_err(|failure| anyhow!(failure.message))?;
+                    return Ok(match result {
+                        Ok(()) => TargetedTurnDispatchStatus::Submitted,
+                        Err(error) => {
+                            TargetedTurnDispatchStatus::Rejected(RuntimeBootstrapFailure {
+                                exit_code: 1,
+                                message: error.to_string(),
+                            })
+                        }
+                    });
+                }
                 submit_host_targeted_turn(runtime, targeted_turn.prompt, agent_printer, telemetry)
                     .await?;
             }
@@ -11699,6 +11869,34 @@ async fn dispatch_targeted_follow_up_turn(
                 telemetry,
             )
             .await?;
+            #[cfg(target_os = "linux")]
+            if let Some(context) = startup_context.as_ref() {
+                use crate::execution::agent_runtime::control::PromptSubmitAuthorityV1;
+                if let PromptSubmitAuthorityV1::Ordinary(selection) =
+                    ordinary_runtime_authority_input(context)?
+                {
+                    let result = dispatch_ordinary_repl_world_input(
+                        context,
+                        selection,
+                        world_session.as_ref(),
+                        input_id,
+                        targeted_turn,
+                        member_runtimes,
+                        agent_printer,
+                        telemetry,
+                    )
+                    .await;
+                    return Ok(match result {
+                        Ok(()) => TargetedTurnDispatchStatus::Submitted,
+                        Err(error) => {
+                            TargetedTurnDispatchStatus::Rejected(RuntimeBootstrapFailure {
+                                exit_code: 1,
+                                message: error.to_string(),
+                            })
+                        }
+                    });
+                }
+            }
             let launched_from_targeted_prompt = ensure_member_runtime_ready_for_descriptor(
                 EnsureMemberRuntimeReadyContext {
                     startup_context: startup_context.as_ref(),
@@ -12639,50 +12837,64 @@ async fn handle_internal_toolbox_dispatch_request(
                 }
             };
             let translation_request = request.clone();
-            let translated =
-                match translate_host_tool_invocation_request_to_internal_dispatch_request_v1(
+            let translate = |request| {
+                #[cfg(target_os = "linux")]
+                if let crate::execution::agent_runtime::control::PromptSubmitAuthorityV1::Ordinary(
+                    selection,
+                ) = &startup_context.prompt_authority
+                {
+                    return translate_ordinary_host_tool_invocation_request_v1(
+                        &startup_context.store,
+                        &metadata,
+                        &world_binding,
+                        selection,
+                        request,
+                    );
+                }
+                translate_host_tool_invocation_request_to_internal_dispatch_request_v1(
                     &startup_context.store,
                     &metadata,
                     &world_binding,
                     request,
-                ) {
-                    Ok(translated) => translated,
-                    Err(err) => {
-                        #[cfg(target_os = "linux")]
-                        match project_ambiguous_cancel_world_work_translation_outcome_v1(
-                            &startup_context.store,
-                            &metadata,
-                            &world_binding,
-                            &translation_request,
-                            &err,
-                        ) {
-                            Ok(Some(outcome)) => {
-                                let payload = match normalize_host_tool_invocation_outcome_v1(
-                                    HostToolNameV1::CancelWorldWork,
-                                    &outcome,
-                                ) {
-                                    Ok(normalized) => {
-                                        internal_toolbox_success_result_frame_value(normalized)
-                                    }
-                                    Err(error) => {
-                                        internal_toolbox_error_result_frame(error.to_string())
-                                    }
-                                };
-                                let _ = response_tx.send(payload);
-                                return;
-                            }
-                            Ok(None) => {}
-                            Err(error) => {
-                                let _ = response_tx
-                                    .send(internal_toolbox_error_result_frame(error.to_string()));
-                                return;
-                            }
+                )
+            };
+            let translated = match translate(request) {
+                Ok(translated) => translated,
+                Err(err) => {
+                    #[cfg(target_os = "linux")]
+                    match project_ambiguous_cancel_world_work_translation_outcome_v1(
+                        &startup_context.store,
+                        &metadata,
+                        &world_binding,
+                        &translation_request,
+                        &err,
+                    ) {
+                        Ok(Some(outcome)) => {
+                            let payload = match normalize_host_tool_invocation_outcome_v1(
+                                HostToolNameV1::CancelWorldWork,
+                                &outcome,
+                            ) {
+                                Ok(normalized) => {
+                                    internal_toolbox_success_result_frame_value(normalized)
+                                }
+                                Err(error) => {
+                                    internal_toolbox_error_result_frame(error.to_string())
+                                }
+                            };
+                            let _ = response_tx.send(payload);
+                            return;
                         }
-                        let _ =
-                            response_tx.send(internal_toolbox_error_result_frame(err.to_string()));
-                        return;
+                        Ok(None) => {}
+                        Err(error) => {
+                            let _ = response_tx
+                                .send(internal_toolbox_error_result_frame(error.to_string()));
+                            return;
+                        }
                     }
-                };
+                    let _ = response_tx.send(internal_toolbox_error_result_frame(err.to_string()));
+                    return;
+                }
+            };
 
             #[cfg(target_os = "linux")]
             if translated.tool_name == HostToolNameV1::RunWorldTask {
@@ -17150,7 +17362,15 @@ async fn start_remote_member_runtime_with_prepared_and_ordinary_selection(
     });
 
     let mut observe_task = Some(observe_task);
-    match tokio::time::timeout(Duration::from_secs(10), startup_rx).await {
+    // Installed members authenticate and publish their durable registration
+    // before the startup signal arrives. Give that path a bounded observation
+    // window without resending the launch when it expires.
+    let ownership_timeout = if authority_managed || ordinary_fork_authenticated {
+        Duration::from_secs(90)
+    } else {
+        Duration::from_secs(10)
+    };
+    match tokio::time::timeout(ownership_timeout, startup_rx).await {
         Ok(Ok(RuntimeStartupSignal::Running)) => {
             if !authority_managed {
                 if let Err(failure) = revalidate_retained_startup_after_running(
@@ -17503,6 +17723,14 @@ async fn reconcile_member_runtime_generation(
     let Some(world_session) = world_session else {
         return Ok(());
     };
+    #[cfg(target_os = "linux")]
+    if world_session.client.uses_installed_service() {
+        return ordinary_world_closeout::join_replaced_repl_member_observers(
+            world_session,
+            member_runtimes,
+        )
+        .await;
+    }
     let stale_backends = member_runtimes
         .iter()
         .filter_map(|(backend_id, runtime)| {
@@ -19595,6 +19823,30 @@ async fn finalize_runtime_startup_failure(
 ) {
     let mut close_succeeded = false;
     if let Some(session) = world_session.take() {
+        #[cfg(target_os = "linux")]
+        if let Some(RuntimeAuthorityContext::Bound(resolved)) =
+            startup_context.map(|context| &context.authority)
+        {
+            if session.client.uses_installed_service() {
+                let retirement = async {
+                    let authority = reopen_bound_host_session_authority(resolved)
+                        .map_err(|failure| anyhow!(failure.message))?;
+                    let confirmed = session
+                        .client
+                        .retire_failed_bootstrap(session.world_generation)
+                        .await?;
+                    authority.retire_indeterminate_repl_bootstrap_world(
+                        &resolved.authority.orchestration_session_id,
+                        &confirmed,
+                    )
+                }
+                .await;
+                if let Err(error) = retirement {
+                    tracing::warn!(%error, "REPL bootstrap World retirement is unconfirmed");
+                }
+                return;
+            }
+        }
         close_succeeded = session.client.close().await.is_ok();
     }
 
@@ -20040,6 +20292,24 @@ fn emit_world_restarted_alert(
     let Some(orchestration_session_id) = orchestration_session_id else {
         return;
     };
+    let _ = publish_agent_event(build_world_restarted_alert(
+        orchestration_session_id,
+        previous_world_id,
+        previous_world_generation,
+        new_world_id,
+        new_world_generation,
+        reason,
+    ));
+}
+
+fn build_world_restarted_alert(
+    orchestration_session_id: &str,
+    previous_world_id: &str,
+    previous_world_generation: u64,
+    new_world_id: &str,
+    new_world_generation: u64,
+    reason: WorldRestartReason,
+) -> AgentEvent {
     let mut event = AgentEvent::alert(
         "shell",
         orchestration_session_id.to_string(),
@@ -20071,7 +20341,7 @@ fn emit_world_restarted_alert(
         );
     }
 
-    let _ = publish_agent_event(event);
+    event
 }
 
 fn build_world_restart_required_alert(
@@ -20284,6 +20554,10 @@ async fn handle_detected_world_drift(
     }
 }
 
+#[cfg(target_os = "linux")]
+#[path = "world_replacement.rs"]
+mod world_replacement;
+
 struct OpenWorldSessionRequest<'a> {
     requested_cwd: String,
     requested_path: &'a Path,
@@ -20295,6 +20569,9 @@ struct OpenWorldSessionRequest<'a> {
     agent_printer: &'a ReplPrinter,
     world_generation: u64,
     restarted: bool,
+    reserve_for_ordinary_repl: bool,
+    #[cfg(target_os = "linux")]
+    replacement: Option<transport_api_types::OrdinaryReplWorldReplacementRequestV1>,
 }
 
 async fn open_world_session(request: OpenWorldSessionRequest<'_>) -> Result<WorldSession> {
@@ -20309,6 +20586,9 @@ async fn open_world_session(request: OpenWorldSessionRequest<'_>) -> Result<Worl
         agent_printer,
         world_generation,
         restarted,
+        reserve_for_ordinary_repl,
+        #[cfg(target_os = "linux")]
+        replacement,
     } = request;
     let world_network_policy = policy_snapshot::resolve_world_network_policy_for_snapshot(
         resolved_policy_snapshot,
@@ -20327,7 +20607,16 @@ async fn open_world_session(request: OpenWorldSessionRequest<'_>) -> Result<Worl
     }
     apply_anchor_env_for_cwd(&mut start_params.env, requested_path)?;
     start_params.shared_world = shared_world_request;
-    let client = ReplPersistentSessionClient::start_with(start_params, on_stdout.clone()).await?;
+    #[cfg(target_os = "linux")]
+    {
+        start_params.repl_replacement = replacement;
+    }
+    let client = ReplPersistentSessionClient::start_with_repl_reservation(
+        start_params,
+        on_stdout.clone(),
+        reserve_for_ordinary_repl,
+    )
+    .await?;
     let ready = client.ready().clone();
     let world_generation = ready
         .shared_world
@@ -20358,6 +20647,10 @@ async fn restart_world_session(
     old_session: WorldSession,
     request: WorldDriftRequest<'_>,
 ) -> Result<WorldSession> {
+    #[cfg(target_os = "linux")]
+    if old_session.client.uses_installed_service() {
+        return world_replacement::restart(old_session, request).await;
+    }
     let WorldDriftRequest {
         requested_cwd,
         startup_context,
@@ -20386,6 +20679,11 @@ async fn restart_world_session(
                 },
             });
 
+    #[cfg(target_os = "linux")]
+    let reserve_for_ordinary_repl =
+        old_session.client.uses_installed_service() && shared_world_request.is_none();
+    #[cfg(not(target_os = "linux"))]
+    let reserve_for_ordinary_repl = false;
     old_session.client.close().await?;
 
     let new_session = open_world_session(OpenWorldSessionRequest {
@@ -20399,6 +20697,9 @@ async fn restart_world_session(
         agent_printer,
         world_generation: previous_world_generation.saturating_add(1),
         restarted: true,
+        reserve_for_ordinary_repl,
+        #[cfg(target_os = "linux")]
+        replacement: None,
     })
     .await?;
 
@@ -20586,6 +20887,7 @@ fn spawn_resize_task(resize_tx: UnboundedSender<(u16, u16)>) {
 async fn start_world_session(
     requested_cwd: String,
     startup_context: Option<&RuntimeOrchestrationContext>,
+    reserve_for_ordinary_repl: bool,
     on_stdout: StdoutCallback,
     agent_printer: &ReplPrinter,
     telemetry: &mut ReplSessionTelemetry,
@@ -20611,6 +20913,9 @@ async fn start_world_session(
         agent_printer,
         world_generation: 0,
         restarted: false,
+        reserve_for_ordinary_repl,
+        #[cfg(target_os = "linux")]
+        replacement: None,
     })
     .await?;
 

@@ -42,6 +42,8 @@ pub(crate) use self::world::initialize_world;
 pub(crate) use dispatch::build_authenticated_world_deps_client_and_request;
 #[cfg(target_os = "linux")]
 pub(crate) use dispatch::build_ordinary_agent_client_and_member_dispatch_request_for_cwd;
+#[cfg(target_os = "linux")]
+pub(crate) use dispatch::world_persistent_session::ConfirmedReplBootstrapWorldRetirementV1;
 pub(crate) use dispatch::world_persistent_session::{
     ReplPersistentSessionClient, ReplSessionStartParams, ReplStdinMode,
 };

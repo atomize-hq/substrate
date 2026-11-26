@@ -55,6 +55,8 @@ mod imp {
         >,
         state: Arc<Mutex<SessionState>>,
         ready: OnceCell<ReadyFrame>,
+        #[cfg(target_os = "linux")]
+        installed_service: bool,
         fatal: tokio::sync::watch::Receiver<Option<String>>,
         read_task: tokio::task::JoinHandle<Result<()>>,
     }
@@ -73,8 +75,36 @@ mod imp {
             expected_token: String,
             complete_tx: tokio::sync::oneshot::Sender<ReplCommandComplete>,
         },
+        #[cfg(target_os = "linux")]
+        RetiringBootstrap {
+            world_id: String,
+            session_nonce: String,
+            confirmed: tokio::sync::oneshot::Sender<()>,
+        },
         Closing,
         Closed,
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) struct ConfirmedReplBootstrapWorldRetirementV1 {
+        world_id: String,
+        world_generation: u64,
+        producer_nonce_sha256: String,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl ConfirmedReplBootstrapWorldRetirementV1 {
+        pub(crate) fn world_id(&self) -> &str {
+            &self.world_id
+        }
+
+        pub(crate) fn world_generation(&self) -> u64 {
+            self.world_generation
+        }
+
+        pub(crate) fn producer_nonce_sha256(&self) -> &str {
+            &self.producer_nonce_sha256
+        }
     }
 
     #[derive(Debug, Clone)]
@@ -84,6 +114,8 @@ mod imp {
         pub(crate) cwd: String,
         pub(crate) protocol_version: u32,
         pub(crate) shared_world: Option<transport_api_types::SharedWorldBindingSnapshot>,
+        #[cfg(target_os = "linux")]
+        repl_replacement: Option<transport_api_types::OrdinaryReplWorldReplacementReadyV1>,
     }
 
     #[derive(Debug, Clone)]
@@ -92,6 +124,9 @@ mod imp {
         pub(crate) env: HashMap<String, String>,
         pub(crate) policy_snapshot: transport_api_types::PolicySnapshotV3,
         pub(crate) shared_world: Option<transport_api_types::SharedWorldOwnerSpec>,
+        #[cfg(target_os = "linux")]
+        pub(crate) repl_replacement:
+            Option<transport_api_types::OrdinaryReplWorldReplacementRequestV1>,
         pub(crate) world_network: transport_api_types::WorldNetworkRoutingV1,
         pub(crate) cols: u16,
         pub(crate) rows: u16,
@@ -112,6 +147,8 @@ mod imp {
                     env,
                     policy_snapshot,
                     shared_world: None,
+                    #[cfg(target_os = "linux")]
+                    repl_replacement: None,
                     world_network,
                     cols,
                     rows,
@@ -128,8 +165,19 @@ mod imp {
             start: ReplSessionStartParams,
             on_stdout: StdoutCallback,
         ) -> Result<Self> {
+            Self::start_with_repl_reservation(start, on_stdout, false).await
+        }
+
+        pub(crate) async fn start_with_repl_reservation(
+            start: ReplSessionStartParams,
+            on_stdout: StdoutCallback,
+            reserve_for_repl: bool,
+        ) -> Result<Self> {
             let requested_shared_world = start.shared_world.clone();
-            let (ws, start_frame) = build_ws_and_start_session_frame(start).await?;
+            #[cfg(target_os = "linux")]
+            let requested_replacement = start.repl_replacement.clone();
+            let (ws, start_frame, _installed_service) =
+                build_ws_and_start_session_frame(start, reserve_for_repl).await?;
             let (sink, stream) = ws.split();
             let sink = Arc::new(Mutex::new(sink));
 
@@ -191,15 +239,58 @@ mod imp {
                 ));
             }
 
+            #[cfg(target_os = "linux")]
+            if !match (&requested_replacement, &ready.repl_replacement) {
+                (None, None) => true,
+                (Some(request), Some(notice)) => {
+                    _installed_service
+                        && notice.matches_request(request)
+                        && ready.world_id == request.next_world_id
+                        && ready.session_nonce != request.previous_session_nonce
+                }
+                _ => false,
+            } {
+                read_task.abort();
+                let _ = read_task.await;
+                return Err(anyhow!(
+                    "persistent REPL World replacement ready identity differs"
+                ));
+            }
             let _ = ready_cell.set(ready.clone());
 
             Ok(Self {
                 sink,
                 state,
                 ready: ready_cell,
+                #[cfg(target_os = "linux")]
+                installed_service: _installed_service,
                 fatal: fatal_rx,
                 read_task,
             })
+        }
+
+        #[cfg(target_os = "linux")]
+        pub(crate) fn confirmed_repl_world_replacement(
+            &self,
+            request: &transport_api_types::OrdinaryReplWorldReplacementRequestV1,
+        ) -> Result<&str> {
+            let ready = self.ready();
+            anyhow::ensure!(
+                self.installed_service
+                    && self.fatal.borrow().is_none()
+                    && ready.world_id == request.next_world_id
+                    && ready
+                        .repl_replacement
+                        .as_ref()
+                        .is_some_and(|notice| notice.matches_request(request)),
+                "persistent REPL World replacement custody differs"
+            );
+            Ok(&ready.session_nonce)
+        }
+
+        #[cfg(target_os = "linux")]
+        pub(crate) fn uses_installed_service(&self) -> bool {
+            self.installed_service
         }
 
         pub(crate) async fn start(on_stdout: StdoutCallback) -> Result<Self> {
@@ -227,6 +318,8 @@ mod imp {
                     env: env_map,
                     policy_snapshot: network_policy.snapshot,
                     shared_world: None,
+                    #[cfg(target_os = "linux")]
+                    repl_replacement: None,
                     world_network,
                     cols,
                     rows,
@@ -275,6 +368,12 @@ mod imp {
                     }
                     SessionState::Starting { .. } => {
                         return Err(anyhow!("protocol error: attempted exec before ready"));
+                    }
+                    #[cfg(target_os = "linux")]
+                    SessionState::RetiringBootstrap { .. } => {
+                        return Err(anyhow!(
+                            "protocol error: attempted exec during bootstrap retirement"
+                        ));
                     }
                     SessionState::Closing | SessionState::Closed => {
                         return Err(anyhow!("protocol error: attempted exec after close"));
@@ -363,6 +462,63 @@ mod imp {
             let _ = self.read_task.await;
             Ok(())
         }
+
+        #[cfg(target_os = "linux")]
+        pub(crate) async fn retire_failed_bootstrap(
+            self,
+            world_generation: u64,
+        ) -> Result<ConfirmedReplBootstrapWorldRetirementV1> {
+            use sha2::{Digest, Sha256};
+
+            let result = async {
+                anyhow::ensure!(
+                    self.installed_service,
+                    "bootstrap World retirement requires its authenticated producer"
+                );
+                let ready = self.ready();
+                let (confirmed, waiter) = tokio::sync::oneshot::channel();
+                {
+                    let mut state = self.state.lock().await;
+                    anyhow::ensure!(
+                        matches!(*state, SessionState::Ready { .. }),
+                        "bootstrap World is not idle"
+                    );
+                    *state = SessionState::RetiringBootstrap {
+                        world_id: ready.world_id.clone(),
+                        session_nonce: ready.session_nonce.clone(),
+                        confirmed,
+                    };
+                }
+                let payload = serde_json::to_string(&ClientFrame::RetireBootstrap {
+                    world_id: ready.world_id.clone(),
+                    session_nonce: ready.session_nonce.clone(),
+                })?;
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    self.sink
+                        .lock()
+                        .await
+                        .send(tungs::tungstenite::Message::Text(payload))
+                        .await?;
+                    waiter
+                        .await
+                        .context("bootstrap World retirement was not confirmed")
+                })
+                .await
+                .context("bootstrap World retirement confirmation timed out")??;
+                Ok(ConfirmedReplBootstrapWorldRetirementV1 {
+                    world_id: ready.world_id.clone(),
+                    world_generation,
+                    producer_nonce_sha256: format!(
+                        "{:x}",
+                        Sha256::digest(ready.session_nonce.as_bytes())
+                    ),
+                })
+            }
+            .await;
+            self.read_task.abort();
+            let _ = self.read_task.await;
+            result
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -379,6 +535,9 @@ mod imp {
             policy_snapshot: Box<transport_api_types::PolicySnapshotV3>,
             #[serde(skip_serializing_if = "Option::is_none")]
             shared_world: Option<transport_api_types::SharedWorldOwnerSpec>,
+            #[cfg(target_os = "linux")]
+            #[serde(skip_serializing_if = "Option::is_none")]
+            repl_replacement: Option<transport_api_types::OrdinaryReplWorldReplacementRequestV1>,
             world_network: transport_api_types::WorldNetworkRoutingV1,
             cols: u16,
             rows: u16,
@@ -400,6 +559,11 @@ mod imp {
         Signal {
             sig: String,
         },
+        #[cfg(target_os = "linux")]
+        RetireBootstrap {
+            world_id: String,
+            session_nonce: String,
+        },
         Close,
     }
 
@@ -413,6 +577,9 @@ mod imp {
             protocol_version: u32,
             #[serde(default)]
             shared_world: Option<transport_api_types::SharedWorldBindingSnapshot>,
+            #[cfg(target_os = "linux")]
+            #[serde(default)]
+            repl_replacement: Option<transport_api_types::OrdinaryReplWorldReplacementReadyV1>,
         },
         Stdout {
             data_b64: String,
@@ -425,6 +592,11 @@ mod imp {
         },
         Exit {
             code: i32,
+        },
+        #[cfg(target_os = "linux")]
+        BootstrapRetired {
+            world_id: String,
+            session_nonce: String,
         },
         Error {
             code: String,
@@ -547,6 +719,8 @@ mod imp {
                 cwd,
                 protocol_version,
                 shared_world,
+                #[cfg(target_os = "linux")]
+                repl_replacement,
             } => {
                 if world_id.trim().is_empty() {
                     return Err(anyhow!(
@@ -579,6 +753,8 @@ mod imp {
                     cwd,
                     protocol_version,
                     shared_world: validated_shared_world,
+                    #[cfg(target_os = "linux")]
+                    repl_replacement,
                 };
                 match std::mem::replace(&mut *guard, SessionState::Closed) {
                     SessionState::Starting { ready_tx, .. } => {
@@ -661,6 +837,26 @@ mod imp {
                     ))
                 }
             }
+            #[cfg(target_os = "linux")]
+            ServerFrame::BootstrapRetired {
+                world_id,
+                session_nonce,
+            } => {
+                let mut guard = state.lock().await;
+                match std::mem::replace(&mut *guard, SessionState::Closed) {
+                    SessionState::RetiringBootstrap {
+                        world_id: expected_world,
+                        session_nonce: expected_nonce,
+                        confirmed,
+                    } if world_id == expected_world && session_nonce == expected_nonce => {
+                        let _ = confirmed.send(());
+                        Ok(())
+                    }
+                    _ => Err(anyhow!(
+                        "bootstrap World retirement acknowledgment changed its producer"
+                    )),
+                }
+            }
             ServerFrame::Error {
                 code,
                 message,
@@ -681,7 +877,8 @@ mod imp {
     #[cfg(target_os = "linux")]
     async fn build_ws_and_start_session_frame(
         start: ReplSessionStartParams,
-    ) -> Result<(tungs::WebSocketStream<WsIo>, String)> {
+        reserve_for_repl: bool,
+    ) -> Result<(tungs::WebSocketStream<WsIo>, String, bool)> {
         super::super::world_ops::ensure_world_service_ready()
             .context("world backend unavailable: ensure world-service ready")?;
 
@@ -692,7 +889,23 @@ mod imp {
             .await
             .with_context(|| format!("connect world-service UDS ({})", socket_path.display()))?;
 
-        let url = url::Url::parse("ws://localhost/v1/stream").expect("static ws URL");
+        let reserved = reserve_for_repl
+            && start.shared_world.is_none()
+            && socket_path == std::path::Path::new("/run/substrate.sock");
+        anyhow::ensure!(
+            start.repl_replacement.is_none() || reserved,
+            "REPL World replacement requires the authenticated installed producer"
+        );
+        let url = if reserved {
+            anyhow::ensure!(
+                stream.peer_cred()?.uid() == 0,
+                "installed REPL World requires its Root service"
+            );
+            "ws://localhost/v1/ordinary/repl/stream"
+        } else {
+            "ws://localhost/v1/stream"
+        };
+        let url = url::Url::parse(url).expect("static ws URL");
         let io: WsIo = stream;
         let (ws, _resp) = tungs::client_async(url, io)
             .await
@@ -703,6 +916,7 @@ mod imp {
             env,
             policy_snapshot,
             shared_world,
+            repl_replacement,
             world_network,
             cols,
             rows,
@@ -712,18 +926,20 @@ mod imp {
             env,
             policy_snapshot: Box::new(policy_snapshot),
             shared_world,
+            repl_replacement,
             world_network,
             cols,
             rows,
         };
         let payload = serde_json::to_string(&start).context("serialize start_session")?;
-        Ok((ws, payload))
+        Ok((ws, payload, reserved))
     }
 
     #[cfg(target_os = "macos")]
     async fn build_ws_and_start_session_frame(
         start: ReplSessionStartParams,
-    ) -> Result<(tungs::WebSocketStream<WsIo>, String)> {
+        _reserve_for_repl: bool,
+    ) -> Result<(tungs::WebSocketStream<WsIo>, String, bool)> {
         let ReplSessionStartParams {
             cwd,
             mut env,
@@ -755,7 +971,7 @@ mod imp {
                 rows,
             };
             let payload = serde_json::to_string(&start).context("serialize start_session")?;
-            return Ok((ws, payload));
+            return Ok((ws, payload, false));
         }
 
         let ctx = match pw::get_context() {
@@ -781,7 +997,7 @@ mod imp {
             rows,
         };
         let payload = serde_json::to_string(&start).context("serialize start_session")?;
-        Ok((ws, payload))
+        Ok((ws, payload, false))
     }
 
     fn terminal_size_or_default() -> (u16, u16) {
@@ -834,6 +1050,42 @@ mod imp {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn bootstrap_retirement_only_confirms_the_exact_pending_producer() {
+            let stdout: StdoutCallback = Arc::new(|_| {});
+            for (world_id, session_nonce, accepted) in [
+                ("wld_other", "expected_nonce", false),
+                ("wld_selected", "other_nonce", false),
+                ("wld_selected", "expected_nonce", true),
+            ] {
+                let (confirmed, waited) = tokio::sync::oneshot::channel();
+                let state = Arc::new(Mutex::new(SessionState::RetiringBootstrap {
+                    world_id: "wld_selected".into(),
+                    session_nonce: "expected_nonce".into(),
+                    confirmed,
+                }));
+                let response = ServerFrame::BootstrapRetired {
+                    world_id: world_id.into(),
+                    session_nonce: session_nonce.into(),
+                };
+                assert_eq!(
+                    handle_server_frame(response, &state, &stdout).await.is_ok(),
+                    accepted
+                );
+                assert_eq!(waited.await.is_ok(), accepted);
+            }
+            let ready = Arc::new(Mutex::new(SessionState::Ready { next_seq: 1 }));
+            let unsolicited = ServerFrame::BootstrapRetired {
+                world_id: "wld_selected".into(),
+                session_nonce: "expected_nonce".into(),
+            };
+            assert!(handle_server_frame(unsolicited, &ready, &stdout)
+                .await
+                .is_err());
+        }
+
         #[cfg(target_os = "macos")]
         use crate::execution::WorldSocketTestGuard;
         #[cfg(target_os = "macos")]
@@ -903,6 +1155,8 @@ mod imp {
                     orchestration_session_id: "orch-test".to_string(),
                     action: transport_api_types::SharedWorldOwnerAction::AttachOrCreate,
                 }),
+                #[cfg(target_os = "linux")]
+                repl_replacement: None,
                 world_network: transport_api_types::WorldNetworkRoutingV1 {
                     isolate_network: true,
                     allowed_domains: vec!["example.com".to_string()],
@@ -988,6 +1242,8 @@ mod imp {
                     },
                 },
                 shared_world: None,
+                #[cfg(target_os = "linux")]
+                repl_replacement: None,
                 world_network: transport_api_types::WorldNetworkRoutingV1 {
                     isolate_network: false,
                     allowed_domains: Vec::new(),
@@ -1190,6 +1446,14 @@ mod imp {
     }
 
     impl ReplPersistentSessionClient {
+        pub(crate) async fn start_with_repl_reservation(
+            start: ReplSessionStartParams,
+            on_stdout: StdoutCallback,
+            _reserve_for_repl: bool,
+        ) -> Result<Self> {
+            Self::start_with(start, on_stdout).await
+        }
+
         pub(crate) async fn start_with(
             _start: ReplSessionStartParams,
             _on_stdout: StdoutCallback,

@@ -376,6 +376,22 @@ fn build_e3_authenticated_uds_router(
             post(handlers::ordinary_initial_execute_stream),
         )
         .route(
+            "/v1/ordinary/repl/stream",
+            get(handlers::ordinary_repl_stream),
+        )
+        .route(
+            "/v1/ordinary/repl/world/adopt",
+            post(handlers::ordinary_repl_world_adopt),
+        )
+        .route(
+            "/v1/ordinary/repl/workspace/sync",
+            post(handlers::ordinary_repl_workspace_sync),
+        )
+        .route(
+            "/v1/ordinary/repl/member_turn/stream",
+            post(handlers::ordinary_repl_member_turn_stream),
+        )
+        .route(
             "/v1/ordinary/member/stop",
             post(handlers::ordinary_retained_worker_stop),
         )
@@ -882,6 +898,121 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    async fn ordinary_repl_stream_refuses_missing_peer_before_upgrade() {
+        let state = tempfile::tempdir().unwrap();
+        let service = WorldService::new_with_member_turn_state_root_for_test(state.path()).unwrap();
+        let request = hyper::Request::get("/v1/ordinary/repl/stream")
+            .header(hyper::header::CONNECTION, "Upgrade")
+            .header(hyper::header::UPGRADE, "websocket")
+            .header(hyper::header::SEC_WEBSOCKET_VERSION, "13")
+            .header(hyper::header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+            .body(hyper::Body::empty())
+            .unwrap();
+        let response = handlers::ordinary_repl_stream(axum::extract::State(service), request).await;
+        assert_eq!(response.status(), hyper::StatusCode::FORBIDDEN);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn ordinary_repl_stream_is_absent_from_baseline_router() {
+        use tower::ServiceExt;
+        let state = tempfile::tempdir().unwrap();
+        let service = WorldService::new_with_member_turn_state_root_for_test(state.path()).unwrap();
+        let request = hyper::Request::get("/v1/ordinary/repl/stream")
+            .body(hyper::Body::empty())
+            .unwrap();
+        let response = build_router(service).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), hyper::StatusCode::NOT_FOUND);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn ordinary_repl_world_adoption_refuses_missing_peer_before_body() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let state = tempfile::tempdir().unwrap();
+        let service = WorldService::new_with_member_turn_state_root_for_test(state.path()).unwrap();
+        let polled = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&polled);
+        let stream = futures_util::stream::once(async move {
+            observed.store(true, Ordering::SeqCst);
+            Ok::<_, std::io::Error>(hyper::body::Bytes::from_static(b"untrusted-body"))
+        });
+        let request = hyper::Request::post("/v1/ordinary/repl/world/adopt")
+            .body(hyper::Body::wrap_stream(stream))
+            .unwrap();
+        let response =
+            handlers::ordinary_repl_world_adopt(axum::extract::State(service), request).await;
+        assert_eq!(response.status(), hyper::StatusCode::FORBIDDEN);
+        assert!(!polled.load(Ordering::SeqCst));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn ordinary_repl_workspace_sync_requires_authenticated_listener_before_body() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tower::ServiceExt;
+
+        let state = tempfile::tempdir().unwrap();
+        let service = WorldService::new_with_member_turn_state_root_for_test(state.path()).unwrap();
+        let polled = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&polled);
+        let untrusted_body = futures_util::stream::once(async move {
+            observed.store(true, Ordering::SeqCst);
+            Ok::<_, std::io::Error>(hyper::body::Bytes::from_static(b"untrusted-sync-body"))
+        });
+        let route = "/v1/ordinary/repl/workspace/sync";
+        let request = hyper::Request::post(route)
+            .body(hyper::Body::wrap_stream(untrusted_body))
+            .unwrap();
+        let response =
+            handlers::ordinary_repl_workspace_sync(axum::extract::State(service.clone()), request)
+                .await;
+        assert_eq!(response.status(), hyper::StatusCode::FORBIDDEN);
+        assert!(!polled.load(Ordering::SeqCst));
+
+        let request = hyper::Request::post(route)
+            .body(hyper::Body::empty())
+            .unwrap();
+        let response = build_router(service).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), hyper::StatusCode::NOT_FOUND);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn ordinary_repl_member_turn_requires_inherited_peer_before_body() {
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let state = tempfile::tempdir().unwrap();
+        let service = WorldService::new_with_member_turn_state_root_for_test(state.path()).unwrap();
+        let polled = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&polled);
+        let body = futures_util::stream::once(async move {
+            observed.store(true, Ordering::SeqCst);
+            Ok::<_, std::io::Error>(hyper::body::Bytes::from_static(b"untrusted-member-turn"))
+        });
+        let route = "/v1/ordinary/repl/member_turn/stream";
+        let request = hyper::Request::post(route)
+            .body(hyper::Body::wrap_stream(body))
+            .unwrap();
+        let response = handlers::ordinary_repl_member_turn_stream(
+            axum::extract::State(service.clone()),
+            request,
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), hyper::StatusCode::FORBIDDEN);
+        assert!(!polled.load(Ordering::SeqCst));
+
+        let request = hyper::Request::post(route)
+            .body(hyper::Body::empty())
+            .unwrap();
+        let response = build_router(service).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), hyper::StatusCode::NOT_FOUND);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
     async fn test_initial_control_refuses_missing_peer_before_body() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let state = tempfile::tempdir().unwrap();
@@ -914,6 +1045,7 @@ mod tests {
             "/v1/e3/config-projection/cancel",
             "/v1/ordinary/member/stop",
             "/v1/ordinary/member/execute/stream",
+            "/v1/ordinary/repl/world/adopt",
             "/v1/ordinary/work/cancel",
             "/v1/ordinary/member/bootstrap/control",
         ] {

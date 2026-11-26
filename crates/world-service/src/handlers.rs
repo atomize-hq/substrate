@@ -463,53 +463,79 @@ pub(crate) async fn ordinary_member_turn_stream(
     service
         .submit_ordinary_member_turn_stream(req)
         .await
-        .map_err(|e| {
-            if let Some(bad) = e.downcast_ref::<crate::service::BadRequestError>() {
-                return MemberTurnSubmitErrorResponse::new(
-                    StatusCode::BAD_REQUEST,
-                    bad.message().to_string(),
-                );
+        .map_err(ordinary_member_turn_submission_error)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn ordinary_repl_member_turn_stream(
+    State(service): State<WorldService>,
+    request: axum::http::Request<hyper::Body>,
+) -> Result<Response, MemberTurnSubmitErrorResponse> {
+    use axum::extract::FromRequest;
+
+    let forbidden =
+        || MemberTurnSubmitErrorResponse::new(StatusCode::FORBIDDEN, "installed_peer_required");
+    let verify_peer =
+        ordinary_initial_peer_verifier(&service, request.extensions()).ok_or_else(forbidden)?;
+    verify_peer().ok_or_else(forbidden)?;
+    let bytes = Bytes::from_request(request, &service)
+        .await
+        .map_err(|error| {
+            MemberTurnSubmitErrorResponse::new(error.into_response().status(), "invalid_body")
+        })?;
+    let peer_uid = verify_peer().ok_or_else(forbidden)?;
+    let req: transport_api_types::OrdinaryMemberTurnSubmitRequestV1 =
+        serde_json::from_slice(&bytes).map_err(|_| {
+            MemberTurnSubmitErrorResponse::new(StatusCode::BAD_REQUEST, "invalid_json")
+        })?;
+    service
+        .submit_ordinary_repl_member_turn_stream(req, peer_uid)
+        .await
+        .map_err(ordinary_member_turn_submission_error)
+}
+
+fn ordinary_member_turn_submission_error(e: anyhow::Error) -> MemberTurnSubmitErrorResponse {
+    if let Some(bad) = e.downcast_ref::<crate::service::BadRequestError>() {
+        return MemberTurnSubmitErrorResponse::new(
+            StatusCode::BAD_REQUEST,
+            bad.message().to_string(),
+        );
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(join) = e.downcast_ref::<MemberTurnJoinError>() {
+        return match join {
+            MemberTurnJoinError::RequestConflict => MemberTurnSubmitErrorResponse::new(
+                StatusCode::CONFLICT,
+                "member_turn_request_conflict_v1",
+            ),
+            MemberTurnJoinError::LaunchIndeterminate => MemberTurnSubmitErrorResponse::new(
+                StatusCode::CONFLICT,
+                "member_turn_launch_indeterminate_v1",
+            ),
+            MemberTurnJoinError::UnsupportedLegacyState => {
+                MemberTurnSubmitErrorResponse::new(StatusCode::CONFLICT, "unsupported_legacy_state")
             }
-            #[cfg(target_os = "linux")]
-            if let Some(join) = e.downcast_ref::<MemberTurnJoinError>() {
-                return match join {
-                    MemberTurnJoinError::RequestConflict => MemberTurnSubmitErrorResponse::new(
-                        StatusCode::CONFLICT,
-                        "member_turn_request_conflict_v1",
-                    ),
-                    MemberTurnJoinError::LaunchIndeterminate => MemberTurnSubmitErrorResponse::new(
-                        StatusCode::CONFLICT,
-                        "member_turn_launch_indeterminate_v1",
-                    ),
-                    MemberTurnJoinError::UnsupportedLegacyState => {
-                        MemberTurnSubmitErrorResponse::new(
-                            StatusCode::CONFLICT,
-                            "unsupported_legacy_state",
-                        )
-                    }
-                    MemberTurnJoinError::CapacityExhausted => MemberTurnSubmitErrorResponse::new(
-                        StatusCode::TOO_MANY_REQUESTS,
-                        "member_turn_join_capacity_exhausted_v1",
-                    ),
-                    MemberTurnJoinError::FailedBeforeLaunch {
-                        error_code,
-                        http_status,
-                    } => MemberTurnSubmitErrorResponse::new(
-                        StatusCode::from_u16(*http_status)
-                            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-                        error_code.clone(),
-                    ),
-                    MemberTurnJoinError::Unsafe(_) => MemberTurnSubmitErrorResponse::new(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "member_turn_join_unsafe_v1",
-                    ),
-                };
-            }
-            MemberTurnSubmitErrorResponse::new(
+            MemberTurnJoinError::CapacityExhausted => MemberTurnSubmitErrorResponse::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "member_turn_join_capacity_exhausted_v1",
+            ),
+            MemberTurnJoinError::FailedBeforeLaunch {
+                error_code,
+                http_status,
+            } => MemberTurnSubmitErrorResponse::new(
+                StatusCode::from_u16(*http_status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                error_code.clone(),
+            ),
+            MemberTurnJoinError::Unsafe(_) => MemberTurnSubmitErrorResponse::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "member_turn_internal_error",
-            )
-        })
+                "member_turn_join_unsafe_v1",
+            ),
+        };
+    }
+    MemberTurnSubmitErrorResponse::new(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "member_turn_internal_error",
+    )
 }
 
 /// Send a signal to an active streamed execution.
@@ -1327,38 +1353,21 @@ pub(crate) async fn ordinary_initial_bootstrap_control(
     }
 }
 
-/// Initial ordinary input requires the real authenticated carrying connection.
-/// Validate before polling any body and again after body collection. Parsing
-/// uses the existing Axum Bytes extractor's configured/default body limit.
 #[cfg(target_os = "linux")]
-pub(crate) async fn ordinary_initial_execute_stream(
-    State(service): State<WorldService>,
-    request: axum::http::Request<hyper::Body>,
-) -> Response {
+fn ordinary_initial_peer_verifier(
+    service: &WorldService,
+    extensions: &axum::http::Extensions,
+) -> Option<impl Fn() -> Option<u32>> {
     use crate::e3_local_transport::{
         E3AuthenticatedLinuxUdsListenerV1, E3AuthenticatedLinuxUdsPeerV1,
     };
     use crate::socket_activation::InheritedUnixListener;
-    use axum::extract::FromRequest;
     use std::sync::Arc;
-    let Some(peer) = request
-        .extensions()
-        .get::<E3AuthenticatedLinuxUdsPeerV1>()
-        .cloned()
-    else {
-        return StatusCode::FORBIDDEN.into_response();
-    };
-    let Some(listener) = request
-        .extensions()
-        .get::<Arc<InheritedUnixListener>>()
-        .cloned()
-    else {
-        return StatusCode::FORBIDDEN.into_response();
-    };
-    let Some(configured) = service.accepted_home_authority.as_ref().cloned() else {
-        return StatusCode::FORBIDDEN.into_response();
-    };
-    let verify_peer = || {
+
+    let peer = extensions.get::<E3AuthenticatedLinuxUdsPeerV1>()?.clone();
+    let listener = extensions.get::<Arc<InheritedUnixListener>>()?.clone();
+    let configured = service.accepted_home_authority.as_ref()?.clone();
+    Some(move || {
         let current = E3AuthenticatedLinuxUdsListenerV1::from_inherited(
             &listener,
             1,
@@ -1376,6 +1385,42 @@ pub(crate) async fn ordinary_initial_execute_stream(
             return None;
         }
         u32::try_from(peer.peer_uid).ok().filter(|uid| *uid != 0)
+    })
+}
+
+/// Upgrade only an authenticated connection on the inherited service socket.
+#[cfg(target_os = "linux")]
+pub(crate) async fn ordinary_repl_stream(
+    State(service): State<WorldService>,
+    request: axum::http::Request<hyper::Body>,
+) -> Response {
+    use axum::extract::{ws::WebSocketUpgrade, FromRequestParts};
+
+    let (mut parts, _) = request.into_parts();
+    let Some(peer_uid) =
+        ordinary_initial_peer_verifier(&service, &parts.extensions).and_then(|verify| verify())
+    else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let upgrade = match WebSocketUpgrade::from_request_parts(&mut parts, &service).await {
+        Ok(upgrade) => upgrade,
+        Err(error) => return error.into_response(),
+    };
+    upgrade.on_upgrade(move |socket| {
+        crate::pty::handle_authenticated_repl_ws(service, socket, peer_uid)
+    })
+}
+
+/// Sync the exact live World on the authenticated installed service.
+#[cfg(target_os = "linux")]
+pub(crate) async fn ordinary_repl_workspace_sync(
+    State(service): State<WorldService>,
+    request: axum::http::Request<hyper::Body>,
+) -> Response {
+    use axum::extract::FromRequest;
+
+    let Some(verify_peer) = ordinary_initial_peer_verifier(&service, request.extensions()) else {
+        return StatusCode::FORBIDDEN.into_response();
     };
     if verify_peer().is_none() {
         return StatusCode::FORBIDDEN.into_response();
@@ -1384,7 +1429,79 @@ pub(crate) async fn ordinary_initial_execute_stream(
         Ok(bytes) => bytes,
         Err(error) => return error.into_response(),
     };
+    let Some(peer_uid) = verify_peer() else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let Ok(request) =
+        serde_json::from_slice::<transport_api_types::OrdinaryReplWorkspaceSyncRequestV1>(&bytes)
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    match service.ordinary_repl_workspace_sync(request, peer_uid) {
+        Ok(response) => ResponseJson(response).into_response(),
+        Err(error) if error.is::<crate::service::BadRequestError>() => {
+            StatusCode::BAD_REQUEST.into_response()
+        }
+        Err(_) => StatusCode::CONFLICT.into_response(),
+    }
+}
+
+/// Adopt existing World custody for the exact REPL Start on the installed service.
+#[cfg(target_os = "linux")]
+pub(crate) async fn ordinary_repl_world_adopt(
+    State(service): State<WorldService>,
+    request: axum::http::Request<hyper::Body>,
+) -> Response {
+    use axum::extract::FromRequest;
+
+    let Some(verify_peer) = ordinary_initial_peer_verifier(&service, request.extensions()) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
     if verify_peer().is_none() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let bytes = match Bytes::from_request(request, &service).await {
+        Ok(bytes) => bytes,
+        Err(error) => return error.into_response(),
+    };
+    let Some(principal) = verify_peer() else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let Ok(adoption) =
+        serde_json::from_slice::<transport_api_types::OrdinaryReplWorldAdoptionRequestV1>(&bytes)
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if adoption.validate().is_err() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    match service.adopt_ordinary_repl_world(&adoption, principal) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(_) => StatusCode::CONFLICT.into_response(),
+    }
+}
+
+/// Initial ordinary input requires the real authenticated carrying connection.
+/// Validate before polling any body and again after body collection. Parsing
+/// uses the existing Axum Bytes extractor's configured/default body limit.
+#[cfg(target_os = "linux")]
+pub(crate) async fn ordinary_initial_execute_stream(
+    State(service): State<WorldService>,
+    request: axum::http::Request<hyper::Body>,
+) -> Response {
+    use axum::extract::FromRequest;
+
+    let Some(verify_peer) = ordinary_initial_peer_verifier(&service, request.extensions()) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let Some(peer_uid) = verify_peer() else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let bytes = match Bytes::from_request(request, &service).await {
+        Ok(bytes) => bytes,
+        Err(error) => return error.into_response(),
+    };
+    if verify_peer() != Some(peer_uid) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let Ok(request) = serde_json::from_slice::<ExecuteRequest>(&bytes) else {
@@ -1396,7 +1513,10 @@ pub(crate) async fn ordinary_initial_execute_stream(
     {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    match service.execute_stream(request).await {
+    match service
+        .execute_ordinary_member(request, Some(peer_uid))
+        .await
+    {
         Ok(response) => response,
         Err(_) => (
             StatusCode::CONFLICT,

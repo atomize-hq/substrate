@@ -21,7 +21,9 @@ mod publication;
 pub(super) use completion::{
     verify_world_controller_completed_join, verify_world_controller_completion_v4_edge,
 };
+pub use publication::OrdinaryReplWorldCustodyV1;
 pub(crate) use publication::{
+    authenticate_ordinary_service_task_receiver_publication,
     authenticate_ordinary_world_publication, AuthenticatedOrdinaryWorldPublicationV1,
 };
 

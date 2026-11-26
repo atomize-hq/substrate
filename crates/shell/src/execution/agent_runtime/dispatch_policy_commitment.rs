@@ -515,6 +515,8 @@ pub(crate) struct AuthenticatedFreshSpawnReservationProofV1 {
     narrowing_attestation: Option<OpaqueFreshSpawnNarrowingAttestationV1>,
     #[cfg(target_os = "linux")]
     ordinary_unchanged_parent: Option<AuthenticatedOrdinaryUnchangedParentAdmissionV1>,
+    #[cfg(target_os = "linux")]
+    repl_terminal_input: Option<super::host_session_authority::ReplTerminalWorldInputProofV1>,
 }
 
 struct OpaqueFreshSpawnNarrowingAttestationV1;
@@ -545,6 +547,13 @@ impl AuthenticatedOrdinaryAdmissionPlanCheckV1 {
 }
 
 impl AuthenticatedFreshSpawnReservationProofV1 {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn repl_terminal_input(
+        &self,
+    ) -> Option<&super::host_session_authority::ReplTerminalWorldInputProofV1> {
+        self.repl_terminal_input.as_ref()
+    }
+
     pub(crate) fn retained_participant_id(&self) -> &str {
         &self.retained_participant_id
     }
@@ -1152,6 +1161,7 @@ pub(crate) struct AuthenticatedOrdinaryFreshSpawnInputV1 {
     input: FreshSpawnReservationInputV1,
     // Actual resolved policy stays E2-owned and is dropped by the consuming mint.
     steering: substrate_broker::WorldDispatchPolicy,
+    terminal_input: Option<super::host_session_authority::ReplTerminalWorldInputProofV1>,
 }
 
 #[cfg(target_os = "linux")]
@@ -1204,7 +1214,20 @@ impl AuthenticatedOrdinaryFreshSpawnInputV1 {
             &selection.held_authority().bootstrap_home(),
         )
         .map_err(|_| fail())?;
-        let steering = policy.world_dispatch_policy();
+        use crate::execution::repl_terminal_world_policy::{
+            read_configured_spawn_terminal_proof, terminal_world_steering,
+        };
+        let terminal_input = read_configured_spawn_terminal_proof(&selection, &input.spawn_request)
+            .map_err(|_| fail())?;
+        let steering = match terminal_input.as_ref() {
+            Some(proof)
+                if input.applied_patch == AppliedDispatchPolicyPatchIdentityV1::UnchangedParent =>
+            {
+                terminal_world_steering(&policy, proof).map_err(|_| fail())?
+            }
+            Some(_) => return Err(fail()),
+            None => policy.world_dispatch_policy(),
+        };
         if !steering.enabled
             || !steering
                 .allowed_actions
@@ -1227,6 +1250,7 @@ impl AuthenticatedOrdinaryFreshSpawnInputV1 {
             selection,
             input,
             steering,
+            terminal_input,
         })
     }
 }
@@ -1276,6 +1300,7 @@ impl AuthenticatedOrdinaryFreshSpawnReservationV1 {
             plan,
             &input.input.policy_snapshot,
         )?;
+        proof.repl_terminal_input = input.terminal_input;
         if input.input.applied_patch == AppliedDispatchPolicyPatchIdentityV1::UnchangedParent
             && plan.policy_and_admission_cap.allow_capability_narrowing
         {
@@ -3244,26 +3269,44 @@ pub(crate) fn decode_world_controller_e2_session_sources(
         .collect::<Vec<_>>();
     validate_registry_and_key(&registry, snapshot.authority_store_id(), &keys)?;
     validate_e2_rm_complete_registry_semantics(&registry, None)?;
-    let reservations = registry
+    let root = super::host_session_authority::store_schema::VersionedStateRoot::decode(
+        snapshot.hsa_state_root_bytes(),
+    )
+    .map_err(|_| DispatchPolicyCommitmentError::new("invalid captured World HSA root"))?;
+    let is_current = |id: &str, generation: u64| {
+        if id == world.world_id && generation == world.world_generation {
+            return Ok(true);
+        }
+        let candidate = WorldBindingV1 {
+            world_id: id.to_owned(),
+            world_generation: generation,
+        };
+        if root.is_physically_superseded_repl_world(session_id, &candidate) {
+            return Ok(false);
+        }
+        Err(DispatchPolicyCommitmentError::new(
+            "World E2 session generation differs",
+        ))
+    };
+    let mut reservations = Vec::new();
+    for record in registry
         .reservations_by_id
         .values()
         .filter(|record| record.orchestration_session_id == session_id)
-        .cloned()
-        .collect::<Vec<_>>();
-    let commitments = registry
+    {
+        if is_current(&record.world_id, record.world_generation)? {
+            reservations.push(record.clone());
+        }
+    }
+    let mut commitments = Vec::new();
+    for record in registry
         .commitments_by_id
         .values()
         .filter(|record| record.orchestration_session_id == session_id)
-        .cloned()
-        .collect::<Vec<_>>();
-    if reservations.iter().any(|record| {
-        record.world_id != world.world_id || record.world_generation != world.world_generation
-    }) || commitments.iter().any(|record| {
-        record.world_id != world.world_id || record.world_generation != world.world_generation
-    }) {
-        return Err(DispatchPolicyCommitmentError::new(
-            "World E2 session generation differs",
-        ));
+    {
+        if is_current(&record.world_id, record.world_generation)? {
+            commitments.push(record.clone());
+        }
     }
     Ok((reservations, commitments))
 }
@@ -5025,10 +5068,19 @@ pub(crate) fn resolve_retained_turn_policy_material(
     Ok(material)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn resolve_ordinary_retained_turn_policy_material(
     selection: &super::native_launch_context::AuthenticatedOrdinarySelectionV1,
     input: RetainedTurnPolicyResolutionInputV1,
+) -> Result<AuthenticatedRetainedTurnPolicyMaterialV1, DispatchPolicyCommitmentError> {
+    resolve_ordinary_continue_turn_policy_material(selection, input, None)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn resolve_ordinary_continue_turn_policy_material(
+    selection: &super::native_launch_context::AuthenticatedOrdinarySelectionV1,
+    input: RetainedTurnPolicyResolutionInputV1,
+    request: Option<&super::dispatch_contract::ValidatedWorldDispatchRequestV1>,
 ) -> Result<AuthenticatedRetainedTurnPolicyMaterialV1, DispatchPolicyCommitmentError> {
     let fail = || {
         DispatchPolicyCommitmentError::new(
@@ -5070,7 +5122,28 @@ pub(crate) fn resolve_ordinary_retained_turn_policy_material(
         &selection.held_authority().bootstrap_home(),
     )
     .map_err(|_| fail())?;
-    let steering = policy.world_dispatch_policy();
+    let steering =
+        if crate::ReplTerminalWorldInputLookupV1::is_terminal_request_id(&input.active_run_id) {
+            let request = request.ok_or_else(fail)?;
+            if request.request_id != input.active_run_id
+                || request.target_participant_id.as_deref()
+                    != Some(input.retained_participant_id.as_str())
+                || request.target_backend_id != input.target_backend_id
+                || input.turn_patch.is_some()
+            {
+                return Err(fail());
+            }
+            let origin =
+            crate::execution::orchestrator_world_dispatch::read_configured_continue_terminal_proof(
+                selection, request,
+            )
+            .map_err(|_| fail())?
+            .ok_or_else(fail)?;
+            crate::execution::repl_terminal_world_policy::terminal_world_steering(&policy, &origin)
+                .map_err(|_| fail())?
+        } else {
+            policy.world_dispatch_policy()
+        };
     if !steering.enabled
         || !steering
             .allowed_actions
@@ -6551,6 +6624,8 @@ fn proof_from_reservation(
             .then_some(OpaqueFreshSpawnNarrowingAttestationV1),
         #[cfg(target_os = "linux")]
         ordinary_unchanged_parent: None,
+        #[cfg(target_os = "linux")]
+        repl_terminal_input: None,
     }
 }
 
@@ -6651,6 +6726,8 @@ pub(crate) fn test_authenticated_fresh_spawn_reservation_proof(
             .then_some(OpaqueFreshSpawnNarrowingAttestationV1),
         #[cfg(target_os = "linux")]
         ordinary_unchanged_parent: None,
+        #[cfg(target_os = "linux")]
+        repl_terminal_input: None,
     }
 }
 
@@ -6828,7 +6905,17 @@ pub(crate) fn authenticate_ordinary_accepted_work_publication_v1(
     selection
         .revalidate_requested_account(&policy)
         .map_err(|_| fail())?;
-    let steering = policy.world_dispatch_policy();
+    let steering = match crate::execution::orchestrator_world_dispatch::read_configured_continue_terminal_proof(
+        &selection,
+        request,
+    )
+    .map_err(|_| fail())? {
+        Some(origin) => {
+            crate::execution::repl_terminal_world_policy::terminal_world_steering(&policy, &origin)
+                .map_err(|_| fail())?
+        }
+        None => policy.world_dispatch_policy(),
+    };
     if !steering.enabled
         || !steering
             .allowed_actions

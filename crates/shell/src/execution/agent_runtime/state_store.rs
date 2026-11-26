@@ -6085,43 +6085,133 @@ impl WorldWorkReceiptRegistry {
         request: &transport_api_types::ExecuteRequest,
         service_span_id: &str,
     ) -> Result<()> {
+        // Acquisition is tied to the already-existing genuine B1 enrollment.
+        let context = Self::ordinary_task_receiver_context(request, service_span_id)?;
+        self.read_authenticated_ordinary_world_state(selection, selection.original_session_id())?;
+        let publication =
+            super::host_session_authority::world_bound_controller::authenticate_ordinary_world_publication(selection)?;
+        self.with_versioned_state_at_publication(None, Some(&publication), |state| {
+            Self::consume_prepared_ordinary_task_receiver(
+                state,
+                selection,
+                request,
+                context,
+                service_span_id,
+            )?;
+            Ok(((), true))
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn claim_ordinary_task_receiver_for_service_v1(
+        selection: &super::native_launch_context::AuthenticatedOrdinarySelectionV1,
+        request: &transport_api_types::ExecuteRequest,
+        service_span_id: &str,
+    ) -> Result<()> {
+        use super::host_session_authority::{
+            store::begin_ordinary_service_task_receiver_transaction,
+            world_bound_controller::authenticate_ordinary_service_task_receiver_publication,
+        };
+
+        let context = Self::ordinary_task_receiver_context(request, service_span_id)?;
+        let publication = authenticate_ordinary_service_task_receiver_publication(selection)?;
+        let mut transaction =
+            begin_ordinary_service_task_receiver_transaction(selection, &publication)?;
+        let preimage = transaction
+            .read_registry()?
+            .ok_or_else(|| anyhow::anyhow!("ordinary B1 registry is absent"))?;
+        let authority_store_id = selection.authority_store_id();
+        let mut state =
+            decode_versioned_world_work_receipt_registry(&preimage, authority_store_id)?;
+        state.validate(authority_store_id)?;
+        Self::consume_prepared_ordinary_task_receiver(
+            &mut state,
+            selection,
+            request,
+            context,
+            service_span_id,
+        )?;
+        state.validate(authority_store_id)?;
+        let bytes = encode_versioned_world_work_receipt_registry(&state, authority_store_id)?;
+        transaction.replace_registry_for_service_task_receiver(&preimage, &bytes, &publication)?;
+        transaction.finish()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn ordinary_task_receiver_context<'request>(
+        request: &'request transport_api_types::ExecuteRequest,
+        service_span_id: &str,
+    ) -> Result<&'request transport_api_types::WorldWorkAcceptanceContextV1> {
         validate_world_work_required("ordinary receiver service span", service_span_id)?;
         let context = request
             .acceptance_context
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("ordinary receiver has no task proposal"))?;
         context.validate().map_err(anyhow::Error::msg)?;
-        // Acquisition is tied to the already-existing genuine B1 enrollment;
-        // neither a DTO nor absence creates an initial receive epoch.
-        self.read_authenticated_ordinary_world_state(selection, selection.original_session_id())?;
-        let publication = super::host_session_authority::world_bound_controller::authenticate_ordinary_world_publication(selection)?;
-        self.with_versioned_state_at_publication(None, Some(&publication), |state| {
-            let session = state.frozen.sessions_by_id.get(selection.original_session_id())
-                .ok_or_else(|| anyhow::anyhow!("ordinary receiver B1 session absent"))?;
-            let proposal = session.proposals_by_request_id.get(&context.request_id)
-                .ok_or_else(|| anyhow::anyhow!("ordinary receiver original proposal absent"))?;
-            anyhow::ensure!(proposal.family() == WorldWorkProposalFamilyV1::EphemeralTask
-                && proposal.acceptance_context == *context && proposal.authority_store_id == selection.authority_store_id()
+        Ok(context)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn consume_prepared_ordinary_task_receiver(
+        state: &mut VersionedWorldWorkReceiptRegistryStateV2,
+        selection: &super::native_launch_context::AuthenticatedOrdinarySelectionV1,
+        request: &transport_api_types::ExecuteRequest,
+        context: &transport_api_types::WorldWorkAcceptanceContextV1,
+        service_span_id: &str,
+    ) -> Result<()> {
+        let session = state
+            .frozen
+            .sessions_by_id
+            .get(selection.original_session_id())
+            .ok_or_else(|| anyhow::anyhow!("ordinary receiver B1 session absent"))?;
+        let proposal = session
+            .proposals_by_request_id
+            .get(&context.request_id)
+            .ok_or_else(|| anyhow::anyhow!("ordinary receiver original proposal absent"))?;
+        anyhow::ensure!(
+            proposal.family() == WorldWorkProposalFamilyV1::EphemeralTask
+                && proposal.acceptance_context == *context
+                && proposal.authority_store_id == selection.authority_store_id()
                 && proposal.caller_participant_id == selection.current_participant_id()
                 && proposal.caller_backend_id == selection.native_selection().backend_id
                 && proposal.target_backend_id == selection.requested_selection().backend_id,
-                "ordinary receiver changed the original current task subject");
-            anyhow::ensure!(!session.records_by_acceptance_record_id.contains_key(&context.proposed_acceptance_record_id),
-                "ordinary accepted Task cannot execute initial input again");
-            crate::execution::orchestrator_world_dispatch::validate_task_submission_against_proposal(request, proposal)?;
-            let template = state.ordinary_templates.get(&(proposal.orchestration_session_id.clone(), proposal.request_id().to_string()))
-                .ok_or_else(|| anyhow::anyhow!("ordinary receiver original template absent"))?;
-            validate_ordinary_task_execute_template(proposal, template)?;
-            let receiver = state.ordinary_initial_receivers_v1.get_mut(&context.proposed_acceptance_record_id)
-                .ok_or_else(|| anyhow::anyhow!("ordinary Task has no genuine initial receive epoch; old input cannot be reissued"))?;
-            receiver.validate(proposal)?;
-            anyhow::ensure!(matches!(receiver.phase, OrdinaryTaskInitialReceiverPhaseV1::Prepared {}),
-                "ordinary Task receiver already consumed; native input cannot be redelivered");
-            receiver.phase = OrdinaryTaskInitialReceiverPhaseV1::Consumed {
-                service_span_id: service_span_id.into(), consumed_at: Utc::now(),
-            };
-            Ok(((), true))
-        })
+            "ordinary receiver changed the original current task subject"
+        );
+        anyhow::ensure!(
+            !session
+                .records_by_acceptance_record_id
+                .contains_key(&context.proposed_acceptance_record_id),
+            "ordinary accepted Task cannot execute initial input again"
+        );
+        crate::execution::orchestrator_world_dispatch::validate_task_submission_against_proposal(
+            request, proposal,
+        )?;
+        let template = state
+            .ordinary_templates
+            .get(&(
+                proposal.orchestration_session_id.clone(),
+                proposal.request_id().to_string(),
+            ))
+            .ok_or_else(|| anyhow::anyhow!("ordinary receiver original template absent"))?;
+        validate_ordinary_task_execute_template(proposal, template)?;
+        let receiver = state
+            .ordinary_initial_receivers_v1
+            .get_mut(&context.proposed_acceptance_record_id)
+            .ok_or_else(|| anyhow::anyhow!("ordinary Task has no genuine initial receive epoch; old input cannot be reissued"))?;
+        receiver.validate(proposal)?;
+        anyhow::ensure!(
+            matches!(
+                receiver.phase,
+                OrdinaryTaskInitialReceiverPhaseV1::Prepared {}
+            ),
+            "ordinary Task receiver already consumed; native input cannot be redelivered"
+        );
+        receiver.phase = OrdinaryTaskInitialReceiverPhaseV1::Consumed {
+            service_span_id: service_span_id.into(),
+            consumed_at: Utc::now(),
+        };
+        Ok(())
     }
 
     pub(crate) fn bind(
@@ -7236,30 +7326,35 @@ impl AgentRuntimeStateStore {
             .context("open B2.1 recovery authority root")?;
         let authority = HostSessionAuthority::from_trusted_root(trusted_root)
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-        match authority.classify() {
+        let (bootstrap_home, authority_store_id) = match authority.classify() {
             BootstrapClassificationV1::FreshAbsent
             | BootstrapClassificationV1::UnsupportedLegacyState => return Ok(None),
             BootstrapClassificationV1::InitializationPending => {
                 anyhow::bail!("B2.1 recovery authority initialization is incomplete")
             }
             BootstrapClassificationV1::CorruptOrUnsupported => {
-                anyhow::bail!("B2.1 recovery authority is corrupt or unsupported")
+                // The bootstrap classifier reads V1. Typed starts publish V2/V3, which must
+                // pass their own locked authority validation before recovery may bind.
+                let root = authority
+                    .read_preserved_start_root_v2()
+                    .context("B2.1 recovery authority is corrupt or unsupported")?;
+                (root.bootstrap_home, root.authority_store_id)
             }
-            BootstrapClassificationV1::ValidExisting => {}
-        }
-        let root = authority
-            .read_root()
-            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            BootstrapClassificationV1::ValidExisting => {
+                let root = authority.read_root()?;
+                (root.bootstrap_home, root.authority_store_id)
+            }
+        };
         let receipt_registry = WorldWorkReceiptRegistry::bind(
             &self.substrate_home,
-            &root.bootstrap_home,
-            &root.authority_store_id,
+            &bootstrap_home,
+            &authority_store_id,
         )?;
         let execution_supervisor =
             super::world_work_execution_supervisor::WorldWorkExecutionSupervisor::bind(
                 &self.substrate_home,
-                &root.bootstrap_home,
-                &root.authority_store_id,
+                &bootstrap_home,
+                &authority_store_id,
             )?;
         Ok(Some(WorldWorkRecoveryAuthorityV1 {
             receipt_registry,
@@ -13650,6 +13745,40 @@ mod tests {
         OrchestrationObligationState,
     };
     use serde_json::{json, Value};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn b21_startup_recovery_preserves_absence_and_legacy_authority() {
+        let safe_parent = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(std::env::var_os("HOME").expect("tests require HOME")).join(".cache")
+            });
+        fs::create_dir_all(&safe_parent).unwrap();
+        let home = tempfile::tempdir_in(safe_parent).unwrap();
+        fs::set_permissions(home.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let store = AgentRuntimeStateStore {
+            substrate_home: home.path().to_path_buf(),
+            bootstrap_home: None,
+        };
+        let root = home.path().join("authority-v1/state-root-v1.json");
+        assert!(store
+            .bind_world_work_recovery_authority()
+            .unwrap()
+            .is_none());
+        assert!(!root.exists());
+
+        let legacy = home.path().join("run/agent-hub/sessions/legacy.json");
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        fs::write(&legacy, b"existing pre-A1 session").unwrap();
+        fs::set_permissions(&legacy, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(store
+            .bind_world_work_recovery_authority()
+            .unwrap()
+            .is_none());
+        assert!(!root.exists());
+        assert_eq!(fs::read(&legacy).unwrap(), b"existing pre-A1 session");
+    }
 
     fn descriptor(agent_id: &str, scope: AgentExecutionScope) -> RuntimeSelectionDescriptor {
         RuntimeSelectionDescriptor {

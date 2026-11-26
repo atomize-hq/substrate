@@ -26,6 +26,14 @@ pub use transport_api_types::{
 #[cfg(target_os = "linux")]
 pub use execution::agent_runtime::host_session_authority::facade::OpenedConfigProjectionHsaAuthorityV1;
 #[cfg(target_os = "linux")]
+pub use execution::agent_runtime::host_session_authority::world_bound_controller::OrdinaryReplWorldCustodyV1;
+#[cfg(target_os = "linux")]
+pub use execution::agent_runtime::host_session_authority::{
+    OrdinaryReplWorldReplacementSourceV1, ReplTerminalWorldInputLookupV1,
+    ReplTerminalWorldInputProofV1, ReplTerminalWorldOperationV1,
+    ReplTerminalWorldProducerIdentityV1,
+};
+#[cfg(target_os = "linux")]
 pub use execution::agent_runtime::native_launch_context::{
     AuthenticatedOrdinarySelectionV1, OrdinaryHostGatewayAdmissionV1, OrdinarySelectionAuthorityV1,
 };

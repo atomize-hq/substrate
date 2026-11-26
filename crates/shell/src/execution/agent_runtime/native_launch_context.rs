@@ -2184,6 +2184,19 @@ impl AuthenticatedOrdinarySelectionV1 {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn require_ordinary_service_home(&self) -> Result<()> {
+        self.revalidate()?;
+        anyhow::ensure!(
+            matches!(
+                self.configured,
+                Some(OrdinaryConfiguredHomeCustodyV1::Service(_))
+            ),
+            "REPL World custody requires its configured installed service receiver"
+        );
+        Ok(())
+    }
+
     pub(crate) fn open_native_history(&self) -> Result<TrustedDirectory> {
         let (identity, directory) =
             capture_native_history_identity(&self.root, self.original_session_id(), false)?;

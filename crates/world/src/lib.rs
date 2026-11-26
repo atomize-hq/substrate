@@ -27,6 +27,27 @@ pub mod stream;
 
 pub use session::SessionWorld;
 
+/// In-memory identity of one reserved REPL World and its original policy.
+#[derive(Clone)]
+pub struct LiveReplWorkspaceWorldIncarnationV1 {
+    incarnation: String,
+    policy_hash: String,
+}
+
+/// Exact live old custody and the separately specified reserved successor.
+#[cfg(target_os = "linux")]
+pub struct ExactLiveReplWorldReplacementV1<'a> {
+    pub orchestration_session_id: &'a str,
+    pub operation_id: &'a str,
+    pub previous_world_id: &'a str,
+    pub previous_world_generation: u64,
+    pub previous_spec: &'a WorldSpec,
+    pub previous_incarnation: &'a LiveReplWorkspaceWorldIncarnationV1,
+    pub previous_policy_hash: &'a str,
+    pub next_world_id: &'a str,
+    pub next_spec: WorldSpec,
+}
+
 /// Internal, non-wire evidence for adopting an already-bound generic world as the exact
 /// shared-session owner. The correlation identifier is operation-scoped and is never persisted.
 #[derive(Debug, Clone)]
@@ -155,7 +176,12 @@ impl LinuxLocalBackend {
             );
         }
 
-        if !spec.reuse_session {
+        if !spec.reuse_session
+            || !matches!(
+                spec.reuse_mode,
+                world_api::WorldReuseMode::GenericCompatible
+            )
+        {
             return Ok(None);
         }
 
@@ -475,6 +501,21 @@ impl LinuxLocalBackend {
             .shared_owner_mutex
             .lock()
             .map_err(|e| anyhow::anyhow!("Failed to acquire shared owner mutex: {}", e))?;
+        #[cfg(target_os = "linux")]
+        if matches!(&owner_spec.action, SharedWorldOwnerAction::AttachOrCreate) {
+            use std::os::unix::fs::DirBuilderExt;
+
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(root_dir)
+                .with_context(|| {
+                    format!(
+                        "failed to initialize shared World root {}",
+                        root_dir.display()
+                    )
+                })?;
+        }
         let _durable_owner_lock = SessionWorld::lock_shared_root_for_ownership(root_dir)?;
 
         match &owner_spec.action {
@@ -484,18 +525,34 @@ impl LinuxLocalBackend {
                 {
                     return Ok(handle);
                 }
+                anyhow::ensure!(
+                    !SessionWorld::has_authoritative_repl_replacement(
+                        root_dir,
+                        &owner_spec.orchestration_session_id,
+                    )?,
+                    "REPL World successor requires its original authenticated replacement"
+                );
                 self.create_shared_owner_session_in_root(root_dir, spec, owner_spec, 0, None)
             }
             SharedWorldOwnerAction::ReplaceExpectedGeneration {
                 expected_generation,
                 reason,
-            } => self.replace_shared_owner_session_from_root(
-                root_dir,
-                spec,
-                owner_spec,
-                *expected_generation,
-                reason.clone(),
-            ),
+            } => {
+                anyhow::ensure!(
+                    !SessionWorld::has_authoritative_repl_replacement(
+                        root_dir,
+                        &owner_spec.orchestration_session_id,
+                    )?,
+                    "REPL World replacement requires its authenticated producer"
+                );
+                self.replace_shared_owner_session_from_root(
+                    root_dir,
+                    spec,
+                    owner_spec,
+                    *expected_generation,
+                    reason.clone(),
+                )
+            }
         }
     }
 
@@ -508,6 +565,221 @@ impl LinuxLocalBackend {
     ) -> Result<WorldHandle> {
         self.check_platform()?;
         self.adopt_exact_bound_world_ownership_from_root(&SessionWorld::shared_root_dir(), adoption)
+    }
+
+    /// Adopt a World reserved by this backend for a persistent REPL producer.
+    ///
+    /// ```no_run
+    /// # fn adopt(backend: &world::LinuxLocalBackend, request: &world::ExactBoundWorldOwnershipAdoptionV1) -> anyhow::Result<()> {
+    /// backend.adopt_cached_exact_bound_world_ownership(request)?;
+    /// # Ok(()) }
+    /// ```
+    pub fn adopt_cached_exact_bound_world_ownership(
+        &self,
+        adoption: &ExactBoundWorldOwnershipAdoptionV1,
+    ) -> Result<WorldHandle> {
+        self.check_platform()?;
+        adoption.validate()?;
+        let _ownership = self
+            .shared_owner_mutex
+            .lock()
+            .map_err(|_| anyhow::anyhow!("exact World adoption owner busy"))?;
+        let mut cache = self
+            .session_cache
+            .write()
+            .map_err(|_| anyhow::anyhow!("exact World adoption cache busy"))?;
+        let world = cache
+            .get_mut(&adoption.world_id)
+            .context("exact World adoption requires the actual persistent producer")?;
+        world.adopt_repl_reserved_world_ownership(adoption)?;
+        Ok(Self::world_handle(world))
+    }
+
+    /// Fence an exact drained shared World and reserve its predetermined successor.
+    ///
+    /// ```no_run
+    /// # #[cfg(target_os = "linux")]
+    /// # fn reserve(backend: &world::LinuxLocalBackend, scope: world::ExactLiveReplWorldReplacementV1<'_>, remove_pinned_cgroup: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
+    /// let _reserved = backend.reserve_exact_live_repl_world_replacement(scope, remove_pinned_cgroup)?;
+    /// # Ok(()) }
+    /// ```
+    #[cfg(target_os = "linux")]
+    pub fn reserve_exact_live_repl_world_replacement(
+        &self,
+        replacement: ExactLiveReplWorldReplacementV1<'_>,
+        remove_pinned_idle_cgroup: impl FnOnce() -> Result<()>,
+    ) -> Result<WorldHandle> {
+        anyhow::ensure!(
+            replacement.previous_world_id != replacement.next_world_id
+                && SessionWorld::is_canonical_repl_replacement_uuid(replacement.operation_id)
+                && replacement
+                    .next_world_id
+                    .strip_prefix("wld_")
+                    .is_some_and(SessionWorld::is_canonical_repl_replacement_uuid)
+                && matches!(
+                    replacement.next_spec.reuse_mode,
+                    world_api::WorldReuseMode::ReplReserved
+                )
+                && replacement.next_spec.reuse_session,
+            "REPL World replacement requires a distinct fresh reservation"
+        );
+        let _ownership = self
+            .shared_owner_mutex
+            .lock()
+            .map_err(|_| anyhow::anyhow!("REPL World replacement owner busy"))?;
+        let mut cache = self
+            .session_cache
+            .write()
+            .map_err(|_| anyhow::anyhow!("REPL World replacement cache busy"))?;
+        let old = cache
+            .get(replacement.previous_world_id)
+            .context("exact old REPL World is not cached")?;
+        anyhow::ensure!(
+            replacement.previous_incarnation.incarnation == old.repl_workspace_world_incarnation()
+                && replacement.previous_incarnation.policy_hash == replacement.previous_policy_hash,
+            "old REPL World incarnation or policy changed"
+        );
+        let root = old.root_dir.clone();
+        anyhow::ensure!(
+            !cache.contains_key(replacement.next_world_id)
+                && matches!(
+                    std::fs::symlink_metadata(root.join(replacement.next_world_id)),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                ),
+            "replacement REPL World id is already in use or cannot be verified"
+        );
+        let old = cache
+            .get_mut(replacement.previous_world_id)
+            .context("exact old REPL World disappeared")?;
+        old.retire_repl_world_for_replacement(&replacement, remove_pinned_idle_cgroup)?;
+        let world = SessionWorld::reserve_repl_replacement_in_root(
+            root,
+            replacement.next_spec,
+            replacement.next_world_id.to_owned(),
+        )?;
+        let handle = Self::world_handle(&world);
+        cache.insert(world.id.clone(), world);
+        Ok(handle)
+    }
+
+    /// Release an unadopted REPL World after its persistent producer stops.
+    /// Returns `true` when this call removed the exact cached reservation.
+    ///
+    /// ```no_run
+    /// # fn release(backend: &world::LinuxLocalBackend, id: &str) -> anyhow::Result<()> {
+    /// backend.release_reserved_repl_world(id)?;
+    /// # Ok(()) }
+    /// ```
+    pub fn release_reserved_repl_world(&self, id: &str) -> Result<bool> {
+        self.check_platform()?;
+        let _ownership = self
+            .shared_owner_mutex
+            .lock()
+            .map_err(|_| anyhow::anyhow!("REPL World release owner busy"))?;
+        let mut cache = self
+            .session_cache
+            .write()
+            .map_err(|_| anyhow::anyhow!("REPL World release cache busy"))?;
+        if let Some(world) = cache.get_mut(id) {
+            if world.release_unadopted_repl_reservation()? {
+                cache.remove(id);
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Pin a fresh reserved REPL World's incarnation and canonical policy hash.
+    ///
+    /// ```no_run
+    /// # fn capture(backend: &world::LinuxLocalBackend, id: &str, policy_hash: &str) -> anyhow::Result<()> {
+    /// let _ = backend.capture_live_repl_workspace_world_incarnation(id, policy_hash)?;
+    /// # Ok(()) }
+    /// ```
+    pub fn capture_live_repl_workspace_world_incarnation(
+        &self,
+        id: &str,
+        original_policy_hash: &str,
+    ) -> Result<LiveReplWorkspaceWorldIncarnationV1> {
+        self.check_platform()?;
+        anyhow::ensure!(
+            original_policy_hash.len() == 64
+                && original_policy_hash
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+            "invalid REPL World policy hash"
+        );
+        let _ownership = self
+            .shared_owner_mutex
+            .lock()
+            .map_err(|_| anyhow::anyhow!("live REPL World owner busy"))?;
+        let cache = self
+            .session_cache
+            .read()
+            .map_err(|_| anyhow::anyhow!("live REPL World cache busy"))?;
+        let world = cache.get(id).context("live REPL World is not cached")?;
+        anyhow::ensure!(
+            matches!(
+                world.spec.reuse_mode,
+                world_api::WorldReuseMode::ReplReserved
+            ) && world.shared_binding().is_none(),
+            "live REPL World identity requires a fresh reservation"
+        );
+        let durable_root = SessionWorld::lock_shared_root_for_ownership(&world.root_dir)?;
+        world.verify_live_repl_workspace_world(&durable_root, &world.spec, original_policy_hash)?;
+        Ok(LiveReplWorkspaceWorldIncarnationV1 {
+            incarnation: world.repl_workspace_world_incarnation().to_owned(),
+            policy_hash: original_policy_hash.to_owned(),
+        })
+    }
+
+    /// Run a workspace effect while the original live REPL World is held.
+    ///
+    /// ```no_run
+    /// # fn pending(backend: &world::LinuxLocalBackend, id: &str,
+    /// # incarnation: &world::LiveReplWorkspaceWorldIncarnationV1,
+    /// # spec: &world_api::WorldSpec, policy_hash: &str) -> anyhow::Result<()> {
+    /// let diff = backend.with_live_repl_workspace_world(id, incarnation, spec, policy_hash,
+    ///     |world| world.compute_pending_diff())?;
+    /// assert!(diff.is_empty());
+    /// # Ok(()) }
+    /// ```
+    pub fn with_live_repl_workspace_world<T>(
+        &self,
+        id: &str,
+        original_incarnation: &LiveReplWorkspaceWorldIncarnationV1,
+        original_spec: &WorldSpec,
+        original_policy_hash: &str,
+        effect: impl FnOnce(&mut SessionWorld) -> Result<T>,
+    ) -> Result<T> {
+        self.check_platform()?;
+        let _ownership = self
+            .shared_owner_mutex
+            .lock()
+            .map_err(|_| anyhow::anyhow!("live REPL World owner busy"))?;
+        let mut cache = self
+            .session_cache
+            .write()
+            .map_err(|_| anyhow::anyhow!("live REPL World cache busy"))?;
+        let world = cache.get_mut(id).context("live REPL World is not cached")?;
+        anyhow::ensure!(
+            original_incarnation.incarnation == world.repl_workspace_world_incarnation()
+                && original_incarnation.policy_hash == original_policy_hash,
+            "live REPL World incarnation or policy changed"
+        );
+        let durable_root = SessionWorld::lock_shared_root_for_ownership(&world.root_dir)?;
+        world.verify_live_repl_workspace_world(
+            &durable_root,
+            original_spec,
+            original_policy_hash,
+        )?;
+        let outcome = effect(world);
+        world.verify_live_repl_workspace_world(
+            &durable_root,
+            original_spec,
+            original_policy_hash,
+        )?;
+        outcome
     }
 
     fn adopt_exact_bound_world_ownership_from_root(
@@ -979,6 +1251,57 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "linux")]
+    fn shared_owner_attach_creates_a_cold_root_but_replacement_requires_it() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let temp = tempdir().unwrap();
+        let root_dir = temp.path().join("world-root");
+        let project_dir = temp.path().join("project");
+        std::fs::create_dir(&project_dir).unwrap();
+        let backend = LinuxLocalBackend::new();
+        let replacement = shared_world_spec(
+            &project_dir,
+            SharedWorldOwnerAction::ReplaceExpectedGeneration {
+                expected_generation: 0,
+                reason: "test".into(),
+            },
+        );
+        let replacement_owner = replacement.reuse_mode.shared_owner().unwrap();
+        assert!(backend
+            .ensure_shared_owner_session_from_root(&root_dir, &replacement, replacement_owner)
+            .is_err());
+        assert!(!root_dir.exists());
+
+        let attach = shared_world_spec(&project_dir, SharedWorldOwnerAction::AttachOrCreate);
+        let attach_owner = attach.reuse_mode.shared_owner().unwrap();
+        let link = temp.path().join("symlink-world-root");
+        symlink(&project_dir, &link).unwrap();
+        assert!(backend
+            .ensure_shared_owner_session_from_root(&link, &attach, attach_owner)
+            .is_err());
+        assert!(std::fs::read_dir(&project_dir).unwrap().next().is_none());
+
+        let handle = backend
+            .ensure_shared_owner_session_from_root(&root_dir, &attach, attach_owner)
+            .unwrap();
+        let binding = handle.shared_binding.unwrap();
+        assert_eq!(
+            binding.orchestration_session_id,
+            attach_owner.orchestration_session_id
+        );
+        assert_eq!(binding.world_generation, 0);
+        assert_eq!(
+            binding.binding_state,
+            world_api::SharedWorldBindingState::Active
+        );
+        assert_eq!(
+            std::fs::metadata(&root_dir).unwrap().permissions().mode() & 0o077,
+            0
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
     fn shared_owner_branch_waits_on_backend_mutex() {
         let temp = tempdir().unwrap();
         let root_dir = temp.path().join("world-root");
@@ -1060,6 +1383,215 @@ mod tests {
         );
 
         backend.session_cache.clear_poison();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn repl_reservations_are_fresh_and_excluded_from_generic_reuse() {
+        let temp = tempdir().unwrap();
+        let project_dir = temp.path().canonicalize().unwrap();
+        let root = project_dir.join("worlds");
+        let reserved_spec = WorldSpec {
+            reuse_session: true,
+            reuse_mode: world_api::WorldReuseMode::ReplReserved,
+            project_dir,
+            isolate_network: false,
+            ..WorldSpec::default()
+        };
+        let generic_spec = WorldSpec {
+            reuse_mode: world_api::WorldReuseMode::GenericCompatible,
+            ..reserved_spec.clone()
+        };
+        let backend = LinuxLocalBackend::new();
+        let first = backend
+            .create_generic_session_in_root(&root, &reserved_spec)
+            .unwrap();
+        assert!(backend
+            .find_compatible_session_from_root(&root, &reserved_spec, true)
+            .unwrap()
+            .is_none());
+        let second = backend
+            .create_generic_session_in_root(&root, &reserved_spec)
+            .unwrap();
+
+        assert_ne!(first.id, second.id);
+        for world in [&first, &second] {
+            let metadata: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(root.join(&world.id).join("session.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(metadata["owner_mode"], "repl_reserved");
+            assert!(metadata["exact_world_spec_commitment"].is_string());
+        }
+        assert!(backend
+            .find_compatible_session_from_root(&root, &generic_spec, true)
+            .unwrap()
+            .is_none());
+        assert!(LinuxLocalBackend::new()
+            .find_compatible_session_from_root(&root, &generic_spec, true)
+            .unwrap()
+            .is_none());
+
+        let generic = backend
+            .create_generic_session_in_root(&root, &generic_spec)
+            .unwrap();
+        assert_eq!(
+            LinuxLocalBackend::new()
+                .find_compatible_session_from_root(&root, &generic_spec, true)
+                .unwrap()
+                .unwrap()
+                .id,
+            generic.id
+        );
+
+        let cgroup = backend.cgroup_path(&first).unwrap();
+        assert!(cgroup.is_dir());
+        assert!(backend.release_reserved_repl_world(&first.id).unwrap());
+        assert!(!backend.release_reserved_repl_world(&first.id).unwrap());
+        assert!(!cgroup.exists());
+        assert!(!root.join(&first.id).exists());
+        assert!(backend.cgroup_path(&first).is_err());
+        assert!(root.join(&second.id).join("session.json").is_file());
+        assert!(backend.release_reserved_repl_world(&second.id).unwrap());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn cached_repl_adoption_requires_a_reserved_producer_and_preserves_exact_retry() {
+        let temp = tempdir().unwrap();
+        let project_dir = temp.path().canonicalize().unwrap();
+        let root = project_dir.join("worlds");
+        let reserved_spec = WorldSpec {
+            reuse_session: true,
+            reuse_mode: world_api::WorldReuseMode::ReplReserved,
+            project_dir,
+            isolate_network: false,
+            ..WorldSpec::default()
+        };
+        let generic_spec = WorldSpec {
+            reuse_mode: world_api::WorldReuseMode::GenericCompatible,
+            ..reserved_spec.clone()
+        };
+        let backend = LinuxLocalBackend::new();
+        let reserved = backend
+            .create_generic_session_in_root(&root, &reserved_spec)
+            .unwrap();
+        let generic = backend
+            .create_generic_session_in_root(&root, &generic_spec)
+            .unwrap();
+        let policy_hash = "a".repeat(64);
+        let incarnation = backend
+            .capture_live_repl_workspace_world_incarnation(&reserved.id, &policy_hash)
+            .unwrap();
+        assert!(backend
+            .capture_live_repl_workspace_world_incarnation(&generic.id, &policy_hash)
+            .is_err());
+        assert!(backend
+            .with_live_repl_workspace_world(
+                &reserved.id,
+                &incarnation,
+                &reserved_spec,
+                &policy_hash,
+                |world| world.compute_pending_diff(),
+            )
+            .unwrap()
+            .is_empty());
+        let adoption = ExactBoundWorldOwnershipAdoptionV1 {
+            orchestration_session_id: "orch_repl".into(),
+            world_id: reserved.id.clone(),
+            world_generation: 0,
+            participant_id: "rwp_repl".into(),
+            policy_ref_id: "ao_policy_repl".into(),
+            policy_revision: policy_hash.clone(),
+            policy_snapshot_hash: policy_hash.clone(),
+            target_spec: WorldSpec {
+                reuse_mode: world_api::WorldReuseMode::SharedOrchestration(SharedWorldOwnerSpec {
+                    orchestration_session_id: "orch_repl".into(),
+                    action: SharedWorldOwnerAction::AttachOrCreate,
+                }),
+                ..reserved_spec.clone()
+            },
+            adoption_correlation_id: "repl_transport_claim".into(),
+        };
+
+        let generic_adoption = ExactBoundWorldOwnershipAdoptionV1 {
+            world_id: generic.id,
+            ..adoption.clone()
+        };
+        assert!(backend
+            .adopt_cached_exact_bound_world_ownership(&generic_adoption)
+            .is_err());
+        assert!(backend
+            .adopt_exact_bound_world_ownership_from_root(&root, &adoption)
+            .is_err());
+        assert!(LinuxLocalBackend::new()
+            .adopt_exact_bound_world_ownership_from_root(&root, &adoption)
+            .is_err());
+
+        let adopted = backend
+            .adopt_cached_exact_bound_world_ownership(&adoption)
+            .unwrap();
+        let metadata_path = root.join(&reserved.id).join("session.json");
+        let adopted_metadata = std::fs::read(&metadata_path).unwrap();
+        let retry = backend
+            .adopt_cached_exact_bound_world_ownership(&adoption)
+            .unwrap();
+        assert_eq!(retry.id, reserved.id);
+        assert_eq!(adopted.shared_binding, retry.shared_binding);
+        assert_eq!(
+            backend
+                .with_live_repl_workspace_world(
+                    &reserved.id,
+                    &incarnation,
+                    &reserved_spec,
+                    &policy_hash,
+                    |world| Ok(world.id.clone()),
+                )
+                .unwrap(),
+            reserved.id
+        );
+        assert!(backend
+            .with_live_repl_workspace_world(
+                &reserved.id,
+                &incarnation,
+                &reserved_spec,
+                &"b".repeat(64),
+                |_| -> Result<()> { panic!("changed policy must not run the workspace effect") },
+            )
+            .is_err());
+
+        let conflicting = ExactBoundWorldOwnershipAdoptionV1 {
+            world_generation: 1,
+            ..adoption
+        };
+        assert!(backend
+            .adopt_cached_exact_bound_world_ownership(&conflicting)
+            .is_err());
+        assert!(!backend.release_reserved_repl_world(&reserved.id).unwrap());
+        assert!(backend.cgroup_path(&reserved).unwrap().is_dir());
+        assert_eq!(std::fs::read(&metadata_path).unwrap(), adopted_metadata);
+
+        // A new backend can recover the adopted World but has no custody of the
+        // original live REPL producer incarnation.
+        let recovered = LinuxLocalBackend::new();
+        recovered
+            .adopt_exact_bound_world_ownership_from_root(
+                &root,
+                &ExactBoundWorldOwnershipAdoptionV1 {
+                    world_generation: 0,
+                    ..conflicting
+                },
+            )
+            .unwrap();
+        assert!(recovered
+            .with_live_repl_workspace_world(
+                &reserved.id,
+                &incarnation,
+                &reserved_spec,
+                &policy_hash,
+                |_| -> Result<()> { panic!("replacement incarnation must not run the effect") },
+            )
+            .is_err());
     }
 
     #[test]

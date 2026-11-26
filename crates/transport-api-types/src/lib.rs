@@ -5815,6 +5815,142 @@ pub struct OrdinaryStartSelectionCarrierV1 {
     pub requested_selection_sha256: String,
 }
 
+/// Bind the immutable Start carrier to the actual persistent REPL producer.
+///
+/// ```
+/// use transport_api_types::OrdinaryReplWorldAdoptionRequestV1;
+/// assert!(serde_json::from_str::<OrdinaryReplWorldAdoptionRequestV1>("{}").is_err());
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrdinaryReplWorldAdoptionRequestV1 {
+    pub start: OrdinaryStartSelectionCarrierV1,
+    pub session_nonce: String,
+}
+
+impl OrdinaryReplWorldAdoptionRequestV1 {
+    pub fn validate(&self) -> Result<(), String> {
+        self.start.validate()?;
+        validate_repl_session_nonce(&self.session_nonce)
+    }
+}
+
+/// Match one installed REPL replacement to its original Start and exact old producer.
+///
+/// The receiving service independently authenticates the pending HSA edge.
+/// ```
+/// use transport_api_types::OrdinaryReplWorldReplacementRequestV1;
+/// assert!(serde_json::from_str::<OrdinaryReplWorldReplacementRequestV1>("{}").is_err());
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrdinaryReplWorldReplacementRequestV1 {
+    pub start: OrdinaryStartSelectionCarrierV1,
+    pub operation_id: String,
+    pub previous_world_id: String,
+    pub previous_world_generation: u64,
+    pub previous_session_nonce: String,
+    pub next_world_id: String,
+    pub next_world_generation: u64,
+}
+
+impl OrdinaryReplWorldReplacementRequestV1 {
+    /// Verify transport shape before looking up the authoritative pending edge.
+    pub fn validate(&self) -> Result<(), String> {
+        self.start.validate()?;
+        validate_prefixed_uuid_v7("REPL replacement operation id", &self.operation_id, "")?;
+        validate_prefixed_uuid_v7("previous REPL World id", &self.previous_world_id, "wld_")?;
+        validate_prefixed_uuid_v7("next REPL World id", &self.next_world_id, "wld_")?;
+        validate_repl_session_nonce(&self.previous_session_nonce)?;
+        if self.previous_world_id == self.next_world_id
+            || self.previous_world_generation.checked_add(1) != Some(self.next_world_generation)
+        {
+            return Err("REPL World replacement requires a distinct consecutive generation".into());
+        }
+        Ok(())
+    }
+}
+
+/// Ready evidence from the installed replacement WebSocket after exact physical retirement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrdinaryReplWorldReplacementReadyV1 {
+    pub operation_id: String,
+    pub previous_world_id: String,
+    pub previous_world_generation: u64,
+    pub next_world_id: String,
+    pub next_world_generation: u64,
+}
+
+impl OrdinaryReplWorldReplacementReadyV1 {
+    /// Match the response to the already pending request.
+    pub fn matches_request(&self, request: &OrdinaryReplWorldReplacementRequestV1) -> bool {
+        self.operation_id == request.operation_id
+            && self.previous_world_id == request.previous_world_id
+            && self.previous_world_generation == request.previous_world_generation
+            && self.next_world_id == request.next_world_id
+            && self.next_world_generation == request.next_world_generation
+    }
+}
+
+fn validate_repl_session_nonce(nonce: &str) -> Result<(), String> {
+    if nonce.len() != 32
+        || !nonce
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err("invalid persistent REPL session nonce".into());
+    }
+    Ok(())
+}
+
+/// Address workspace sync to the exact World on a live persistent REPL connection.
+///
+/// ```
+/// use transport_api_types::OrdinaryReplWorkspaceSyncTargetV1;
+/// let target = OrdinaryReplWorkspaceSyncTargetV1 {
+///     world_id: "wld_0194f747-1e4e-7fa1-91a1-e054356132a1".into(),
+///     session_nonce: "a".repeat(32),
+/// };
+/// assert!(target.validate().is_ok());
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrdinaryReplWorkspaceSyncTargetV1 {
+    pub world_id: String,
+    pub session_nonce: String,
+}
+
+impl OrdinaryReplWorkspaceSyncTargetV1 {
+    pub fn validate(&self) -> Result<(), String> {
+        validate_prefixed_uuid_v7("persistent REPL World id", &self.world_id, "wld_")?;
+        validate_repl_session_nonce(&self.session_nonce)
+    }
+}
+
+/// Workspace sync operations on an authenticated live REPL World.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "request",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum OrdinaryReplWorkspaceSyncOperationV1 {
+    PendingDiff(PendingDiffRequestV1),
+    Reconcile(PendingDiffReconcileRequestV1),
+    Read(WorldFsReadRequestV1),
+    Clear(PendingDiffClearRequestV1),
+}
+
+/// Request to sync a live persistent REPL World through its installed service.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrdinaryReplWorkspaceSyncRequestV1 {
+    pub target: OrdinaryReplWorkspaceSyncTargetV1,
+    pub operation: OrdinaryReplWorkspaceSyncOperationV1,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OrdinaryStartSelectionCarrierDef {

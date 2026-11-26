@@ -370,7 +370,7 @@ pub(crate) struct ResolvedCurrentAuthorityV1 {
 /// Read facts only. This value has no issuance, dispatch or publication method.
 #[cfg(target_os = "linux")]
 pub(crate) struct OrdinarySelectionReadSourceV1<'scope, 'root> {
-    source: &'scope super::store::ReadOnlyVersionedAuthorityTransactionV1<'root>,
+    pub(super) source: &'scope super::store::ReadOnlyVersionedAuthorityTransactionV1<'root>,
     pub(crate) current: ResolvedCurrentAuthorityV1,
     pub(crate) original_start: super::store_schema::HostSessionTransitionIntentV2,
     pub(crate) original_descriptor: AgentDescriptorV1,
@@ -467,6 +467,24 @@ impl OrdinarySupervisorControlReadSourceV1 {
 
 #[cfg(target_os = "linux")]
 impl OrdinarySelectionReadSourceV1<'_, '_> {
+    pub(crate) fn is_physically_superseded_repl_world(&self, previous: &WorldBindingV1) -> bool {
+        let VersionedStateRoot::V3(root) = self.source.captured_root() else {
+            return false;
+        };
+        self.current
+            .authority
+            .world_binding
+            .as_ref()
+            .is_some_and(|current| {
+                super::repl_world_replacement::physically_superseded(
+                    root,
+                    &self.current.authority.orchestration_session_id,
+                    previous,
+                    current,
+                )
+            })
+    }
+
     fn owned_facts(&self) -> OrdinarySelectionReadFactsV1 {
         OrdinarySelectionReadFactsV1 {
             current: self.current.clone(),
@@ -2475,7 +2493,9 @@ impl HostSessionAuthority {
             .current_policy_ref
             .as_ref()
             .ok_or_else(|| AuthorityFacadeError("current authority has no policy ref".into()))?;
-        if current_policy_ref != &attach.contract.policy_ref {
+        if current_policy_ref != &attach.contract.policy_ref
+            && !super::repl_world_replacement::has_reconciled_policy(root, &authority)
+        {
             return Err(AuthorityFacadeError(
                 "current authority policy ref conflicts with its attach contract".into(),
             ));
@@ -2489,7 +2509,6 @@ impl HostSessionAuthority {
             || attach.contract.schema_version != 1
             || policy.schema_version != 1
             || authority.host_attach_contract_ref.as_ref() != Some(attach_ref)
-            || authority.current_policy_ref.as_ref() != Some(&attach.contract.policy_ref)
             || authority.current_policy_revision.as_ref() != Some(&policy.policy_revision)
             || attach.contract.backend_id != descriptor.descriptor.backend_id
             || attach.contract.execution_scope != descriptor.descriptor.execution_scope
@@ -3274,7 +3293,18 @@ where
                 && matches!(stop.state, HostSessionStopIntentStateV1::Completed { .. })
         })
         .count();
+    let repl_bootstrap_retirement = root
+        .repl_bootstrap_worlds
+        .get(orchestration_session_id)
+        .filter(|record| record.is_retired());
+    let repl_replacements = root
+        .repl_world_replacements
+        .values()
+        .filter(|record| record.is_committed() && record.session_id() == orchestration_session_id)
+        .collect::<Vec<_>>();
     let expected_edge_count = usize::from(origin_startup_terminal.is_some())
+        + usize::from(repl_bootstrap_retirement.is_some())
+        + repl_replacements.len()
         + continuation_handles.len()
         + retained_count
         + successor_phase_count
@@ -3325,6 +3355,45 @@ where
                     Some(&terminal.authority_record_commitment_after),
                 )?;
             }
+        }
+
+        if let Some(retirement) = repl_bootstrap_retirement {
+            let key = "repl-bootstrap-world-retirement".to_owned();
+            if !consumed.contains(&key) {
+                let (next, commitment) = retirement
+                    .reproduce_retirement(&latest.authority, &latest.authority_record_commitment)
+                    .map_err(|error| AuthorityFacadeError(error.to_string()))?
+                    .ok_or_else(|| {
+                        AuthorityFacadeError("REPL World retirement edge missing".into())
+                    })?;
+                let state = resolved_session_authority(
+                    root.root_revision,
+                    &root.authority_store_id,
+                    &root.bootstrap_home,
+                    next,
+                )?;
+                offer_exact_authority_edge(&mut candidate, key, state, Some(commitment))?;
+            }
+        }
+
+        for replacement in &repl_replacements {
+            let key = format!("repl-world-replacement:{}", replacement.operation_id());
+            if consumed.contains(&key) {
+                continue;
+            }
+            let Some((next, commitment)) = replacement
+                .reproduce(&latest.authority, &mut read_object)
+                .map_err(|error| AuthorityFacadeError(error.to_string()))?
+            else {
+                continue;
+            };
+            let state = resolved_session_authority(
+                root.root_revision,
+                &root.authority_store_id,
+                &root.bootstrap_home,
+                next,
+            )?;
+            offer_exact_authority_edge(&mut candidate, key, state, Some(commitment))?;
         }
 
         for (reference, handle) in &continuation_handles {
@@ -3944,6 +4013,26 @@ fn exact_current_authority_proof_v3_with_reader<F>(
 where
     F: FnMut(&AuthorityObjectRefV1) -> Result<Vec<u8>, String>,
 {
+    if root
+        .repl_world_replacements
+        .values()
+        .any(|record| record.session_id() == orchestration_session_id && record.is_committed())
+    {
+        let history = exact_v3_authority_history_with_reader(
+            root,
+            orchestration_session_id,
+            &mut read_object,
+        )?;
+        return history
+            .last_key_value()
+            .filter(|(revision, _)| **revision == authority_revision)
+            .map(|(_, latest)| latest.authority_record_commitment.clone())
+            .ok_or_else(|| {
+                AuthorityFacadeError(
+                    "current authority revision differs from the exact REPL World history".into(),
+                )
+            });
+    }
     let mut commitment = None;
     let mut highest_revision = None;
     for allocation in root.fork_successor_allocation_map.values() {

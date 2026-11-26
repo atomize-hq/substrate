@@ -9,8 +9,8 @@ use crate::service::WorldService;
 use crate::service::{
     apply_full_isolation_helper_env, build_world_spec, is_full_isolation,
     resolve_landlock_allowlist_paths, resolve_project_dir,
-    resolve_project_write_allowlist_prefixes, resolve_shared_world_binding, WORLD_FS_MODE_ENV,
-    WORLD_FS_WRITE_ALLOWLIST_ENV,
+    resolve_project_write_allowlist_prefixes, resolve_shared_world_binding, ReservedReplWorld,
+    WORLD_FS_MODE_ENV, WORLD_FS_WRITE_ALLOWLIST_ENV,
 };
 use axum::extract::ws::{Message, WebSocket};
 #[cfg(target_os = "linux")]
@@ -41,7 +41,10 @@ use tokio::sync::Mutex;
 use tracing::warn;
 use tracing::{error, info};
 #[cfg(target_os = "linux")]
-use transport_api_types::PolicyResolutionModeV1;
+use transport_api_types::{
+    OrdinaryReplWorldReplacementReadyV1, OrdinaryReplWorldReplacementRequestV1,
+    PolicyResolutionModeV1,
+};
 use transport_api_types::{PolicySnapshotV3, SharedWorldOwnerSpec, WorldNetworkRoutingV1};
 #[cfg(target_os = "linux")]
 use world::exec::PROJECT_BIND_MOUNT_ENFORCEMENT_SCRIPT;
@@ -173,6 +176,8 @@ enum PersistentClientMessage {
         shared_world: Option<SharedWorldOwnerSpec>,
         #[serde(default)]
         world_network: Option<WorldNetworkRoutingV1>,
+        #[serde(default)]
+        repl_replacement: Option<Box<OrdinaryReplWorldReplacementRequestV1>>,
         cols: u16,
         rows: u16,
     },
@@ -193,7 +198,46 @@ enum PersistentClientMessage {
     Signal {
         sig: String,
     },
+    RetireBootstrap(BootstrapRetirementTarget),
     Close,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BootstrapRetirementTarget {
+    world_id: String,
+    session_nonce: String,
+}
+
+#[cfg(all(target_os = "linux", test))]
+#[test]
+fn bootstrap_retirement_frames_are_closed_over_ready_identity() {
+    let request = serde_json::json!({
+        "type": "retire_bootstrap",
+        "world_id": "world",
+        "session_nonce": "ready-nonce"
+    });
+    let PersistentClientMessage::RetireBootstrap(target) =
+        serde_json::from_value(request.clone()).unwrap()
+    else {
+        panic!("expected bootstrap retirement target");
+    };
+    let mut extra = request;
+    extra["additional"] = serde_json::json!(true);
+    assert!(serde_json::from_value::<PersistentClientMessage>(extra).is_err());
+    assert_eq!(
+        serde_json::to_value(PersistentServerMessage::BootstrapRetired {
+            world_id: target.world_id,
+            session_nonce: target.session_nonce,
+        })
+        .unwrap(),
+        serde_json::json!({
+            "type": "bootstrap_retired",
+            "world_id": "world",
+            "session_nonce": "ready-nonce"
+        })
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -215,6 +259,8 @@ enum PersistentServerMessage {
         protocol_version: u32,
         #[serde(skip_serializing_if = "Option::is_none")]
         shared_world: Option<world_api::SharedWorldBindingSnapshot>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        repl_replacement: Option<OrdinaryReplWorldReplacementReadyV1>,
     },
     #[cfg(target_os = "linux")]
     Stdout { data_b64: String },
@@ -227,6 +273,11 @@ enum PersistentServerMessage {
     },
     #[cfg(target_os = "linux")]
     Exit { code: i32 },
+    #[cfg(target_os = "linux")]
+    BootstrapRetired {
+        world_id: String,
+        session_nonce: String,
+    },
     Error {
         code: String,
         message: String,
@@ -689,9 +740,23 @@ printf '%s' ok"#,
     Ok(())
 }
 
-pub async fn handle_ws_pty(
-    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] service: WorldService,
+pub async fn handle_ws_pty(service: WorldService, ws: WebSocket) {
+    handle_ws_pty_with_repl_peer(service, ws, None).await;
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn handle_authenticated_repl_ws(
+    service: WorldService,
     ws: WebSocket,
+    peer_uid: u32,
+) {
+    handle_ws_pty_with_repl_peer(service, ws, Some(peer_uid)).await;
+}
+
+async fn handle_ws_pty_with_repl_peer(
+    service: WorldService,
+    ws: WebSocket,
+    repl_peer_uid: Option<u32>,
 ) {
     info!("ws_pty: client connected");
     let (tx, mut rx) = ws.split();
@@ -753,18 +818,22 @@ pub async fn handle_ws_pty(
     };
 
     match msg_type.as_str() {
-        "start" => {
+        "start" if repl_peer_uid.is_none() => {
             handle_legacy_start(service, tx, rx, first_text).await;
         }
         "start_session" => {
-            handle_persistent_session(service, tx, rx, first_text).await;
+            handle_persistent_session(service, tx, rx, first_text, repl_peer_uid).await;
         }
         _ => {
             let _ = send_persistent_ws_message(
                 &tx,
                 &PersistentServerMessage::Error {
                     code: "bad_request".to_string(),
-                    message: "First frame must be `start` or `start_session`".to_string(),
+                    message: if repl_peer_uid.is_some() {
+                        "First frame must be `start_session`".to_string()
+                    } else {
+                        "First frame must be `start` or `start_session`".to_string()
+                    },
                     fatal: true,
                     seq: None,
                 },
@@ -780,6 +849,7 @@ async fn handle_persistent_session(
     tx: Arc<Mutex<WsSender>>,
     _rx: WsReceiver,
     _first_text: String,
+    _repl_peer_uid: Option<u32>,
 ) {
     let _ = send_persistent_ws_message(
         &tx,
@@ -799,6 +869,7 @@ async fn handle_persistent_session(
     tx: Arc<Mutex<WsSender>>,
     mut rx: WsReceiver,
     first_text: String,
+    repl_peer_uid: Option<u32>,
 ) {
     let start = match serde_json::from_str::<PersistentClientMessage>(&first_text) {
         Ok(PersistentClientMessage::StartSession {
@@ -808,6 +879,7 @@ async fn handle_persistent_session(
             policy_snapshot,
             shared_world,
             world_network,
+            repl_replacement,
             cols,
             rows,
         }) => (
@@ -817,6 +889,7 @@ async fn handle_persistent_session(
             policy_snapshot,
             shared_world,
             world_network,
+            repl_replacement,
             cols,
             rows,
         ),
@@ -857,9 +930,40 @@ async fn handle_persistent_session(
         policy_snapshot,
         shared_world,
         world_network,
+        repl_replacement,
         cols,
         rows,
     ) = start;
+
+    if repl_replacement.is_some() && repl_peer_uid.is_none() {
+        let _ = send_persistent_ws_message(
+            &tx,
+            &PersistentServerMessage::Error {
+                code: "bad_request".to_string(),
+                message: "REPL World replacement requires the authenticated installed socket"
+                    .into(),
+                fatal: true,
+                seq: None,
+            },
+        )
+        .await;
+        close_ws_connection(&tx).await;
+        return;
+    }
+    if repl_peer_uid.is_some() && shared_world.is_some() {
+        let _ = send_persistent_ws_message(
+            &tx,
+            &PersistentServerMessage::Error {
+                code: "bad_request".to_string(),
+                message: "Reserved REPL sessions cannot request shared World custody".to_string(),
+                fatal: true,
+                seq: None,
+            },
+        )
+        .await;
+        close_ws_connection(&tx).await;
+        return;
+    }
 
     if requested_protocol_version != 1 {
         let _ = send_persistent_ws_message(
@@ -979,13 +1083,19 @@ async fn handle_persistent_session(
         }
     };
 
-    let world = match prepare_persistent_world_context(
+    let session_nonce = generate_session_nonce();
+    let mut world = match prepare_persistent_world_context(
         &service,
         &session_env,
         &ready_cwd,
         &policy_snapshot,
         shared_world.as_ref(),
         world_network.as_ref(),
+        repl_peer_uid.map(|uid| ReplProducerStart {
+            uid,
+            session_nonce: session_nonce.as_str(),
+            replacement: repl_replacement.as_deref(),
+        }),
     ) {
         Ok(world) => world,
         Err(message) => {
@@ -1002,7 +1112,6 @@ async fn handle_persistent_session(
             return;
         }
     };
-    let session_nonce = generate_session_nonce();
 
     let (ws_write_tx, mut ws_write_rx) =
         tokio::sync::mpsc::unbounded_channel::<PersistentServerMessage>();
@@ -1018,13 +1127,23 @@ async fn handle_persistent_session(
         })
     };
 
+    if let Some(reservation) = world.repl_reservation.as_mut() {
+        reservation.preserve_announced_replacement();
+    }
     if ws_write_tx
         .send(PersistentServerMessage::Ready {
-            session_nonce,
+            session_nonce: session_nonce.clone(),
             world_id: world.world_id.clone(),
             cwd: ready_cwd.clone(),
             protocol_version: 1,
             shared_world: world.shared_world.clone(),
+            repl_replacement: repl_replacement.map(|request| OrdinaryReplWorldReplacementReadyV1 {
+                operation_id: request.operation_id,
+                previous_world_id: request.previous_world_id,
+                previous_world_generation: request.previous_world_generation,
+                next_world_id: request.next_world_id,
+                next_world_generation: request.next_world_generation,
+            }),
         })
         .is_err()
     {
@@ -1034,12 +1153,14 @@ async fn handle_persistent_session(
     let stop_flag = Arc::new(AtomicBool::new(false));
     let pty_bytes_read = Arc::new(AtomicUsize::new(0));
     let (pty_bytes_tx, mut pty_bytes_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+    let (pty_reader_stopped_tx, pty_reader_stopped) = tokio::sync::oneshot::channel();
     let pty_master_fd = pty.master.as_raw_fd();
     {
         let stop_flag = stop_flag.clone();
         let pty_bytes_read = pty_bytes_read.clone();
         std::thread::spawn(move || {
-            read_pty_to_channel(pty_master_fd, stop_flag, pty_bytes_tx, pty_bytes_read)
+            read_pty_to_channel(pty_master_fd, stop_flag, pty_bytes_tx, pty_bytes_read);
+            let _ = pty_reader_stopped_tx.send(());
         });
     }
 
@@ -1072,6 +1193,8 @@ async fn handle_persistent_session(
 
     let mut phase = ExecPhase::Idle;
     let mut child_events_rx: Option<tokio::sync::mpsc::Receiver<PersistentChildEvent>> = None;
+    let mut repl_tracee_done = None;
+    let mut retire_bootstrap = false;
 
     let send_fatal = |ws_write_tx: &tokio::sync::mpsc::UnboundedSender<PersistentServerMessage>,
                       code: &str,
@@ -1102,6 +1225,37 @@ async fn handle_persistent_session(
                         };
 
                         match frame {
+                            PersistentClientMessage::RetireBootstrap(BootstrapRetirementTarget {
+                                world_id: requested_world,
+                                session_nonce: requested_nonce,
+                            }) => {
+                                let Some(reservation) = world.repl_reservation.as_mut() else {
+                                    send_fatal(&ws_write_tx, "protocol_violation",
+                                        "Bootstrap retirement requires an authenticated REPL producer".into(), None);
+                                    break;
+                                };
+                                let admission = if matches!(phase, ExecPhase::Idle)
+                                    && child_events_rx.is_none()
+                                    && world.shared_world.is_none()
+                                {
+                                    reservation.revoke_bootstrap_producer(&requested_world, &requested_nonce)
+                                } else {
+                                    Err(anyhow::anyhow!("bootstrap retirement requires an idle reserved REPL World"))
+                                };
+                                if let Err(error) = admission {
+                                    if ws_write_tx.send(PersistentServerMessage::Error {
+                                        code: "bootstrap_retirement_refused".into(),
+                                        message: error.to_string(),
+                                        fatal: false,
+                                        seq: None,
+                                    }).is_err() {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                retire_bootstrap = true;
+                                break;
+                            }
                             PersistentClientMessage::Close => {
                                 let _ = ws_write_tx.send(PersistentServerMessage::Exit { code: 0 });
                                 break;
@@ -1154,6 +1308,13 @@ async fn handle_persistent_session(
                                     ExecPhase::Idle => {}
                                     _ => {
                                         send_fatal(&ws_write_tx, "exec_while_busy", "exec received while another command is in-flight".to_string(), Some(seq));
+                                        break;
+                                    }
+                                }
+
+                                if let Some(reservation) = world.repl_reservation.as_ref() {
+                                    if let Err(error) = reservation.require_executable() {
+                                        send_fatal(&ws_write_tx, "stale_repl_world", error.to_string(), Some(seq));
                                         break;
                                     }
                                 }
@@ -1248,7 +1409,7 @@ async fn handle_persistent_session(
                                     stdin_mode,
                                     program: &program,
                                 };
-                                let (child_events, pgid) = match spawn_persistent_exec(
+                                let child = match spawn_persistent_exec(
                                     &world,
                                     &pty,
                                     pty_bytes_read.clone(),
@@ -1265,11 +1426,12 @@ async fn handle_persistent_session(
                                     seq,
                                     token_hex,
                                     stdin_mode,
-                                    pgid,
+                                    pgid: child.pgid,
                                     read_baseline: pty_bytes_read.load(Ordering::Relaxed),
                                     forwarded_bytes: 0,
                                 });
-                                child_events_rx = Some(child_events);
+                                child_events_rx = Some(child.events);
+                                repl_tracee_done = child.repl_tracee_done;
                             }
                             PersistentClientMessage::StartSession { .. } => {
                                 send_fatal(&ws_write_tx, "protocol_violation", "Unexpected start_session after ready".to_string(), None);
@@ -1432,8 +1594,73 @@ async fn handle_persistent_session(
         }
     }
 
+    if let Some(reservation) = world.repl_reservation.as_mut() {
+        reservation.unregister();
+    }
+    drop(child_events_rx);
     stop_flag.store(true, Ordering::Relaxed);
+    drop(pty_bytes_rx);
+    let pty_reader_stopped = if retire_bootstrap {
+        matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), pty_reader_stopped).await,
+            Ok(Ok(()))
+        )
+    } else {
+        true
+    };
     drop(pty);
+    let tracee_reaped = if let Some(done) = repl_tracee_done {
+        match tokio::time::timeout(std::time::Duration::from_secs(2), done).await {
+            Ok(Ok(Ok(()))) => true,
+            Ok(Ok(Err(error))) => {
+                warn!(world_id = %world.world_id, %error, "failed to reap REPL PTY tracee");
+                false
+            }
+            _ => {
+                warn!(world_id = %world.world_id, "REPL PTY tracee reaping was not confirmed");
+                false
+            }
+        }
+    } else {
+        true
+    };
+    if retire_bootstrap {
+        let retirement = if pty_reader_stopped && tracee_reaped {
+            (|| -> anyhow::Result<()> {
+                let reservation = world
+                    .repl_reservation
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("revoked bootstrap producer disappeared"))?;
+                let cgroup = world
+                    .repl_cgroup
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("bootstrap World lost its pinned cgroup"))?;
+                cgroup.revalidate()?;
+                reservation.retire_revoked_bootstrap()?;
+                cgroup.require_removed()
+            })()
+        } else {
+            Err(anyhow::anyhow!(
+                "bootstrap World PTY drain was not confirmed"
+            ))
+        };
+        match retirement {
+            Ok(()) => {
+                let _ = ws_write_tx.send(PersistentServerMessage::BootstrapRetired {
+                    world_id: world.world_id.clone(),
+                    session_nonce,
+                });
+            }
+            Err(error) => {
+                send_fatal(
+                    &ws_write_tx,
+                    "bootstrap_retirement_failed",
+                    error.to_string(),
+                    None,
+                );
+            }
+        }
+    }
     drop(ws_write_tx);
     let _ = writer_task.await;
     info!(
@@ -1478,8 +1705,10 @@ struct PersistentWorldContext {
     isolate_network: bool,
     netns_name: Option<String>,
     cgroup_path: Option<PathBuf>,
+    repl_cgroup: Option<Arc<ReservedReplCgroup>>,
     shared_world: Option<world_api::SharedWorldBindingSnapshot>,
     base_env: HashMap<String, String>,
+    repl_reservation: Option<ReservedReplWorld>,
 }
 
 #[cfg(target_os = "linux")]
@@ -1587,6 +1816,13 @@ mod wfgad2_tests {
 }
 
 #[cfg(target_os = "linux")]
+struct ReplProducerStart<'a> {
+    uid: u32,
+    session_nonce: &'a str,
+    replacement: Option<&'a OrdinaryReplWorldReplacementRequestV1>,
+}
+
+#[cfg(target_os = "linux")]
 fn prepare_persistent_world_context(
     service: &WorldService,
     session_env: &HashMap<String, String>,
@@ -1594,6 +1830,7 @@ fn prepare_persistent_world_context(
     policy_snapshot: &PolicySnapshotV3,
     shared_world: Option<&SharedWorldOwnerSpec>,
     world_network: Option<&WorldNetworkRoutingV1>,
+    repl_producer: Option<ReplProducerStart<'_>>,
 ) -> Result<PersistentWorldContext, String> {
     let project_dir =
         resolve_project_dir(Some(session_env), Some(ready_cwd)).map_err(|e| e.to_string())?;
@@ -1618,7 +1855,21 @@ fn prepare_persistent_world_context(
         shared_world,
     );
 
-    let (world, merged_dir) = service.ensure_session_overlay_root(&spec).map_err(|e| {
+    let prepared_overlay = match repl_producer {
+        Some(producer) => service
+            .reserve_repl_world_overlay(
+                spec,
+                producer.uid,
+                producer.session_nonce,
+                &canonical,
+                producer.replacement,
+            )
+            .map(|(world, merged_dir, reservation)| (world, merged_dir, Some(reservation))),
+        None => service
+            .ensure_session_overlay_root(&spec)
+            .map(|(world, merged_dir)| (world, merged_dir, None)),
+    };
+    let (world, merged_dir, mut repl_reservation) = prepared_overlay.map_err(|e| {
         service.record_last_netfilter_failure_for_error(isolate_network, &e);
         format!("Failed to prepare world overlay: {e}")
     })?;
@@ -1634,11 +1885,17 @@ fn prepare_persistent_world_context(
         None
     };
 
-    let cgroup_path = Some(
-        service
-            .session_cgroup_path(&world)
-            .map_err(|e| format!("Failed to resolve session cgroup path: {e}"))?,
-    );
+    let cgroup_path = service
+        .session_cgroup_path(&world)
+        .map_err(|e| format!("Failed to resolve session cgroup path: {e}"))?;
+    let repl_cgroup = if repl_reservation.is_some() {
+        Some(Arc::new(
+            ReservedReplCgroup::open(&cgroup_path, &world.id)
+                .map_err(|e| format!("Failed to bind reserved REPL cgroup: {e:#}"))?,
+        ))
+    } else {
+        None
+    };
 
     let mut base_env: HashMap<String, String> = HashMap::new();
     let isolation_full = !canonical.world_fs.host_visible;
@@ -1655,6 +1912,11 @@ fn prepare_persistent_world_context(
         );
     }
 
+    if let (Some(reservation), Some(cgroup)) = (repl_reservation.as_mut(), repl_cgroup.as_ref()) {
+        reservation
+            .register(Arc::clone(cgroup))
+            .map_err(|error| error.to_string())?;
+    }
     Ok(PersistentWorldContext {
         world_id: world.id,
         merged_dir,
@@ -1662,9 +1924,11 @@ fn prepare_persistent_world_context(
         fs_mode,
         isolate_network,
         netns_name,
-        cgroup_path,
+        cgroup_path: Some(cgroup_path),
+        repl_cgroup,
         shared_world,
         base_env,
+        repl_reservation,
     })
 }
 
@@ -1844,18 +2108,298 @@ struct PersistentExecSpec<'a> {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) struct ReservedReplCgroup {
+    mount: std::fs::File,
+    directory: std::fs::File,
+    relative: std::ffi::CString,
+}
+
+#[cfg(target_os = "linux")]
+impl ReservedReplCgroup {
+    fn open(path: &std::path::Path, world_id: &str) -> anyhow::Result<Self> {
+        use anyhow::Context;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let root = std::path::Path::new("/sys/fs/cgroup");
+        let expected = std::path::Path::new("substrate").join(world_id);
+        anyhow::ensure!(
+            world_id.starts_with("wld_")
+                && expected.components().count() == 2
+                && path == root.join(&expected),
+            "reserved REPL World requires its exact kernel cgroup path"
+        );
+        let mount = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(root)
+            .context("open cgroup v2 mount")?;
+        let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatfs(mount.as_raw_fd(), &mut fs) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("inspect cgroup v2 mount");
+        }
+        anyhow::ensure!(
+            fs.f_type as i128 == libc::CGROUP2_SUPER_MAGIC as i128,
+            "reserved REPL World cgroup mount is not cgroup v2"
+        );
+        let relative = std::ffi::CString::new(expected.as_os_str().as_encoded_bytes())?;
+        let directory = open_repl_cgroup_entry(&mount, &relative, libc::O_PATH | libc::O_DIRECTORY)
+            .context("open exact reserved REPL World cgroup")?;
+        Ok(Self {
+            mount,
+            directory,
+            relative,
+        })
+    }
+
+    fn attach_stopped_tracee(&self, pid: libc::pid_t) -> anyhow::Result<()> {
+        use anyhow::Context;
+        use std::io::Write;
+
+        self.revalidate()
+            .context("validate held REPL World cgroup")?;
+        let mut control = open_repl_cgroup_entry(&self.directory, c"cgroup.procs", libc::O_WRONLY)
+            .context("open held REPL World cgroup.procs for placement")?;
+        let pid = pid.to_string();
+        let written = control
+            .write(pid.as_bytes())
+            .context("place stopped REPL PTY tracee")?;
+        anyhow::ensure!(written == pid.len(), "incomplete REPL PTY cgroup placement");
+
+        let mut members = String::new();
+        open_repl_cgroup_entry(&self.directory, c"cgroup.procs", libc::O_RDONLY)
+            .context("open held REPL World cgroup.procs for verification")?
+            .read_to_string(&mut members)
+            .context("read actual REPL World cgroup membership")?;
+        anyhow::ensure!(
+            members.lines().any(|member| member == pid),
+            "stopped REPL PTY tracee is absent from its World cgroup"
+        );
+        self.revalidate()
+            .context("revalidate placed REPL World cgroup")
+    }
+
+    fn revalidate(&self) -> anyhow::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+
+        let selected = open_repl_cgroup_entry(
+            &self.mount,
+            &self.relative,
+            libc::O_PATH | libc::O_DIRECTORY,
+        )?;
+        let pinned = self.directory.metadata()?;
+        let selected = selected.metadata()?;
+        anyhow::ensure!(
+            (pinned.dev(), pinned.ino()) == (selected.dev(), selected.ino()),
+            "reserved REPL World cgroup identity changed",
+        );
+        Ok(())
+    }
+
+    pub(crate) fn require_idle_for_replacement(&self) -> anyhow::Result<()> {
+        use anyhow::Context;
+
+        self.revalidate()?;
+        let mut events = String::new();
+        open_repl_cgroup_entry(&self.directory, c"cgroup.events", libc::O_RDONLY)
+            .context("open old REPL World cgroup.events")?
+            .read_to_string(&mut events)
+            .context("read old REPL World cgroup.events")?;
+        let mut populated = events
+            .lines()
+            .filter_map(|line| line.strip_prefix("populated "));
+        anyhow::ensure!(
+            populated.next() == Some("0") && populated.next().is_none(),
+            "old REPL World cgroup is populated or its writer drain could not be verified"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn remove_idle_for_replacement(&self) -> anyhow::Result<()> {
+        use anyhow::Context;
+
+        self.require_idle_for_replacement()?;
+        let parent =
+            open_repl_cgroup_entry(&self.mount, c"substrate", libc::O_PATH | libc::O_DIRECTORY)
+                .context("reopen old REPL World cgroup parent")?;
+        let world_id = self
+            .relative
+            .to_str()?
+            .strip_prefix("substrate/")
+            .context("old REPL World cgroup is outside the installed parent")?;
+        let name = std::ffi::CString::new(world_id)?;
+        // Kernel rmdir refuses populated cgroups and cgroups with child cgroups.
+        // Safety: the checked directory descriptor and nul-terminated name are live.
+        if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("remove old REPL World cgroup");
+        }
+        self.require_removed()
+    }
+
+    fn require_removed(&self) -> anyhow::Result<()> {
+        use anyhow::Context;
+
+        match open_repl_cgroup_entry(
+            &self.mount,
+            &self.relative,
+            libc::O_PATH | libc::O_DIRECTORY,
+        ) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).context("verify retired REPL World cgroup"),
+            Ok(_) => anyhow::bail!("bootstrap World cgroup is still present after retirement"),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn open_repl_cgroup_entry(
+    parent: &std::fs::File,
+    name: &std::ffi::CStr,
+    flags: libc::c_int,
+) -> std::io::Result<std::fs::File> {
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (flags | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64;
+    how.resolve = libc::RESOLVE_BENEATH
+        | libc::RESOLVE_NO_MAGICLINKS
+        | libc::RESOLVE_NO_SYMLINKS
+        | libc::RESOLVE_NO_XDEV;
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            &how,
+            std::mem::size_of_val(&how),
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { std::fs::File::from_raw_fd(fd as libc::c_int) })
+}
+
+#[cfg(target_os = "linux")]
+struct SpawnedPersistentExec {
+    events: tokio::sync::mpsc::Receiver<PersistentChildEvent>,
+    pgid: libc::pid_t,
+    repl_tracee_done: Option<tokio::sync::oneshot::Receiver<Result<(), String>>>,
+}
+
+#[cfg(target_os = "linux")]
+struct ReplTracee {
+    pid: libc::pid_t,
+    done: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
+}
+
+#[cfg(target_os = "linux")]
+impl ReplTracee {
+    fn reap(&mut self) -> Result<(), String> {
+        let result = reap_repl_tracee(self.pid).map_err(|error| error.to_string());
+        if let Some(done) = self.done.take() {
+            let _ = done.send(result.clone());
+        }
+        result
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ReplTracee {
+    fn drop(&mut self) {
+        if self.done.is_some() {
+            let _ = self.reap();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn wait_repl_tracee(pid: libc::pid_t, flags: libc::c_int) -> std::io::Result<Option<libc::c_int>> {
+    loop {
+        let mut status = 0;
+        // A reserved PTY tracer owns only the child forked by this thread.
+        let result = unsafe { libc::waitpid(pid, &mut status, flags | libc::__WNOTHREAD) };
+        if result >= 0 {
+            return Ok((result != 0).then_some(status));
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn reap_repl_tracee(pid: libc::pid_t) -> std::io::Result<()> {
+    let terminal = |status| libc::WIFEXITED(status) || libc::WIFSIGNALED(status);
+    match wait_repl_tracee(pid, libc::WNOHANG) {
+        Ok(Some(status)) if terminal(status) => return Ok(()),
+        Ok(_) => {}
+        Err(error) if error.raw_os_error() == Some(libc::ECHILD) => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    if unsafe { libc::kill(pid, libc::SIGKILL) } != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            return Err(error);
+        }
+    }
+    loop {
+        match wait_repl_tracee(pid, 0) {
+            Ok(Some(status)) if terminal(status) => return Ok(()),
+            Ok(Some(status)) if libc::WIFSTOPPED(status) => {
+                // TRACEEXIT may still report a ptrace stop before the final exit status.
+                if unsafe { libc::ptrace(libc::PTRACE_CONT, pid, 0, libc::SIGKILL) } == -1 {
+                    let error = std::io::Error::last_os_error();
+                    if error.raw_os_error() != Some(libc::ESRCH) {
+                        return Err(error);
+                    }
+                }
+            }
+            Ok(_) => continue,
+            Err(error) if error.raw_os_error() == Some(libc::ECHILD) => return Ok(()),
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod reserved_repl_cgroup_tests {
+    use super::*;
+
+    #[test]
+    fn refuses_non_kernel_cgroup_surrogate() {
+        let fallback = tempfile::tempdir().unwrap();
+        std::fs::write(fallback.path().join("cgroup.procs"), "").unwrap();
+        assert!(ReservedReplCgroup::open(fallback.path(), "wld_fixture").is_err());
+    }
+
+    #[test]
+    fn reaps_stopped_repl_child_without_resuming_its_command() {
+        let workspace = tempfile::tempdir().unwrap();
+        let marker = workspace.path().join("command-ran");
+        let child = Command::new("/bin/sh")
+            .args(["-c", "kill -STOP $$; printf ran > \"$1\"", "repl"])
+            .arg(&marker)
+            .spawn()
+            .unwrap();
+        let pid = child.id() as libc::pid_t;
+        drop(child);
+
+        let stopped = wait_repl_tracee(pid, libc::WUNTRACED).unwrap().unwrap();
+        assert!(libc::WIFSTOPPED(stopped));
+        reap_repl_tracee(pid).unwrap();
+
+        let no_child = wait_repl_tracee(pid, libc::WNOHANG).unwrap_err();
+        assert_eq!(no_child.raw_os_error(), Some(libc::ECHILD));
+        assert!(!marker.exists());
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn spawn_persistent_exec(
     world: &PersistentWorldContext,
     pty: &RawPty,
     pty_bytes_read: Arc<AtomicUsize>,
     spec: PersistentExecSpec<'_>,
-) -> Result<
-    (
-        tokio::sync::mpsc::Receiver<PersistentChildEvent>,
-        libc::pid_t,
-    ),
-    String,
-> {
+) -> Result<SpawnedPersistentExec, String> {
     use std::os::unix::process::CommandExt;
     use std::time::Duration;
 
@@ -2015,8 +2559,17 @@ fn spawn_persistent_exec(
 
     // ptrace(TRACEME) ties the tracee to the forking thread. Ensure the same OS thread
     // that spawns the child also performs all ptrace operations.
-    let (pid_tx, pid_rx) = std::sync::mpsc::sync_channel::<Result<libc::pid_t, String>>(1);
     let cgroup_path = world.cgroup_path.clone();
+    let repl_cgroup = world.repl_cgroup.clone();
+    let (pid_tx, pid_rx) = std::sync::mpsc::sync_channel::<Result<libc::pid_t, String>>(
+        usize::from(repl_cgroup.is_none()),
+    );
+    let (repl_done_tx, repl_tracee_done) = if repl_cgroup.is_some() {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        (Some(sender), Some(receiver))
+    } else {
+        (None, None)
+    };
     std::thread::spawn(move || {
         let child = match cmd.spawn() {
             Ok(c) => c,
@@ -2033,6 +2586,10 @@ fn spawn_persistent_exec(
 
         let pid = child.id() as libc::pid_t;
         drop(child);
+        let mut repl_tracee = repl_done_tx.map(|done| ReplTracee {
+            pid,
+            done: Some(done),
+        });
 
         if let Some(fd) = netns_fd_parent {
             // Safety: best-effort cleanup.
@@ -2043,13 +2600,44 @@ fn spawn_persistent_exec(
             unsafe { libc::close(fd) };
         }
 
-        if let Some(ref cg) = cgroup_path {
-            let _ = std::fs::create_dir_all(cg);
-            let _ = std::fs::write(cg.join("cgroup.procs"), pid.to_string());
+        let initial_stop = if let Some(cgroup) = repl_cgroup {
+            let admitted = (|| -> anyhow::Result<libc::c_int> {
+                let status = wait_repl_tracee(pid, 0)?.ok_or_else(|| {
+                    anyhow::anyhow!("REPL PTY did not reach its initial exec stop")
+                })?;
+                anyhow::ensure!(
+                    libc::WIFSTOPPED(status) && libc::WSTOPSIG(status) == libc::SIGTRAP,
+                    "REPL PTY did not stop at its first exec"
+                );
+                cgroup.attach_stopped_tracee(pid)?;
+                Ok(status)
+            })();
+            match admitted {
+                Ok(status) => Some(status),
+                Err(error) => {
+                    let mut message = format!("REPL PTY cgroup admission failed: {error:#}");
+                    if let Some(tracee) = &mut repl_tracee {
+                        if let Err(cleanup) = tracee.reap() {
+                            message
+                                .push_str(&format!("; could not reap stopped tracee: {cleanup}"));
+                        }
+                    }
+                    let _ = pid_tx.send(Err(message));
+                    return;
+                }
+            }
+        } else {
+            if let Some(ref cg) = cgroup_path {
+                let _ = std::fs::create_dir_all(cg);
+                let _ = std::fs::write(cg.join("cgroup.procs"), pid.to_string());
+            }
+            None
+        };
+        if pid_tx.send(Ok(pid)).is_err() && repl_tracee.is_some() {
+            return;
         }
-
-        let _ = pid_tx.send(Ok(pid));
-        traced_wait_loop(pid, master_fd, tx, pty_bytes_read);
+        traced_wait_loop(pid, master_fd, tx, pty_bytes_read, initial_stop);
+        drop(repl_tracee);
     });
 
     let pid = match pid_rx.recv_timeout(Duration::from_secs(5)) {
@@ -2058,7 +2646,11 @@ fn spawn_persistent_exec(
         Err(_) => return Err("timed out waiting for child pid".to_string()),
     };
 
-    Ok((rx, pid))
+    Ok(SpawnedPersistentExec {
+        events: rx,
+        pgid: pid,
+        repl_tracee_done,
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -2067,6 +2659,7 @@ fn traced_wait_loop(
     master_fd: libc::c_int,
     tx: tokio::sync::mpsc::Sender<PersistentChildEvent>,
     pty_bytes_read: Arc<AtomicUsize>,
+    placed_initial_stop: Option<libc::c_int>,
 ) {
     let send_fatal = |code: &str, message: String| {
         let _ = tx.blocking_send(PersistentChildEvent::Fatal {
@@ -2078,21 +2671,25 @@ fn traced_wait_loop(
 
     // With PTRACE_TRACEME, the first ptrace-stop occurs on execve of the `unshare` target.
     // Wait for that stop, set TRACEEXIT, then continue.
-    let mut status: libc::c_int = 0;
-    // Safety: waitpid writes to status.
-    let rc = unsafe { libc::waitpid(pid, &mut status as *mut libc::c_int, 0) };
-    if rc < 0 {
-        send_fatal(
-            "internal_error",
-            format!(
-                "waitpid initial ptrace stop failed: {}",
-                std::io::Error::last_os_error()
-            ),
-        );
-        return;
-    }
-
-    let trace_pid = rc;
+    let strict_repl = placed_initial_stop.is_some();
+    let mut status = match placed_initial_stop {
+        Some(status) => status,
+        None => {
+            let mut status = 0;
+            if unsafe { libc::waitpid(pid, &mut status, 0) } < 0 {
+                send_fatal(
+                    "internal_error",
+                    format!(
+                        "waitpid initial ptrace stop failed: {}",
+                        std::io::Error::last_os_error()
+                    ),
+                );
+                return;
+            }
+            status
+        }
+    };
+    let trace_pid = pid;
     if !libc::WIFSTOPPED(status) {
         send_fatal(
             "internal_error",
@@ -2104,12 +2701,16 @@ fn traced_wait_loop(
     let stop_sig = libc::WSTOPSIG(status);
 
     // Safety: ptrace called with valid pid.
+    let mut options = libc::PTRACE_O_TRACEEXIT;
+    if strict_repl {
+        options |= libc::PTRACE_O_EXITKILL;
+    }
     let rc = unsafe {
         libc::ptrace(
             libc::PTRACE_SETOPTIONS,
             trace_pid,
             0,
-            (libc::PTRACE_O_TRACEEXIT) as libc::c_long,
+            options as libc::c_long,
         )
     };
     if rc == -1 {

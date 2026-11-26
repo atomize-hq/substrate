@@ -1353,6 +1353,7 @@ impl RetainedWorkerRuntime {
         selection: &super::super::native_launch_context::AuthenticatedOrdinarySelectionV1,
         request: &transport_api_types::ExecuteRequest,
         service_span_id: &str,
+        terminal_input: Option<&crate::ReplTerminalWorldInputProofV1>,
     ) -> Result<(), RetainedWorkerRuntimeError> {
         request.validate().map_err(|_| conflict())?;
         let member = request
@@ -1393,7 +1394,25 @@ impl RetainedWorkerRuntime {
             let policy = crate::execution::policy_model::resolve_effective_policy_for_bootstrap_home(
                 std::path::Path::new(selection.workspace_root()), &selection.held_authority().bootstrap_home())?;
             selection.revalidate_requested_account(&policy)?;
-            let steering = policy.world_dispatch_policy();
+            let terminal = crate::ReplTerminalWorldInputLookupV1::is_terminal_request_id(&activation.request_id);
+            let steering = match terminal_input {
+                Some(proof) => {
+                    anyhow::ensure!(
+                        terminal
+                            && activation.launch_kind == E2MemberLaunchKindV1::FreshSpawn
+                            && proof.operation() == &crate::ReplTerminalWorldOperationV1::Spawn
+                            && proof.request_id() == activation.request_id
+                            && proof.idempotency_key() == activation.idempotency_key
+                            && proof.target_backend_id() == activation.target_backend_id,
+                        "terminal bootstrap receiver input differs from its exact Spawn",
+                    );
+                    crate::execution::repl_terminal_world_policy::terminal_world_steering(&policy, proof)?
+                }
+                None => {
+                    anyhow::ensure!(!terminal, "terminal bootstrap receiver omitted its verified input");
+                    policy.world_dispatch_policy()
+                }
+            };
             let action = match activation.launch_kind { E2MemberLaunchKindV1::FreshSpawn => "spawn_world_worker", E2MemberLaunchKindV1::Fork => "fork_world_worker" };
             anyhow::ensure!(steering.enabled && steering.allowed_actions.iter().any(|value| value == action)
                 && steering.allowed_modes.iter().any(|value| value == "retained")
