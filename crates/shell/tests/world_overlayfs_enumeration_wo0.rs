@@ -5,24 +5,17 @@ mod support;
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
-use support::{get_substrate_binary, temp_dir};
-use support::{substrate_command_for_secure_home, AgentSocket, ShellEnvFixture, SocketResponse};
+use support::{
+    substrate_command_for_secure_home, write_world_deps_fixture_file, AgentSocket, ShellEnvFixture,
+    SocketResponse,
+};
 use tempfile::Builder;
 
-fn setup_isolated_home(temp: &tempfile::TempDir) -> std::path::PathBuf {
-    let home = temp.path().join("home");
-    let substrate_home = home.join(".substrate");
-    fs::create_dir_all(substrate_home.join("shims")).expect("create shims directory");
-    write_fixture_config(&substrate_home);
-    home
-}
-
 fn write_fixture_config(substrate_home: &Path) {
-    fs::write(
-        substrate_home.join("config.yaml"),
+    write_world_deps_fixture_file(
+        &substrate_home.join("config.yaml"),
         "world:\n  enabled: true\n  anchor_mode: workspace\n  anchor_path: \"\"\n  caged: false\n\npolicy:\n  mode: observe\n\nsync:\n  auto_sync: false\n  direction: from_world\n  conflict_policy: prefer_host\n  exclude: []\n",
-    )
-    .expect("write default config");
+    );
 }
 
 fn read_trace(path: &std::path::Path) -> Vec<Value> {
@@ -43,8 +36,8 @@ fn command_complete_events(events: &[Value]) -> Vec<&Value> {
 
 #[test]
 fn world_doctor_json_includes_strategy_keys_per_adr_0004() {
-    let temp = temp_dir("substrate-wo0-world-doctor-");
-    let home = setup_isolated_home(&temp);
+    let fixture = ShellEnvFixture::new_secure();
+    write_fixture_config(&fixture.home().join(".substrate"));
     let socket_dir = Builder::new()
         .prefix("substrate-wo0-sock-")
         .tempdir_in("/tmp")
@@ -52,12 +45,7 @@ fn world_doctor_json_includes_strategy_keys_per_adr_0004() {
     let socket_path: PathBuf = socket_dir.path().join("world-service.sock");
     let _socket = AgentSocket::start(&socket_path, SocketResponse::Capabilities);
 
-    let output = get_substrate_binary()
-        .current_dir(temp.path())
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
-        .env("SUBSTRATE_HOME", home.join(".substrate"))
-        .env("SUBSTRATE_OVERRIDE_WORLD", "enabled")
+    let output = substrate_command_for_secure_home(&fixture)
         .env("SUBSTRATE_SOCKET_ACTIVATION_OVERRIDE", "manual")
         .env("SUBSTRATE_WORLD_SOCKET", &socket_path)
         .arg("world")
@@ -66,8 +54,13 @@ fn world_doctor_json_includes_strategy_keys_per_adr_0004() {
         .output()
         .expect("world doctor --json");
 
-    let payload: Value =
-        serde_json::from_slice(&output.stdout).expect("world doctor should emit JSON on stdout");
+    let payload: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "world doctor should emit JSON on stdout with {}: {error}; stderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
 
     if payload.get("schema_version").is_some() {
         let strategy = payload
