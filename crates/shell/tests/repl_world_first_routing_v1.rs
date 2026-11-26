@@ -3239,6 +3239,11 @@ fn c3_first_start_shared_world_attach_create_is_owner_bound() {
         .expect("banner");
     repl.wait_for_prompt(Duration::from_secs(2))
         .expect("initial prompt");
+    let receipt_registry_path =
+        substrate_home.join("run/agent-hub/world-work-receipt-registry-v1.json");
+    assert!(!receipt_registry_path
+        .try_exists()
+        .expect("inspect dormant registry"));
     launch_host_runtime_via_targeted_turn(&mut repl, "cli:codex-host");
     let root = read_repl_authority_root(&substrate_home);
     let (orchestration_session_id, session) = single_repl_session_authority(&root);
@@ -3269,6 +3274,21 @@ fn c3_first_start_shared_world_attach_create_is_owner_bound() {
         session["world_binding"]["world_generation"]
     );
     assert_eq!(transaction["state"]["kind"], "ContinuationRegistered");
+    let registry: Value = serde_json::from_slice(
+        &fs::read(&receipt_registry_path).expect("read attached REPL B1 enrollment"),
+    )
+    .expect("parse B1 receipt registry");
+    let enrolled = registry["sessions_by_id"].as_object().expect("B1 sessions");
+    assert_eq!(enrolled.len(), 1, "one enrolled World-bound REPL session");
+    let enrolled_session = enrolled
+        .get(orchestration_session_id)
+        .expect("exact B1 session");
+    for records in ["proposals_by_request_id", "records_by_acceptance_record_id"] {
+        assert!(enrolled_session[records]
+            .as_object()
+            .expect(records)
+            .is_empty());
+    }
 
     repl.send_line("exit");
 
@@ -3359,6 +3379,13 @@ fn c3_host_orchestrator_remains_dormant_until_first_targeted_turn() {
             serde_json::json!([participant_id])
         );
         assert!(authority["world_binding"].is_null());
+        assert!(
+            !substrate_home
+                .join("run/agent-hub/world-work-receipt-registry-v1.json")
+                .try_exists()
+                .expect("inspect no-World receipt registry"),
+            "a Host Start without a World must leave B1 absent"
+        );
 
         let transactions = root["start_transaction_map"]
             .as_object()

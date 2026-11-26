@@ -8868,6 +8868,29 @@ async fn start_host_orchestrator_runtime_with_prepared_prompt_and_toolbox_reques
                         message: "durable Start transport is missing bound authority".to_string(),
                     });
                 };
+                #[cfg(target_os = "linux")]
+                if repl_typed_start && resolved.authority.world_binding.is_some() {
+                    let selection =
+                        startup_context
+                            .ordinary_selection
+                            .as_deref()
+                            .ok_or_else(|| RuntimeBootstrapFailure {
+                                exit_code: 1,
+                                message: "REPL B1 enrollment is missing ordinary Start authority"
+                                    .into(),
+                            })?;
+                    let observation = &resolved.observation;
+                    let registry =
+                        crate::execution::agent_runtime::state_store::WorldWorkReceiptRegistry::bind(
+                            Path::new(&observation.bootstrap_home.physical_path),
+                            &observation.bootstrap_home,
+                            &observation.authority_store_id,
+                        )
+                        .map_err(runtime_bootstrap_failure_from_anyhow)?;
+                    registry
+                        .enroll_ordinary_repl_world_session(selection)
+                        .map_err(runtime_bootstrap_failure_from_anyhow)?;
+                }
                 mark_bound_start_submission_no_replay_barrier(resolved)?;
                 Ok(prompt_fulfillment
                     .run_durable_start_control(request, &native_attempt)

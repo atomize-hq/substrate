@@ -6172,35 +6172,60 @@ impl WorldWorkReceiptRegistry {
             let world = controller.world_binding();
             self.with_versioned_state_at_observation(
                 Some(&controller.origin().observation),
-                |state| {
-                    if let Some(session) = state.frozen.sessions_by_id.get(session_id) {
-                        if session.proposals_by_request_id.values().any(|proposal| {
-                            proposal.world_id != world.world_id
-                                || proposal.world_generation != world.world_generation
-                        }) || session
-                            .records_by_acceptance_record_id
-                            .values()
-                            .any(|record| {
-                                record.world_id != world.world_id
-                                    || record.world_generation != world.world_generation
-                            })
-                        {
-                            anyhow::bail!(
-                                "existing controller session has different World placement"
-                            );
-                        }
-                        return Ok((WorldControllerSessionEnrollmentV1::Joined, false));
-                    }
-                    state.frozen.sessions_by_id.insert(
-                        session_id.into(),
-                        WorldWorkReceiptRegistrySessionStateV1::default(),
-                    );
-                    Ok((WorldControllerSessionEnrollmentV1::Created, true))
-                },
+                |state| Self::enroll_world_session(state, session_id, world),
             )
         })();
         controller.verify_workspace()?;
         result
+    }
+
+    /// Establish the initial empty B1 source before an authenticated REPL
+    /// Host Start sends input with its exact World already bound by HSA.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn enroll_ordinary_repl_world_session(
+        &self,
+        selection: &super::native_launch_context::AuthenticatedOrdinarySelectionV1,
+    ) -> Result<()> {
+        use super::host_session_authority::world_bound_controller::AuthenticatedOrdinaryWorldPublicationV1;
+        anyhow::ensure!(
+            selection.authority_store_id() == self.authority_store_id,
+            "REPL B1 enrollment requires the original authority store"
+        );
+        let (publication, world) =
+            AuthenticatedOrdinaryWorldPublicationV1::authenticate_repl_start_enrollment(selection)?;
+        self.with_versioned_state_at_publication(None, Some(&publication), |state| {
+            Self::enroll_world_session(state, selection.original_session_id(), &world)
+        })?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn enroll_world_session(
+        state: &mut VersionedWorldWorkReceiptRegistryStateV2,
+        session_id: &str,
+        world: &super::host_session_authority::schema::WorldBindingV1,
+    ) -> Result<(WorldControllerSessionEnrollmentV1, bool)> {
+        if let Some(session) = state.frozen.sessions_by_id.get(session_id) {
+            if session.proposals_by_request_id.values().any(|proposal| {
+                proposal.world_id != world.world_id
+                    || proposal.world_generation != world.world_generation
+            }) || session
+                .records_by_acceptance_record_id
+                .values()
+                .any(|record| {
+                    record.world_id != world.world_id
+                        || record.world_generation != world.world_generation
+                })
+            {
+                anyhow::bail!("existing controller session has different World placement");
+            }
+            return Ok((WorldControllerSessionEnrollmentV1::Joined, false));
+        }
+        state.frozen.sessions_by_id.insert(
+            session_id.into(),
+            WorldWorkReceiptRegistrySessionStateV1::default(),
+        );
+        Ok((WorldControllerSessionEnrollmentV1::Created, true))
     }
 
     fn with_state<T>(

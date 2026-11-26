@@ -3,11 +3,14 @@
 
 use super::super::{
     facade::{validate_locked_post_hsa_authority_binding, AuthorityObservationV1},
-    schema::{HostSessionPostureV1, HostSessionTransitionModeV1},
+    schema::{
+        HostSessionPostureV1, HostSessionTransitionCallerKindV1, HostSessionTransitionModeV1,
+        WorldBindingV1,
+    },
     store::{self, BootstrapError},
     store_schema::{
         HostSessionTransitionIntentStateV2, HostSessionTransitionIntentStateV3,
-        SessionNamespaceRecordV1, VersionedStateRoot,
+        SessionNamespaceRecordV1, StartTransactionStateV1, VersionedStateRoot,
     },
 };
 use crate::execution::agent_runtime::native_launch_context::AuthenticatedOrdinarySelectionV1;
@@ -126,6 +129,63 @@ pub(crate) fn authenticate_ordinary_world_publication(
 }
 
 impl AuthenticatedOrdinaryWorldPublicationV1 {
+    pub(crate) fn authenticate_repl_start_enrollment(
+        selection: &AuthenticatedOrdinarySelectionV1,
+    ) -> Result<(Self, WorldBindingV1)> {
+        let publication = authenticate_ordinary_world_publication(selection)?;
+        let result = (|| {
+            let root = store::read_opened_root_v2_or_v3(selection.held_authority().trusted_root())?;
+            publication.verify_locked_ordinary_world_publication(&root)?;
+            let VersionedStateRoot::V3(root) = root else {
+                anyhow::bail!("REPL B1 enrollment requires a typed Start transaction");
+            };
+            let intent = root
+                .transition_intent_map
+                .get(&publication.intent_id)
+                .ok_or_else(|| anyhow::anyhow!("REPL B1 enrollment requires the original Start"))?;
+            let binding = intent
+                .world_binding
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("REPL B1 enrollment requires an attached World"))?;
+            let exact_world = Some((binding.world_id.as_str(), binding.world_generation));
+            ensure!(
+                publication.mode == HostSessionTransitionModeV1::Start
+                    && intent.caller.kind == HostSessionTransitionCallerKindV1::Repl
+                    && selection.original_world_binding() == exact_world
+                    && selection.current_world_binding() == exact_world,
+                "REPL B1 enrollment requires the original applied REPL Start and exact World"
+            );
+
+            let mut transactions = root
+                .start_transaction_map
+                .values()
+                .filter(|transaction| transaction.start_intent_id == intent.intent_id);
+            let transaction = transactions.next().ok_or_else(|| {
+                anyhow::anyhow!("REPL B1 enrollment requires its Host transaction")
+            })?;
+            let backend = &selection.native_selection().backend_id;
+            ensure!(
+                transactions.next().is_none()
+                    && transaction.orchestration_session_id == selection.original_session_id()
+                    && transaction.authoritative_participant_id == publication.participant
+                    && transaction.start_run_id == publication.run_id
+                    && transaction.backend_id == *backend
+                    && transaction.public_backend_id == *backend
+                    && transaction.public_scope == "host"
+                    && transaction.world_id.as_deref() == Some(binding.world_id.as_str())
+                    && transaction.world_generation == Some(binding.world_generation)
+                    && matches!(
+                        transaction.state,
+                        StartTransactionStateV1::PromptNotSubmitted
+                    ),
+                "REPL B1 enrollment requires one exact Host transaction before prompt submission"
+            );
+            Ok(binding.clone())
+        })();
+        selection.revalidate()?;
+        Ok((publication, result?))
+    }
+
     pub(crate) fn verify_locked_ordinary_world_publication(
         &self,
         root: &VersionedStateRoot,

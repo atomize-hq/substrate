@@ -838,6 +838,22 @@ fn fixture_for_harness_with_narrowing(
     claude: bool,
     narrowing: bool,
 ) -> Fixture {
+    fixture_for_start_caller(
+        apply,
+        initial_zero,
+        claude,
+        narrowing,
+        HostSessionTransitionCallerKindV1::Repl,
+    )
+}
+
+fn fixture_for_start_caller(
+    apply: bool,
+    initial_zero: bool,
+    claude: bool,
+    narrowing: bool,
+    caller: HostSessionTransitionCallerKindV1,
+) -> Fixture {
     let env = crate::execution::AuthorityEnvTestGuard::preserve();
     // Both canonical keys are synthetic and supplied before the factory;
     // this fixture never falls through to an OS-account auth.json read.
@@ -1106,7 +1122,7 @@ fn fixture_for_harness_with_narrowing(
             orchestration_session_id: context.orchestration_session_id.clone(),
             shell_trace_session_id: context.shell_trace_session_id.clone(),
             caller: HostSessionTransitionCallerV1 {
-                kind: HostSessionTransitionCallerKindV1::Repl,
+                kind: caller,
                 caller_participant_id: None,
                 auto_attach_obligation_id: None,
                 auto_attach_claim_owner: None,
@@ -1188,6 +1204,145 @@ fn fixture_for_harness_with_narrowing(
         configured,
         _world_root,
         component_cgroup,
+    }
+}
+
+#[test]
+fn test_ordinary_repl_b1_enrollment_checks_exact_start_and_preserves_state() {
+    use super::super::{
+        host_session_authority::{store, store_schema::*, world_bound_controller::*},
+        state_store::WorldWorkReceiptRegistry,
+    };
+
+    for caller in [
+        HostSessionTransitionCallerKindV1::Repl,
+        HostSessionTransitionCallerKindV1::PublicCli,
+    ] {
+        let fixture = fixture_for_start_caller(true, true, false, false, caller);
+        let context = &fixture.context;
+        let original = fixture.authority.read_preserved_start_root_v2().unwrap();
+        let intent = &original.transition_intent_map[&context.intent_id];
+        let HostSessionTransitionIntentStateV2::Applied {
+            application_result_ref,
+            authority_revision_after,
+            applied_at,
+            ..
+        } = &intent.state
+        else {
+            panic!("expected applied fixture Start");
+        };
+        let world = intent.world_binding.as_ref().unwrap();
+        let key = "a".repeat(64);
+        let mut digest = Sha256::new();
+        digest.update(b"substrate.a1.3-p1.start-transaction-id.v1");
+        digest.update([0]);
+        digest.update(key.as_bytes());
+        digest.update([0]);
+        digest.update(context.orchestration_session_id.as_bytes());
+        let transaction = StartTransactionRecordV1 {
+            schema_version: 1,
+            transaction_id: format!("stx_{:x}", digest.finalize()),
+            request_key_sha256: key.clone(),
+            prompt_sha256: "b".repeat(64),
+            authority_store_id: context.workspace_binding.authority_store_id.clone(),
+            orchestration_session_id: context.orchestration_session_id.clone(),
+            shell_trace_session_id: context.shell_trace_session_id.clone(),
+            authoritative_participant_id: context.original_participant_id.clone(),
+            backend_id: context.descriptor.backend_id.clone(),
+            protocol: context.descriptor.protocol.clone(),
+            workspace_root: context
+                .workspace_binding
+                .workspace_root
+                .physical_path
+                .clone(),
+            world_id: Some(world.world_id.clone()),
+            world_generation: Some(world.world_generation),
+            public_backend_id: context.descriptor.backend_id.clone(),
+            public_scope: "host".into(),
+            start_intent_id: context.intent_id.clone(),
+            start_issuer_request_id: context.issuer_request_id().unwrap(),
+            start_payload_commitment: intent.payload_commitment.clone(),
+            start_application_result_ref: application_result_ref.clone(),
+            start_run_id: context.original_run_id.clone(),
+            start_authority_revision: *authority_revision_after,
+            created_at: applied_at.clone(),
+            updated_at: applied_at.clone(),
+            state: StartTransactionStateV1::PromptNotSubmitted,
+        };
+        fixture
+            .authority
+            .begin_start_transaction(&transaction)
+            .unwrap();
+        let selected = OrdinarySelectionAuthorityV1::from_ordinary_configured_accepted_home(
+            Arc::clone(&fixture.configured),
+        )
+        .unwrap()
+        .authenticate(&context.orchestration_session_id)
+        .unwrap();
+        let home = &context.workspace_binding.authority_store_root;
+        let store_id = &context.workspace_binding.authority_store_id;
+        let registry = WorldWorkReceiptRegistry::bind(&fixture.home, home, store_id).unwrap();
+        let receipt = fixture
+            .home
+            .join("run/agent-hub/world-work-receipt-registry-v1.json");
+        let hsa = fixture.home.join("authority-v1/state-root-v1.json");
+        let original_hsa = std::fs::read(&hsa).unwrap();
+        if caller != HostSessionTransitionCallerKindV1::Repl {
+            assert!(registry
+                .enroll_ordinary_repl_world_session(&selected)
+                .is_err());
+            assert!(!receipt.try_exists().unwrap());
+            assert_eq!(std::fs::read(&hsa).unwrap(), original_hsa);
+            continue;
+        }
+
+        registry
+            .enroll_ordinary_repl_world_session(&selected)
+            .unwrap();
+        let enrolled = std::fs::read(&receipt).unwrap();
+        let inode = std::fs::metadata(&receipt).unwrap().ino();
+        registry
+            .enroll_ordinary_repl_world_session(&selected)
+            .unwrap();
+        assert_eq!(std::fs::read(&receipt).unwrap(), enrolled);
+        assert_eq!(std::fs::metadata(&receipt).unwrap().ino(), inode);
+        assert_eq!(std::fs::read(&hsa).unwrap(), original_hsa);
+
+        let corrupt = b"invalid receipt JSON";
+        std::fs::write(&receipt, corrupt).unwrap();
+        assert!(registry
+            .enroll_ordinary_repl_world_session(&selected)
+            .is_err());
+        assert_eq!(std::fs::read(&receipt).unwrap(), corrupt);
+        assert_eq!(std::fs::read(&hsa).unwrap(), original_hsa);
+        std::fs::write(&receipt, &enrolled).unwrap();
+
+        let (publication, _) =
+            AuthenticatedOrdinaryWorldPublicationV1::authenticate_repl_start_enrollment(&selected)
+                .unwrap();
+        let timestamp = TimestampV1::parse(
+            chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+        )
+        .unwrap();
+        fixture
+            .authority
+            .mark_start_prompt_submission_no_replay_barrier(
+                &transaction.transaction_id,
+                &key,
+                timestamp,
+            )
+            .unwrap();
+        let barrier_hsa = std::fs::read(&hsa).unwrap();
+        let storage =
+            store::bind_world_work_receipt_registry_storage(&fixture.home, home, store_id).unwrap();
+        assert!(storage
+            .begin_transaction_with_ordinary_publication(&publication)
+            .is_err());
+        assert!(registry
+            .enroll_ordinary_repl_world_session(&selected)
+            .is_err());
+        assert_eq!(std::fs::read(&receipt).unwrap(), enrolled);
+        assert_eq!(std::fs::read(&hsa).unwrap(), barrier_hsa);
     }
 }
 
