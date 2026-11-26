@@ -43,7 +43,9 @@ replay emits a single `[replay] warn: agent replay unavailable (<cause>); fallin
 before switching to the local backend/copy-diff while still collecting `fs_diff`—even when the rest
 of the CLI is running with `SUBSTRATE_WORLD=disabled`. Host-only runs show
 `[replay] warn: running on host (<reason>)` in verbose mode so the warning sits alongside any
-`scopes: []` line. Replays manage their own world state so tests/harnesses do not need to touch
+`scopes: []` line. Verbose replay also prints one `[replay] warn: running on world (<reason>)`
+when `--world` selects World mode or `--flip-world` moves a Host span into the World.
+Replays manage their own world state so tests/harnesses do not need to touch
 global config files to flip modes.
 
 ```

@@ -631,10 +631,9 @@ pub(crate) fn handle_replay_command(span_id: &str, cli: &Cli) -> Result<()> {
 
     if verbose_requested {
         eprintln!("{}", replay_world_mode.summary());
-    }
-    if replay_world_mode.selected_origin() == ExecutionOrigin::Host && verbose_requested {
         if let Some(reason) = replay_world_mode.warn_reason() {
-            eprintln!("[replay] warn: running on host ({reason})");
+            let origin = replay_world_mode.selected_origin().as_str();
+            eprintln!("[replay] warn: running on {origin} ({reason})");
         }
     }
 
