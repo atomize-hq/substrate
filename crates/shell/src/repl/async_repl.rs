@@ -31211,188 +31211,224 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn orchestrator_world_dispatch_surface_routes_stop_into_durable_closeout_and_runtime_cleanup() {
+        std::thread::Builder::new()
+            .name("toolbox-hsa-stop".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(Box::pin(toolbox_hsa_stop_round_trip()));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn toolbox_hsa_stop_round_trip() {
+        use crate::execution::agent_runtime::native_launch_context::ordinary_world_integration_tests::OrdinaryToolboxFixture;
+        use crate::execution::agent_runtime::retained_worker_runtime::OrdinaryRetainedStopControlReaderV1;
+        use crate::execution::orchestrator_world_dispatch::ORDINARY_STOP_RETIREMENT_FIXTURE;
+        use transport_api_types::{
+            OrdinaryRetainedWorkerStopAcknowledgmentV1, OrdinaryRetainedWorkerStopResponseV1,
+        };
+
         let _authority_env = crate::execution::AuthorityEnvTestGuard::preserve();
         let temp = private_authority_test_tempdir();
-        let workspace_root = temp.path().join("workspace");
-        let substrate_home = temp.path().join("h");
-        fs::create_dir_all(&workspace_root).expect("workspace root");
-        fs::create_dir_all(&substrate_home).expect("substrate home");
-        let _cwd_guard = CurrentDirGuard::change_to(&workspace_root);
-        let fake_orchestrator = write_fake_codex_script(&temp, true);
-        let fake_member = write_fake_codex_script_with_running_and_shutdown_delay(&temp, 1, 1);
-        let _world_codex_runtime_guard =
-            install_test_world_scoped_codex_runtime(&temp, &fake_member);
-
-        _authority_env.install_home(&substrate_home);
-        fs::write(
-            substrate_home.join("config.yaml"),
-            "agents:\n  enabled: true\n  hub:\n    orchestrator_agent_id: codex-host\n  toolbox:\n    enabled: true\n    bind:\n      transport: uds\n",
+        let fixture = {
+            let _secure_tmp = EnvVarGuard::set_path("TMPDIR", temp.path());
+            OrdinaryToolboxFixture::completed_spawn(&[
+                WorldDispatchActionV1::StopWorldWorker,
+                WorldDispatchActionV1::InspectWorldWorker,
+            ])
+        };
+        let source = &fixture.source;
+        let proof = &source.launch_authority_proof;
+        let startup_context = prepare_ordinary_public_helper_runtime(
+            &fixture.plan,
+            None,
+            Arc::clone(&source.selection),
+            &fixture.carrier,
         )
-        .expect("write config");
-        fs::write(
-            substrate_home.join("policy.yaml"),
-            "agents:\n  allowed_backends:\n    - cli:codex-host\n    - cli:codex-world\n  world_dispatch:\n    enabled: true\n    allowed_backends:\n      - \"cli:codex-world\"\n    allowed_actions:\n      - \"stop_world_worker\"\n    allowed_modes:\n      - \"retained\"\n    same_session_only: true\n    same_world_binding_only: true\n    allow_capability_narrowing: false\n    max_live_retained_workers: 8\n    max_concurrent_ephemeral: 8\n",
+        .expect("prepare the authenticated Toolbox controller")
+        .startup_context;
+        let config = Arc::new(test_shell_config(&source.workspace_root, fixture.home()));
+        let mut telemetry = ReplSessionTelemetry::new(config, "async-test");
+        let (toolbox_tx, mut toolbox_rx) = internal_toolbox_dispatch_request_channel();
+        let mut toolbox = register_internal_toolbox_transport_for_session(
+            &proof.orchestration_session_id,
+            &proof.caller_participant_id,
+            toolbox_tx,
         )
-        .expect("write policy");
-        write_runtime_codex_inventory_v3(&substrate_home, &fake_orchestrator, &["host", "world"]);
+        .await
+        .expect("bind Toolbox to current HSA episode");
 
-        let config = Arc::new(test_shell_config(&workspace_root, &substrate_home));
-        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-        rt.block_on(async {
-            let world_binding = PersistedWorldBinding {
-                world_id: "wld_toolbox_dispatch".to_string(),
-                world_generation: 9,
-            };
-            let prepared = prepare_host_orchestrator_runtime_startup_with_world_binding(
-                &config,
-                &world_binding,
-            )
-            .expect("prepare host runtime should succeed")
-            .expect("host runtime should be configured");
-            let startup_context = prepared.startup_context.clone();
-            let mut telemetry = ReplSessionTelemetry::new(config.clone(), "async-test");
-            let mut host_runtime = start_host_orchestrator_runtime_with_prepared_prompt(
-                Some(prepared),
-                Some(&world_binding),
-                Some(InitialExecPromptPlan::Replace(
-                    "internal toolbox bootstrap".to_string(),
-                )),
-                false,
-                false,
-                false,
-                &ReplPrinter::Stdout,
-                &mut telemetry,
-            )
-            .await
-            .expect("host runtime start should succeed")
-            .expect("host runtime");
-            let selected_descriptor = select_member_runtime_descriptor(&startup_context)
-                .expect("member selection should succeed")
-                .expect("one world-scoped member should be selected");
-            let member_prepared = prepare_member_runtime_startup_for_descriptor(
-                &startup_context,
-                selected_descriptor,
-                &world_binding,
-                None,
-            )
-            .expect("member runtime prepare should succeed");
-            let member_runtime = start_member_runtime_with_prepared(
-                Some(member_prepared),
-                &ReplPrinter::Stdout,
-                &mut telemetry,
-            )
-            .await
-            .expect("member runtime start should succeed")
-            .expect("member runtime");
-            let member_snapshot_before = runtime_manifest_snapshot(&member_runtime);
-            let member_backend_id = runtime_backend_id(&member_runtime);
-            let member_participant_id = member_snapshot_before.handle.participant_id.clone();
-
-            let (toolbox_tx, mut toolbox_rx) = internal_toolbox_dispatch_request_channel();
-            ensure_internal_toolbox_transport_registered(
-                Some(&mut host_runtime),
-                Some(&startup_context),
-                &toolbox_tx,
-            )
-            .await
-            .expect("register toolbox transport");
-
-            let request = WorldDispatchRequestV1 {
-                request_id: Some("req_toolbox_stop".to_string()),
-                idempotency_key: Some("idem_toolbox_stop".to_string()),
-                orchestration_session_id: Some(startup_context.orchestration_session_id()),
-                caller_participant_id: Some(
-                    runtime_manifest_snapshot(&host_runtime).handle.participant_id,
-                ),
-                action: WorldDispatchActionV1::StopWorldWorker,
-                mode: crate::execution::agent_runtime::WorldDispatchModeV1::Retained,
-                target_backend_id: Some(member_backend_id.clone()),
-                task_run_id: None,
-                target_participant_id: Some(member_participant_id.clone()),
-                world_id: Some(world_binding.world_id.clone()),
-                world_generation: Some(world_binding.world_generation),
-            dispatch_policy_narrowing: None,
-                payload: WorldDispatchPayloadV1::WorkerStop(WorkerStopPayloadV1::default()),
-            };
-            let transport_path =
-                internal_toolbox_transport_path(&startup_context.orchestration_session_id());
-            let mut member_runtimes = RetainedMemberRuntimeMap::new();
-            member_runtimes.insert(member_backend_id.clone(), member_runtime);
-            assert_eq!(member_runtimes.len(), 1, "fixture should keep one retained runtime");
-            let request_task = tokio::spawn({
-                let transport_path = transport_path.clone();
-                let request = request.clone();
-                async move {
-                    request_internal_toolbox_world_dispatch(&transport_path, &request).await
-                }
-            });
-            let request = tokio::time::timeout(Duration::from_secs(3), toolbox_rx.recv())
+        let world_socket = temp.path().join("world.sock");
+        let world_listener = std::os::unix::net::UnixListener::bind(&world_socket).unwrap();
+        world_listener.set_nonblocking(true).unwrap();
+        let _world = EnvVarGuard::set_path("SUBSTRATE_WORLD_SOCKET", &world_socket);
+        let drained = Arc::new(AtomicBool::new(false));
+        let observer_drained = Arc::clone(&drained);
+        let (stop_observer_tx, stop_observer_rx) = tokio::sync::oneshot::channel();
+        let observe_task = tokio::spawn(async move {
+            stop_observer_rx
                 .await
-                .expect("timed out waiting for internal toolbox request")
-                .expect("toolbox request");
-            handle_internal_toolbox_dispatch_request(
-                request,
-                Some(&startup_context),
-                &mut member_runtimes,
-                &ReplPrinter::Stdout,
-                &mut telemetry,
-            )
-            .await;
-            let outcome = tokio::time::timeout(Duration::from_secs(15), request_task)
-                .await
-                .expect("timed out waiting for internal toolbox response")
-                .expect("internal toolbox task should join")
-                .expect("stop should succeed once packet three routing is present");
-
-            let stop = match outcome {
-                WorldDispatchOutcomeV1::StopWorldWorker(outcome) => outcome,
-                other => panic!("expected stop_world_worker outcome, got {other:?}"),
-            };
-            assert_eq!(stop.request_id, "toolbox-req_toolbox_stop");
-            assert_eq!(
-                stop.orchestration_session_id,
-                startup_context.orchestration_session_id()
-            );
-            assert_eq!(stop.action, WorldDispatchActionV1::StopWorldWorker);
-            assert_eq!(
-                stop.mode,
-                crate::execution::agent_runtime::WorldDispatchModeV1::Retained
-            );
-            assert_eq!(stop.target_backend_id, member_backend_id);
-            assert_eq!(stop.target_participant_id, member_participant_id);
-            assert_eq!(
-                stop.closeout.participant_state,
-                AgentRuntimeSessionState::Stopped
-            );
-            assert_eq!(stop.closeout.session_state, OrchestrationSessionState::Active);
-            assert!(
-                stop.summary.contains("existing private owner stop surface"),
-                "stop summary should stay explicit about the reused private stop seam: {}",
-                stop.summary
-            );
-
-            assert!(
-                member_runtimes.is_empty(),
-                "stop must evict the retained runtime handle so it cannot be routed again"
-            );
-            let participant_after = startup_context
-                .store
-                .load_participant(&stop.target_participant_id)
-                .expect("load retained participant after stop")
-                .expect("retained participant after stop");
-            assert_eq!(participant_after.handle.state, AgentRuntimeSessionState::Stopped);
-            assert_eq!(
-                participant_after.internal.termination_reason.as_deref(),
-                Some("stopped")
-            );
-
-            shutdown_host_orchestrator_runtime(
-                host_runtime,
-                &ReplPrinter::Stdout,
-                &mut telemetry,
-            )
-            .await;
+                .expect("observer cleanup was requested");
+            observer_drained.store(true, Ordering::SeqCst);
         });
+        let mut runtime = toolbox_hsa_member_observer(
+            &startup_context,
+            &fixture,
+            RetainedRunControl::Remote(RemoteRetainedRunControl {
+                client: Arc::new(AgentClient::unix_socket(&world_socket).unwrap()),
+                span_id: fixture.completion.observation().span_id.clone(),
+                observe_task: Some(observe_task),
+            }),
+        );
+        runtime.heartbeat_stop_tx = Some(stop_observer_tx);
+        let mut member_runtimes = BTreeMap::from([(proof.backend_id.clone(), runtime)]);
+        let request = WorldDispatchRequestV1 {
+            request_id: Some("req_toolbox_stop".into()),
+            idempotency_key: Some("idem_toolbox_stop".into()),
+            orchestration_session_id: Some(proof.orchestration_session_id.clone()),
+            caller_participant_id: Some(proof.caller_participant_id.clone()),
+            action: WorldDispatchActionV1::StopWorldWorker,
+            mode: crate::execution::agent_runtime::WorldDispatchModeV1::Retained,
+            target_backend_id: Some(proof.backend_id.clone()),
+            task_run_id: None,
+            target_participant_id: Some(proof.retained_participant_id.clone()),
+            world_id: Some(proof.world_binding.world_id.clone()),
+            world_generation: Some(proof.world_binding.world_generation),
+            dispatch_policy_narrowing: None,
+            payload: WorldDispatchPayloadV1::WorkerStop(WorkerStopPayloadV1::default()),
+        };
+        let reader = OrdinaryRetainedStopControlReaderV1::from_bootstrap(
+            Arc::clone(&source.selection),
+            source.e2_launch_activation.clone(),
+        )
+        .unwrap();
+        let acknowledgment = Arc::new(Mutex::new(None));
+        let observed = Arc::clone(&acknowledgment);
+        let retirement_id = format!("ormr_{}", Uuid::now_v7());
+        let expected_retirement = retirement_id.clone();
+        let expected_registration = proof.registration_id.clone();
+        let native_session_id = fixture.completion.observation().native_session_id.clone();
+        let simulated_retirement = Box::new(
+            move |request: &transport_api_types::OrdinaryRetainedWorkerStopRequestV1| {
+                let response = reader.with_locked_retirement(
+                    request,
+                    unsafe { libc::geteuid() },
+                    |admission| {
+                        admission.revalidate_before_retirement()?;
+                        assert!(
+                            drained.load(Ordering::SeqCst),
+                            "observer must drain before retirement"
+                        );
+                        assert!(admission.existing_acknowledgment().is_none());
+                        assert_eq!(request.registration_id, expected_registration);
+                        assert_eq!(request.native_session_id, native_session_id);
+                        Ok(OrdinaryRetainedWorkerStopResponseV1::Retired {
+                            acknowledgment: Box::new(OrdinaryRetainedWorkerStopAcknowledgmentV1 {
+                                schema_version: 1,
+                                request: request.clone(),
+                                retirement_id: retirement_id.clone(),
+                            }),
+                        })
+                    },
+                )?;
+                let OrdinaryRetainedWorkerStopResponseV1::Retired { acknowledgment } = response
+                else {
+                    panic!("authorized fixture owner must report retirement");
+                };
+                assert!(observed
+                    .lock()
+                    .unwrap()
+                    .replace(acknowledgment.as_ref().clone())
+                    .is_none());
+                Ok(*acknowledgment)
+            },
+        );
+        let outcome = ORDINARY_STOP_RETIREMENT_FIXTURE
+            .scope(simulated_retirement, async {
+                b4_request_internal_toolbox_world_dispatch(
+                    &startup_context,
+                    &mut toolbox_rx,
+                    &mut member_runtimes,
+                    &mut telemetry,
+                    request.clone(),
+                )
+                .await
+            })
+            .await
+            .expect("ordinary Toolbox Stop acknowledges checked retirement");
+        let WorldDispatchOutcomeV1::StopWorldWorker(stop) = outcome else {
+            panic!("expected Stop outcome, got {outcome:?}");
+        };
+        assert_eq!(stop.request_id, "toolbox-req_toolbox_stop");
+        assert_eq!(
+            stop.orchestration_session_id,
+            proof.orchestration_session_id
+        );
+        assert_eq!(
+            stop.orchestrator_participant_id,
+            proof.caller_participant_id
+        );
+        assert_eq!(stop.action, WorldDispatchActionV1::StopWorldWorker);
+        assert_eq!(
+            stop.mode,
+            crate::execution::agent_runtime::WorldDispatchModeV1::Retained
+        );
+        assert_eq!(stop.target_backend_id, proof.backend_id);
+        assert_eq!(stop.target_participant_id, proof.retained_participant_id);
+        assert_eq!(stop.world_id, proof.world_binding.world_id);
+        assert_eq!(stop.world_generation, proof.world_binding.world_generation);
+        assert_eq!(
+            stop.closeout.participant_state,
+            AgentRuntimeSessionState::Stopped
+        );
+        assert_eq!(
+            stop.closeout.session_state,
+            OrchestrationSessionState::Active
+        );
+        assert!(member_runtimes.is_empty(), "Stop must evict its observer");
+
+        let inspect_request = WorldDispatchRequestV1 {
+            request_id: Some("req_toolbox_stopped_inspect".into()),
+            idempotency_key: Some("idem_toolbox_stopped_inspect".into()),
+            action: WorldDispatchActionV1::InspectWorldWorker,
+            payload: WorldDispatchPayloadV1::WorkerInspect(WorkerInspectPayloadV1::default()),
+            ..request
+        };
+        let inspect = b4_request_internal_toolbox_world_dispatch(
+            &startup_context,
+            &mut toolbox_rx,
+            &mut member_runtimes,
+            &mut telemetry,
+            inspect_request,
+        )
+        .await
+        .expect("reopen the durable Stop lifecycle through Toolbox Inspect");
+        let WorldDispatchOutcomeV1::InspectWorldWorker(inspect) = inspect else {
+            panic!("expected Inspect outcome");
+        };
+        let stopped = inspect.stop_snapshot.unwrap();
+        let acknowledgment = acknowledgment
+            .lock()
+            .unwrap()
+            .take()
+            .expect("one retirement");
+        assert_eq!(stopped.acknowledgment.as_deref(), Some(&acknowledgment));
+        assert_eq!(stopped.request, acknowledgment.request);
+        assert_eq!(acknowledgment.retirement_id, expected_retirement);
+        assert_eq!(stopped.request.stop_request_id, stop.request_id);
+        assert!(stopped.completed_at.is_some());
+        assert!(stopped.accepted_work_ids_at_admission.is_empty());
+        assert!(
+            matches!(world_listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+        );
+        toolbox.close().await;
     }
 
     #[cfg(target_os = "linux")]
@@ -33746,48 +33782,12 @@ mod tests {
         world_listener.set_nonblocking(true).unwrap();
         let _world = EnvVarGuard::set_path("SUBSTRATE_WORLD_SOCKET", &world_socket);
 
-        let mut member = AgentRuntimeSessionManifest::new_member_participant(
-            &source.descriptor,
-            proof.orchestration_session_id.clone(),
-            proof.retained_participant_id.clone(),
-            proof.caller_participant_id.clone(),
-            None,
-            Some(AgentRuntimeParticipantWorldBinding {
-                world_id: proof.world_binding.world_id.clone(),
-                world_generation: proof.world_binding.world_generation,
-            }),
-            proof.transport_claim_id.clone(),
-        )
-        .expect("project the exact retained member identity");
-        member.internal.latest_run_id = Some(proof.bootstrap_run_id.clone());
-        let manifest = Arc::new(Mutex::new(member));
-        // The map entry is an observation sentinel. Authority for Inspect comes
-        // from the fixture's published registration and checked bootstrap report.
-        let runtime = AsyncReplAgentRuntime {
-            prompt_authority: startup_context.prompt_authority.clone(),
-            descriptor: source.descriptor.clone(),
-            orchestration_session: Arc::clone(&startup_context.orchestration_session),
-            manifest: Arc::clone(&manifest),
-            store: startup_context.store.clone(),
-            uaa_session_handle_id: fixture.completion.observation().native_session_id.clone(),
-            host_toolbox_surface_authoritative: Arc::new(AtomicBool::new(false)),
-            retained_control: RetainedRunControl::Synthetic(SyntheticRetainedRunControl),
-            retained_episode: Arc::new(tokio::sync::Mutex::new(None)),
-            shutdown_requested: Arc::new(AtomicBool::new(false)),
-            cancel_requested: Arc::new(AtomicBool::new(false)),
-            auto_park_rx: None,
-            direct_host_closeout: None,
-            private_stop_rx: None,
-            cancel_transport: None,
-            cancel_owner_task: None,
-            stop_transport: None,
-            stop_owner_task: None,
-            prompt_transport: None,
-            prompt_owner_task: None,
-            toolbox_transport: None,
-            heartbeat_stop_tx: None,
-            heartbeat_task: None,
-        };
+        let runtime = toolbox_hsa_member_observer(
+            &startup_context,
+            &fixture,
+            RetainedRunControl::Synthetic(SyntheticRetainedRunControl),
+        );
+        let manifest = Arc::clone(&runtime.manifest);
         let member_before = runtime_manifest_snapshot(&runtime);
         let launch_before = runtime_launch_span_id(&runtime);
         let mut member_runtimes = BTreeMap::from([(proof.backend_id.clone(), runtime)]);
@@ -33878,6 +33878,58 @@ mod tests {
             "Inspect must preserve durable state and metadata"
         );
         toolbox.close().await;
+    }
+
+    #[cfg(target_os = "linux")]
+    fn toolbox_hsa_member_observer(
+        startup_context: &RuntimeOrchestrationContext,
+        fixture: &crate::execution::agent_runtime::native_launch_context::ordinary_world_integration_tests::OrdinaryToolboxFixture,
+        retained_control: RetainedRunControl,
+    ) -> AsyncReplAgentRuntime {
+        let source = &fixture.source;
+        let proof = &source.launch_authority_proof;
+        let mut member = AgentRuntimeSessionManifest::new_member_participant(
+            &source.descriptor,
+            proof.orchestration_session_id.clone(),
+            proof.retained_participant_id.clone(),
+            proof.caller_participant_id.clone(),
+            None,
+            Some(AgentRuntimeParticipantWorldBinding {
+                world_id: proof.world_binding.world_id.clone(),
+                world_generation: proof.world_binding.world_generation,
+            }),
+            proof.transport_claim_id.clone(),
+        )
+        .expect("project the exact retained member identity");
+        member.internal.latest_run_id = Some(proof.bootstrap_run_id.clone());
+        let manifest = Arc::new(Mutex::new(member));
+        // The map entry is an observation sentinel. Authority for Inspect comes
+        // from the fixture's published registration and checked bootstrap report.
+        AsyncReplAgentRuntime {
+            prompt_authority: startup_context.prompt_authority.clone(),
+            descriptor: source.descriptor.clone(),
+            orchestration_session: Arc::clone(&startup_context.orchestration_session),
+            manifest,
+            store: startup_context.store.clone(),
+            uaa_session_handle_id: fixture.completion.observation().native_session_id.clone(),
+            host_toolbox_surface_authoritative: Arc::new(AtomicBool::new(false)),
+            retained_control,
+            retained_episode: Arc::new(tokio::sync::Mutex::new(None)),
+            shutdown_requested: Arc::new(AtomicBool::new(false)),
+            cancel_requested: Arc::new(AtomicBool::new(false)),
+            auto_park_rx: None,
+            direct_host_closeout: None,
+            private_stop_rx: None,
+            cancel_transport: None,
+            cancel_owner_task: None,
+            stop_transport: None,
+            stop_owner_task: None,
+            prompt_transport: None,
+            prompt_owner_task: None,
+            toolbox_transport: None,
+            heartbeat_stop_tx: None,
+            heartbeat_task: None,
+        }
     }
 
     #[cfg(unix)]

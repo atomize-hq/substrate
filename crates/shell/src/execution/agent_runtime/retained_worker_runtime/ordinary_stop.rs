@@ -984,6 +984,25 @@ impl RetainedWorkerRuntime {
                 "ordinary Stop has no actual service retirement acknowledgment".into(),
             ));
         };
+        self.record_ordinary_stop_acknowledgment(selection, prepared, acknowledgment)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn complete_ordinary_stop_from_fixture(
+        &self,
+        selection: &super::super::native_launch_context::AuthenticatedOrdinarySelectionV1,
+        prepared: &PreparedOrdinaryWorkerStopV1,
+        acknowledgment: &OrdinaryRetainedWorkerStopAcknowledgmentV1,
+    ) -> Result<PreparedOrdinaryWorkerStopV1, RetainedWorkerRuntimeError> {
+        self.record_ordinary_stop_acknowledgment(selection, prepared, acknowledgment)
+    }
+
+    fn record_ordinary_stop_acknowledgment(
+        &self,
+        selection: &super::super::native_launch_context::AuthenticatedOrdinarySelectionV1,
+        prepared: &PreparedOrdinaryWorkerStopV1,
+        acknowledgment: &OrdinaryRetainedWorkerStopAcknowledgmentV1,
+    ) -> Result<PreparedOrdinaryWorkerStopV1, RetainedWorkerRuntimeError> {
         acknowledgment
             .validate(prepared.request())
             .map_err(|_| conflict())?;
@@ -1021,7 +1040,7 @@ impl RetainedWorkerRuntime {
                 // for a fresh actor/send/Stop grant after the actual retirement.
                 verify_native(None)?;
                 if let Some(existing) = intent.acknowledgment.as_ref() {
-                    anyhow::ensure!(existing == acknowledgment.as_ref(), "ordinary Stop closeout acknowledgment differs");
+                    anyhow::ensure!(existing == acknowledgment, "ordinary Stop closeout acknowledgment differs");
                     return Ok(PreparedOrdinaryWorkerStopV1 { record: intent.clone(), active_acceptance_record: None,
                         observed_current_caller: source.facts.current.caller.participant_id.clone(),
                         observed_host_posture: source.facts.current.authority.lifecycle_posture });
@@ -1042,7 +1061,7 @@ impl RetainedWorkerRuntime {
                     let mut candidate = registry;
                     let mut stops = candidate.ordinary_stops_v1.take()
                         .ok_or_else(super::super::host_session_authority::store::BootstrapError::ordinary_control_source_guard)?;
-                    let (record, changed) = retain_semantic_error(stops.complete(acknowledgment.as_ref().clone(),
+                    let (record, changed) = retain_semantic_error(stops.complete(acknowledgment.clone(),
                         &cut.accepted_work_ids, completed_at, &key), &mut semantic_failure)?;
                     candidate.ordinary_stops_v1 = Some(stops);
                     if !changed { return Ok(record); }

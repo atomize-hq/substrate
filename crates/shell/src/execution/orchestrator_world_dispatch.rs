@@ -19023,42 +19023,7 @@ pub(crate) async fn finish_ordinary_world_worker_stop(
                 "recovery_failed: Stop original accepted work cut did not close"
             );
         }
-        let client = connect_world_agent_client().map_err(|_| {
-            anyhow::anyhow!(
-                "missing_transport: ordinary Stop has no authenticated service endpoint"
-            )
-        })?;
-        let response = client.retire_ordinary_retained_worker(current.request()).await.map_err(|error| {
-            use transport_api_client::OrdinaryRetainedStopConnectErrorV1;
-            if let Some(connection) = error.downcast_ref::<OrdinaryRetainedStopConnectErrorV1>() {
-                let category = match connection {
-                    OrdinaryRetainedStopConnectErrorV1::Missing => "missing_transport",
-                    OrdinaryRetainedStopConnectErrorV1::Refused => "refused_transport",
-                };
-                return anyhow::anyhow!("{category}: {connection}. Durable stop closeout was not observed");
-            }
-            let category = if error.to_string().contains("unsupported_configuration") {
-                "missing_transport"
-            } else {
-                "refused_transport"
-            };
-            anyhow::anyhow!("{category}: Stop accepted pending closeout. Authenticated native retirement was not acknowledged")
-        })?;
-        match response.response() {
-            transport_api_types::OrdinaryRetainedWorkerStopResponseV1::Retired { .. } => {}
-            transport_api_types::OrdinaryRetainedWorkerStopResponseV1::NotQuiescent { .. } => {
-                anyhow::bail!(
-                "refused_transport: Stop accepted pending closeout; native owner is not quiescent"
-            )
-            }
-            transport_api_types::OrdinaryRetainedWorkerStopResponseV1::UnknownOwner {} => {
-                anyhow::bail!(
-                "recovery_failed: Stop accepted pending closeout; actual native owner is unknown"
-            )
-            }
-        }
-        RetainedWorkerRuntime.complete_ordinary_stop_v1(selection, &current, response)
-            .map_err(|error| anyhow::anyhow!("recovery_failed: service acknowledged native retirement; durable worker closeout remains unresolved: {error}"))?
+        retire_and_record_ordinary_stop(selection, &current).await?
     };
     // This legacy public result has a session-state field. Populate it only
     // from an actual current Active Host observation; never infer global World
@@ -19075,6 +19040,74 @@ pub(crate) async fn finish_ordinary_world_worker_stop(
             session_state: crate::execution::agent_runtime::orchestration_session::OrchestrationSessionState::Active },
         summary: if already_closed { "Retained worker is already stopped.".into() } else { "Retained worker stopped.".into() },
     }))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+type OrdinaryStopRetirementFixture = Box<
+    dyn Fn(
+            &transport_api_types::OrdinaryRetainedWorkerStopRequestV1,
+        ) -> Result<transport_api_types::OrdinaryRetainedWorkerStopAcknowledgmentV1>
+        + Send
+        + Sync,
+>;
+
+#[cfg(all(test, target_os = "linux"))]
+tokio::task_local! {
+    pub(crate) static ORDINARY_STOP_RETIREMENT_FIXTURE: OrdinaryStopRetirementFixture;
+}
+
+#[cfg(target_os = "linux")]
+async fn retire_and_record_ordinary_stop(
+    selection: &crate::execution::agent_runtime::native_launch_context::AuthenticatedOrdinarySelectionV1,
+    current: &crate::execution::agent_runtime::retained_worker_runtime::PreparedOrdinaryWorkerStopV1,
+) -> Result<crate::execution::agent_runtime::retained_worker_runtime::PreparedOrdinaryWorkerStopV1>
+{
+    // Test binaries may model the service owner locally. The production path
+    // below can record only a response returned by the authenticated client.
+    #[cfg(test)]
+    if let Ok(acknowledgment) =
+        ORDINARY_STOP_RETIREMENT_FIXTURE.try_with(|retire| retire(current.request()))
+    {
+        return Ok(RetainedWorkerRuntime.complete_ordinary_stop_from_fixture(
+            selection,
+            current,
+            &acknowledgment?,
+        )?);
+    }
+    let client = connect_world_agent_client().map_err(|_| {
+        anyhow::anyhow!("missing_transport: ordinary Stop has no authenticated service endpoint")
+    })?;
+    let response = client.retire_ordinary_retained_worker(current.request()).await.map_err(|error| {
+        use transport_api_client::OrdinaryRetainedStopConnectErrorV1;
+        if let Some(connection) = error.downcast_ref::<OrdinaryRetainedStopConnectErrorV1>() {
+            let category = match connection {
+                OrdinaryRetainedStopConnectErrorV1::Missing => "missing_transport",
+                OrdinaryRetainedStopConnectErrorV1::Refused => "refused_transport",
+            };
+            return anyhow::anyhow!("{category}: {connection}. Durable stop closeout was not observed");
+        }
+        let category = if error.to_string().contains("unsupported_configuration") {
+            "missing_transport"
+        } else {
+            "refused_transport"
+        };
+        anyhow::anyhow!("{category}: Stop accepted pending closeout. Authenticated native retirement was not acknowledged")
+    })?;
+    match response.response() {
+        transport_api_types::OrdinaryRetainedWorkerStopResponseV1::Retired { .. } => {}
+        transport_api_types::OrdinaryRetainedWorkerStopResponseV1::NotQuiescent { .. } => {
+            anyhow::bail!(
+                "refused_transport: Stop accepted pending closeout; native owner is not quiescent"
+            )
+        }
+        transport_api_types::OrdinaryRetainedWorkerStopResponseV1::UnknownOwner {} => {
+            anyhow::bail!(
+                "recovery_failed: Stop accepted pending closeout; actual native owner is unknown"
+            )
+        }
+    }
+    RetainedWorkerRuntime.complete_ordinary_stop_v1(selection, current, response)
+        .map_err(|error| anyhow::anyhow!("recovery_failed: service acknowledged native retirement; durable worker closeout remains unresolved: {error}"))
 }
 
 #[cfg(target_os = "linux")]
