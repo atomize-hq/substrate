@@ -25484,6 +25484,49 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn write_runtime_codex_inventory_v3(
+        substrate_home: &Path,
+        host_binary: &Path,
+        placements: &[&str],
+    ) {
+        use std::fmt::Write as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let mut inventory = format!(
+            "version: 3\nid: codex\nconfig:\n  kind: cli\n  enabled: true\n  protocol: {PURE_AGENT_PROTOCOL}\n  placements:\n"
+        );
+        for &placement in placements {
+            let binary = if placement == "world" {
+                crate::execution::agent_runtime::validator::CODEX_WORLD_GUEST_ENTRYPOINT.to_owned()
+            } else {
+                host_binary.display().to_string()
+            };
+            let binary = serde_json::to_string(&binary).expect("quote fixture binary");
+            writeln!(
+                inventory,
+                "    {placement}:\n      enabled: true\n      cli:\n        runtime_family: codex\n        binary: {binary}\n        mode: persistent\n      capabilities:\n        session_start: true\n        session_resume: true\n        session_fork: true\n        session_stop: true\n        status_snapshot: true\n        event_stream: true\n        llm: true\n        mcp_client: false\n      selection: {{harness: codex, provider: openai, connection_profile: 'built_in:codex-subscription', model: codex-mini-latest}}\n      runtime_projection:\n        mcp_servers: []\n        features: []"
+            )
+            .expect("render Codex placement fixture");
+        }
+
+        let agents_dir = substrate_home.join("agents");
+        fs::create_dir_all(&agents_dir).expect("agents dir");
+        // Startup opens the config, policy and inventory as trusted home inputs.
+        fs::set_permissions(substrate_home, fs::Permissions::from_mode(0o700))
+            .expect("secure substrate home");
+        fs::set_permissions(&agents_dir, fs::Permissions::from_mode(0o700))
+            .expect("secure agents dir");
+        for file in ["config.yaml", "policy.yaml"] {
+            fs::set_permissions(substrate_home.join(file), fs::Permissions::from_mode(0o600))
+                .expect("secure trusted bootstrap file");
+        }
+        let path = agents_dir.join("codex.yaml");
+        fs::write(&path, inventory).expect("write V3 Codex agent file");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .expect("secure V3 Codex agent file");
+    }
+
+    #[cfg(unix)]
     fn runtime_agent_file_host_and_world(
         agent_id: &str,
         runtime_family: &str,
@@ -25681,13 +25724,7 @@ mod tests {
             "agents:\n  allowed_backends:\n    - cli:codex-host\n",
         )
         .expect("write policy");
-        let agents_dir = substrate_home.join("agents");
-        fs::create_dir_all(&agents_dir).expect("agents dir");
-        fs::write(
-            agents_dir.join("codex-host.yaml"),
-            runtime_agent_file("codex-host", "host", "codex", &fake_codex),
-        )
-        .expect("write codex agent file");
+        write_runtime_codex_inventory_v3(&substrate_home, &fake_codex, &["host"]);
 
         let config = Arc::new(test_shell_config(&workspace_root, &substrate_home));
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
@@ -25826,13 +25863,7 @@ mod tests {
             "agents:\n  allowed_backends:\n    - cli:codex-host\n",
         )
         .expect("write policy");
-        let agents_dir = substrate_home.join("agents");
-        fs::create_dir_all(&agents_dir).expect("agents dir");
-        fs::write(
-            agents_dir.join("codex-host.yaml"),
-            runtime_agent_file("codex-host", "host", "codex", &fake_codex),
-        )
-        .expect("write codex agent file");
+        write_runtime_codex_inventory_v3(&substrate_home, &fake_codex, &["host"]);
 
         let config = Arc::new(test_shell_config(&workspace_root, &substrate_home));
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
@@ -25910,13 +25941,7 @@ mod tests {
             "agents:\n  allowed_backends:\n    - cli:codex-host\n",
         )
         .expect("write policy");
-        let agents_dir = substrate_home.join("agents");
-        fs::create_dir_all(&agents_dir).expect("agents dir");
-        fs::write(
-            agents_dir.join("codex-host.yaml"),
-            runtime_agent_file("codex-host", "host", "codex", &fake_codex),
-        )
-        .expect("write codex agent file");
+        write_runtime_codex_inventory_v3(&substrate_home, &fake_codex, &["host"]);
 
         let config = Arc::new(test_shell_config(&workspace_root, &substrate_home));
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
@@ -25987,13 +26012,7 @@ mod tests {
             "agents:\n  allowed_backends:\n    - cli:codex-host\n",
         )
         .expect("write policy");
-        let agents_dir = substrate_home.join("agents");
-        fs::create_dir_all(&agents_dir).expect("agents dir");
-        fs::write(
-            agents_dir.join("codex-host.yaml"),
-            runtime_agent_file("codex-host", "host", "codex", &fake_codex),
-        )
-        .expect("write codex agent file");
+        write_runtime_codex_inventory_v3(&substrate_home, &fake_codex, &["host"]);
 
         let config = Arc::new(test_shell_config(&workspace_root, &substrate_home));
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
@@ -26097,13 +26116,7 @@ mod tests {
             "agents:\n  allowed_backends:\n    - cli:codex-host\n",
         )
         .expect("write policy");
-        let agents_dir = substrate_home.join("agents");
-        fs::create_dir_all(&agents_dir).expect("agents dir");
-        fs::write(
-            agents_dir.join("codex-host.yaml"),
-            runtime_agent_file("codex-host", "host", "codex", &fake_codex),
-        )
-        .expect("write codex agent file");
+        write_runtime_codex_inventory_v3(&substrate_home, &fake_codex, &["host"]);
 
         let config = Arc::new(test_shell_config(&workspace_root, &substrate_home));
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
@@ -26328,13 +26341,7 @@ mod tests {
             "agents:\n  allowed_backends:\n    - cli:codex-host\n",
         )
         .expect("write policy");
-        let agents_dir = substrate_home.join("agents");
-        fs::create_dir_all(&agents_dir).expect("agents dir");
-        fs::write(
-            agents_dir.join("codex-host.yaml"),
-            runtime_agent_file("codex-host", "host", "codex", &fake_orchestrator),
-        )
-        .expect("write codex agent file");
+        write_runtime_codex_inventory_v3(&substrate_home, &fake_orchestrator, &["host"]);
         let config = Arc::new(test_shell_config(&workspace_root, &substrate_home));
         let proposal = super::prepare_host_orchestrator_runtime_startup(&config)
             .expect("prepare host proposal should succeed")
@@ -26391,7 +26398,12 @@ mod tests {
             TrustedAuthorityRoot::open(&substrate_home).expect("reopen trusted authority root"),
         )
         .expect("reopen host-session authority");
-        let committed = authority.read_a12a_root().expect("read applied Start root");
+        // Establish the current root schema before comparing retry state.
+        authority
+            .read_a12b_root()
+            .expect("open applied Start in current root schema");
+        let root_path = substrate_home.join("authority-v1/state-root-v1.json");
+        let committed = fs::read(&root_path).expect("snapshot applied Start root");
         let joined_proposal = super::prepare_host_orchestrator_runtime_startup(&config)
             .expect("prepare exact retry proposal")
             .expect("host runtime should remain configured");
@@ -26409,7 +26421,7 @@ mod tests {
             manifest.handle.participant_id
         );
         assert_eq!(
-            authority.read_a12a_root().expect("read exact-joined root"),
+            fs::read(&root_path).expect("read exact-joined root"),
             committed,
             "an exact retry must not mutate committed authority"
         );
@@ -26437,9 +26449,7 @@ mod tests {
             };
             assert!(failure.message.contains("semantically occupied"));
             assert_eq!(
-                authority
-                    .read_a12a_root()
-                    .expect("read root after conflicting retry"),
+                fs::read(&root_path).expect("read root after conflicting retry"),
                 committed,
                 "a conflicting retry must leave authority unchanged"
             );
@@ -26506,9 +26516,7 @@ mod tests {
             shutdown_host_orchestrator_runtime(runtime, &ReplPrinter::Stdout, &mut telemetry).await;
         });
         assert_eq!(
-            authority
-                .read_a12a_root()
-                .expect("read authority after Host + Some runtime observations"),
+            fs::read(&root_path).expect("read authority after Host + Some runtime observations"),
             committed,
             "runtime observations must leave applied Start ownership Pending"
         );
@@ -28394,17 +28402,10 @@ mod tests {
             "agents:\n  allowed_backends:\n    - cli:codex-host\n",
         )
         .expect("write policy");
-        let agents_dir = substrate_home.join("agents");
-        fs::create_dir_all(&agents_dir).expect("agents dir");
-        fs::write(
-            agents_dir.join("codex-host.yaml"),
-            runtime_agent_file("codex-host", "host", "codex", &fake_codex),
-        )
-        .expect("write codex agent file");
+        write_runtime_codex_inventory_v3(&substrate_home, &fake_codex, &["host"]);
         for trusted_file in [
             substrate_home.join("config.yaml"),
             substrate_home.join("policy.yaml"),
-            agents_dir.join("codex-host.yaml"),
         ] {
             fs::set_permissions(&trusted_file, fs::Permissions::from_mode(0o600))
                 .expect("secure trusted bootstrap file");
@@ -28675,9 +28676,9 @@ mod tests {
     #[serial_test::serial]
     fn hidden_owner_helper_attach_startup_reaches_ready_attached() {
         let _authority_env = crate::execution::AuthorityEnvTestGuard::preserve();
-        let temp = TempDir::new().expect("tempdir");
+        let temp = private_authority_test_tempdir();
         let workspace_root = temp.path().join("workspace");
-        let substrate_home = temp.path().join("substrate-home");
+        let substrate_home = temp.path().join("h");
         fs::create_dir_all(&workspace_root).expect("workspace root");
         fs::create_dir_all(&substrate_home).expect("substrate home");
         let _cwd_guard = CurrentDirGuard::change_to(&workspace_root);
@@ -28694,13 +28695,7 @@ mod tests {
             "agents:\n  allowed_backends:\n    - cli:codex-host\n",
         )
         .expect("write policy");
-        let agents_dir = substrate_home.join("agents");
-        fs::create_dir_all(&agents_dir).expect("agents dir");
-        fs::write(
-            agents_dir.join("codex-host.yaml"),
-            runtime_agent_file("codex-host", "host", "codex", &fake_codex),
-        )
-        .expect("write codex agent file");
+        write_runtime_codex_inventory_v3(&substrate_home, &fake_codex, &["host"]);
 
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
         rt.block_on(async {
@@ -28761,6 +28756,18 @@ mod tests {
                 Some(&intended_host_principal),
                 "hidden owner-helper must retain the typed intended principal in request-scoped runtime context"
             );
+            let prompt_socket = crate::execution::agent_runtime::control::private_prompt_transport_path(
+                &prepared.startup_context.store,
+                &plan.session.orchestration_session_id,
+                &plan.participant.participant_id,
+            );
+            let prompt_dir = prompt_socket.parent().expect("private prompt directory");
+            assert!(prompt_dir.starts_with(&substrate_home));
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(prompt_dir)
+                .expect("create trusted private prompt directory");
             let mut telemetry = ReplSessionTelemetry::new(config.clone(), "async-test");
             let runtime = start_host_orchestrator_runtime_with_prepared_prompt(
                 Some(prepared),
@@ -28838,9 +28845,9 @@ mod tests {
     #[serial_test::serial]
     fn hidden_owner_helper_attach_startup_fails_closed_without_continuity() {
         let _authority_env = crate::execution::AuthorityEnvTestGuard::preserve();
-        let temp = TempDir::new().expect("tempdir");
+        let temp = private_authority_test_tempdir();
         let workspace_root = temp.path().join("workspace");
-        let substrate_home = temp.path().join("substrate-home");
+        let substrate_home = temp.path().join("h");
         fs::create_dir_all(&workspace_root).expect("workspace root");
         fs::create_dir_all(&substrate_home).expect("substrate home");
         let _cwd_guard = CurrentDirGuard::change_to(&workspace_root);
@@ -28857,13 +28864,7 @@ mod tests {
             "agents:\n  allowed_backends:\n    - cli:codex-host\n",
         )
         .expect("write policy");
-        let agents_dir = substrate_home.join("agents");
-        fs::create_dir_all(&agents_dir).expect("agents dir");
-        fs::write(
-            agents_dir.join("codex-host.yaml"),
-            runtime_agent_file("codex-host", "host", "codex", &fake_codex),
-        )
-        .expect("write codex agent file");
+        write_runtime_codex_inventory_v3(&substrate_home, &fake_codex, &["host"]);
 
         let mut descriptor = test_runtime_selection_descriptor();
         descriptor.binary_path = fake_codex.clone();
@@ -29013,13 +29014,7 @@ mod tests {
             "agents:\n  allowed_backends:\n    - cli:codex-host\n",
         )
         .expect("write policy");
-        let agents_dir = substrate_home.join("agents");
-        fs::create_dir_all(&agents_dir).expect("agents dir");
-        fs::write(
-            agents_dir.join("codex-host.yaml"),
-            runtime_agent_file("codex-host", "host", "codex", &fake_codex),
-        )
-        .expect("write codex agent file");
+        write_runtime_codex_inventory_v3(&substrate_home, &fake_codex, &["host"]);
 
         let config = Arc::new(test_shell_config(&workspace_root, &substrate_home));
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
@@ -29108,13 +29103,7 @@ mod tests {
             "agents:\n  allowed_backends:\n    - cli:codex-host\n",
         )
         .expect("write policy");
-        let agents_dir = substrate_home.join("agents");
-        fs::create_dir_all(&agents_dir).expect("agents dir");
-        fs::write(
-            agents_dir.join("codex-host.yaml"),
-            runtime_agent_file("codex-host", "host", "codex", &fake_codex),
-        )
-        .expect("write codex agent file");
+        write_runtime_codex_inventory_v3(&substrate_home, &fake_codex, &["host"]);
 
         let config = Arc::new(test_shell_config(&workspace_root, &substrate_home));
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
@@ -31478,26 +31467,7 @@ mod tests {
             "agents:\n  allowed_backends:\n    - cli:codex-host\n    - cli:codex-world\n  world_dispatch:\n    enabled: true\n    allowed_backends:\n      - \"cli:codex-world\"\n    allowed_actions:\n      - \"inspect_world_worker\"\n      - \"cancel_world_work\"\n    allowed_modes:\n      - \"ephemeral\"\n    same_session_only: true\n    same_world_binding_only: true\n    allow_capability_narrowing: false\n    max_live_retained_workers: 8\n    max_concurrent_ephemeral: 8\n",
         )
         .expect("write policy");
-        let agents_dir = substrate_home.join("agents");
-        fs::create_dir_all(&agents_dir).expect("agents dir");
-        fs::write(
-            agents_dir.join("codex-host.yaml"),
-            runtime_agent_file("codex-host", "host", "codex", &fake_orchestrator),
-        )
-        .expect("write host agent file");
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(&substrate_home, fs::Permissions::from_mode(0o700))
-            .expect("set private authority home mode");
-        fs::set_permissions(&agents_dir, fs::Permissions::from_mode(0o700))
-            .expect("set private inventory mode");
-        for trusted_file in [
-            substrate_home.join("config.yaml"),
-            substrate_home.join("policy.yaml"),
-            agents_dir.join("codex-host.yaml"),
-        ] {
-            fs::set_permissions(&trusted_file, fs::Permissions::from_mode(0o600))
-                .expect("set private authority file mode");
-        }
+        write_runtime_codex_inventory_v3(&substrate_home, &fake_orchestrator, &["host"]);
 
         let config = Arc::new(test_shell_config(&workspace_root, &substrate_home));
         let rt = TokioRuntimeBuilder::new_current_thread()
@@ -31811,26 +31781,7 @@ mod tests {
             "agents:\n  allowed_backends:\n    - cli:codex-host\n    - cli:codex-world\n  world_dispatch:\n    enabled: true\n    allowed_backends:\n      - \"cli:codex-world\"\n    allowed_actions:\n      - \"cancel_world_work\"\n    allowed_modes:\n      - \"retained\"\n    same_session_only: true\n    same_world_binding_only: true\n    allow_capability_narrowing: false\n    max_live_retained_workers: 8\n    max_concurrent_ephemeral: 8\n",
         )
         .expect("write policy");
-        let agents_dir = substrate_home.join("agents");
-        fs::create_dir_all(&agents_dir).expect("agents dir");
-        fs::write(
-            agents_dir.join("codex-host.yaml"),
-            runtime_agent_file("codex-host", "host", "codex", &fake_orchestrator),
-        )
-        .expect("write codex agent file");
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(&substrate_home, fs::Permissions::from_mode(0o700))
-            .expect("set private authority home mode");
-        fs::set_permissions(&agents_dir, fs::Permissions::from_mode(0o700))
-            .expect("set private inventory mode");
-        for trusted_file in [
-            substrate_home.join("config.yaml"),
-            substrate_home.join("policy.yaml"),
-            agents_dir.join("codex-host.yaml"),
-        ] {
-            fs::set_permissions(&trusted_file, fs::Permissions::from_mode(0o600))
-                .expect("set private authority file mode");
-        }
+        write_runtime_codex_inventory_v3(&substrate_home, &fake_orchestrator, &["host"]);
 
         let config = Arc::new(test_shell_config(&workspace_root, &substrate_home));
         let rt = TokioRuntimeBuilder::new_current_thread()
@@ -31969,6 +31920,17 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn b4_pending_admission_toolbox_chain_preserves_typed_failures_and_unrelated_errors() {
+        std::thread::Builder::new()
+            .name("b4-pending-admission-toolbox".to_string())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(b4_pending_admission_toolbox_chain_preserves_typed_failures_and_unrelated_errors_body)
+            .expect("spawn bounded-stack B4 pending admission toolbox test")
+            .join()
+            .expect("bounded-stack B4 pending admission toolbox test must not panic");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn b4_pending_admission_toolbox_chain_preserves_typed_failures_and_unrelated_errors_body() {
         let _authority_env = crate::execution::AuthorityEnvTestGuard::preserve();
         let temp = private_authority_test_tempdir();
         let workspace_root = temp.path().join("workspace");
@@ -31992,32 +31954,7 @@ mod tests {
             "agents:\n  allowed_backends:\n    - cli:codex-host\n    - cli:codex-world\n  world_dispatch:\n    enabled: true\n    allowed_backends:\n      - \"cli:codex-world\"\n    allowed_actions:\n      - \"spawn_world_worker\"\n      - \"cancel_world_work\"\n    allowed_modes:\n      - \"retained\"\n    same_session_only: true\n    same_world_binding_only: true\n    allow_capability_narrowing: false\n    max_live_retained_workers: 8\n    max_concurrent_ephemeral: 8\n",
         )
         .expect("write policy");
-        let agents_dir = substrate_home.join("agents");
-        fs::create_dir_all(&agents_dir).expect("agents dir");
-        fs::write(
-            agents_dir.join("codex-host.yaml"),
-            runtime_agent_file("codex-host", "host", "codex", &fake_orchestrator),
-        )
-        .expect("write host agent file");
-        fs::write(
-            agents_dir.join("codex-world.yaml"),
-            runtime_agent_file("codex-world", "world", "codex", &fake_member),
-        )
-        .expect("write world agent file");
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(&substrate_home, fs::Permissions::from_mode(0o700))
-            .expect("set private authority home mode");
-        fs::set_permissions(&agents_dir, fs::Permissions::from_mode(0o700))
-            .expect("set private inventory mode");
-        for trusted_file in [
-            substrate_home.join("config.yaml"),
-            substrate_home.join("policy.yaml"),
-            agents_dir.join("codex-host.yaml"),
-            agents_dir.join("codex-world.yaml"),
-        ] {
-            fs::set_permissions(&trusted_file, fs::Permissions::from_mode(0o600))
-                .expect("set private authority file mode");
-        }
+        write_runtime_codex_inventory_v3(&substrate_home, &fake_orchestrator, &["host", "world"]);
 
         let config = Arc::new(test_shell_config(&workspace_root, &substrate_home));
         let rt = TokioRuntimeBuilder::new_current_thread()
@@ -32403,6 +32340,18 @@ mod tests {
     #[serial_test::serial]
     fn orchestrator_world_dispatch_surface_rejects_denied_cancel_requests_before_packet_one_unsupported_dispatch(
     ) {
+        std::thread::Builder::new()
+            .name("b4-denied-cancel-toolbox".to_string())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(orchestrator_world_dispatch_surface_rejects_denied_cancel_requests_before_packet_one_unsupported_dispatch_body)
+            .expect("spawn bounded-stack denied cancel toolbox test")
+            .join()
+            .expect("bounded-stack denied cancel toolbox test must not panic");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn orchestrator_world_dispatch_surface_rejects_denied_cancel_requests_before_packet_one_unsupported_dispatch_body(
+    ) {
         let _authority_env = crate::execution::AuthorityEnvTestGuard::preserve();
         let temp = private_authority_test_tempdir();
         let workspace_root = temp.path().join("workspace");
@@ -32411,6 +32360,8 @@ mod tests {
         fs::create_dir_all(&substrate_home).expect("substrate home");
         let _cwd_guard = CurrentDirGuard::change_to(&workspace_root);
         let fake_orchestrator = write_fake_codex_script(&temp, true);
+        let _world_codex_runtime_guard =
+            install_test_world_scoped_codex_runtime(&temp, &fake_orchestrator);
 
         _authority_env.install_home(&substrate_home);
         fs::write(
@@ -32420,16 +32371,10 @@ mod tests {
         .expect("write config");
         fs::write(
             substrate_home.join("policy.yaml"),
-            "agents:\n  allowed_backends:\n    - cli:codex-host\n    - cli:codex-world\n  world_dispatch:\n    enabled: true\n    allowed_backends:\n      - \"cli:codex-world\"\n    allowed_actions:\n      - \"inspect_world_worker\"\n    allowed_modes:\n      - \"retained\"\n    same_session_only: true\n    same_world_binding_only: true\n    allow_capability_narrowing: false\n    max_live_retained_workers: 8\n    max_concurrent_ephemeral: 8\n",
+            "agents:\n  allowed_backends:\n    - cli:codex-host\n    - cli:codex-world\n  world_dispatch:\n    enabled: true\n    allowed_backends:\n      - \"cli:codex-world\"\n    allowed_actions:\n      - \"inspect_world_worker\"\n      - \"spawn_world_worker\"\n    allowed_modes:\n      - \"retained\"\n    same_session_only: true\n    same_world_binding_only: true\n    allow_capability_narrowing: false\n    max_live_retained_workers: 8\n    max_concurrent_ephemeral: 8\n",
         )
         .expect("write policy");
-        let agents_dir = substrate_home.join("agents");
-        fs::create_dir_all(&agents_dir).expect("agents dir");
-        fs::write(
-            agents_dir.join("codex-host.yaml"),
-            runtime_agent_file("codex-host", "host", "codex", &fake_orchestrator),
-        )
-        .expect("write codex agent file");
+        write_runtime_codex_inventory_v3(&substrate_home, &fake_orchestrator, &["host", "world"]);
 
         let config = Arc::new(test_shell_config(&workspace_root, &substrate_home));
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
@@ -32438,12 +32383,17 @@ mod tests {
                 world_id: "wld_toolbox_dispatch".to_string(),
                 world_generation: 9,
             };
-            let prepared = prepare_host_orchestrator_runtime_startup_with_world_binding(
+            let mut prepared = prepare_host_orchestrator_runtime_startup_with_world_binding(
                 &config,
                 &world_binding,
             )
             .expect("prepare host runtime should succeed")
             .expect("host runtime should be configured");
+            prepared.startup_context.intended_host_principal = Some(
+                crate::execution::install_bootstrap::current_unix_principal_and_home()
+                    .expect("resolve intended host principal")
+                    .0,
+            );
             let startup_context = prepared.startup_context.clone();
             let mut telemetry = ReplSessionTelemetry::new(config.clone(), "async-test");
             let mut host_runtime = start_host_orchestrator_runtime_with_prepared_prompt(
@@ -32462,6 +32412,36 @@ mod tests {
             .expect("host runtime start should succeed")
             .expect("host runtime");
 
+            let caller_participant_id = runtime_manifest_snapshot(&host_runtime)
+                .handle
+                .participant_id;
+            let spawn = prepare_authority_bound_spawn_world_worker(
+                WorldDispatchRequestV1 {
+                    request_id: Some("toolbox-req-cancel-denied-spawn".to_string()),
+                    idempotency_key: Some("toolbox-req-cancel-denied-spawn".to_string()),
+                    orchestration_session_id: Some(startup_context.orchestration_session_id()),
+                    caller_participant_id: Some(caller_participant_id.clone()),
+                    action: WorldDispatchActionV1::SpawnWorldWorker,
+                    mode: WorldDispatchModeV1::Retained,
+                    target_backend_id: Some("cli:codex-world".to_string()),
+                    task_run_id: None,
+                    target_participant_id: None,
+                    world_id: Some(world_binding.world_id.clone()),
+                    world_generation: Some(world_binding.world_generation),
+                    dispatch_policy_narrowing: None,
+                    payload: WorldDispatchPayloadV1::WorkerSpawn(WorkerSpawnPayloadV1 {
+                        prompt: "reserve a retained target for denied cancellation".to_string(),
+                    }),
+                }
+                .validate()
+                .expect("validate pending Spawn"),
+            )
+            .expect("prepare pending admission");
+            let exact_target = WorldDispatchControlTargetV1::PendingRetainedAdmission {
+                issuer_request_id: spawn.admission_plan.issuer_request_id.clone(),
+                target_participant_id: spawn.launch_authority_proof.retained_participant_id.clone(),
+            };
+
             let (toolbox_tx, mut toolbox_rx) = internal_toolbox_dispatch_request_channel();
             ensure_internal_toolbox_transport_registered(
                 Some(&mut host_runtime),
@@ -32475,54 +32455,42 @@ mod tests {
                 request_id: Some("req_toolbox_cancel_denied".to_string()),
                 idempotency_key: Some("idem_toolbox_cancel_denied".to_string()),
                 orchestration_session_id: Some(startup_context.orchestration_session_id()),
-                caller_participant_id: Some(
-                    runtime_manifest_snapshot(&host_runtime).handle.participant_id,
-                ),
+                caller_participant_id: Some(caller_participant_id),
                 action: WorldDispatchActionV1::CancelWorldWork,
                 mode: crate::execution::agent_runtime::WorldDispatchModeV1::Retained,
                 target_backend_id: Some("cli:codex-world".to_string()),
                 task_run_id: None,
-                target_participant_id: Some("ash-worker-cancel".to_string()),
+                target_participant_id: Some(format!(
+                    "{INTERNAL_WORLD_DISPATCH_EXACT_TARGET_PREFIX}{}",
+                    serde_json::to_string(&exact_target).expect("encode pending exact target")
+                )),
                 world_id: Some(world_binding.world_id.clone()),
                 world_generation: Some(world_binding.world_generation),
-            dispatch_policy_narrowing: None,
+                dispatch_policy_narrowing: None,
                 payload: WorldDispatchPayloadV1::WorkerCancel(WorkerCancelPayloadV1 {
                     reason: Some("operator requested cancel".to_string()),
                     graceful: Some(true),
                 }),
             };
-            let transport_path =
-                internal_toolbox_transport_path(&startup_context.orchestration_session_id());
             let mut member_runtimes = RetainedMemberRuntimeMap::new();
-            let request_task = tokio::spawn({
-                let transport_path = transport_path.clone();
-                let request = request.clone();
-                async move {
-                    request_internal_toolbox_world_dispatch(&transport_path, &request).await
-                }
-            });
-            let request = tokio::time::timeout(Duration::from_secs(3), toolbox_rx.recv())
-                .await
-                .expect("timed out waiting for internal toolbox request")
-                .expect("toolbox request");
-            handle_internal_toolbox_dispatch_request(
-                request,
-                Some(&startup_context),
+            let outcome = b4_request_internal_toolbox_world_dispatch(
+                &startup_context,
+                &mut toolbox_rx,
                 &mut member_runtimes,
-                &ReplPrinter::Stdout,
                 &mut telemetry,
+                request,
             )
-            .await;
-            let outcome = tokio::time::timeout(Duration::from_secs(15), request_task)
-                .await
-                .expect("timed out waiting for internal toolbox response")
-                .expect("internal toolbox task should join")
-                .expect("denied cancel should return a typed outcome");
+            .await
+            .expect("denied cancel should return a typed outcome");
             let WorldDispatchOutcomeV1::CancelWorldWork(cancel) = outcome else {
                 panic!("expected cancel_world_work outcome envelope");
             };
             assert_eq!(cancel.state, CancelWorldWorkTerminalStateV1::PolicyDenied);
-            assert_eq!(cancel.target_participant_id, "ash-worker-cancel");
+            assert_eq!(
+                cancel.target_participant_id,
+                spawn.launch_authority_proof.retained_participant_id
+            );
+            assert_eq!(cancel.exact_target, Some(exact_target));
             assert!(
                 cancel.summary.contains("action_not_allowed:"),
                 "unexpected cancel steering denial: {}",
@@ -32534,12 +32502,8 @@ mod tests {
                 cancel.summary
             );
 
-            shutdown_host_orchestrator_runtime(
-                host_runtime,
-                &ReplPrinter::Stdout,
-                &mut telemetry,
-            )
-            .await;
+            shutdown_host_orchestrator_runtime(host_runtime, &ReplPrinter::Stdout, &mut telemetry)
+                .await;
         });
     }
 
@@ -33198,13 +33162,7 @@ mod tests {
             "agents:\n  allowed_backends:\n    - cli:codex-host\n    - cli:codex-world\n  world_dispatch:\n    enabled: true\n    allowed_backends:\n      - \"cli:codex-world\"\n    allowed_actions:\n      - \"inspect_world_worker\"\n    allowed_modes:\n      - \"retained\"\n    same_session_only: true\n    same_world_binding_only: true\n    allow_capability_narrowing: false\n    max_live_retained_workers: 8\n    max_concurrent_ephemeral: 8\n",
         )
         .expect("write policy");
-        let agents_dir = substrate_home.join("agents");
-        fs::create_dir_all(&agents_dir).expect("agents dir");
-        fs::write(
-            agents_dir.join("codex-host.yaml"),
-            runtime_agent_file("codex-host", "host", "codex", &fake_orchestrator),
-        )
-        .expect("write codex agent file");
+        write_runtime_codex_inventory_v3(&substrate_home, &fake_orchestrator, &["host"]);
 
         let config = Arc::new(test_shell_config(&workspace_root, &substrate_home));
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
@@ -33236,6 +33194,14 @@ mod tests {
             .await
             .expect("host runtime start should succeed")
             .expect("host runtime");
+
+            let authority = HostSessionAuthority::from_trusted_root(
+                TrustedAuthorityRoot::open(&substrate_home).expect("open test authority"),
+            )
+            .expect("bind test authority");
+            RetainedWorkerRuntime
+                .initialize_admission_registry(&authority)
+                .expect("initialize empty retained admission registry");
 
             let (toolbox_tx, mut toolbox_rx) = internal_toolbox_dispatch_request_channel();
             ensure_internal_toolbox_transport_registered(
@@ -33649,13 +33615,7 @@ mod tests {
             "agents:\n  allowed_backends:\n    - cli:codex-host\n    - cli:codex-world\n  world_dispatch:\n    enabled: true\n    allowed_backends:\n      - \"cli:codex-world\"\n    allowed_actions:\n      - \"inspect_world_worker\"\n    allowed_modes:\n      - \"retained\"\n    same_session_only: true\n    same_world_binding_only: true\n    allow_capability_narrowing: false\n    max_live_retained_workers: 8\n    max_concurrent_ephemeral: 8\n",
         )
         .expect("write policy");
-        let agents_dir = substrate_home.join("agents");
-        fs::create_dir_all(&agents_dir).expect("agents dir");
-        fs::write(
-            agents_dir.join("codex-host.yaml"),
-            runtime_agent_file("codex-host", "host", "codex", &fake_orchestrator),
-        )
-        .expect("write codex agent file");
+        write_runtime_codex_inventory_v3(&substrate_home, &fake_orchestrator, &["host"]);
 
         let config = Arc::new(test_shell_config(&workspace_root, &substrate_home));
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
@@ -33688,6 +33648,14 @@ mod tests {
             .expect("host runtime start should succeed")
             .expect("host runtime");
 
+            let authority = HostSessionAuthority::from_trusted_root(
+                TrustedAuthorityRoot::open(&substrate_home).expect("open test authority"),
+            )
+            .expect("bind test authority");
+            RetainedWorkerRuntime
+                .initialize_admission_registry(&authority)
+                .expect("initialize empty retained admission registry");
+
             let (toolbox_tx, mut toolbox_rx) = internal_toolbox_dispatch_request_channel();
             ensure_internal_toolbox_transport_registered(
                 Some(&mut host_runtime),
@@ -33697,18 +33665,25 @@ mod tests {
             .await
             .expect("register toolbox transport");
 
+            let exact_target = WorldDispatchControlTargetV1::PendingRetainedAdmission {
+                issuer_request_id: "req_toolbox_missing_spawn".to_string(),
+                target_participant_id: "ash-worker-unknown".to_string(),
+            };
             let request = WorldDispatchRequestV1 {
                 request_id: Some("req_toolbox_inspect".to_string()),
                 idempotency_key: Some("idem_toolbox_inspect".to_string()),
-                orchestration_session_id: Some("sess_unknown_shape_valid".to_string()),
-                caller_participant_id: Some("orch_unknown_shape_valid".to_string()),
+                orchestration_session_id: Some(startup_context.orchestration_session_id()),
+                caller_participant_id: Some(runtime_manifest_snapshot(&host_runtime).handle.participant_id),
                 action: WorldDispatchActionV1::InspectWorldWorker,
                 mode: crate::execution::agent_runtime::WorldDispatchModeV1::Retained,
                 target_backend_id: Some("cli:codex-world".to_string()),
                 task_run_id: None,
-                target_participant_id: Some("ash-worker-unknown".to_string()),
-                world_id: Some("world-unknown-shape-valid".to_string()),
-                world_generation: Some(777),
+                target_participant_id: Some(format!(
+                    "{INTERNAL_WORLD_DISPATCH_EXACT_TARGET_PREFIX}{}",
+                    serde_json::to_string(&exact_target).expect("encode pending exact target")
+                )),
+                world_id: Some(world_binding.world_id.clone()),
+                world_generation: Some(world_binding.world_generation),
             dispatch_policy_narrowing: None,
                 payload: WorldDispatchPayloadV1::WorkerInspect(WorkerInspectPayloadV1::default()),
             };
