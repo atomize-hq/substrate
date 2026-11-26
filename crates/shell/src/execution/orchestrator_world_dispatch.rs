@@ -37810,9 +37810,27 @@ agents:
     }
 
     #[cfg(target_os = "linux")]
-    #[tokio::test(flavor = "current_thread")]
+    #[test]
     #[serial]
-    async fn b4_pending_admission_retry_sends_transport_once() {
+    fn b4_pending_admission_retry_sends_transport_once() {
+        // The full retained-admission path needs more than libtest's default stack.
+        std::thread::Builder::new()
+            .name("b4-pending-admission-retry".to_string())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("build pending-admission retry runtime")
+                    .block_on(b4_pending_admission_retry_sends_transport_once_body());
+            })
+            .expect("spawn pending-admission retry test thread")
+            .join()
+            .expect("pending-admission retry test thread");
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn b4_pending_admission_retry_sends_transport_once_body() {
         let _env_guard = world_env_guard();
         let _world_codex_guard = EnvVarGuard::set_path(
             "SUBSTRATE_WORLD_DEPS_GUEST_BIN_DIR",
@@ -37826,11 +37844,7 @@ agents:
             &["spawn_world_worker", "cancel_world_work"],
             &["retained"],
         );
-        write_runtime_inventory_entry(
-            substrate_home.path(),
-            "codex-world",
-            AgentExecutionScope::World,
-        );
+        write_pending_admission_world_inventory(substrate_home.path());
 
         let workspace_root = tempdir().expect("workspace root tempdir");
         activate_b_owned_dispatch_authority(
