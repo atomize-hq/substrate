@@ -3176,9 +3176,14 @@ exit 0
         let prelude = r#"import builtins,os,stat
 fixture_root=os.environ["SUBSTRATE_ARTIFACT_FIXTURE_ROOT"]
 def observed_path(path):
-    path=os.fspath(path)
-    if path.startswith(("/etc/","/var/lib/substrate/","/usr/local/lib/substrate/")): return os.path.join(fixture_root,path.lstrip("/"))
-    return path
+    if isinstance(path, int):
+        return path
+    path = os.fspath(path)
+    text_path = os.fsdecode(path)
+    if not text_path.startswith(("/etc/", "/var/lib/substrate/", "/usr/local/lib/substrate/")):
+        return path
+    mapped = os.path.join(fixture_root, text_path.lstrip("/"))
+    return os.fsencode(mapped) if isinstance(path, bytes) else mapped
 original_stat,original_open,original_listdir,original_listxattr=os.stat,builtins.open,os.listdir,os.listxattr
 def observed_stat(path,*args,**kwargs):
     value=list(original_stat(observed_path(path),*args,**kwargs));value[4]=0;value[5]=0;return os.stat_result(value)
