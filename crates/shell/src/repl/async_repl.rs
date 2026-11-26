@@ -31268,9 +31268,6 @@ mod tests {
         use crate::execution::agent_runtime::native_launch_context::ordinary_world_integration_tests::OrdinaryToolboxFixture;
         use crate::execution::agent_runtime::retained_worker_runtime::OrdinaryRetainedStopControlReaderV1;
         use crate::execution::orchestrator_world_dispatch::ORDINARY_STOP_RETIREMENT_FIXTURE;
-        use transport_api_types::{
-            OrdinaryRetainedWorkerStopAcknowledgmentV1, OrdinaryRetainedWorkerStopResponseV1,
-        };
 
         let _authority_env = crate::execution::AuthorityEnvTestGuard::preserve();
         let temp = private_authority_test_tempdir();
@@ -31354,50 +31351,32 @@ mod tests {
         let native_session_id = fixture.completion.observation().native_session_id.clone();
         let simulated_retirement = Box::new(
             move |request: &transport_api_types::OrdinaryRetainedWorkerStopRequestV1| {
-                let response = reader.with_locked_retirement(
-                    request,
-                    unsafe { libc::geteuid() },
-                    |admission| {
-                        admission.revalidate_before_retirement()?;
-                        assert!(
-                            drained.load(Ordering::SeqCst),
-                            "observer must drain before retirement"
-                        );
-                        assert!(admission.existing_acknowledgment().is_none());
-                        assert_eq!(request.registration_id, expected_registration);
-                        assert_eq!(request.native_session_id, native_session_id);
-                        Ok(OrdinaryRetainedWorkerStopResponseV1::Retired {
-                            acknowledgment: Box::new(OrdinaryRetainedWorkerStopAcknowledgmentV1 {
-                                schema_version: 1,
-                                request: request.clone(),
-                                retirement_id: retirement_id.clone(),
-                            }),
-                        })
-                    },
-                )?;
-                let OrdinaryRetainedWorkerStopResponseV1::Retired { acknowledgment } = response
-                else {
-                    panic!("authorized fixture owner must report retirement");
-                };
+                assert!(
+                    drained.load(Ordering::SeqCst),
+                    "observer must drain before retirement"
+                );
+                assert_eq!(request.registration_id, expected_registration);
+                assert_eq!(request.native_session_id, native_session_id);
+                let acknowledgment = toolbox_fixture_retirement(&reader, request, &retirement_id)?;
                 assert!(observed
                     .lock()
                     .unwrap()
-                    .replace(acknowledgment.as_ref().clone())
+                    .replace(acknowledgment.clone())
                     .is_none());
-                Ok(*acknowledgment)
+                Ok(acknowledgment)
             },
         );
         let outcome = ORDINARY_STOP_RETIREMENT_FIXTURE
-            .scope(simulated_retirement, async {
+            .scope(
+                simulated_retirement,
                 b4_request_internal_toolbox_world_dispatch(
                     &startup_context,
                     &mut toolbox_rx,
                     &mut member_runtimes,
                     &mut telemetry,
                     request.clone(),
-                )
-                .await
-            })
+                ),
+            )
             .await
             .expect("ordinary Toolbox Stop acknowledges checked retirement");
         let WorldDispatchOutcomeV1::StopWorldWorker(stop) = outcome else {
@@ -31466,6 +31445,34 @@ mod tests {
             matches!(world_listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
         );
         toolbox.close().await;
+    }
+
+    #[cfg(target_os = "linux")]
+    fn toolbox_fixture_retirement(
+        reader: &crate::execution::agent_runtime::retained_worker_runtime::OrdinaryRetainedStopControlReaderV1,
+        request: &transport_api_types::OrdinaryRetainedWorkerStopRequestV1,
+        retirement_id: &str,
+    ) -> Result<transport_api_types::OrdinaryRetainedWorkerStopAcknowledgmentV1> {
+        use transport_api_types::{
+            OrdinaryRetainedWorkerStopAcknowledgmentV1, OrdinaryRetainedWorkerStopResponseV1,
+        };
+
+        let response =
+            reader.with_locked_retirement(request, unsafe { libc::geteuid() }, |admission| {
+                admission.revalidate_before_retirement()?;
+                assert!(admission.existing_acknowledgment().is_none());
+                Ok(OrdinaryRetainedWorkerStopResponseV1::Retired {
+                    acknowledgment: Box::new(OrdinaryRetainedWorkerStopAcknowledgmentV1 {
+                        schema_version: 1,
+                        request: admission.request().clone(),
+                        retirement_id: retirement_id.to_string(),
+                    }),
+                })
+            })?;
+        let OrdinaryRetainedWorkerStopResponseV1::Retired { acknowledgment } = response else {
+            anyhow::bail!("authorized fixture owner must report retirement");
+        };
+        Ok(*acknowledgment)
     }
 
     #[cfg(target_os = "linux")]
@@ -32569,7 +32576,9 @@ mod tests {
                     .enable_all()
                     .build()
                     .unwrap();
-                rt.block_on(Box::pin(toolbox_hsa_fork_round_trip()));
+                rt.block_on(Box::pin(toolbox_hsa_fork_round_trip(
+                    ToolboxForkScenario::Fork,
+                )));
             })
             .unwrap()
             .join()
@@ -32577,14 +32586,25 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    async fn toolbox_hsa_fork_round_trip() {
+    enum ToolboxForkScenario {
+        Fork,
+        StopChild,
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn toolbox_hsa_fork_round_trip(scenario: ToolboxForkScenario) {
         use crate::execution::agent_runtime::native_launch_context::ordinary_world_integration_tests::OrdinaryToolboxFixture;
 
         let _authority_env = crate::execution::AuthorityEnvTestGuard::preserve();
         let temp = private_authority_test_tempdir();
+        let stop_child = matches!(scenario, ToolboxForkScenario::StopChild);
+        let mut actions = vec![WorldDispatchActionV1::InspectWorldWorker];
+        if stop_child {
+            actions.push(WorldDispatchActionV1::StopWorldWorker);
+        }
         let fixture = {
             let _secure_tmp = EnvVarGuard::set_path("TMPDIR", temp.path());
-            OrdinaryToolboxFixture::completed_spawn(&[WorldDispatchActionV1::InspectWorldWorker])
+            OrdinaryToolboxFixture::completed_spawn(&actions)
         };
         let source = &fixture.source;
         let proof = &source.launch_authority_proof;
@@ -32621,8 +32641,9 @@ mod tests {
             }),
         );
         let source_manifest = Arc::clone(&runtime.manifest);
+        let source_before = runtime_manifest_snapshot(&runtime);
         let mut member_runtimes = BTreeMap::from([(proof.backend_id.clone(), runtime)]);
-        let (fork, activation) = run_toolbox_hsa_fork(
+        let (fork, activation, registration_id) = run_toolbox_hsa_fork(
             &fixture,
             &startup_context,
             &mut toolbox_rx,
@@ -32677,6 +32698,28 @@ mod tests {
             &member_runtimes[&proof.backend_id].manifest,
             &source_manifest
         ));
+        if stop_child {
+            stop_toolbox_hsa_fork_child(
+                &fixture,
+                &startup_context,
+                &mut toolbox_rx,
+                &mut member_runtimes,
+                &mut telemetry,
+                &activation,
+                &registration_id,
+            )
+            .await;
+            assert_eq!(
+                member_runtimes.len(),
+                1,
+                "Stop reaps only the child observer"
+            );
+            let retained = member_runtimes
+                .get(&proof.backend_id)
+                .expect("original source retained");
+            assert!(Arc::ptr_eq(&retained.manifest, &source_manifest));
+            assert_eq!(runtime_manifest_snapshot(retained), source_before);
+        }
         assert!(
             matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
         );
@@ -32699,6 +32742,7 @@ mod tests {
     ) -> (
         ForkWorldWorkerOutcomeV1,
         transport_api_types::E2MemberLaunchActivationCarrierV1,
+        String,
     ) {
         use crate::execution::agent_runtime::retained_worker_runtime::RetainedWorkerRuntime;
 
@@ -32864,7 +32908,7 @@ mod tests {
             target.resume_handle.internal_uaa_session_id,
             "toolbox-fork-native-child"
         );
-        (fork, activation)
+        (fork, activation, target.registration.registration_id)
     }
 
     #[cfg(target_os = "linux")]
@@ -33010,225 +33054,184 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn orchestrator_world_dispatch_surface_stops_fork_child_without_eviction_of_source_runtime() {
-        let _authority_env = crate::execution::AuthorityEnvTestGuard::preserve();
-        let temp = private_authority_test_tempdir();
-        let workspace_root = temp.path().join("workspace");
-        let substrate_home = temp.path().join("h");
-        fs::create_dir_all(&workspace_root).expect("workspace root");
-        fs::create_dir_all(&substrate_home).expect("substrate home");
-        let _cwd_guard = CurrentDirGuard::change_to(&workspace_root);
-        let fake_orchestrator = write_fake_codex_script(&temp, true);
-        let fake_member = write_fake_codex_script_with_running_and_shutdown_delay(&temp, 1, 1);
-        let _world_codex_runtime_guard =
-            install_test_world_scoped_codex_runtime(&temp, &fake_member);
+        std::thread::Builder::new()
+            .name("toolbox-hsa-fork-stop".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(Box::pin(toolbox_hsa_fork_round_trip(
+                    ToolboxForkScenario::StopChild,
+                )));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 
-        _authority_env.install_home(&substrate_home);
-        fs::write(
-            substrate_home.join("config.yaml"),
-            "agents:\n  enabled: true\n  hub:\n    orchestrator_agent_id: codex-host\n  toolbox:\n    enabled: true\n    bind:\n      transport: uds\n",
-        )
-        .expect("write config");
-        fs::write(
-            substrate_home.join("policy.yaml"),
-            "agents:\n  allowed_backends:\n    - cli:codex-host\n    - cli:codex-world\n  world_dispatch:\n    enabled: true\n    allowed_backends:\n      - \"cli:codex-world\"\n    allowed_actions:\n      - \"fork_world_worker\"\n      - \"stop_world_worker\"\n    allowed_modes:\n      - \"retained\"\n    same_session_only: true\n    same_world_binding_only: true\n    allow_capability_narrowing: false\n    max_live_retained_workers: 8\n    max_concurrent_ephemeral: 8\n",
-        )
-        .expect("write policy");
-        write_runtime_codex_inventory_v3(&substrate_home, &fake_orchestrator, &["host", "world"]);
+    #[cfg(target_os = "linux")]
+    async fn stop_toolbox_hsa_fork_child(
+        fixture: &crate::execution::agent_runtime::native_launch_context::ordinary_world_integration_tests::OrdinaryToolboxFixture,
+        startup_context: &RuntimeOrchestrationContext,
+        toolbox_rx: &mut InternalToolboxDispatchRequestReceiver,
+        member_runtimes: &mut RetainedMemberRuntimeMap,
+        telemetry: &mut ReplSessionTelemetry,
+        child: &transport_api_types::E2MemberLaunchActivationCarrierV1,
+        child_registration_id: &str,
+    ) {
+        use crate::execution::agent_runtime::control::private_stop_transport_path;
+        use crate::execution::agent_runtime::retained_worker_runtime::OrdinaryRetainedStopControlReaderV1;
+        use crate::execution::orchestrator_world_dispatch::ORDINARY_STOP_RETIREMENT_FIXTURE;
 
-        let config = Arc::new(test_shell_config(&workspace_root, &substrate_home));
-        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-        rt.block_on(async {
-            let world_binding = PersistedWorldBinding {
-                world_id: "wld_toolbox_dispatch".to_string(),
-                world_generation: 9,
-            };
-            let prepared = prepare_host_orchestrator_runtime_startup_with_world_binding(
-                &config,
-                &world_binding,
-            )
-            .expect("prepare host runtime should succeed")
-            .expect("host runtime should be configured");
-            let startup_context = prepared.startup_context.clone();
-            let mut telemetry = ReplSessionTelemetry::new(config.clone(), "async-test");
-            let mut host_runtime = start_host_orchestrator_runtime_with_prepared_prompt(
-                Some(prepared),
-                Some(&world_binding),
-                Some(InitialExecPromptPlan::Replace(
-                    "internal toolbox bootstrap".to_string(),
-                )),
-                false,
-                false,
-                false,
-                &ReplPrinter::Stdout,
-                &mut telemetry,
+        let source = &fixture.source;
+        let child_id = &child.retained_participant_id;
+        let prompt_path = private_prompt_transport_path(
+            &startup_context.store,
+            &child.orchestration_session_id,
+            child_id,
+        );
+        let stop_path = private_stop_transport_path(
+            &startup_context.store,
+            &child.orchestration_session_id,
+            child_id,
+        );
+        let request = WorldDispatchRequestV1 {
+            request_id: Some("req_toolbox_stop_fork_child".into()),
+            idempotency_key: Some("idem_toolbox_stop_fork_child".into()),
+            orchestration_session_id: Some(child.orchestration_session_id.clone()),
+            caller_participant_id: Some(child.caller_participant_id.clone()),
+            action: WorldDispatchActionV1::StopWorldWorker,
+            mode: crate::execution::agent_runtime::WorldDispatchModeV1::Retained,
+            target_backend_id: Some(child.target_backend_id.clone()),
+            task_run_id: None,
+            target_participant_id: Some(child_id.clone()),
+            world_id: Some(child.target_world.world_id.clone()),
+            world_generation: Some(child.target_world.world_generation),
+            dispatch_policy_narrowing: None,
+            payload: WorldDispatchPayloadV1::WorkerStop(WorkerStopPayloadV1::default()),
+        };
+        let reader = OrdinaryRetainedStopControlReaderV1::from_bootstrap(
+            Arc::clone(&source.selection),
+            child.clone(),
+        )
+        .unwrap();
+        let retirement = Arc::new(Mutex::new(None));
+        let observed = Arc::clone(&retirement);
+        let expected_child = child.clone();
+        let child_registration = child_registration_id.to_string();
+        let retirement_id = format!("ormr_{}", Uuid::now_v7());
+        let simulated_retirement = Box::new(
+            move |request: &transport_api_types::OrdinaryRetainedWorkerStopRequestV1| {
+                assert_eq!(
+                    request.target_participant_id,
+                    expected_child.retained_participant_id
+                );
+                assert_eq!(request.bootstrap_run_id, expected_child.bootstrap_run_id);
+                assert_eq!(request.registration_id, child_registration);
+                assert_eq!(request.native_session_id, "toolbox-fork-native-child");
+                assert!(
+                    !prompt_path.exists() && !stop_path.exists(),
+                    "drain the child's ingress before retirement"
+                );
+                let acknowledgment = toolbox_fixture_retirement(&reader, request, &retirement_id)?;
+                assert!(
+                    observed
+                        .lock()
+                        .unwrap()
+                        .replace(acknowledgment.clone())
+                        .is_none(),
+                    "one child retirement"
+                );
+                Ok(acknowledgment)
+            },
+        );
+        let stopped = ORDINARY_STOP_RETIREMENT_FIXTURE
+            .scope(
+                simulated_retirement,
+                b4_request_internal_toolbox_world_dispatch(
+                    startup_context,
+                    toolbox_rx,
+                    member_runtimes,
+                    telemetry,
+                    request.clone(),
+                ),
             )
             .await
-            .expect("host runtime start should succeed")
-            .expect("host runtime");
+            .expect("Stop closes the completed Fork child");
+        let WorldDispatchOutcomeV1::StopWorldWorker(stopped) = stopped else {
+            panic!("expected Stop outcome");
+        };
+        assert_eq!(stopped.request_id, "toolbox-req_toolbox_stop_fork_child");
+        assert_eq!(&stopped.target_participant_id, child_id);
+        assert_eq!(
+            stopped.closeout.participant_state,
+            AgentRuntimeSessionState::Stopped
+        );
+        assert_eq!(
+            stopped.closeout.session_state,
+            OrchestrationSessionState::Active
+        );
+        let acknowledgment = retirement
+            .lock()
+            .unwrap()
+            .take()
+            .expect("post-bootstrap child retirement");
 
-            let (toolbox_tx, mut toolbox_rx) = internal_toolbox_dispatch_request_channel();
-            ensure_internal_toolbox_transport_registered(
-                Some(&mut host_runtime),
-                Some(&startup_context),
-                &toolbox_tx,
-            )
-            .await
-            .expect("register toolbox transport");
-            let selected_descriptor =
-                select_member_runtime_descriptor_for_backend(&startup_context, "cli:codex-world")
-                    .expect("member selection should succeed")
-                    .expect("member runtime should be selected");
-            let member_prepared = prepare_member_runtime_startup_for_descriptor(
-                &startup_context,
-                selected_descriptor,
-                &world_binding,
+        let source_proof = &source.launch_authority_proof;
+        for (target, registration, expected) in [
+            (
+                child_id.as_str(),
+                child_registration_id,
+                Some(&acknowledgment),
+            ),
+            (
+                source_proof.retained_participant_id.as_str(),
+                source_proof.registration_id.as_str(),
                 None,
-            )
-            .expect("member runtime prepare should succeed");
-            let member_runtime = start_internal_dispatch_member_runtime(
-                member_prepared,
-                "internal fork source bootstrap".to_string(),
-                &ReplPrinter::Stdout,
-                &mut telemetry,
+            ),
+        ] {
+            let inspect = b4_request_internal_toolbox_world_dispatch(
+                startup_context,
+                toolbox_rx,
+                member_runtimes,
+                telemetry,
+                WorldDispatchRequestV1 {
+                    request_id: Some(format!("req_inspect_after_child_stop_{target}")),
+                    idempotency_key: Some(format!("idem_inspect_after_child_stop_{target}")),
+                    action: WorldDispatchActionV1::InspectWorldWorker,
+                    target_participant_id: Some(target.to_string()),
+                    payload: WorldDispatchPayloadV1::WorkerInspect(
+                        WorkerInspectPayloadV1::default(),
+                    ),
+                    ..request.clone()
+                },
             )
             .await
-            .expect("member runtime start should succeed")
-            .expect("member runtime");
-            let member_manifest = runtime_manifest_snapshot(&member_runtime);
-            let member_backend_id = runtime_backend_id(&member_runtime);
-            wait_for_persisted_participant_snapshot(
-                &startup_context.store,
-                &member_manifest.handle.participant_id,
-                AgentRuntimeSessionState::Running,
-            )
-            .await;
-
-            let mut member_runtimes = RetainedMemberRuntimeMap::new();
-            member_runtimes.insert(member_backend_id.clone(), member_runtime);
-            let transport_path =
-                internal_toolbox_transport_path(&startup_context.orchestration_session_id());
-
-            let fork_request = WorldDispatchRequestV1 {
-                request_id: Some("req_toolbox_fork_then_stop".to_string()),
-                idempotency_key: Some("idem_toolbox_fork_then_stop".to_string()),
-                orchestration_session_id: Some(startup_context.orchestration_session_id()),
-                caller_participant_id: Some(
-                    runtime_manifest_snapshot(&host_runtime).handle.participant_id,
-                ),
-                action: WorldDispatchActionV1::ForkWorldWorker,
-                mode: crate::execution::agent_runtime::WorldDispatchModeV1::Retained,
-                target_backend_id: Some("cli:codex-world".to_string()),
-                task_run_id: None,
-                target_participant_id: Some(member_manifest.handle.participant_id.clone()),
-                world_id: Some(world_binding.world_id.clone()),
-                world_generation: Some(world_binding.world_generation),
-            dispatch_policy_narrowing: None,
-                payload: WorldDispatchPayloadV1::WorkerFork(WorkerForkPayloadV1 {
-                    prompt: "split off a child for cleanup verification".to_string(),
-                    fork_reason: Some("verify retained fork stop cleanup".to_string()),
-                    fork_strategy: Some("exact_source_retained".to_string()),
-                }),
+            .expect("Inspect authenticates the exact retained history");
+            let WorldDispatchOutcomeV1::InspectWorldWorker(inspect) = inspect else {
+                panic!("expected Inspect outcome");
             };
-            let fork_request_task = tokio::spawn({
-                let transport_path = transport_path.clone();
-                let request = fork_request.clone();
-                async move {
-                    request_internal_toolbox_world_dispatch(&transport_path, &request).await
+            assert_eq!(inspect.target_participant_id, target);
+            let bootstrap = inspect
+                .bootstrap_snapshot
+                .expect("original registration after child Stop");
+            assert_eq!(bootstrap.registration_id.as_deref(), Some(registration));
+            assert!(bootstrap.native_bootstrap_completed);
+            match expected {
+                Some(expected) => {
+                    let closeout = inspect.stop_snapshot.expect("durable child Stop");
+                    assert_eq!(closeout.acknowledgment.as_deref(), Some(expected));
+                    assert_eq!(closeout.request, expected.request);
+                    assert!(closeout.completed_at.is_some());
                 }
-            });
-            let request = tokio::time::timeout(Duration::from_secs(3), toolbox_rx.recv())
-                .await
-                .expect("timed out waiting for internal toolbox fork request")
-                .expect("toolbox fork request");
-            handle_internal_toolbox_dispatch_request(
-                request,
-                Some(&startup_context),
-                &mut member_runtimes,
-                &ReplPrinter::Stdout,
-                &mut telemetry,
-            )
-            .await;
-            let fork = tokio::time::timeout(Duration::from_secs(15), fork_request_task)
-                .await
-                .expect("timed out waiting for internal toolbox fork response")
-                .expect("internal toolbox fork task should join")
-                .expect("fork should succeed");
-            let WorldDispatchOutcomeV1::ForkWorldWorker(fork) = fork else {
-                panic!("expected fork_world_worker outcome envelope");
-            };
-            assert_eq!(member_runtimes.len(), 2, "fork should retain source and child handles");
-
-            let stop_request = WorldDispatchRequestV1 {
-                request_id: Some("req_toolbox_stop_fork_child".to_string()),
-                idempotency_key: Some("idem_toolbox_stop_fork_child".to_string()),
-                orchestration_session_id: Some(startup_context.orchestration_session_id()),
-                caller_participant_id: Some(
-                    runtime_manifest_snapshot(&host_runtime).handle.participant_id,
+                None => assert!(
+                    inspect.stop_snapshot.is_none(),
+                    "Stop never addressed the source"
                 ),
-                action: WorldDispatchActionV1::StopWorldWorker,
-                mode: crate::execution::agent_runtime::WorldDispatchModeV1::Retained,
-                target_backend_id: Some("cli:codex-world".to_string()),
-                task_run_id: None,
-                target_participant_id: Some(fork.child_participant_id.clone()),
-                world_id: Some(world_binding.world_id.clone()),
-                world_generation: Some(world_binding.world_generation),
-            dispatch_policy_narrowing: None,
-                payload: WorldDispatchPayloadV1::WorkerStop(WorkerStopPayloadV1::default()),
-            };
-            let stop_request_task = tokio::spawn({
-                let transport_path = transport_path.clone();
-                let request = stop_request.clone();
-                async move {
-                    request_internal_toolbox_world_dispatch(&transport_path, &request).await
-                }
-            });
-            let request = tokio::time::timeout(Duration::from_secs(3), toolbox_rx.recv())
-                .await
-                .expect("timed out waiting for internal toolbox stop request")
-                .expect("toolbox stop request");
-            handle_internal_toolbox_dispatch_request(
-                request,
-                Some(&startup_context),
-                &mut member_runtimes,
-                &ReplPrinter::Stdout,
-                &mut telemetry,
-            )
-            .await;
-            let stop = tokio::time::timeout(Duration::from_secs(15), stop_request_task)
-                .await
-                .expect("timed out waiting for internal toolbox stop response")
-                .expect("internal toolbox stop task should join")
-                .expect("fork child stop should succeed");
-            let WorldDispatchOutcomeV1::StopWorldWorker(stop) = stop else {
-                panic!("expected stop_world_worker outcome envelope");
-            };
-            assert_eq!(stop.target_participant_id, fork.child_participant_id);
-            assert_eq!(
-                member_runtimes.len(),
-                1,
-                "stopping the fork child should reap only that child runtime handle"
-            );
-            assert!(
-                member_runtimes
-                    .values()
-                    .any(|runtime| runtime_manifest_snapshot(runtime).handle.participant_id
-                        == member_manifest.handle.participant_id),
-                "stopping the fork child must keep the original source runtime retained"
-            );
-
-            shutdown_host_orchestrator_runtime(
-                host_runtime,
-                &ReplPrinter::Stdout,
-                &mut telemetry,
-            )
-            .await;
-            shutdown_all_member_runtimes(
-                &mut member_runtimes,
-                &ReplPrinter::Stdout,
-                &mut telemetry,
-            )
-            .await;
-        });
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]
