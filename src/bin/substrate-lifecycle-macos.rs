@@ -6937,17 +6937,22 @@ int main(int argc, char **argv) {
 
         let adapter_root = temp.join("adapters");
         fs::create_dir(&adapter_root).expect("readiness adapter directory");
-        let sha256sum = adapter_root.join("sha256sum");
+        let sha256sum = if cfg!(target_os = "linux") {
+            PathBuf::from("/usr/bin/sha256sum")
+        } else {
+            let adapter = adapter_root.join("sha256sum");
+            write_readiness_adapter_v1(
+                &adapter,
+                "#!/bin/sh\nexec /usr/bin/shasum -a 256 -- \"$1\"\n",
+            );
+            adapter
+        };
         let systemctl = adapter_root.join("systemctl");
         let stat = adapter_root.join("stat");
         let curl = adapter_root.join("curl");
         let sudo = adapter_root.join("sudo");
         let id = adapter_root.join("id");
         let curl_marker = temp.join("curl-called");
-        write_readiness_adapter_v1(
-            &sha256sum,
-            "#!/bin/sh\nexec /usr/bin/shasum -a 256 -- \"$1\"\n",
-        );
         write_readiness_adapter_v1(
             &systemctl,
             r#"#!/bin/sh
