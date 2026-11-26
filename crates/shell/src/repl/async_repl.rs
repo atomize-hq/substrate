@@ -25549,41 +25549,6 @@ mod tests {
     fn write_runtime_inventory_with_world_member(
         substrate_home: &Path,
         orchestrator_binary: &Path,
-        member_binary: &Path,
-    ) {
-        fs::write(
-            substrate_home.join("config.yaml"),
-            "agents:\n  enabled: true\n  hub:\n    orchestrator_agent_id: claude_code-host\n",
-        )
-        .expect("write config");
-        fs::write(
-            substrate_home.join("policy.yaml"),
-            "agents:\n  allowed_backends:\n    - cli:claude_code-host\n    - cli:codex-world\n",
-        )
-        .expect("write policy");
-        let agents_dir = substrate_home.join("agents");
-        fs::create_dir_all(&agents_dir).expect("agents dir");
-        fs::write(
-            agents_dir.join("claude_code-host.yaml"),
-            runtime_agent_file(
-                "claude_code-host",
-                "host",
-                "claude_code",
-                orchestrator_binary,
-            ),
-        )
-        .expect("write claude_code agent file");
-        fs::write(
-            agents_dir.join("codex-world.yaml"),
-            runtime_agent_file("codex-world", "world", "codex", member_binary),
-        )
-        .expect("write codex agent file");
-    }
-
-    #[cfg(unix)]
-    fn write_v3_runtime_inventory_for_binding_parity(
-        substrate_home: &Path,
-        orchestrator_binary: &Path,
         _member_binary: &Path,
     ) {
         use std::os::unix::fs::PermissionsExt;
@@ -25638,6 +25603,59 @@ mod tests {
             fs::set_permissions(path, fs::Permissions::from_mode(0o600))
                 .expect("private fixture file");
         }
+    }
+
+    #[cfg(unix)]
+    fn legacy_member_parent_fixture(
+        config: &Arc<ShellConfig>,
+    ) -> (
+        RuntimeOrchestrationContext,
+        Arc<Mutex<AgentRuntimeSessionManifest>>,
+    ) {
+        // These component tests exercise the legacy session reader and writer.
+        // Resolve their real V3 inventory without activating Host Session Authority.
+        let resolved = resolve_host_orchestrator_bootstrap(config)
+            .expect("resolve member fixture inventory")
+            .expect("configured Host orchestrator");
+        let session_id = format!("aos_{}", Uuid::now_v7().simple());
+        let mut manifest = AgentRuntimeSessionManifest::new_orchestrator_participant(
+            &resolved.descriptor,
+            session_id.clone(),
+            format!("ash_{}", Uuid::now_v7().simple()),
+            Uuid::now_v7().to_string(),
+        )
+        .expect("create member fixture parent");
+        manifest.internal.latest_run_id = Some(format!("run_{}", Uuid::now_v7().simple()));
+        let session = OrchestrationSessionRecord::new(
+            session_id,
+            resolved.shell_session_id,
+            resolved.cwd.display().to_string(),
+            &manifest,
+            HostAttachContract::from_resolved_contract(&resolved.resolved_contract, None),
+        );
+        let context = RuntimeOrchestrationContext {
+            #[cfg(target_os = "linux")]
+            prompt_authority:
+                crate::execution::agent_runtime::control::PromptSubmitAuthorityV1::Existing,
+            #[cfg(target_os = "linux")]
+            ordinary_install_context: None,
+            authority: RuntimeAuthorityContext::Legacy,
+            #[cfg(target_os = "linux")]
+            authority_successor: None,
+            store: resolved.state_store,
+            orchestration_session: Arc::new(Mutex::new(session)),
+            effective_config: resolved.effective_config,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            base_policy: resolved.base_policy,
+            inventory: resolved.inventory,
+            #[cfg(target_os = "linux")]
+            intended_host_principal: None,
+            #[cfg(target_os = "linux")]
+            ordinary_selection: None,
+            #[cfg(target_os = "linux")]
+            ordinary_world_controller: None,
+        };
+        (context, Arc::new(Mutex::new(manifest)))
     }
 
     #[cfg(unix)]
@@ -26573,8 +26591,8 @@ mod tests {
             TrustedAuthorityRoot::open(&substrate_home).expect("reopen trusted authority root"),
         )
         .expect("reopen host-session authority");
-        let committed = authority.read_a12a_root().expect("read applied Start root");
-        let applied_intent = committed
+        let applied = authority.read_a12a_root().expect("read applied Start root");
+        let applied_intent = applied
             .transition_intent_map
             .values()
             .next()
@@ -26590,6 +26608,11 @@ mod tests {
             crate::execution::agent_runtime::host_session_authority::store_schema::HostSessionStartupOwnershipApplicationV1::Pending { .. }
         ));
 
+        authority
+            .read_a12b_root()
+            .expect("open applied Start in current root schema");
+        let root_path = substrate_home.join("authority-v1/state-root-v1.json");
+        let committed = fs::read(&root_path).expect("snapshot applied Start root");
         let joined_proposal = super::prepare_host_orchestrator_runtime_startup(&config)
             .expect("prepare Host + None retry")
             .expect("host runtime should remain configured");
@@ -26597,7 +26620,7 @@ mod tests {
             .expect("exact Host + None retry should join");
         assert_eq!(joined.run_id, prepared.run_id);
         assert_eq!(
-            authority.read_a12a_root().expect("read exact-joined root"),
+            fs::read(&root_path).expect("read exact-joined root"),
             committed
         );
     }
@@ -26619,7 +26642,7 @@ mod tests {
             install_test_world_scoped_codex_runtime(&temp, &fake_member);
 
         _authority_env.install_home(&substrate_home);
-        write_v3_runtime_inventory_for_binding_parity(
+        write_runtime_inventory_with_world_member(
             &substrate_home,
             &fake_orchestrator,
             &fake_member,
@@ -26693,7 +26716,7 @@ mod tests {
             install_test_world_scoped_codex_runtime(&temp, &fake_member);
 
         _authority_env.install_home(&substrate_home);
-        write_v3_runtime_inventory_for_binding_parity(
+        write_runtime_inventory_with_world_member(
             &substrate_home,
             &fake_orchestrator,
             &fake_member,
@@ -26767,14 +26790,7 @@ mod tests {
             world_id: "wld_retry_old".to_string(),
             world_generation: 2,
         };
-        let prepared = prepare_host_orchestrator_runtime_startup_with_world_binding(
-            &config,
-            &initial_world_binding,
-        )
-        .expect("prepare host runtime should succeed")
-        .expect("host runtime should be configured");
-        let startup_context = prepared.startup_context.clone();
-        let host_manifest = prepared.manifest.clone();
+        let (startup_context, host_manifest) = legacy_member_parent_fixture(&config);
         seed_live_orchestrator_parent(&startup_context, &host_manifest, &initial_world_binding);
 
         let persisted_only_binding = PersistedWorldBinding {
@@ -26851,14 +26867,7 @@ mod tests {
             world_id: "wld_retry_old".to_string(),
             world_generation: 2,
         };
-        let prepared = prepare_host_orchestrator_runtime_startup_with_world_binding(
-            &config,
-            &initial_world_binding,
-        )
-        .expect("prepare host runtime should succeed")
-        .expect("host runtime should be configured");
-        let startup_context = prepared.startup_context.clone();
-        let host_manifest = prepared.manifest.clone();
+        let (startup_context, host_manifest) = legacy_member_parent_fixture(&config);
         seed_live_orchestrator_parent(&startup_context, &host_manifest, &initial_world_binding);
 
         let recovered_world_binding = PersistedWorldBinding {
@@ -26985,14 +26994,7 @@ mod tests {
             world_id: "wld_repl_session_old".to_string(),
             world_generation: 2,
         };
-        let prepared = prepare_host_orchestrator_runtime_startup_with_world_binding(
-            &config,
-            &initial_world_binding,
-        )
-        .expect("prepare host runtime should succeed")
-        .expect("host runtime should be configured");
-        let startup_context = prepared.startup_context.clone();
-        let host_manifest = prepared.manifest.clone();
+        let (startup_context, host_manifest) = legacy_member_parent_fixture(&config);
         seed_live_orchestrator_parent(&startup_context, &host_manifest, &initial_world_binding);
 
         let replacement_binding = PersistedWorldBinding {
@@ -27068,12 +27070,7 @@ mod tests {
             world_id: "wld_repl_session_old".to_string(),
             world_generation: 2,
         };
-        let prepared =
-            prepare_host_orchestrator_runtime_startup_with_world_binding(&config, &stale_binding)
-                .expect("prepare host runtime should succeed")
-                .expect("host runtime should be configured");
-        let startup_context = prepared.startup_context.clone();
-        let host_manifest = prepared.manifest.clone();
+        let (startup_context, host_manifest) = legacy_member_parent_fixture(&config);
         seed_live_orchestrator_parent(&startup_context, &host_manifest, &stale_binding);
 
         let authoritative_binding = PersistedWorldBinding {
@@ -27162,14 +27159,7 @@ mod tests {
             world_id: "wld_repl_sync_old".to_string(),
             world_generation: 2,
         };
-        let prepared = prepare_host_orchestrator_runtime_startup_with_world_binding(
-            &config,
-            &initial_world_binding,
-        )
-        .expect("prepare host runtime should succeed")
-        .expect("host runtime should be configured");
-        let startup_context = prepared.startup_context.clone();
-        let host_manifest = prepared.manifest.clone();
+        let (startup_context, host_manifest) = legacy_member_parent_fixture(&config);
         seed_live_orchestrator_parent(&startup_context, &host_manifest, &initial_world_binding);
 
         let recovered_world_binding = PersistedWorldBinding {
@@ -27298,14 +27288,7 @@ mod tests {
             world_id: "wld_retry_old".to_string(),
             world_generation: 2,
         };
-        let prepared = prepare_host_orchestrator_runtime_startup_with_world_binding(
-            &config,
-            &initial_world_binding,
-        )
-        .expect("prepare host runtime should succeed")
-        .expect("host runtime should be configured");
-        let startup_context = prepared.startup_context.clone();
-        let host_manifest = prepared.manifest.clone();
+        let (startup_context, host_manifest) = legacy_member_parent_fixture(&config);
         seed_live_orchestrator_parent(&startup_context, &host_manifest, &initial_world_binding);
 
         let recovered_world_id = "wld_retry_new";
@@ -27555,14 +27538,7 @@ mod tests {
             world_id: "wld_retry_old".to_string(),
             world_generation: 2,
         };
-        let prepared = prepare_host_orchestrator_runtime_startup_with_world_binding(
-            &config,
-            &initial_world_binding,
-        )
-        .expect("prepare host runtime should succeed")
-        .expect("host runtime should be configured");
-        let startup_context = prepared.startup_context.clone();
-        let host_manifest = prepared.manifest.clone();
+        let (startup_context, host_manifest) = legacy_member_parent_fixture(&config);
         seed_live_orchestrator_parent(&startup_context, &host_manifest, &initial_world_binding);
 
         let recovered_world_id = "wld_retry_new";
@@ -27741,14 +27717,7 @@ mod tests {
             world_id: "wld_retry_old".to_string(),
             world_generation: 2,
         };
-        let prepared = prepare_host_orchestrator_runtime_startup_with_world_binding(
-            &config,
-            &initial_world_binding,
-        )
-        .expect("prepare host runtime should succeed")
-        .expect("host runtime should be configured");
-        let startup_context = prepared.startup_context.clone();
-        let host_manifest = prepared.manifest.clone();
+        let (startup_context, host_manifest) = legacy_member_parent_fixture(&config);
         seed_live_orchestrator_parent(&startup_context, &host_manifest, &initial_world_binding);
 
         let recovered_world_id = "wld_retry_new";
@@ -27919,14 +27888,7 @@ mod tests {
             world_id: "wld_retry_old".to_string(),
             world_generation: 2,
         };
-        let prepared = prepare_host_orchestrator_runtime_startup_with_world_binding(
-            &config,
-            &initial_world_binding,
-        )
-        .expect("prepare host runtime should succeed")
-        .expect("host runtime should be configured");
-        let startup_context = prepared.startup_context.clone();
-        let host_manifest = prepared.manifest.clone();
+        let (startup_context, host_manifest) = legacy_member_parent_fixture(&config);
         seed_live_orchestrator_parent(&startup_context, &host_manifest, &initial_world_binding);
 
         let selected_descriptor = select_member_runtime_descriptor(&startup_context)
@@ -29253,12 +29215,7 @@ mod tests {
             world_id: "wld_member_parked_parent".to_string(),
             world_generation: 11,
         };
-        let prepared =
-            prepare_host_orchestrator_runtime_startup_with_world_binding(&config, &world_binding)
-                .expect("prepare host runtime should succeed")
-                .expect("host runtime should be configured");
-        let startup_context = prepared.startup_context.clone();
-        let host_manifest = prepared.manifest.clone();
+        let (startup_context, host_manifest) = legacy_member_parent_fixture(&config);
         seed_live_orchestrator_parent(&startup_context, &host_manifest, &world_binding);
 
         let parked_participant_id = {
@@ -29336,14 +29293,7 @@ mod tests {
                 world_id: "wld_member_test".to_string(),
                 world_generation: 7,
             };
-            let prepared = prepare_host_orchestrator_runtime_startup_with_world_binding(
-                &config,
-                &initial_world_binding,
-            )
-            .expect("prepare host runtime should succeed")
-            .expect("host runtime should be configured");
-            let startup_context = prepared.startup_context.clone();
-            let host_manifest = prepared.manifest.clone();
+            let (startup_context, host_manifest) = legacy_member_parent_fixture(&config);
             let mut telemetry = ReplSessionTelemetry::new(config.clone(), "async-test");
             seed_live_orchestrator_parent(&startup_context, &host_manifest, &initial_world_binding);
 
@@ -34096,14 +34046,7 @@ mod tests {
                 world_id: "wld_member_old".to_string(),
                 world_generation: 2,
             };
-            let prepared = prepare_host_orchestrator_runtime_startup_with_world_binding(
-                &config,
-                &initial_world_binding,
-            )
-            .expect("prepare host runtime should succeed")
-            .expect("host runtime should be configured");
-            let startup_context = prepared.startup_context.clone();
-            let host_manifest = prepared.manifest.clone();
+            let (startup_context, host_manifest) = legacy_member_parent_fixture(&config);
             let mut telemetry = ReplSessionTelemetry::new(config.clone(), "async-test");
             seed_live_orchestrator_parent(&startup_context, &host_manifest, &initial_world_binding);
 
@@ -34117,6 +34060,11 @@ mod tests {
                 None,
             )
             .expect("member runtime prepare should succeed");
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(startup_context.store.handles_dir().join("prompt"))
+                .expect("create trusted private prompt directory");
             let member_runtime = start_member_runtime_with_prepared(
                 Some(member_prepared),
                 &ReplPrinter::Stdout,
@@ -34216,14 +34164,7 @@ mod tests {
             world_id: "wld_member_test".to_string(),
             world_generation: 7,
         };
-        let prepared = prepare_host_orchestrator_runtime_startup_with_world_binding(
-            &config,
-            &initial_world_binding,
-        )
-        .expect("prepare host runtime should succeed")
-        .expect("host runtime should be configured");
-        let startup_context = prepared.startup_context.clone();
-        let host_manifest = prepared.manifest.clone();
+        let (startup_context, host_manifest) = legacy_member_parent_fixture(&config);
         seed_live_orchestrator_parent(&startup_context, &host_manifest, &initial_world_binding);
 
         let selected_descriptor = select_member_runtime_descriptor(&startup_context)
@@ -34276,7 +34217,7 @@ mod tests {
             install_test_world_scoped_codex_runtime(&temp, &fake_member);
 
         _authority_env.install_home(&substrate_home);
-        write_v3_runtime_inventory_for_binding_parity(
+        write_runtime_inventory_with_world_member(
             &substrate_home,
             &fake_orchestrator,
             &fake_member,
@@ -34386,14 +34327,7 @@ mod tests {
                 world_id: "wld_member_old".to_string(),
                 world_generation: 2,
             };
-            let prepared = prepare_host_orchestrator_runtime_startup_with_world_binding(
-                &config,
-                &initial_world_binding,
-            )
-            .expect("prepare host runtime should succeed")
-            .expect("host runtime should be configured");
-            let startup_context = prepared.startup_context.clone();
-            let host_manifest = prepared.manifest.clone();
+            let (startup_context, host_manifest) = legacy_member_parent_fixture(&config);
             let mut telemetry = ReplSessionTelemetry::new(config.clone(), "async-test");
             seed_live_orchestrator_parent(&startup_context, &host_manifest, &initial_world_binding);
 
@@ -34422,7 +34356,10 @@ mod tests {
             pending_member_replacements.insert(backend_id.clone(), previous_member.clone());
 
             let mut drifted_startup_context = startup_context.clone();
-            drifted_startup_context.inventory.remove("codex");
+            assert!(drifted_startup_context
+                .inventory
+                .remove(&previous_member.handle.agent_id)
+                .is_some());
 
             let parity = retained_member_dispatch_parity_subset(
                 Some(&drifted_startup_context),
