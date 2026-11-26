@@ -26888,6 +26888,21 @@ mod tests {
         });
     }
 
+    fn write_private_host_inbox_fixture(path: &Path, bytes: impl AsRef<[u8]>) -> io::Result<()> {
+        let mut directory = fs::DirBuilder::new();
+        directory.recursive(true);
+        let mut record = fs::OpenOptions::new();
+        record.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+            directory.mode(0o700);
+            record.mode(0o600);
+        }
+        directory.create(path.parent().expect("host inbox fixture directory"))?;
+        record.open(path)?.write_all(bytes.as_ref())
+    }
+
     #[test]
     #[serial_test::serial]
     fn host_inbox_state_store_fail_closes_malformed_pending_artifacts() {
@@ -26901,8 +26916,7 @@ mod tests {
             let path = store
                 .host_inbox_record_path("host_record_malformed")
                 .expect("valid record path");
-            fs::create_dir_all(store.host_inbox_dir()).expect("create host inbox dir");
-            fs::write(
+            write_private_host_inbox_fixture(
                 &path,
                 serde_json::to_vec_pretty(&json!({
                     "orchestration_session_id": "sess_host_malformed",
@@ -27078,8 +27092,7 @@ mod tests {
             let path = store
                 .host_inbox_record_path("host_record_path_truth")
                 .expect("valid record path");
-            fs::create_dir_all(store.host_inbox_dir()).expect("create host inbox dir");
-            fs::write(
+            write_private_host_inbox_fixture(
                 &path,
                 serde_json::to_vec_pretty(&json!({
                     "orchestration_session_id": "sess_host_record_mismatch",
@@ -27141,8 +27154,7 @@ mod tests {
             let path = store
                 .host_inbox_record_path("host_record_failed_closed_malformed")
                 .expect("valid record path");
-            fs::create_dir_all(store.host_inbox_dir()).expect("create host inbox dir");
-            fs::write(
+            write_private_host_inbox_fixture(
                 &path,
                 serde_json::to_vec_pretty(&json!({
                     "orchestration_session_id": "sess_host_failed_closed",
@@ -27195,8 +27207,8 @@ mod tests {
             let path = store
                 .host_inbox_record_path("host_record_unparseable")
                 .expect("valid record path");
-            fs::create_dir_all(store.host_inbox_dir()).expect("create host inbox dir");
-            fs::write(&path, b"{\"record_id\":").expect("write unparseable host inbox artifact");
+            write_private_host_inbox_fixture(&path, b"{\"record_id\":")
+                .expect("write unparseable host inbox artifact");
 
             let failed = store
                 .materialize_host_inbox_record_for_local_host(
