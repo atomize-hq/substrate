@@ -10153,10 +10153,11 @@ async fn start_host_orchestrator_runtime_with_prepared_prompt_and_toolbox_reques
                 RuntimeStartupSignal::Failed(message),
             );
         }
-        let _ = terminal_events_done.send(match native_terminal_failure {
+        let provider_terminal = match native_terminal_failure {
             Some(error) => Err(error),
             None => Ok(()),
-        });
+        };
+        let _ = terminal_events_done.send((stream_final, provider_terminal));
         #[cfg(target_os = "linux")]
         if let Some(tx) = direct_host_closeout_tx {
             let _ = tx.send(direct_host_closeout_result);
@@ -10193,10 +10194,21 @@ async fn start_host_orchestrator_runtime_with_prepared_prompt_and_toolbox_reques
 
         // Native completion may finish as soon as the event reader observed None.
         // Let that reader apply its one held authority/public terminal fact first.
-        let events_outcome = terminal_events_ready.await.unwrap_or_else(|_| {
-            Err("submission_outcome_unknown: native terminal event owner abandoned".into())
+        let (stream_final, events_outcome) = terminal_events_ready.await.unwrap_or_else(|_| {
+            (
+                false,
+                Err("submission_outcome_unknown: native terminal event owner abandoned".into()),
+            )
         });
         let events_joined = events_outcome.is_ok();
+        // Owner Stop needs physical settlement after cancellation. Provider terminal
+        // evidence still goes through the event owner's independent finality check.
+        let checked_native_cancel = stream_final
+            && native_terminal.require_checked().is_ok()
+            && matches!(
+                &native_terminal.raw,
+                Err(agent_api::AgentWrapperError::Backend { message }) if message == "cancelled"
+            );
 
         let completion = native_terminal.enclosing_result(raw_completion);
         let completion = if let Err(message) = events_outcome {
@@ -10424,8 +10436,11 @@ async fn start_host_orchestrator_runtime_with_prepared_prompt_and_toolbox_reques
                             &mut manifest_guard,
                         );
                     } else if shutdown_requested
+                        && controls_parent_session
+                        && !runtime_owns_private_stop
                         && manifest_guard.handle.state == AgentRuntimeSessionState::Stopping
-                        && reason == "cancelled"
+                        && !cancel_requested_for_completion.load(Ordering::SeqCst)
+                        && checked_native_cancel
                     {
                         apply_runtime_stop_closeout(&mut orchestration_guard, &mut manifest_guard);
                     } else if shutdown_requested
