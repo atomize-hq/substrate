@@ -16185,6 +16185,43 @@ async fn start_ordinary_remote_member_runtime_with_prepared(
 }
 
 #[cfg(target_os = "linux")]
+type OrdinaryMemberStartupStream =
+    hyper::Response<http_body_util::combinators::UnsyncBoxBody<hyper::body::Bytes, hyper::Error>>;
+
+#[cfg(all(test, target_os = "linux"))]
+type OrdinaryForkStreamFixture = Box<
+    dyn Fn(&transport_api_types::ExecuteRequest) -> Result<OrdinaryMemberStartupStream>
+        + Send
+        + Sync,
+>;
+
+#[cfg(all(test, target_os = "linux"))]
+tokio::task_local! {
+    static ORDINARY_FORK_STREAM_FIXTURE: OrdinaryForkStreamFixture;
+}
+
+#[cfg(target_os = "linux")]
+async fn execute_ordinary_member_startup_stream(
+    client: &AgentClient,
+    request: transport_api_types::ExecuteRequest,
+) -> Result<OrdinaryMemberStartupStream> {
+    #[cfg(test)]
+    if request
+        .member_dispatch
+        .as_ref()
+        .and_then(|member| member.e2_launch_activation())
+        .is_some_and(|activation| {
+            activation.launch_kind == transport_api_types::E2MemberLaunchKindV1::Fork
+        })
+    {
+        if let Ok(response) = ORDINARY_FORK_STREAM_FIXTURE.try_with(|fixture| fixture(&request)) {
+            return response;
+        }
+    }
+    client.execute_ordinary_member_stream(request).await
+}
+
+#[cfg(target_os = "linux")]
 async fn start_ordinary_remote_fork_runtime_with_prepared(
     prepared: PreparedAgentRuntime,
     initial_prompt: String,
@@ -16505,7 +16542,7 @@ async fn start_remote_member_runtime_with_prepared_and_ordinary_selection(
     let client = Arc::new(client);
     #[cfg(target_os = "linux")]
     let execute_result = if request.ordinary_start_selection.is_some() {
-        client.execute_ordinary_member_stream(request).await
+        execute_ordinary_member_startup_stream(&client, request).await
     } else {
         client
             .execute_stream(request)
@@ -32524,222 +32561,449 @@ mod tests {
     #[serial_test::serial]
     fn orchestrator_world_dispatch_surface_routes_valid_fork_requests_into_packet_three_retained_bootstrap_launch(
     ) {
+        std::thread::Builder::new()
+            .name("toolbox-hsa-fork".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(Box::pin(toolbox_hsa_fork_round_trip()));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn toolbox_hsa_fork_round_trip() {
+        use crate::execution::agent_runtime::native_launch_context::ordinary_world_integration_tests::OrdinaryToolboxFixture;
+
         let _authority_env = crate::execution::AuthorityEnvTestGuard::preserve();
         let temp = private_authority_test_tempdir();
-        let workspace_root = temp.path().join("workspace");
-        let substrate_home = temp.path().join("h");
-        fs::create_dir_all(&workspace_root).expect("workspace root");
-        fs::create_dir_all(&substrate_home).expect("substrate home");
-        let _cwd_guard = CurrentDirGuard::change_to(&workspace_root);
-        let fake_orchestrator = write_fake_codex_script(&temp, true);
-        let fake_member = write_fake_codex_script_with_running_and_shutdown_delay(&temp, 1, 1);
-        let _world_codex_runtime_guard =
-            install_test_world_scoped_codex_runtime(&temp, &fake_member);
-
-        _authority_env.install_home(&substrate_home);
-        fs::write(
-            substrate_home.join("config.yaml"),
-            "agents:\n  enabled: true\n  hub:\n    orchestrator_agent_id: codex-host\n  toolbox:\n    enabled: true\n    bind:\n      transport: uds\n",
+        let fixture = {
+            let _secure_tmp = EnvVarGuard::set_path("TMPDIR", temp.path());
+            OrdinaryToolboxFixture::completed_spawn(&[WorldDispatchActionV1::InspectWorldWorker])
+        };
+        let source = &fixture.source;
+        let proof = &source.launch_authority_proof;
+        let startup_context = prepare_ordinary_public_helper_runtime(
+            &fixture.plan,
+            None,
+            Arc::clone(&source.selection),
+            &fixture.carrier,
         )
-        .expect("write config");
-        fs::write(
-            substrate_home.join("policy.yaml"),
-            "agents:\n  allowed_backends:\n    - cli:codex-host\n    - cli:codex-world\n  world_dispatch:\n    enabled: true\n    allowed_backends:\n      - \"cli:codex-world\"\n    allowed_actions:\n      - \"fork_world_worker\"\n    allowed_modes:\n      - \"retained\"\n    same_session_only: true\n    same_world_binding_only: true\n    allow_capability_narrowing: false\n    max_live_retained_workers: 8\n    max_concurrent_ephemeral: 8\n",
+        .expect("prepare the authenticated Toolbox controller")
+        .startup_context;
+        let config = Arc::new(test_shell_config(&source.workspace_root, fixture.home()));
+        let mut telemetry = ReplSessionTelemetry::new(config, "async-test");
+        let (toolbox_tx, mut toolbox_rx) = internal_toolbox_dispatch_request_channel();
+        let mut toolbox = register_internal_toolbox_transport_for_session(
+            &proof.orchestration_session_id,
+            &proof.caller_participant_id,
+            toolbox_tx,
         )
-        .expect("write policy");
-        write_runtime_codex_inventory_v3(&substrate_home, &fake_orchestrator, &["host", "world"]);
+        .await
+        .expect("bind Toolbox to current HSA episode");
 
-        let config = Arc::new(test_shell_config(&workspace_root, &substrate_home));
-        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-        rt.block_on(async {
-            let world_binding = PersistedWorldBinding {
-                world_id: "wld_toolbox_dispatch".to_string(),
-                world_generation: 9,
-            };
-            let prepared = prepare_host_orchestrator_runtime_startup_with_world_binding(
-                &config,
-                &world_binding,
-            )
-            .expect("prepare host runtime should succeed")
-            .expect("host runtime should be configured");
-            let startup_context = prepared.startup_context.clone();
-            let mut telemetry = ReplSessionTelemetry::new(config.clone(), "async-test");
-            let mut host_runtime = start_host_orchestrator_runtime_with_prepared_prompt(
-                Some(prepared),
-                Some(&world_binding),
-                Some(InitialExecPromptPlan::Replace(
-                    "internal toolbox bootstrap".to_string(),
-                )),
-                false,
-                false,
-                false,
-                &ReplPrinter::Stdout,
-                &mut telemetry,
-            )
-            .await
-            .expect("host runtime start should succeed")
-            .expect("host runtime");
-
-            let (toolbox_tx, mut toolbox_rx) = internal_toolbox_dispatch_request_channel();
-            ensure_internal_toolbox_transport_registered(
-                Some(&mut host_runtime),
-                Some(&startup_context),
-                &toolbox_tx,
-            )
-            .await
-            .expect("register toolbox transport");
-            let selected_descriptor =
-                select_member_runtime_descriptor_for_backend(&startup_context, "cli:codex-world")
-                    .expect("member selection should succeed")
-                    .expect("member runtime should be selected");
-            let member_prepared = prepare_member_runtime_startup_for_descriptor(
-                &startup_context,
-                selected_descriptor,
-                &world_binding,
-                None,
-            )
-            .expect("member runtime prepare should succeed");
-            let member_runtime = start_internal_dispatch_member_runtime(
-                member_prepared,
-                "internal fork source bootstrap".to_string(),
-                &ReplPrinter::Stdout,
-                &mut telemetry,
-            )
-            .await
-            .expect("member runtime start should succeed")
-            .expect("member runtime");
-            let member_manifest = runtime_manifest_snapshot(&member_runtime);
-            let member_backend_id = runtime_backend_id(&member_runtime);
-            wait_for_persisted_participant_snapshot(
+        let world_socket = temp.path().join("world.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&world_socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let _world = EnvVarGuard::set_path("SUBSTRATE_WORLD_SOCKET", &world_socket);
+        let runtime = toolbox_hsa_member_observer(
+            &startup_context,
+            &fixture,
+            RetainedRunControl::Remote(RemoteRetainedRunControl {
+                client: Arc::new(AgentClient::unix_socket(&world_socket).unwrap()),
+                span_id: fixture.completion.observation().span_id.clone(),
+                observe_task: Some(tokio::spawn(async {})),
+            }),
+        );
+        let source_manifest = Arc::clone(&runtime.manifest);
+        let mut member_runtimes = BTreeMap::from([(proof.backend_id.clone(), runtime)]);
+        let (fork, activation) = run_toolbox_hsa_fork(
+            &fixture,
+            &startup_context,
+            &mut toolbox_rx,
+            &mut member_runtimes,
+            &mut telemetry,
+        )
+        .await;
+        let child = member_runtimes
+            .values()
+            .find(|runtime| {
+                runtime_manifest_snapshot(runtime).handle.participant_id
+                    == fork.child_participant_id
+            })
+            .expect("Fork retains the exact child observer");
+        let child_manifest = runtime_manifest_snapshot(child);
+        assert_eq!(
+            child_manifest.handle.orchestrator_participant_id.as_deref(),
+            Some(proof.caller_participant_id.as_str())
+        );
+        assert_eq!(
+            child_manifest.handle.parent_participant_id.as_deref(),
+            Some(proof.retained_participant_id.as_str())
+        );
+        assert_eq!(
+            child_manifest.fork_source_participant_id(),
+            Some(proof.retained_participant_id.as_str())
+        );
+        assert_eq!(
+            child_manifest.internal.latest_run_id.as_deref(),
+            Some(activation.bootstrap_run_id.as_str())
+        );
+        assert!(private_prompt_transport_path(
+            &startup_context.store,
+            &fork.orchestration_session_id,
+            &fork.child_participant_id
+        )
+        .exists());
+        assert!(
+            crate::execution::agent_runtime::control::private_stop_transport_path(
                 &startup_context.store,
-                &member_manifest.handle.participant_id,
-                AgentRuntimeSessionState::Running,
+                &fork.orchestration_session_id,
+                &fork.child_participant_id,
             )
-            .await;
+            .exists()
+        );
+        assert_eq!(
+            member_runtimes.len(),
+            2,
+            "Fork retains source and child observers"
+        );
+        assert!(Arc::ptr_eq(
+            &member_runtimes[&proof.backend_id].manifest,
+            &source_manifest
+        ));
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+        );
+        toolbox.close().await;
+        ordinary_world_closeout::join_world_controller_observers_after_local_closeout(
+            Some(&startup_context),
+            &mut member_runtimes,
+        )
+        .await
+        .expect("close only the fixture's local observer lifetimes");
+    }
 
-            let request = WorldDispatchRequestV1 {
-                request_id: Some("req_toolbox_fork_unsupported".to_string()),
-                idempotency_key: Some("idem_toolbox_fork_unsupported".to_string()),
-                orchestration_session_id: Some(startup_context.orchestration_session_id()),
-                caller_participant_id: Some(
-                    runtime_manifest_snapshot(&host_runtime).handle.participant_id,
-                ),
-                action: WorldDispatchActionV1::ForkWorldWorker,
-                mode: crate::execution::agent_runtime::WorldDispatchModeV1::Retained,
-                target_backend_id: Some("cli:codex-world".to_string()),
-                task_run_id: None,
-                target_participant_id: Some(member_manifest.handle.participant_id.clone()),
-                world_id: Some(world_binding.world_id.clone()),
-                world_generation: Some(world_binding.world_generation),
+    #[cfg(target_os = "linux")]
+    async fn run_toolbox_hsa_fork(
+        fixture: &crate::execution::agent_runtime::native_launch_context::ordinary_world_integration_tests::OrdinaryToolboxFixture,
+        startup_context: &RuntimeOrchestrationContext,
+        toolbox_rx: &mut InternalToolboxDispatchRequestReceiver,
+        member_runtimes: &mut RetainedMemberRuntimeMap,
+        telemetry: &mut ReplSessionTelemetry,
+    ) -> (
+        ForkWorldWorkerOutcomeV1,
+        transport_api_types::E2MemberLaunchActivationCarrierV1,
+    ) {
+        use crate::execution::agent_runtime::retained_worker_runtime::RetainedWorkerRuntime;
+
+        let source = &fixture.source;
+        let proof = &source.launch_authority_proof;
+        let source_prompt = private_prompt_transport_path(
+            &startup_context.store,
+            &proof.orchestration_session_id,
+            &proof.retained_participant_id,
+        );
+        let prompt_dir = source_prompt.parent().unwrap();
+        // Trusted ingress directories are preprovisioned for the fixture.
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(prompt_dir)
+            .unwrap();
+
+        let request = WorldDispatchRequestV1 {
+            request_id: Some("req_toolbox_hsa_fork".into()),
+            idempotency_key: Some("idem_toolbox_hsa_fork".into()),
+            orchestration_session_id: Some(proof.orchestration_session_id.clone()),
+            caller_participant_id: Some(proof.caller_participant_id.clone()),
+            action: WorldDispatchActionV1::ForkWorldWorker,
+            mode: crate::execution::agent_runtime::WorldDispatchModeV1::Retained,
+            target_backend_id: Some(proof.backend_id.clone()),
+            task_run_id: None,
+            target_participant_id: Some(proof.retained_participant_id.clone()),
+            world_id: Some(proof.world_binding.world_id.clone()),
+            world_generation: Some(proof.world_binding.world_generation),
             dispatch_policy_narrowing: None,
-                payload: WorldDispatchPayloadV1::WorkerFork(WorkerForkPayloadV1 {
-                    prompt: "split off the flaky integration investigation".to_string(),
-                    fork_reason: Some("parallelize root cause isolation".to_string()),
-                    fork_strategy: Some("exact_source_retained".to_string()),
-                }),
-            };
-            let transport_path =
-                internal_toolbox_transport_path(&startup_context.orchestration_session_id());
-            let mut member_runtimes = RetainedMemberRuntimeMap::new();
-            member_runtimes.insert(member_backend_id.clone(), member_runtime);
-            let request_task = tokio::spawn({
-                let transport_path = transport_path.clone();
-                let request = request.clone();
-                async move {
-                    request_internal_toolbox_world_dispatch(&transport_path, &request).await
-                }
-            });
-            let request = tokio::time::timeout(Duration::from_secs(3), toolbox_rx.recv())
-                .await
-                .expect("timed out waiting for internal toolbox request")
-                .expect("toolbox request");
-            handle_internal_toolbox_dispatch_request(
-                request,
-                Some(&startup_context),
-                &mut member_runtimes,
-                &ReplPrinter::Stdout,
-                &mut telemetry,
-            )
-            .await;
-            let outcome = tokio::time::timeout(Duration::from_secs(15), request_task)
-                .await
-                .expect("timed out waiting for internal toolbox response")
-                .expect("internal toolbox task should join")
-                .expect("fork should bootstrap a retained child runtime");
-
-            let fork = match outcome {
-                WorldDispatchOutcomeV1::ForkWorldWorker(outcome) => outcome,
-                other => panic!("expected fork_world_worker outcome, got {other:?}"),
-            };
-            assert_eq!(fork.target_backend_id, "cli:codex-world");
-            assert_eq!(fork.world_id, world_binding.world_id);
-            assert_eq!(fork.world_generation, world_binding.world_generation);
-            assert_eq!(fork.source_participant_id, member_manifest.handle.participant_id);
-            let host_participant_id = runtime_manifest_snapshot(&host_runtime).handle.participant_id;
-            let persisted_child = startup_context
-                .store
-                .load_participant(&fork.child_participant_id)
-                .expect("load fork child participant")
-                .expect("fork child participant must persist");
-            assert!(
-                persisted_child.is_authoritative_live(),
-                "fork child participant must persist authoritative retained runtime ownership"
+            payload: WorldDispatchPayloadV1::WorkerFork(WorkerForkPayloadV1 {
+                prompt: "exercise authenticated Toolbox Fork".into(),
+                fork_reason: Some("verify exact retained lineage".into()),
+                fork_strategy: Some("exact_source_retained".into()),
+            }),
+        };
+        let received = Arc::new(Mutex::new(None));
+        let received_on_stream = Arc::clone(&received);
+        let selection = Arc::clone(&source.selection);
+        let source_report = fixture.completion.clone();
+        let stream = Box::new(move |request: &transport_api_types::ExecuteRequest| {
+            let member = request.member_dispatch.as_ref().unwrap().as_v1().unwrap();
+            let activation = member.e2_launch_activation.as_ref().unwrap();
+            assert_eq!(
+                member.parent_participant_id.as_ref(),
+                Some(
+                    &source_report
+                        .observation()
+                        .activation
+                        .retained_participant_id
+                )
             );
             assert_eq!(
-                persisted_child
-                    .handle
-                    .orchestrator_participant_id
-                    .as_deref(),
-                Some(host_participant_id.as_str()),
-                "fork child must retain exact host orchestrator linkage"
-            );
-            assert_eq!(
-                persisted_child.handle.parent_participant_id.as_deref(),
-                Some(fork.source_participant_id.as_str()),
-                "fork child must preserve exact source lineage as parent_participant_id"
-            );
-            assert_eq!(
-                persisted_child.fork_source_participant_id(),
-                Some(fork.source_participant_id.as_str()),
-                "fork child must persist explicit fork_source_participant_id lineage"
-            );
-            let prompt_path = private_prompt_transport_path(
-                &startup_context.store,
-                &startup_context.orchestration_session_id(),
-                &fork.child_participant_id,
+                member.initial_prompt.as_deref(),
+                Some("exercise authenticated Toolbox Fork")
             );
             assert!(
-                prompt_path.exists(),
-                "fork child must publish its prompt transport so follow-up steering can target it"
+                received_on_stream
+                    .lock()
+                    .unwrap()
+                    .replace(activation.clone())
+                    .is_none(),
+                "Fork sends one initial request"
             );
-            let stop_path = crate::execution::agent_runtime::control::private_stop_transport_path(
-                &startup_context.store,
-                &startup_context.orchestration_session_id(),
-                &fork.child_participant_id,
-            );
-            assert!(
-                stop_path.exists(),
-                "fork child must publish its stop transport so durable closeout can reach it"
-            );
-            assert_eq!(
-                member_runtimes.len(),
-                2,
-                "fork bootstrap must retain both the source runtime and the new child runtime"
-            );
-
-            shutdown_host_orchestrator_runtime(
-                host_runtime,
-                &ReplPrinter::Stdout,
-                &mut telemetry,
-            )
-            .await;
-            shutdown_all_member_runtimes(
-                &mut member_runtimes,
-                &ReplPrinter::Stdout,
-                &mut telemetry,
-            )
-            .await;
+            build_toolbox_fork_fixture_stream(&selection, &source_report, request)
         });
+        let outcome = ORDINARY_FORK_STREAM_FIXTURE
+            .scope(
+                stream,
+                b4_request_internal_toolbox_world_dispatch(
+                    startup_context,
+                    toolbox_rx,
+                    member_runtimes,
+                    telemetry,
+                    request,
+                ),
+            )
+            .await
+            .expect("Toolbox Fork dispatch must succeed");
+        let WorldDispatchOutcomeV1::ForkWorldWorker(fork) = outcome else {
+            panic!("expected Fork outcome, got {outcome:?}");
+        };
+        assert_eq!(fork.request_id, "toolbox-req_toolbox_hsa_fork");
+        assert_eq!(
+            fork.orchestration_session_id,
+            proof.orchestration_session_id
+        );
+        assert_eq!(
+            fork.orchestrator_participant_id,
+            proof.caller_participant_id
+        );
+        assert_eq!(fork.target_backend_id, proof.backend_id);
+        assert_eq!(fork.world_id, proof.world_binding.world_id);
+        assert_eq!(fork.world_generation, proof.world_binding.world_generation);
+        assert_eq!(fork.source_participant_id, proof.retained_participant_id);
+        assert_ne!(fork.child_participant_id, fork.source_participant_id);
+
+        let child = member_runtimes
+            .values()
+            .find(|runtime| {
+                runtime_manifest_snapshot(runtime).handle.participant_id
+                    == fork.child_participant_id
+            })
+            .expect("Fork retains the child observation");
+        let RetainedRunControl::Remote(control) = &child.retained_control else {
+            panic!("Fork retains the actual stream observer");
+        };
+        let observer = control
+            .observe_task
+            .as_ref()
+            .expect("retained Fork observer");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !observer.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("Fork observer must consume checked Exit before authority assertions");
+        let activation = received
+            .lock()
+            .unwrap()
+            .take()
+            .expect("one native Fork request");
+        let record = RetainedWorkerRuntime
+            .read_existing_ordinary_fork_record(
+                &source.authority,
+                &fork.orchestration_session_id,
+                &fork.child_participant_id,
+            )
+            .unwrap()
+            .expect("Fork must persist an authenticated lifecycle record");
+        assert_eq!(record.activation, activation);
+        assert_eq!(
+            record.activation.source_participant_id.as_deref(),
+            Some(fork.source_participant_id.as_str())
+        );
+        assert_eq!(
+            record.activation.caller_participant_id,
+            fork.orchestrator_participant_id
+        );
+        let target = RetainedWorkerRuntime
+            .resolve_ordinary_fork_registered_target(&source.authority, &record)
+            .expect("join the checked Fork's durable R0 registration");
+        assert_eq!(
+            target.registration.retained_participant_id,
+            fork.child_participant_id
+        );
+        assert_eq!(
+            target.retained_worker.orchestration_session_id,
+            fork.orchestration_session_id
+        );
+        assert_eq!(
+            target.retained_worker.world_binding.world_id,
+            proof.world_binding.world_id
+        );
+        assert_eq!(
+            target.retained_worker.world_binding.world_generation,
+            proof.world_binding.world_generation
+        );
+        assert_eq!(target.descriptor.backend_id, fork.target_backend_id);
+        assert_eq!(
+            target.resume_handle.internal_uaa_session_id,
+            "toolbox-fork-native-child"
+        );
+        (fork, activation)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn build_toolbox_fork_fixture_stream(
+        selection: &Arc<crate::execution::agent_runtime::native_launch_context::AuthenticatedOrdinarySelectionV1>,
+        source: &transport_api_types::RetainedBootstrapCompletionV1,
+        request: &transport_api_types::ExecuteRequest,
+    ) -> Result<OrdinaryMemberStartupStream> {
+        use http_body_util::BodyExt as _;
+        use transport_api_types::{
+            ExecuteStreamFrame, NativeProcessWaitObservationV1, OrdinaryForkBootstrapProvenanceV1,
+            OrdinaryGatewayDisposalV1, OrdinaryGatewayRuntimeIdentityV1,
+            RetainedForkBootstrapCompletionV1, RuntimeEventIdentityV1, RuntimeTerminalIdentityV1,
+        };
+
+        let member = request
+            .member_dispatch
+            .as_ref()
+            .and_then(|member| member.as_v1())
+            .expect("typed Fork request");
+        let activation = member
+            .e2_launch_activation
+            .as_ref()
+            .expect("exact Fork activation");
+        let span = "spn_toolbox_hsa_fork";
+        let admitted = selection.prepare_world_execute(request)?;
+        admitted.claim_initial_bootstrap_receiver(span)?;
+        let identity = |sequence| test_world_frame_identity("rts_toolbox_hsa_fork", sequence);
+        let make_event = |kind, event_id: &str, sequence| {
+            let mut event = AgentEvent::message(
+                "toolbox-fixture-service",
+                &member.orchestration_session_id,
+                &member.run_id,
+                kind,
+                "fixture Fork bootstrap",
+            );
+            event.participant_id = Some(member.participant_id.clone());
+            event.backend_id = Some(member.backend_id.clone());
+            event.role = Some(MEMBER_ROLE.into());
+            event.world_id = Some(member.world_id.clone());
+            event.world_generation = Some(member.world_generation);
+            event.parent_participant_id = member.parent_participant_id.clone();
+            event.span_id = Some(span.into());
+            event.event_identity = Some(RuntimeEventIdentityV1 {
+                event_id: event_id.into(),
+                event_sequence: sequence,
+            });
+            event
+        };
+        let source = source.observation();
+        let mut observed = source.clone();
+        observed.source_start = request.ordinary_start_selection.clone().unwrap();
+        observed.activation = activation.clone();
+        observed.runtime = OrdinaryGatewayRuntimeIdentityV1::WorldWorker {
+            orchestration_session_id: member.orchestration_session_id.clone(),
+            caller_participant_id: member.orchestrator_participant_id.clone(),
+            participant_id: member.participant_id.clone(),
+            backend_id: member.backend_id.clone(),
+            run_id: member.run_id.clone(),
+            world_id: member.world_id.clone(),
+            world_generation: member.world_generation,
+        };
+        observed.native_session_id = "toolbox-fork-native-child".into();
+        observed.span_id = span.into();
+        observed.frame_identity = identity(4);
+        observed.event_identity = RuntimeEventIdentityV1 {
+            event_id: "evt_toolbox_hsa_fork_exit".into(),
+            event_sequence: 3,
+        };
+        observed.terminal_identity = RuntimeTerminalIdentityV1::from(&observed.event_identity);
+        // The private fixture supplies finite service observations; it launches no native process.
+        observed.gateway_disposal = OrdinaryGatewayDisposalV1::ClosedBeforeIssue {
+            runtime_id: "toolbox-fork-fixture-gateway".into(),
+        };
+        let report = RetainedForkBootstrapCompletionV1::from_observation(
+            observed.clone(),
+            OrdinaryForkBootstrapProvenanceV1 {
+                source_runtime: source.runtime.clone(),
+                source_activation: source.activation.clone(),
+                source_native_session_id: source.native_session_id.clone(),
+                transferred_child_native_session_id: observed.native_session_id.clone(),
+            },
+            vec![NativeProcessWaitObservationV1 {
+                pid: 123,
+                termination: observed.native_termination.clone(),
+                recovery_termination: None,
+            }],
+        )
+        .map_err(anyhow::Error::msg)?;
+        let mut registered = make_event(
+            MessageEventKind::Registered,
+            "evt_toolbox_hsa_fork_registered",
+            1,
+        );
+        registered.data = serde_json::json!({
+            "schema": SESSION_HANDLE_SCHEMA_V1,
+            "session": {"id": "toolbox-fork-logical-child"},
+            "internal": {"uaa_session_id": observed.native_session_id},
+        });
+        let mut completion = make_event(
+            MessageEventKind::Status,
+            "evt_toolbox_hsa_fork_completion",
+            2,
+        );
+        completion.data =
+            serde_json::json!({ (RetainedForkBootstrapCompletionV1::EVENT_DATA_KEY): report });
+        let frames = [
+            ExecuteStreamFrame::Start {
+                frame_identity: identity(1),
+                span_id: span.into(),
+            },
+            ExecuteStreamFrame::Event {
+                frame_identity: identity(2),
+                event: registered,
+            },
+            ExecuteStreamFrame::Event {
+                frame_identity: identity(3),
+                event: completion,
+            },
+            ExecuteStreamFrame::Exit {
+                frame_identity: observed.frame_identity,
+                event_identity: observed.event_identity,
+                terminal_identity: observed.terminal_identity,
+                exit: 0,
+                span_id: span.into(),
+                scopes_used: Vec::new(),
+                fs_diff: None,
+                process_telemetry: Default::default(),
+            },
+        ];
+        let mut body = Vec::new();
+        for frame in frames {
+            body.extend(frame.canonical_ndjson_bytes().map_err(anyhow::Error::msg)?);
+        }
+        Ok(hyper::Response::new(
+            http_body_util::Full::new(hyper::body::Bytes::from(body))
+                .map_err(|never| match never {})
+                .boxed_unsync(),
+        ))
     }
 
     #[cfg(target_os = "linux")]
