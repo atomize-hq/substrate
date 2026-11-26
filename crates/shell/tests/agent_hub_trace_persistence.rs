@@ -222,9 +222,8 @@ fn wait_for_trace_output(trace_path: &Path, needle: &str, timeout: Duration) -> 
     None
 }
 
-// Reads only non-secret HSA metadata. Production settlement reopens the same
-// authority using resolve_current_exact, including strict lease validation.
-fn wait_for_settled_authority(substrate_home: &Path) -> Value {
+// Read the durable Start and terminal evidence from the same authority snapshot.
+fn wait_for_completed_start_authority(substrate_home: &Path) -> Value {
     let path = substrate_home.join("authority-v1/state-root-v1.json");
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
@@ -238,12 +237,25 @@ fn wait_for_settled_authority(substrate_home: &Path) -> Value {
                     .and_then(Value::as_object)
                     .is_some_and(|txs| {
                         txs.len() == 1
-                            && txs
-                                .values()
-                                .next()
-                                .and_then(|tx| tx.pointer("/state/kind"))
-                                .and_then(Value::as_str)
-                                == Some("TurnSettledAwaitingResponse")
+                            && txs.values().next().is_some_and(|tx| {
+                                let state = tx.pointer("/state/kind").and_then(Value::as_str);
+                                #[cfg(target_os = "linux")]
+                                {
+                                    state == Some("ContinuationRegistered")
+                                        && tx
+                                            .get("orchestration_session_id")
+                                            .and_then(Value::as_str)
+                                            .and_then(|session| {
+                                                root.get("attached_repl_turns")?.get(session)
+                                            })
+                                            .and_then(|turn| turn.get("inaugural_terminal"))
+                                            .is_some()
+                                }
+                                #[cfg(target_os = "macos")]
+                                {
+                                    state == Some("TurnSettledAwaitingResponse")
+                                }
+                            })
                     })
                 {
                     return root;
@@ -252,7 +264,7 @@ fn wait_for_settled_authority(substrate_home: &Path) -> Value {
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    panic!("authenticated native Start did not settle within the deadline")
+    panic!("authenticated native Start did not record its terminal evidence within the deadline")
 }
 
 struct PtyRepl {
@@ -627,6 +639,11 @@ fn runtime_owned_agent_event_rows_retain_shell_session_and_real_orchestration_se
     write_orchestrator_runtime_config(&substrate_home, &fake_codex);
 
     let trace_path = substrate_home.join("trace.jsonl");
+    // The Linux fixture supplies the same synthetic account to the actor and
+    // the installed gateway service. Preserve that account when spawning the CLI.
+    #[cfg(target_os = "linux")]
+    let mut repl = PtyRepl::spawn(&project, &home, &substrate_home, &trace_path);
+    #[cfg(target_os = "macos")]
     let mut repl = PtyRepl::spawn_with_env(
         &project,
         &home,
@@ -702,7 +719,7 @@ fn runtime_owned_agent_event_rows_retain_shell_session_and_real_orchestration_se
         );
     }
 
-    let root = wait_for_settled_authority(&substrate_home);
+    let root = wait_for_completed_start_authority(&substrate_home);
     let namespace = root
         .get("session_namespace_map")
         .and_then(Value::as_object)
@@ -879,6 +896,32 @@ fn runtime_owned_agent_event_rows_retain_shell_session_and_real_orchestration_se
         transaction.get("backend_id").and_then(Value::as_str),
         Some("cli:codex-host")
     );
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(
+            transaction.pointer("/state/kind").and_then(Value::as_str),
+            Some("ContinuationRegistered")
+        );
+        let attached = root["attached_repl_turns"]
+            .get(orchestration_session_id)
+            .expect("attached REPL Start terminal record for this session");
+        let source = attached.get("source").expect("registered Start source");
+        assert_eq!(source["transaction_id"], transaction["transaction_id"]);
+        assert_eq!(source["participant_id"].as_str(), Some(participant_id));
+        assert_eq!(source["backend_id"], transaction["backend_id"]);
+        assert_eq!(source["run_id"], transaction["start_run_id"]);
+        assert_eq!(
+            source.get("registration_ref"),
+            transaction.pointer("/state/value/registration_ref")
+        );
+        let terminal = attached.get("inaugural_terminal").expect("native terminal");
+        assert_eq!(
+            terminal["provider_event_kind"].as_str(),
+            Some("turn.completed")
+        );
+        assert_eq!(terminal["exit_code"].as_i64(), Some(0));
+    }
+    #[cfg(target_os = "macos")]
     assert_eq!(
         transaction.pointer("/state/kind").and_then(Value::as_str),
         Some("TurnSettledAwaitingResponse")
