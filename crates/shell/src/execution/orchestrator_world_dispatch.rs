@@ -15954,6 +15954,7 @@ async fn execute_spawn_world_worker_stream(
     let mut buffer = Vec::new();
     let mut launch_span_id = None::<String>;
     let mut last_frame_identity = None;
+    let mut last_accepted_admission_frame = None;
     let mut admission_cancel_submitted = false;
     let mut pending_admission_delivery_error = None::<anyhow::Error>;
 
@@ -16054,6 +16055,7 @@ async fn execute_spawn_world_worker_stream(
                                 }
                             }
                         }
+                        last_accepted_admission_frame = Some(frame_identity.clone());
                     }
                     last_frame_identity = Some(frame_identity);
                     launch_span_id = Some(span_id);
@@ -16062,7 +16064,6 @@ async fn execute_spawn_world_worker_stream(
                     frame_identity,
                     event,
                 } if event.kind == AgentEventKind::Registered => {
-                    last_frame_identity = Some(frame_identity.clone());
                     let launch_span_id = match launch_span_id.clone() {
                         Some(launch_span_id) => launch_span_id,
                         None => {
@@ -16080,7 +16081,7 @@ async fn execute_spawn_world_worker_stream(
                                         plan,
                                         &request.participant_id,
                                         Some(reservation_proof),
-                                        last_frame_identity.as_ref(),
+                                        last_accepted_admission_frame.as_ref(),
                                         interrupted_at,
                                     )
                                     .map_err(|error| anyhow::anyhow!(error.to_string()))?;
@@ -16095,7 +16096,7 @@ async fn execute_spawn_world_worker_stream(
                             chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
                         )
                         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-                        let routability = RetainedWorkerRuntime
+                        let routability = match RetainedWorkerRuntime
                             .mark_admission_routable_outcome(
                                 authority,
                                 plan,
@@ -16103,14 +16104,39 @@ async fn execute_spawn_world_worker_stream(
                                 Some(reservation_proof),
                                 &frame_identity,
                                 &event,
-                                registered_at,
-                            )
-                            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+                                registered_at.clone(),
+                            ) {
+                            Ok(routability) => routability,
+                            Err(error) => {
+                                RetainedWorkerRuntime
+                                    .mark_admission_interrupted(
+                                        authority,
+                                        plan,
+                                        &request.participant_id,
+                                        Some(reservation_proof),
+                                        last_accepted_admission_frame.as_ref(),
+                                        registered_at,
+                                    )
+                                    .map_err(|interruption_error| {
+                                        anyhow::anyhow!(error.to_string()).context(format!(
+                                            "could not persist interruption after rejected Registered: {interruption_error}"
+                                        ))
+                                    })?;
+                                return Err(anyhow::anyhow!(error.to_string()));
+                            }
+                        };
                         match routability.disposition {
                             RetainedWorkerAdmissionRoutabilityDispositionV1::Routable => {}
                             RetainedWorkerAdmissionRoutabilityDispositionV1::CancellationWon {
                                 ..
                             } => {
+                                if matches!(
+                                    &routability.record.state,
+                                    RetainedWorkerAdmissionStateV1::CancellationAcceptedTransportCloseoutPending { .. }
+                                ) {
+                                    last_accepted_admission_frame = Some(frame_identity.clone());
+                                }
+                                last_frame_identity = Some(frame_identity);
                                 if !admission_cancel_submitted {
                                     if let Some(cancellation) = RetainedWorkerRuntime
                                         .claim_pending_admission_cancel_delivery(
@@ -16147,6 +16173,7 @@ async fn execute_spawn_world_worker_stream(
                             }
                         }
                     }
+                    last_frame_identity = Some(frame_identity);
                     let receipt = match receipt_from_registered_event(
                         event.clone(),
                         request,
