@@ -5233,6 +5233,63 @@ fn completed_spawn_from_fixture_for_fork_claim_test(
     completed_spawn_from_fixture_with_before_native_hook(fixture, |_| {})
 }
 
+pub(crate) struct OrdinaryToolboxFixture {
+    fixture: Fixture,
+    _startup_listener: crate::execution::agent_runtime::control::StartupPromptTransportListener,
+    pub(crate) plan: crate::execution::agent_runtime::control::HiddenOwnerHelperLaunchPlan,
+    pub(crate) carrier: transport_api_types::InstallBootstrapContextCarrierV1,
+    pub(crate) source:
+        crate::execution::orchestrator_world_dispatch::PreparedOrdinarySpawnWorldWorkerBootstrap,
+    pub(crate) completion: transport_api_types::RetainedBootstrapCompletionV1,
+}
+
+impl OrdinaryToolboxFixture {
+    pub(crate) fn completed_spawn(
+        actions: &[crate::execution::agent_runtime::dispatch_contract::WorldDispatchActionV1],
+    ) -> Self {
+        let fixture = fixture_for_harness_with_narrowing(true, true, false, true);
+        let (startup_listener, plan, _controller) =
+            enroll_component_public_start_source_with_plan(&fixture).unwrap();
+        let (fixture, source, completion) =
+            completed_spawn_from_fixture_for_fork_claim_test(fixture);
+        let carrier = serde_json::from_slice(
+            &std::fs::read(fixture._temp.path().join("carrier.json")).unwrap(),
+        )
+        .unwrap();
+        let policy_path = fixture.home.join("policy.yaml");
+        let policy = std::fs::read_to_string(&policy_path).unwrap();
+        let existing =
+            "allowed_actions: [spawn_world_worker, continue_world_worker, fork_world_worker";
+        assert!(policy.contains(existing));
+        let added = actions
+            .iter()
+            .map(|action| action.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        std::fs::write(
+            policy_path,
+            policy.replace(existing, &format!("{existing}, {added}")),
+        )
+        .unwrap();
+        Self {
+            fixture,
+            _startup_listener: startup_listener,
+            plan,
+            carrier,
+            source,
+            completion,
+        }
+    }
+
+    pub(crate) fn home(&self) -> &Path {
+        &self.fixture.home
+    }
+
+    pub(crate) fn physical_snapshot(&self) -> impl PartialEq {
+        component_physical_tree_snapshot(self.home())
+    }
+}
+
 fn completed_spawn_from_fixture_with_before_native_hook(
     fixture: Fixture,
     before_native: impl FnOnce(

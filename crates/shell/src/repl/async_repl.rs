@@ -33694,318 +33694,190 @@ mod tests {
     #[serial_test::serial]
     fn orchestrator_world_dispatch_surface_round_trips_successful_inspect_without_mutating_retained_runtime_handles(
     ) {
+        std::thread::Builder::new()
+            .name("toolbox-hsa-inspect".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(Box::pin(toolbox_hsa_inspect_round_trip()));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn toolbox_hsa_inspect_round_trip() {
+        use crate::execution::agent_runtime::dispatch_contract::RetainedBootstrapKindV1;
+        use crate::execution::agent_runtime::native_launch_context::ordinary_world_integration_tests::OrdinaryToolboxFixture;
+
         let _authority_env = crate::execution::AuthorityEnvTestGuard::preserve();
         let temp = private_authority_test_tempdir();
-        let workspace_root = temp.path().join("workspace");
-        let substrate_home = temp.path().join("h");
-        fs::create_dir_all(&workspace_root).expect("workspace root");
-        fs::create_dir_all(&substrate_home).expect("substrate home");
-        let _cwd_guard = CurrentDirGuard::change_to(&workspace_root);
-        let fake_orchestrator = write_fake_codex_script(&temp, true);
-        let fake_member = write_fake_codex_script_with_running_and_shutdown_delay(&temp, 1, 1);
-        let _world_codex_runtime_guard =
-            install_test_world_scoped_codex_runtime(&temp, &fake_member);
-
-        _authority_env.install_home(&substrate_home);
-        fs::write(
-            substrate_home.join("config.yaml"),
-            "agents:\n  enabled: true\n  hub:\n    orchestrator_agent_id: codex-host\n  toolbox:\n    enabled: true\n    bind:\n      transport: uds\n",
+        let fixture = {
+            let _secure_tmp = EnvVarGuard::set_path("TMPDIR", temp.path());
+            OrdinaryToolboxFixture::completed_spawn(&[WorldDispatchActionV1::InspectWorldWorker])
+        };
+        let source = &fixture.source;
+        let proof = &source.launch_authority_proof;
+        let startup_context = prepare_ordinary_public_helper_runtime(
+            &fixture.plan,
+            None,
+            Arc::clone(&source.selection),
+            &fixture.carrier,
         )
-        .expect("write config");
-        fs::write(
-            substrate_home.join("policy.yaml"),
-            "agents:\n  allowed_backends:\n    - cli:codex-host\n    - cli:codex-world\n  world_dispatch:\n    enabled: true\n    allowed_backends:\n      - \"cli:codex-world\"\n    allowed_actions:\n      - \"inspect_world_worker\"\n    allowed_modes:\n      - \"retained\"\n    same_session_only: true\n    same_world_binding_only: true\n    allow_capability_narrowing: false\n    max_live_retained_workers: 8\n    max_concurrent_ephemeral: 8\n",
+        .expect("prepare the authenticated Toolbox controller")
+        .startup_context;
+        let config = Arc::new(test_shell_config(&source.workspace_root, fixture.home()));
+        let mut telemetry = ReplSessionTelemetry::new(config, "async-test");
+        let (toolbox_tx, mut toolbox_rx) = internal_toolbox_dispatch_request_channel();
+        let mut toolbox = register_internal_toolbox_transport_for_session(
+            &proof.orchestration_session_id,
+            &proof.caller_participant_id,
+            toolbox_tx,
         )
-        .expect("write policy");
-        write_runtime_codex_inventory_v3(&substrate_home, &fake_orchestrator, &["host", "world"]);
+        .await
+        .expect("bind Toolbox to current HSA episode");
 
-        let config = Arc::new(test_shell_config(&workspace_root, &substrate_home));
-        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-        rt.block_on(async {
-            let world_binding = PersistedWorldBinding {
-                world_id: "wld_toolbox_dispatch".to_string(),
-                world_generation: 9,
-            };
-            let prepared = prepare_host_orchestrator_runtime_startup_with_world_binding(
-                &config,
-                &world_binding,
-            )
-            .expect("prepare host runtime should succeed")
-            .expect("host runtime should be configured");
-            let startup_context = prepared.startup_context.clone();
-            let mut telemetry = ReplSessionTelemetry::new(config.clone(), "async-test");
-            let mut host_runtime = start_host_orchestrator_runtime_with_prepared_prompt(
-                Some(prepared),
-                Some(&world_binding),
-                Some(InitialExecPromptPlan::Replace(
-                    "internal toolbox bootstrap".to_string(),
-                )),
-                false,
-                false,
-                false,
-                &ReplPrinter::Stdout,
-                &mut telemetry,
-            )
-            .await
-            .expect("host runtime start should succeed")
-            .expect("host runtime");
+        let world_socket = temp.path().join("world.sock");
+        let world_listener = std::os::unix::net::UnixListener::bind(&world_socket).unwrap();
+        world_listener.set_nonblocking(true).unwrap();
+        let _world = EnvVarGuard::set_path("SUBSTRATE_WORLD_SOCKET", &world_socket);
 
-            let selected_descriptor = select_member_runtime_descriptor(&startup_context)
-                .expect("member selection should succeed")
-                .expect("one world-scoped member should be selected");
-            let member_prepared = prepare_member_runtime_startup_for_descriptor(
-                &startup_context,
-                selected_descriptor,
-                &world_binding,
-                None,
-            )
-            .expect("member runtime prepare should succeed");
-            let member_runtime = start_member_runtime_with_prepared(
-                Some(member_prepared),
-                &ReplPrinter::Stdout,
-                &mut telemetry,
-            )
-            .await
-            .expect("member runtime start should succeed")
-            .expect("member runtime");
-            let member_snapshot_before = runtime_manifest_snapshot(&member_runtime);
-            let member_backend_id = runtime_backend_id(&member_runtime);
-            let member_launch_span_id_before = runtime_launch_span_id(&member_runtime);
-            let member_participant_id = member_snapshot_before.handle.participant_id.clone();
-
-            let (toolbox_tx, mut toolbox_rx) = internal_toolbox_dispatch_request_channel();
-            ensure_internal_toolbox_transport_registered(
-                Some(&mut host_runtime),
-                Some(&startup_context),
-                &toolbox_tx,
-            )
-            .await
-            .expect("register toolbox transport");
-
-            let request = WorldDispatchRequestV1 {
-                request_id: Some("req_toolbox_inspect_success".to_string()),
-                idempotency_key: Some("idem_toolbox_inspect_success".to_string()),
-                orchestration_session_id: Some(startup_context.orchestration_session_id()),
-                caller_participant_id: Some(
-                    runtime_manifest_snapshot(&host_runtime).handle.participant_id,
-                ),
-                action: WorldDispatchActionV1::InspectWorldWorker,
-                mode: crate::execution::agent_runtime::WorldDispatchModeV1::Retained,
-                target_backend_id: Some(member_backend_id.clone()),
-                task_run_id: None,
-                target_participant_id: Some(member_participant_id.clone()),
-                world_id: Some(world_binding.world_id.clone()),
-                world_generation: Some(world_binding.world_generation),
+        let mut member = AgentRuntimeSessionManifest::new_member_participant(
+            &source.descriptor,
+            proof.orchestration_session_id.clone(),
+            proof.retained_participant_id.clone(),
+            proof.caller_participant_id.clone(),
+            None,
+            Some(AgentRuntimeParticipantWorldBinding {
+                world_id: proof.world_binding.world_id.clone(),
+                world_generation: proof.world_binding.world_generation,
+            }),
+            proof.transport_claim_id.clone(),
+        )
+        .expect("project the exact retained member identity");
+        member.internal.latest_run_id = Some(proof.bootstrap_run_id.clone());
+        let manifest = Arc::new(Mutex::new(member));
+        // The map entry is an observation sentinel. Authority for Inspect comes
+        // from the fixture's published registration and checked bootstrap report.
+        let runtime = AsyncReplAgentRuntime {
+            prompt_authority: startup_context.prompt_authority.clone(),
+            descriptor: source.descriptor.clone(),
+            orchestration_session: Arc::clone(&startup_context.orchestration_session),
+            manifest: Arc::clone(&manifest),
+            store: startup_context.store.clone(),
+            uaa_session_handle_id: fixture.completion.observation().native_session_id.clone(),
+            host_toolbox_surface_authoritative: Arc::new(AtomicBool::new(false)),
+            retained_control: RetainedRunControl::Synthetic(SyntheticRetainedRunControl),
+            retained_episode: Arc::new(tokio::sync::Mutex::new(None)),
+            shutdown_requested: Arc::new(AtomicBool::new(false)),
+            cancel_requested: Arc::new(AtomicBool::new(false)),
+            auto_park_rx: None,
+            direct_host_closeout: None,
+            private_stop_rx: None,
+            cancel_transport: None,
+            cancel_owner_task: None,
+            stop_transport: None,
+            stop_owner_task: None,
+            prompt_transport: None,
+            prompt_owner_task: None,
+            toolbox_transport: None,
+            heartbeat_stop_tx: None,
+            heartbeat_task: None,
+        };
+        let member_before = runtime_manifest_snapshot(&runtime);
+        let launch_before = runtime_launch_span_id(&runtime);
+        let mut member_runtimes = BTreeMap::from([(proof.backend_id.clone(), runtime)]);
+        let before = fixture.physical_snapshot();
+        let request = WorldDispatchRequestV1 {
+            request_id: Some("req_toolbox_inspect_success".into()),
+            idempotency_key: Some("idem_toolbox_inspect_success".into()),
+            orchestration_session_id: Some(proof.orchestration_session_id.clone()),
+            caller_participant_id: Some(proof.caller_participant_id.clone()),
+            action: WorldDispatchActionV1::InspectWorldWorker,
+            mode: crate::execution::agent_runtime::WorldDispatchModeV1::Retained,
+            target_backend_id: Some(proof.backend_id.clone()),
+            task_run_id: None,
+            target_participant_id: Some(proof.retained_participant_id.clone()),
+            world_id: Some(proof.world_binding.world_id.clone()),
+            world_generation: Some(proof.world_binding.world_generation),
             dispatch_policy_narrowing: None,
-                payload: WorldDispatchPayloadV1::WorkerInspect(WorkerInspectPayloadV1::default()),
-            };
-            let transport_path =
-                internal_toolbox_transport_path(&startup_context.orchestration_session_id());
-            let mut member_runtimes = RetainedMemberRuntimeMap::new();
-            member_runtimes.insert(member_backend_id.clone(), member_runtime);
-            assert_eq!(member_runtimes.len(), 1, "fixture should keep one retained runtime");
+            payload: WorldDispatchPayloadV1::WorkerInspect(WorkerInspectPayloadV1::default()),
+        };
+        let outcome = b4_request_internal_toolbox_world_dispatch(
+            &startup_context,
+            &mut toolbox_rx,
+            &mut member_runtimes,
+            &mut telemetry,
+            request,
+        )
+        .await
+        .expect("Inspect returns the authenticated retained worker evidence");
+        let WorldDispatchOutcomeV1::InspectWorldWorker(inspect) = &outcome else {
+            panic!("expected Inspect outcome, got {outcome:?}");
+        };
+        assert_eq!(inspect.request_id, "toolbox-req_toolbox_inspect_success");
+        assert_eq!(
+            inspect.orchestration_session_id,
+            proof.orchestration_session_id
+        );
+        assert_eq!(
+            inspect.orchestrator_participant_id,
+            proof.caller_participant_id
+        );
+        assert_eq!(inspect.action, WorldDispatchActionV1::InspectWorldWorker);
+        assert_eq!(
+            inspect.mode,
+            crate::execution::agent_runtime::WorldDispatchModeV1::Retained
+        );
+        assert_eq!(inspect.target_backend_id, proof.backend_id);
+        assert_eq!(inspect.target_participant_id, proof.retained_participant_id);
+        assert_eq!(inspect.world_id, proof.world_binding.world_id);
+        assert_eq!(
+            inspect.world_generation,
+            proof.world_binding.world_generation
+        );
 
-            let session_before = startup_context
-                .store
-                .load_session(&startup_context.orchestration_session_id())
-                .expect("load orchestration session before inspect")
-                .expect("authoritative session before inspect");
-            let participant_before = startup_context
-                .store
-                .load_participant(&member_participant_id)
-                .expect("load retained participant before inspect")
-                .expect("retained participant before inspect");
+        let bootstrap = inspect
+            .bootstrap_snapshot
+            .as_ref()
+            .expect("typed bootstrap snapshot");
+        assert_eq!(bootstrap.schema_version, 1);
+        assert_eq!(bootstrap.bootstrap_kind, RetainedBootstrapKindV1::Spawn);
+        assert_eq!(
+            bootstrap.registration_id.as_deref(),
+            Some(proof.registration_id.as_str())
+        );
+        assert!(bootstrap.native_bootstrap_completed);
+        assert!(inspect.snapshot.is_none() && inspect.stop_snapshot.is_none());
+        assert!(inspect.terminal.is_none() && inspect.terminal_ref.is_none());
+        let json = serde_json::to_value(&outcome).unwrap();
+        assert_eq!(json["outcome_kind"], "inspect_world_worker");
+        assert_eq!(json["target_participant_id"], proof.retained_participant_id);
+        assert_eq!(
+            json["bootstrap_snapshot"]["registration_id"],
+            proof.registration_id
+        );
+        assert!(json.get("thread_id").is_none() && json.get("worker_event").is_none());
 
-            let request_task = tokio::spawn({
-                let transport_path = transport_path.clone();
-                let request = request.clone();
-                async move {
-                    request_internal_toolbox_world_dispatch(&transport_path, &request).await
-                }
-            });
-            let request = tokio::time::timeout(Duration::from_secs(3), toolbox_rx.recv())
-                .await
-                .expect("timed out waiting for internal toolbox request")
-                .expect("toolbox request");
-            handle_internal_toolbox_dispatch_request(
-                request,
-                Some(&startup_context),
-                &mut member_runtimes,
-                &ReplPrinter::Stdout,
-                &mut telemetry,
-            )
-            .await;
-            let outcome = tokio::time::timeout(Duration::from_secs(15), request_task)
-                .await
-                .expect("timed out waiting for internal toolbox response")
-                .expect("internal toolbox task should join")
-                .expect("inspect should succeed against authoritative retained state");
-
-            let inspect = match outcome {
-                WorldDispatchOutcomeV1::InspectWorldWorker(outcome) => outcome,
-                other => panic!("expected inspect_world_worker outcome, got {other:?}"),
-            };
-
-            assert_eq!(inspect.request_id, "toolbox-req_toolbox_inspect_success");
-            assert_eq!(
-                inspect.orchestration_session_id,
-                startup_context.orchestration_session_id()
-            );
-            assert_eq!(inspect.action, WorldDispatchActionV1::InspectWorldWorker);
-            assert_eq!(
-                inspect.mode,
-                crate::execution::agent_runtime::WorldDispatchModeV1::Retained
-            );
-            assert_eq!(inspect.target_backend_id, member_backend_id);
-            assert_eq!(inspect.target_participant_id, member_participant_id);
-            assert_eq!(inspect.world_id, world_binding.world_id);
-            assert_eq!(inspect.world_generation, world_binding.world_generation);
-            let snapshot = inspect.snapshot.as_ref().expect("inspect snapshot");
-            assert_eq!(snapshot.participant_state, participant_before.handle.state);
-            assert_eq!(snapshot.session_state, session_before.session.state);
-            assert_eq!(snapshot.session_posture, session_before.session.posture);
-            assert_eq!(
-                snapshot.authoritative_live,
-                participant_before.is_authoritative_live()
-            );
-            assert_eq!(
-                snapshot.attention_required,
-                session_before.session.posture == OrchestrationSessionPosture::AwaitingAttention
-                    || session_before.session.pending_inbox_count > 0
-            );
-            assert_eq!(
-                snapshot.parent_participant_id,
-                participant_before.handle.parent_participant_id.clone()
-            );
-            assert_eq!(
-                snapshot.resumed_from_participant_id,
-                participant_before.handle.resumed_from_participant_id.clone()
-            );
-            assert!(
-                inspect
-                    .summary
-                    .contains("without invoking world-side execution transport"),
-                "inspect summary must stay explicit about snapshot-only routing: {}",
-                inspect.summary
-            );
-
-            let expected_participant_state =
-                serde_json::to_value(&participant_before.handle.state)
-                    .expect("serialize participant state");
-            let outcome_json =
-                serde_json::to_value(WorldDispatchOutcomeV1::InspectWorldWorker(inspect.clone()))
-                    .expect("serialize inspect outcome");
-            assert_eq!(
-                outcome_json
-                    .get("outcome_kind")
-                    .and_then(serde_json::Value::as_str),
-                Some("inspect_world_worker")
-            );
-            assert_eq!(
-                outcome_json
-                    .get("target_participant_id")
-                    .and_then(serde_json::Value::as_str),
-                Some(member_participant_id.as_str())
-            );
-            assert_eq!(
-                outcome_json
-                    .get("snapshot")
-                    .and_then(|value| value.get("participant_state"))
-                    .and_then(serde_json::Value::as_str),
-                expected_participant_state.as_str()
-            );
-            assert!(
-                outcome_json.get("thread_id").is_none(),
-                "inspect outcome must not regress into continue transport fields: {outcome_json}"
-            );
-            assert!(
-                outcome_json.get("worker_event").is_none(),
-                "inspect outcome must not surface transport-bearing worker events: {outcome_json}"
-            );
-
-            assert_eq!(
-                member_runtimes.len(),
-                1,
-                "inspect must not add or remove retained runtime handles"
-            );
-            let retained_runtime = member_runtimes
-                .get(member_backend_id.as_str())
-                .expect("retained runtime handle must stay present after inspect");
-            assert_eq!(
-                runtime_manifest_snapshot(retained_runtime),
-                member_snapshot_before,
-                "inspect must not mutate retained runtime manifests"
-            );
-            assert_eq!(
-                runtime_launch_span_id(retained_runtime),
-                member_launch_span_id_before,
-                "inspect must not rewrite retained runtime launch receipts"
-            );
-
-            let session_after = startup_context
-                .store
-                .load_session(&startup_context.orchestration_session_id())
-                .expect("load orchestration session after inspect")
-                .expect("authoritative session after inspect");
-            let participant_after = startup_context
-                .store
-                .load_participant(&inspect.target_participant_id)
-                .expect("load retained participant after inspect")
-                .expect("retained participant after inspect");
-            assert!(
-                session_after.session.last_active_at >= session_before.session.last_active_at,
-                "inspect must not move orchestration session liveness backwards"
-            );
-            let mut session_after_stable = session_after.session.clone();
-            session_after_stable.last_active_at = session_before.session.last_active_at;
-            assert_eq!(session_after_stable, session_before.session);
-            let mut session_participants_after_stable = session_after.participants.clone();
-            for participant_after in &mut session_participants_after_stable {
-                let participant_before = session_before
-                    .participants
-                    .iter()
-                    .find(|candidate| {
-                        candidate.handle.participant_id == participant_after.handle.participant_id
-                    })
-                    .expect("participant snapshot should preserve membership across inspect");
-                assert!(
-                    participant_after.internal.last_heartbeat_at
-                        >= participant_before.internal.last_heartbeat_at,
-                    "inspect must not move session participant heartbeat backwards"
-                );
-                participant_after.internal.last_heartbeat_at =
-                    participant_before.internal.last_heartbeat_at;
-            }
-            assert_eq!(
-                session_participants_after_stable,
-                session_before.participants
-            );
-            assert!(
-                participant_after.internal.last_heartbeat_at
-                    >= participant_before.internal.last_heartbeat_at,
-                "inspect must not move retained participant heartbeat backwards"
-            );
-            let mut participant_after_stable = participant_after.clone();
-            participant_after_stable.internal.last_heartbeat_at =
-                participant_before.internal.last_heartbeat_at;
-            assert_eq!(participant_after_stable, participant_before);
-
-            let member_runtime = member_runtimes
-                .remove(member_backend_id.as_str())
-                .expect("member runtime handle must remain removable for cleanup");
-            shutdown_host_orchestrator_runtime(
-                member_runtime,
-                &ReplPrinter::Stdout,
-                &mut telemetry,
-            )
-            .await;
-            shutdown_host_orchestrator_runtime(
-                host_runtime,
-                &ReplPrinter::Stdout,
-                &mut telemetry,
-            )
-            .await;
-        });
+        assert_eq!(member_runtimes.len(), 1);
+        let retained = member_runtimes
+            .get(&proof.backend_id)
+            .expect("original handle retained");
+        assert!(Arc::ptr_eq(&retained.manifest, &manifest));
+        assert_eq!(runtime_manifest_snapshot(retained), member_before);
+        assert_eq!(runtime_launch_span_id(retained), launch_before);
+        assert!(
+            matches!(world_listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+        );
+        assert!(
+            before == fixture.physical_snapshot(),
+            "Inspect must preserve durable state and metadata"
+        );
+        toolbox.close().await;
     }
 
     #[cfg(unix)]

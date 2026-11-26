@@ -4796,7 +4796,7 @@ mod tests {
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "ordinary_world_integration_tests.rs"]
-mod ordinary_world_integration_tests;
+pub(crate) mod ordinary_world_integration_tests;
 
 /// Checked finite acquisition disposition. NoAcquireSent is not a Released fact.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
