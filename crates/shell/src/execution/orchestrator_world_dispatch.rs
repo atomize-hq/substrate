@@ -3377,25 +3377,23 @@ fn resolve_active_ephemeral_inspect_target(
     let work_identity = AcceptedWorldWorkIdentityV1::EphemeralTask {
         task_run_id: task_run_id.to_string(),
     };
-    let acceptance_record = match authority.resolve_active_ephemeral_observation(
-        task_run_id,
-        &prepared.request.target_backend_id,
-    ) {
-        Ok(resolved) => resolved.acceptance_record,
-        Err(_) => authority
-            .receipt_registry
-            .inspect_world_work_acceptance_by_work_identity(
-                &authority.authority_store_id,
-                &authority.orchestration_session_id,
-                &work_identity,
-            )?
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "active_task_not_found: orchestration session {} has no exact ephemeral task {}",
-                    authority.orchestration_session_id,
-                    task_run_id
-                )
-            })?,
+    let (acceptance_record, active_resolution_error) = match authority
+        .resolve_active_ephemeral_observation(task_run_id, &prepared.request.target_backend_id)
+    {
+        Ok(resolved) => (resolved.acceptance_record, None),
+        Err(error) => {
+            let Some(record) = authority
+                .receipt_registry
+                .inspect_world_work_acceptance_by_work_identity(
+                    &authority.authority_store_id,
+                    &authority.orchestration_session_id,
+                    &work_identity,
+                )?
+            else {
+                return Err(error);
+            };
+            (record, Some(error))
+        }
     };
     if acceptance_record.authority_store_id != authority.authority_store_id
         || acceptance_record.orchestration_session_id != authority.orchestration_session_id
@@ -3406,17 +3404,27 @@ fn resolve_active_ephemeral_inspect_target(
         || acceptance_record.world_generation != authority.world_generation
         || acceptance_record.work_identity != work_identity
     {
-        anyhow::bail!(
-            "active_task_observation_mismatch: orchestration session {} ephemeral task {} conflicts with exact receipt authority",
-            authority.orchestration_session_id,
-            task_run_id
-        );
+        return Err(active_resolution_error.unwrap_or_else(|| {
+            anyhow::anyhow!(
+                "active_task_observation_mismatch: orchestration session {} ephemeral task {} conflicts with exact receipt authority",
+                authority.orchestration_session_id,
+                task_run_id
+            )
+        }));
     }
-    let execution_claim = authority
+    let observation = authority
         .execution_supervisor
-        .inspect_observation_by_acceptance_id(
-            &acceptance_record.acceptance_record_id,
-        )?
+        .inspect_observation_by_acceptance_id(&acceptance_record.acceptance_record_id)?;
+    // Historical receipts can report terminal truth, but live control requires
+    // the current authority join.
+    if let Some(error) = active_resolution_error.filter(|_| {
+        observation
+            .as_ref()
+            .is_none_or(|observation| observation.terminal.is_none())
+    }) {
+        return Err(error);
+    }
+    let execution_claim = observation
         .ok_or_else(|| {
             anyhow::anyhow!(
                 "active_task_observation_unavailable: orchestration session {} accepted ephemeral task {} lost its exact supervisor claim",
@@ -34912,9 +34920,29 @@ agents:
     }
 
     #[cfg(target_os = "linux")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[test]
     #[serial]
-    async fn b2_2_ordinary_continue_joins_canonical_retained_target_and_supervision() {
+    fn b2_2_ordinary_continue_joins_canonical_retained_target_and_supervision() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .expect("build retained Continue test runtime")
+                    .block_on(
+                        b2_2_ordinary_continue_joins_canonical_retained_target_and_supervision_body(
+                        ),
+                    );
+            })
+            .expect("spawn retained Continue test thread")
+            .join()
+            .expect("retained Continue test thread");
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn b2_2_ordinary_continue_joins_canonical_retained_target_and_supervision_body() {
         let _env_guard = world_env_guard();
         let _world_codex_guard = EnvVarGuard::set_path(
             "SUBSTRATE_WORLD_DEPS_GUEST_BIN_DIR",
