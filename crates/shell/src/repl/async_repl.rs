@@ -2177,6 +2177,7 @@ impl StartupPromptBackchannel {
 // may only advertise a live orchestrator session while all three remain retained.
 struct LocalRetainedRunControl {
     cancel: PromptFulfillmentCancelHandle,
+    detach_requested: Option<Arc<AtomicBool>>,
     terminal: crate::execution::prompt_fulfillment::NativeTerminalObservation,
     event_task: Option<tokio::task::JoinHandle<()>>,
     completion_task: Option<tokio::task::JoinHandle<()>>,
@@ -6171,6 +6172,7 @@ async fn wait_for_hidden_owner_helper_completion(
                 host_toolbox_surface_authoritative: Arc::clone(&host_toolbox_surface_authoritative),
                 retained_control: RetainedRunControl::Local(LocalRetainedRunControl {
                     cancel: control.cancel.clone(),
+                    detach_requested: control.detach_requested.clone(),
                     terminal: control.terminal.clone(),
                     event_task: control.event_task.take(),
                     completion_task: control.completion_task.take(),
@@ -6373,6 +6375,7 @@ async fn wait_for_hidden_owner_helper_local_runtime(
                 host_toolbox_surface_authoritative: Arc::clone(host_toolbox_surface_authoritative),
                 retained_control: RetainedRunControl::Local(LocalRetainedRunControl {
                     cancel: retained_control.cancel.clone(),
+                    detach_requested: retained_control.detach_requested.clone(),
                     terminal: retained_control.terminal.clone(),
                     event_task: retained_control.event_task.take(),
                     completion_task: None,
@@ -6431,6 +6434,7 @@ async fn wait_for_hidden_owner_helper_local_runtime(
                             ),
                             retained_control: RetainedRunControl::Local(LocalRetainedRunControl {
                                 cancel: retained_control.cancel.clone(),
+                                detach_requested: retained_control.detach_requested.clone(),
                                 terminal: retained_control.terminal.clone(),
                                 event_task: retained_control.event_task.take(),
                                 completion_task: None,
@@ -6644,6 +6648,7 @@ async fn wait_for_hidden_owner_helper_local_runtime(
                             ),
                             retained_control: RetainedRunControl::Local(LocalRetainedRunControl {
                                 cancel: retained_control.cancel.clone(),
+                                detach_requested: retained_control.detach_requested.clone(),
                                 terminal: retained_control.terminal.clone(),
                                 event_task: retained_control.event_task.take(),
                                 completion_task: retained_control.completion_task.take(),
@@ -9203,6 +9208,9 @@ async fn start_host_orchestrator_runtime_with_prepared_prompt_and_toolbox_reques
     let repl_start_cancel = cancel.clone();
     let repl_attached_idle = Arc::new(AtomicBool::new(false));
     let repl_attached_idle_for_events = Arc::clone(&repl_attached_idle);
+    let detach_requested = (!runtime_owns_private_stop && !native_helper_closeout)
+        .then(|| Arc::new(AtomicBool::new(false)));
+    let detach_for_events = detach_requested.clone();
     let event_task = tokio::spawn(async move {
         #[cfg(target_os = "linux")]
         let mut direct_host_settled_result = None;
@@ -10004,7 +10012,12 @@ async fn start_host_orchestrator_runtime_with_prepared_prompt_and_toolbox_reques
                     orchestration_guard.touch_active();
                 }
                 startup_failure = Some(reason);
-            } else if !shutdown_for_events.load(Ordering::SeqCst) && was_live {
+            } else if was_live
+                && !shutdown_for_events.load(Ordering::SeqCst)
+                && !detach_for_events
+                    .as_ref()
+                    .is_some_and(|requested| requested.load(Ordering::SeqCst))
+            {
                 if repl_attached_idle_for_events.load(Ordering::SeqCst) {
                     orchestration_guard.touch_active();
                 } else if native_terminal_failure.is_none()
@@ -10184,6 +10197,7 @@ async fn start_host_orchestrator_runtime_with_prepared_prompt_and_toolbox_reques
     let cancel_requested_for_completion = Arc::clone(&cancel_requested);
     let run_id_for_completion = run_id.clone();
     let runtime_role_for_completion = runtime_role.clone();
+    let detach_for_completion = detach_requested.clone();
 
     let completion_task = tokio::spawn(async move {
         let controls_parent_session = runtime_controls_parent_session(&runtime_role_for_completion);
@@ -10443,6 +10457,16 @@ async fn start_host_orchestrator_runtime_with_prepared_prompt_and_toolbox_reques
                         && checked_native_cancel
                     {
                         apply_runtime_stop_closeout(&mut orchestration_guard, &mut manifest_guard);
+                    } else if checked_native_cancel
+                        && !shutdown_requested
+                        && !cancel_requested_for_completion.load(Ordering::SeqCst)
+                        && manifest_guard.handle.state.is_live()
+                        && manifest_guard.handle.state != AgentRuntimeSessionState::Stopping
+                        && detach_for_completion
+                            .as_ref()
+                            .is_some_and(|requested| requested.load(Ordering::SeqCst))
+                    {
+                        // Leave the live projection for the detach owner to recheck and park.
                     } else if shutdown_requested
                         && manifest_guard.handle.state == AgentRuntimeSessionState::Failed
                     {
@@ -10607,6 +10631,7 @@ async fn start_host_orchestrator_runtime_with_prepared_prompt_and_toolbox_reques
     ));
     let mut retained_control = LocalRetainedRunControl {
         cancel,
+        detach_requested,
         terminal: retained_terminal,
         event_task: Some(event_task),
         completion_task: Some(completion_task),
@@ -19418,7 +19443,27 @@ async fn park_host_orchestrator_runtime(
         return false;
     }
 
+    let reason = "owner detached cleanly";
+    let mut local_detach = false;
     if let RetainedRunControl::Local(retained_control) = &mut runtime.retained_control {
+        if let Some(detach_requested) = retained_control.detach_requested.as_ref() {
+            let orchestration = runtime
+                .orchestration_session
+                .lock()
+                .expect("orchestration session mutex poisoned");
+            let manifest = runtime
+                .manifest
+                .lock()
+                .expect("runtime manifest mutex poisoned");
+            if runtime.cancel_requested.load(Ordering::SeqCst)
+                || manifest.handle.state == AgentRuntimeSessionState::Stopping
+                || build_parked_host_runtime_snapshots(&orchestration, &manifest, reason).is_none()
+            {
+                return false;
+            }
+            detach_requested.store(true, Ordering::SeqCst);
+            local_detach = true;
+        }
         retained_control.cancel.cancel();
         if let Some(task) = retained_control.completion_task.as_mut() {
             if !matches!(
@@ -19492,7 +19537,6 @@ async fn park_host_orchestrator_runtime(
         }
     }
 
-    let reason = "owner detached cleanly".to_string();
     let Some((orchestration_session, manifest)) = ({
         let mut orchestration_guard = runtime
             .orchestration_session
@@ -19502,7 +19546,13 @@ async fn park_host_orchestrator_runtime(
             .manifest
             .lock()
             .expect("runtime manifest mutex poisoned");
-        apply_parked_host_runtime_snapshots(&mut orchestration_guard, &mut manifest_guard, &reason)
+        if local_detach
+            && (runtime.cancel_requested.load(Ordering::SeqCst)
+                || manifest_guard.handle.state == AgentRuntimeSessionState::Stopping)
+        {
+            return false;
+        }
+        apply_parked_host_runtime_snapshots(&mut orchestration_guard, &mut manifest_guard, reason)
     }) else {
         return false;
     };
