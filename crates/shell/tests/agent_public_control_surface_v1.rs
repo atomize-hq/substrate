@@ -4076,135 +4076,19 @@ fn public_turn_applies_retained_resume_correlation_and_exact_terminal_cut() {
 #[test]
 #[serial]
 fn public_stop_active_hsa_owner_requires_bound_delivery_and_terminal_closeout() {
-    let mut fixture = AgentControlFixture::new_with_fake_codex(
-        write_fake_codex_script_with_active_reattach_for_stop,
-    );
-    let safe_install_parent =
-        PathBuf::from(std::env::var_os("HOME").expect("active HSA Stop test requires HOME"));
-    let install_home = tempfile::Builder::new()
-        .prefix("sac-hsa-stop-install-")
-        .tempdir_in(safe_install_parent)
-        .expect("create private installed invocation prefix");
-    fs::set_permissions(install_home.path(), fs::Permissions::from_mode(0o700))
-        .expect("set installed invocation prefix mode");
-    fixture.substrate_home = install_home.path().to_path_buf();
-    let workspace_init = fixture
-        .command_with_installed_invocation_witness()
-        .arg("workspace")
-        .arg("init")
-        .arg(&fixture.workspace_root)
-        .arg("--force")
-        .output()
-        .expect("initialize active HSA Stop workspace");
-    assert!(workspace_init.status.success(), "{workspace_init:?}");
-    fixture.write_runtime_inventory(false);
-    fs::set_permissions(
-        fixture.substrate_home.join("agents"),
-        fs::Permissions::from_mode(0o700),
-    )
-    .expect("set private accepted-home inventory mode");
-    for relative in ["config.yaml", "policy.yaml", "agents/codex.yaml"] {
-        fs::set_permissions(
-            fixture.substrate_home.join(relative),
-            fs::Permissions::from_mode(0o600),
-        )
-        .unwrap_or_else(|_| panic!("set private accepted-home file mode for {relative}"));
-    }
-
-    let start_output = fixture
-        .command_with_installed_invocation_witness()
-        .current_dir(&fixture.workspace_root)
-        .args([
-            "agent",
-            "start",
-            "--backend",
-            "cli:codex-host",
-            "--prompt",
-            "establish active HSA Stop proof",
-            "--json",
-        ])
-        .output()
-        .expect("run active HSA Stop Start");
-    assert!(start_output.status.success(), "{start_output:?}");
-    let start_records = parse_ndjson_output(&start_output);
-    let start = find_ndjson_record(&start_records, "completed");
-    let orchestration_session_id = start["orchestration_session_id"]
-        .as_str()
-        .expect("Start session id")
-        .to_string();
-    assert_eq!(
-        fixture
-            .load_hsa_authority(&orchestration_session_id)
-            .pointer("/lifecycle_posture/kind")
-            .and_then(Value::as_str),
-        Some("ParkedResumable")
-    );
-
-    let mut turn_child = fixture.spawn_with_installed_invocation_witness(&[
-        "agent",
-        "turn",
-        "--session",
-        &orchestration_session_id,
-        "--backend",
-        "cli:codex-host",
-        "--prompt",
-        "hold the exact active owner until authenticated Stop",
-        "--json",
-    ]);
-    let active_deadline = Instant::now() + Duration::from_secs(10);
-    let active_authority = loop {
-        let authority = fixture.load_hsa_authority(&orchestration_session_id);
-        if authority
-            .pointer("/lifecycle_posture/kind")
-            .and_then(Value::as_str)
-            == Some("ActiveAttached")
-        {
-            break authority;
-        }
-        if let Some(status) = turn_child
-            .try_wait()
-            .expect("inspect active HSA ResumeOneTurn")
-        {
-            panic!("ResumeOneTurn exited before establishing ActiveAttached: {status}");
-        }
-        if Instant::now() >= active_deadline {
-            let _ = turn_child.kill();
-            let _ = turn_child.wait();
-            panic!("timed out waiting for HSA ResumeOneTurn to become ActiveAttached");
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    };
-    let active_participant_id = active_authority
-        .get("active_authoritative_participant_id")
-        .and_then(Value::as_str)
-        .expect("active HSA participant");
-    let stop_transport_path = durable_start_stop_transport_path_for_fixture(
-        &fixture,
-        &orchestration_session_id,
-        active_participant_id,
-    );
-    assert!(
-        wait_for_path(&stop_transport_path, Duration::from_secs(10)),
-        "authority-managed owner must register its exact Stop transport at {}",
-        stop_transport_path.display()
-    );
-    let stop_output = fixture
-        .command_with_installed_invocation_witness()
-        .current_dir(&fixture.workspace_root)
-        .args([
-            "agent",
-            "stop",
-            "--session",
-            &orchestration_session_id,
-            "--json",
-        ])
-        .output()
-        .expect("run active HSA Stop");
+    let mut episode = CurrentHsaStopEpisode::new();
+    let stop_output =
+        episode
+            .fixture
+            .run(&["agent", "stop", "--session", &episode.session, "--json"]);
     assert!(
         stop_output.status.success(),
         "active HSA Stop must wait for authenticated owner closeout: {stop_output:?}"
     );
-    let turn_output = turn_child
+    let turn_output = episode
+        .turn
+        .take()
+        .expect("held public Turn")
         .wait_with_output()
         .expect("collect stopped HSA ResumeOneTurn");
     assert!(
@@ -4225,8 +4109,8 @@ fn public_stop_active_hsa_owner_requires_bound_delivery_and_terminal_closeout() 
             .last()
             .and_then(|record| record.get("error_code"))
             .and_then(Value::as_str),
-        Some("owner_unreachable"),
-        "bound Stop must end the in-flight public Turn without fabricating terminal provider evidence: {turn_records:?}"
+        Some("submission_outcome_unknown"),
+        "bound Stop must leave accepted Turn uncertain without provider terminal evidence: {turn_records:?}"
     );
     assert_eq!(
         parse_json_output(&stop_output)
@@ -4235,32 +4119,25 @@ fn public_stop_active_hsa_owner_requires_bound_delivery_and_terminal_closeout() 
         Some("terminal")
     );
     assert_eq!(
-        fixture
-            .load_hsa_authority(&orchestration_session_id)
+        episode
+            .fixture
+            .load_hsa_authority(&episode.session)
             .pointer("/lifecycle_posture/kind")
             .and_then(Value::as_str),
         Some("Terminal")
     );
-    let root = read_json_file(
-        &fixture
-            .substrate_home
-            .join("authority-v1/state-root-v1.json"),
-    );
-    let stop = root
-        .get("stop_transaction_map")
-        .and_then(Value::as_object)
-        .and_then(|transactions| transactions.values().next())
-        .expect("one exact HSA Stop transaction");
+    let stop = episode.assert_terminal();
     assert!(
         stop.pointer("/state/value/delivery_acceptance_id")
             .is_some_and(|value| !value.is_null()),
         "active Stop terminal truth must retain exact private delivery acceptance"
     );
     assert!(
-        !canonical_orchestration_session_path(&fixture.substrate_home, &orchestration_session_id,)
+        !canonical_orchestration_session_path(&episode.fixture.substrate_home, &episode.session)
             .exists(),
         "HSA Stop must not manufacture a legacy orchestration-session projection"
     );
+    episode.explicit_cleanup_complete = true;
 }
 
 #[test]
@@ -6339,7 +6216,8 @@ fn public_reattach_preserves_current_hsa_transition_bookkeeping() {
 #[test]
 #[serial]
 fn public_active_turn_uses_exact_hsa_episode_without_legacy_target() {
-    let mut fixture = AgentControlFixture::new();
+    let mut fixture =
+        AgentControlFixture::new_with_fake_codex(write_fake_codex_script_with_finite_start);
     let safe_install_parent =
         PathBuf::from(std::env::var_os("HOME").expect("active HSA Turn test requires HOME"));
     let install_home = tempfile::Builder::new()
@@ -6362,6 +6240,7 @@ fn public_active_turn_uses_exact_hsa_episode_without_legacy_target() {
         "workspace init through installed invocation witness must succeed: {workspace_init:?}"
     );
     fixture.write_runtime_inventory(false);
+    admit_controlled_gateway_fixture(&fixture, true);
     fs::set_permissions(
         fixture.substrate_home.join("agents"),
         fs::Permissions::from_mode(0o700),
@@ -6431,6 +6310,17 @@ fn public_active_turn_uses_exact_hsa_episode_without_legacy_target() {
         "active HSA target must have no legacy StateStore authority record"
     );
 
+    let active = fixture.load_hsa_authority(&orchestration_session_id);
+    assert_eq!(active["lifecycle_posture"]["kind"], "ActiveAttached");
+    assert_eq!(
+        active["active_authoritative_participant_id"],
+        participant_id
+    );
+    let root_path = fixture
+        .substrate_home
+        .join("authority-v1/state-root-v1.json");
+    let before = fs::read(&root_path).expect("read active authority before Turn");
+
     let turn_output = fixture
         .command_with_installed_invocation_witness()
         .current_dir(&fixture.workspace_root)
@@ -6448,30 +6338,24 @@ fn public_active_turn_uses_exact_hsa_episode_without_legacy_target() {
         .output()
         .expect("submit active HSA Turn");
     assert!(
-        turn_output.status.success(),
-        "active public Turn must avoid legacy StateStore resolution: {turn_output:?}"
+        !turn_output.status.success(),
+        "the selected ordinary episode must refuse an unguarded prompt: {turn_output:?}"
     );
     let records = parse_ndjson_output(&turn_output);
+    assert_eq!(records.len(), 1, "refusal must precede input acceptance");
+    assert_eq!(records[0]["kind"], "failed");
+    assert_eq!(records[0]["error_code"], "authority_refused");
     assert_eq!(
-        records
-            .first()
-            .and_then(|record| record.get("kind"))
-            .and_then(Value::as_str),
-        Some("accepted")
+        records[0]["message"],
+        "selected ordinary private prompt requires guarded current-run submission"
     );
     assert_eq!(
-        records
-            .first()
-            .and_then(|record| record.get("participant_id"))
-            .and_then(Value::as_str),
-        Some(participant_id.as_str())
+        fs::read(&root_path).expect("read authority after refusal"),
+        before
     );
-    assert_eq!(
-        records
-            .last()
-            .and_then(|record| record.get("kind"))
-            .and_then(Value::as_str),
-        Some("completed")
+    assert!(
+        !fixture.fake_codex_args_path(2).exists(),
+        "refusal must precede another provider invocation"
     );
     assert!(
         !canonical_participant_manifest_path(
@@ -6511,7 +6395,8 @@ fn public_active_turn_uses_exact_hsa_episode_without_legacy_target() {
 #[test]
 #[serial]
 fn public_fork_allocates_one_hsa_parked_successor_without_legacy_authority() {
-    let mut fixture = AgentControlFixture::new();
+    let mut fixture =
+        AgentControlFixture::new_with_fake_codex(write_fake_codex_script_with_finite_start);
     let safe_install_parent =
         PathBuf::from(std::env::var_os("HOME").expect("fork test requires HOME"));
     let install_home = tempfile::Builder::new()
@@ -6531,6 +6416,7 @@ fn public_fork_allocates_one_hsa_parked_successor_without_legacy_authority() {
         .expect("initialize HSA fork workspace");
     assert!(workspace_init.status.success(), "{workspace_init:?}");
     fixture.write_runtime_inventory(false);
+    admit_controlled_gateway_fixture(&fixture, true);
     fs::set_permissions(
         fixture.substrate_home.join("agents"),
         fs::Permissions::from_mode(0o700),
