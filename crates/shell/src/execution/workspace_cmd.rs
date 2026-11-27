@@ -290,6 +290,8 @@ mod owner_effects_tests {
     fn test_workspace_owner_cli_settings_blocked_retains_effects() {
         // This driver exists only in the unit-test binary, never in the product CLI.
         const DRIVER_PHASE: &str = "SUBSTRATE_TEST_OWNER_EFFECTS_PHASE";
+        const DRIVER_TEST: &str =
+            "execution::workspace_cmd::owner_effects_tests::test_workspace_owner_cli_settings_blocked_retains_effects";
         if let Ok(phase) = env::var(DRIVER_PHASE) {
             let root = env::current_dir().unwrap().join("workspace");
             let home = env::current_dir().unwrap().join("product");
@@ -330,6 +332,7 @@ mod owner_effects_tests {
             return;
         }
 
+        let driver_prefix = format!("test {DRIVER_TEST} ... ");
         for (checkpoint, phase, staging, publication, durability, pending, published) in [
             (
                 "DirectorySynced",
@@ -405,11 +408,7 @@ mod owner_effects_tests {
                 command.env_remove(name);
             }
             let output = command
-                .args([
-                    "--exact",
-                    "execution::workspace_cmd::owner_effects_tests::test_workspace_owner_cli_settings_blocked_retains_effects",
-                    "--nocapture",
-                ])
+                .args(["--exact", DRIVER_TEST, "--nocapture"])
                 .env(DRIVER_PHASE, checkpoint)
                 .current_dir(fixture.path())
                 .output()
@@ -427,6 +426,8 @@ mod owner_effects_tests {
             let stderr = String::from_utf8(output.stderr).unwrap();
             let lines: Vec<_> = stdout
                 .lines()
+                // Serial libtest can print the diagnostic on its test status line.
+                .map(|line| line.strip_prefix(&driver_prefix).unwrap_or(line))
                 .filter(|line| line.starts_with("substrate:"))
                 .collect();
             assert_eq!(lines.len(), 1, "{checkpoint}: {stdout}");
