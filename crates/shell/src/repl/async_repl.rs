@@ -29143,10 +29143,8 @@ mod tests {
     #[serial_test::serial]
     fn can_park_host_runtime_after_detach_accepts_completed_one_turn_when_store_lags() {
         let _authority_env = crate::execution::AuthorityEnvTestGuard::preserve();
-        let temp = TempDir::new().expect("tempdir");
-        let substrate_home = temp.path().join("substrate-home");
-        fs::create_dir_all(&substrate_home).expect("substrate home");
-        _authority_env.install_home(&substrate_home);
+        let substrate_home = private_authority_test_tempdir();
+        _authority_env.install_home(substrate_home.path());
 
         let store = AgentRuntimeStateStore::new().expect("state store");
         let descriptor = test_runtime_selection_descriptor();

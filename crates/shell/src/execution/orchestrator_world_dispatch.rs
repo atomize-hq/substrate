@@ -21990,12 +21990,23 @@ config:
     }
 
     #[cfg(target_os = "linux")]
+    fn create_private_stop_fixture_parent(path: &Path) {
+        use std::os::unix::fs::DirBuilderExt as _;
+
+        let parent = path.parent().expect("private Stop fixture path parent");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .expect("create private Stop fixture parent");
+    }
+
+    #[cfg(target_os = "linux")]
     fn spawn_scripted_private_stop_server(
         path: &Path,
         outcomes: Vec<PrivateStopOutcome>,
     ) -> std::thread::JoinHandle<()> {
-        let parent = path.parent().expect("scripted private stop path parent");
-        std::fs::create_dir_all(parent).expect("create scripted private stop parent");
+        create_private_stop_fixture_parent(path);
         let _ = std::fs::remove_file(path);
         let listener = std::os::unix::net::UnixListener::bind(path)
             .expect("bind scripted private stop socket");
@@ -31197,10 +31208,7 @@ agents:
     #[test]
     #[serial]
     fn dispatch_contract_continue_target_resolution_reuses_prepared_authoritative_store() {
-        let authoritative_home =
-            AuthorityEnvTestTempDir::new(tempdir().expect("authoritative substrate home tempdir"));
-        let _authoritative_home_guard =
-            EnvVarGuard::set_path("SUBSTRATE_HOME", authoritative_home.path());
+        let _authoritative_home = install_secure_substrate_home();
         let workspace_root = tempdir().expect("workspace root tempdir");
         let store = AgentRuntimeStateStore::new().expect("authoritative state store");
         persist_authoritative_continue_dispatch_state(&store, workspace_root.path(), "world-17", 2);
@@ -31209,9 +31217,7 @@ agents:
             prepare_orchestrator_world_dispatch(&store, sample_continue_world_dispatch_request())
                 .expect("prepare should capture authoritative caller truth");
 
-        let ambient_home =
-            AuthorityEnvTestTempDir::new(tempdir().expect("ambient substrate home tempdir"));
-        let _ambient_home_guard = EnvVarGuard::set_path("SUBSTRATE_HOME", ambient_home.path());
+        let _ambient_home = install_secure_substrate_home();
 
         let resolved = resolve_continue_world_dispatch_target_for_routing(prepared)
             .expect("continue target resolution should reuse the prepared authoritative store");
@@ -40015,10 +40021,7 @@ agents:
             )
             .expect("resolve authoritative stop target");
         let transport_path = private_stop_transport_path(&store, "sess_dispatch", "ash_member");
-        let transport_parent = transport_path
-            .parent()
-            .expect("private stop transport path parent");
-        std::fs::create_dir_all(transport_parent).expect("create private stop transport parent");
+        create_private_stop_fixture_parent(&transport_path);
         let stale_listener = std::os::unix::net::UnixListener::bind(&transport_path)
             .expect("bind stale private stop socket");
         drop(stale_listener);
@@ -40203,10 +40206,7 @@ agents:
         persist_detached_continue_dispatch_state(&store, workspace_root.path(), "world-17", 2);
 
         let transport_path = private_stop_transport_path(&store, "sess_dispatch", "ash_member");
-        let transport_parent = transport_path
-            .parent()
-            .expect("private stop transport path parent");
-        std::fs::create_dir_all(transport_parent).expect("create private stop transport parent");
+        create_private_stop_fixture_parent(&transport_path);
         let stale_listener = std::os::unix::net::UnixListener::bind(&transport_path)
             .expect("bind stale private stop socket");
         drop(stale_listener);
@@ -40599,10 +40599,7 @@ agents:
         persist_authoritative_continue_dispatch_state(&store, workspace_root.path(), "world-17", 2);
 
         let transport_path = private_stop_transport_path(&store, "sess_dispatch", "ash_member");
-        let transport_parent = transport_path
-            .parent()
-            .expect("private stop transport path parent");
-        std::fs::create_dir_all(transport_parent).expect("create private stop transport parent");
+        create_private_stop_fixture_parent(&transport_path);
         let stale_listener = std::os::unix::net::UnixListener::bind(&transport_path)
             .expect("bind stale private stop socket");
         drop(stale_listener);
@@ -40846,11 +40843,7 @@ agents:
                 "the production recovery seam should narrow to detached continuity on the refreshed authoritative successor instead of widening attach scope"
             );
 
-            let transport_parent = transport_path_for_hook
-                .parent()
-                .expect("private stop transport path parent");
-            std::fs::create_dir_all(transport_parent)
-                .expect("create private stop transport parent");
+            create_private_stop_fixture_parent(&transport_path_for_hook);
             let stale_listener = std::os::unix::net::UnixListener::bind(&transport_path_for_hook)
                 .expect("bind stale private stop socket for exact-target retry");
             drop(stale_listener);
@@ -40960,10 +40953,7 @@ agents:
         persist_authoritative_continue_dispatch_state(&store, workspace_root.path(), "world-17", 2);
 
         let transport_path = private_stop_transport_path(&store, "sess_dispatch", "ash_member");
-        let transport_parent = transport_path
-            .parent()
-            .expect("private stop transport path parent");
-        std::fs::create_dir_all(transport_parent).expect("create private stop transport parent");
+        create_private_stop_fixture_parent(&transport_path);
         let stale_listener = std::os::unix::net::UnixListener::bind(&transport_path)
             .expect("bind stale private stop socket");
         drop(stale_listener);
@@ -41075,10 +41065,7 @@ agents:
         persist_authoritative_continue_dispatch_state(&store, workspace_root.path(), "world-17", 2);
 
         let transport_path = private_stop_transport_path(&store, "sess_dispatch", "ash_member");
-        let transport_parent = transport_path
-            .parent()
-            .expect("private stop transport path parent");
-        std::fs::create_dir_all(transport_parent).expect("create private stop transport parent");
+        create_private_stop_fixture_parent(&transport_path);
         let stale_listener = std::os::unix::net::UnixListener::bind(&transport_path)
             .expect("bind stale private stop socket");
         drop(stale_listener);
