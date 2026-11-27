@@ -14878,79 +14878,138 @@ fn public_stop_refused_transport_stays_on_existing_connect_failure_surface() {
 #[test]
 #[serial]
 fn public_stop_timeout_wording_stays_distinct_from_missing_transport_and_stale_authority() {
-    let fixture = AgentControlFixture::new();
-    fixture.init_workspace();
-    fixture.write_runtime_inventory(false);
+    #[cfg(target_os = "linux")]
+    {
+        let mut episode = CurrentHsaStopEpisode::new();
+        let listener = capture_current_hsa_stop_ack_only(episode.replace_endpoint());
+        let output =
+            episode
+                .fixture
+                .run(&["agent", "stop", "--session", &episode.session, "--json"]);
+        let request = listener
+            .join()
+            .expect("join bounded ACK-only Stop listener");
 
-    let orchestration_session_id = "sess_public_stop_timeout_distinction";
-    let participant_id = "ash_public_stop_timeout_distinction";
-    let ts = "2026-07-03T00:00:00Z";
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        let stderr = stderr_text(&output);
+        assert!(
+            stderr.contains(&format!(
+                "owner_unreachable: timed out waiting for authenticated HSA Stop closeout for orchestration session {}",
+                episode.session
+            )),
+            "ACK without terminal evidence must time out at closeout: {output:?}"
+        );
+        for unavailable in [
+            "failed to connect to private stop transport",
+            "recovery_failed",
+            "stale_transport",
+            "caller_not_authoritative",
+        ] {
+            assert!(!stderr.contains(unavailable), "{output:?}");
+        }
+        let issued = episode.intent();
+        assert_eq!(request, current_hsa_stop_request(&issued));
+        assert_eq!(issued["state"]["kind"], "Issued");
+        assert_eq!(
+            episode.fixture.load_hsa_authority(&episode.session),
+            episode.active
+        );
 
-    write_orchestration_session(
-        &fixture,
-        "codex",
-        orchestration_session_id,
-        Some(participant_id),
-        "active",
-        None,
-        None,
-        ts,
-    );
-    write_runtime_participant(
-        &fixture,
-        participant_id,
-        "codex",
-        orchestration_session_id,
-        "running",
-        true,
-        Some("uaa-public-stop-timeout-distinction"),
-        None,
-        ts,
-    );
+        episode
+            .restore_endpoint()
+            .expect("restore the exact Stop owner");
+        let retry =
+            episode
+                .fixture
+                .run(&["agent", "stop", "--session", &episode.session, "--json"]);
+        assert!(
+            retry.status.success(),
+            "restore and close the held Turn: {retry:?}"
+        );
+        assert_eq!(
+            current_hsa_stop_request(&episode.assert_terminal()),
+            request
+        );
+        episode.reap_turn();
+        episode.explicit_cleanup_complete = true;
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let fixture = AgentControlFixture::new();
+        fixture.init_workspace();
+        fixture.write_runtime_inventory(false);
 
-    let transport_path = stop_transport_path(&fixture, orchestration_session_id, participant_id);
-    let stop_transport = spawn_private_stop_transport_once(&transport_path, "accepted");
+        let orchestration_session_id = "sess_public_stop_timeout_distinction";
+        let participant_id = "ash_public_stop_timeout_distinction";
+        let ts = "2026-07-03T00:00:00Z";
 
-    let stop_output = fixture.run(&[
-        "agent",
-        "stop",
-        "--session",
-        orchestration_session_id,
-        "--json",
-    ]);
-    stop_transport
-        .join()
-        .expect("join timeout-distinction stop transport fixture");
+        write_orchestration_session(
+            &fixture,
+            "codex",
+            orchestration_session_id,
+            Some(participant_id),
+            "active",
+            None,
+            None,
+            ts,
+        );
+        write_runtime_participant(
+            &fixture,
+            participant_id,
+            "codex",
+            orchestration_session_id,
+            "running",
+            true,
+            Some("uaa-public-stop-timeout-distinction"),
+            None,
+            ts,
+        );
 
-    assert_eq!(
-        stop_output.status.code(),
-        Some(2),
-        "public stop must fail closed when delivery succeeds but same-episode terminal proof never arrives: {stop_output:?}"
-    );
-    let stop_stderr = stderr_text(&stop_output);
-    assert!(
-        stop_stderr.contains(
-            format!(
-                "owner_unreachable: recovery_failed: timed out waiting for orchestration session {} to reach a terminal state",
-                orchestration_session_id
-            )
-            .as_str()
-        ),
-        "public stop timeout failures must preserve the recovery-failed wording floor: {stop_output:?}"
-    );
-    assert!(
-        !stop_stderr.contains("failed to connect to private stop transport"),
-        "public stop timeout failures must stay textually distinct from missing transport: {stop_output:?}"
-    );
-    assert!(
-        !stop_stderr.contains("caller_not_authoritative"),
-        "public stop timeout failures must stay textually distinct from stale-authority rejections: {stop_output:?}"
-    );
+        let transport_path =
+            stop_transport_path(&fixture, orchestration_session_id, participant_id);
+        let stop_transport = spawn_private_stop_transport_once(&transport_path, "accepted");
 
-    let persisted_session = fixture.load_orchestration_session(orchestration_session_id);
-    assert_eq!(
-        persisted_session.get("state").and_then(Value::as_str),
-        Some("active"),
-        "timeout-distinction stop fixture must not fabricate terminal session state"
-    );
+        let stop_output = fixture.run(&[
+            "agent",
+            "stop",
+            "--session",
+            orchestration_session_id,
+            "--json",
+        ]);
+        stop_transport
+            .join()
+            .expect("join timeout-distinction stop transport fixture");
+
+        assert_eq!(
+            stop_output.status.code(),
+            Some(2),
+            "public stop must fail closed when delivery succeeds but same-episode terminal proof never arrives: {stop_output:?}"
+        );
+        let stop_stderr = stderr_text(&stop_output);
+        assert!(
+            stop_stderr.contains(
+                format!(
+                    "owner_unreachable: recovery_failed: timed out waiting for orchestration session {} to reach a terminal state",
+                    orchestration_session_id
+                )
+                .as_str()
+            ),
+            "public stop timeout failures must preserve the recovery-failed wording floor: {stop_output:?}"
+        );
+        assert!(
+            !stop_stderr.contains("failed to connect to private stop transport"),
+            "public stop timeout failures must stay textually distinct from missing transport: {stop_output:?}"
+        );
+        assert!(
+            !stop_stderr.contains("caller_not_authoritative"),
+            "public stop timeout failures must stay textually distinct from stale-authority rejections: {stop_output:?}"
+        );
+
+        let persisted_session = fixture.load_orchestration_session(orchestration_session_id);
+        assert_eq!(
+            persisted_session.get("state").and_then(Value::as_str),
+            Some("active"),
+            "timeout-distinction stop fixture must not fabricate terminal session state"
+        );
+    }
 }
