@@ -1,0 +1,16 @@
+{
+  "candidate": "540938d9f439ce508624f42f986bded23a8127c0",
+  "targets": {
+    "PASS": 172,
+    "FAIL": 10,
+    "TIMEOUT": 1
+  },
+  "cases": {
+    "OK": 3652,
+    "FAILED": 115,
+    "IGNORED": 65,
+    "BENCH": 16,
+    "UNREACHED": 1063
+  },
+  "gate_test_exit": 101
+}

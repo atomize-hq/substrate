@@ -1,0 +1,25 @@
+{
+  "candidate": "540938d9f439ce508624f42f986bded23a8127c0",
+  "targets": 183,
+  "cases": {
+    "PASS": 4811,
+    "IGNORED": 81,
+    "BENCH": 16,
+    "DEFERRED": 3
+  },
+  "profiles": {
+    "ordinary": 4692,
+    "auth": 84,
+    "ignored": 81,
+    "device": 5,
+    "benchmark": 16,
+    "publisher": 4,
+    "mapped": 24,
+    "deferred": 3,
+    "system": 1,
+    "native": 1
+  },
+  "ordinary_cargo_exit": 0,
+  "problems": [],
+  "test_gate_exit": 0
+}

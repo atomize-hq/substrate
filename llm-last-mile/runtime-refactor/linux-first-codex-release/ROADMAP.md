@@ -2,7 +2,7 @@
 
 **Kind:** packet-plan
 **Stable ID:** `linux-first-codex-release-roadmap`
-**Status:** derived successor plan, 2026-11-05; all release phases pending future admission.
+**Status:** derived successor plan, 2026-11-05. L1 verified 2026-11-27. Preview qualification remains open.
 **Canonical for:** phase order, bounded task fences, proof ledger and handoff derived from [DECISION](DECISION.md). Product/security semantics remain with existing owners. This plan creates no effects or completed gate.
 
 ## Phases and exits
@@ -14,6 +14,8 @@ Order is practical scheduling. A hard dependency must name the obligation and ob
 `LF-L0` binds exact W/branch/HEAD/status, this decision/roadmap and valid M1/support evidence; maps every old obligation below; selects one exact Linux/systemd target and measures a fitting private resource plan. Current evidenced candidate is x86_64 Manjaro/Arch-family rolling/systemd; selecting it is routine engineering, claiming another distribution requires its own proof. Exit: named fresh top-level task contracts with exact source/check/effect/endpoint fences, actual capacity/free floor, host windows, native owner/worker settings, two-way transport/resumption and exact R access. No runtime effects follow merely from this document.
 
 ### L1 — ordinary Linux developer checks and refusal gate
+
+**PASS on `540938d9f` (2026-11-27).** The verified Linux configuration passed all 4,811 ordinary cases across 183 targets and all four required refusal checks. The earlier unseparated exit `101` and three approved protected deferrals are recorded in the [L1 closeout evidence](../evidence/l1-540938d9f/README.md).
 
 `LF-L1` obtains a **current whole-developer-gate baseline** on the exact candidate and freezes the [complete coverage map](#complete-developer-coverage-map). Diagnose/classify every ordinary failure and unreached stage; retain configuration/default/Workspace/catalog, SDK and all intended assertions. Exit: **every ordinary Linux build/lint/test obligation passes**, and the documented standard Linux preflight/release configuration is green after legitimate explicit separation of accepted protected-positive obligations. Individually evidence genuine platform exclusions and exact protected-positive DEFERRED entries. Retain required unsupported-E3 refusal checks and actual unseparated canonical FAIL results. Keeping the expected developer command red and renaming a passing subset “Linux green” cannot close L1. A selected passing subset cannot close L1. No skip, rename, weakening or deletion to manufacture green; a Linux compilation failure is not platform-inapplicable merely because its filename names macOS. Necessary cfg/build/fixture repairs require bounded actual admission, not macOS parity or protected implementation.
 
@@ -37,7 +39,7 @@ Build a complete clause matrix for B3.2/B4 advertised messaging/lifecycle/park/r
 
 ## Complete developer coverage map
 
-`LFG-DEV` is **OPEN**, not a current passing inventory. [Makefile](../../../Makefile) lines 54–66 (baseline SHA-256 `ed856bec60ed54072e8cef5ba4990686b3a7cad930e3e93a4fcb10e19d1cd6bc`) supplies the complete command population:
+`LFG-DEV` is **PASS** for the [verified configuration at `540938d9f`](../evidence/l1-540938d9f/README.md). [Makefile](../../../Makefile) lines 54–66 (baseline SHA-256 `ed856bec60ed54072e8cef5ba4990686b3a7cad930e3e93a4fcb10e19d1cd6bc`) supplies the complete command population:
 
 | Canonical entry | Required stages/population |
 | --- | --- |
@@ -56,7 +58,7 @@ Every row records: stable clause ID; controlling existing requirement/owner and 
 
 | Stable clause group | Existing requirement / retained proof | Current required gap / exit owner |
 | --- | --- | --- |
-| `LFG-DEV` | Complete developer population above; M1 scoped fmt/lint/release/service proof only | L1 current whole baseline and every ordinary obligation + green standard configuration; R15 historical FAIL retained |
+| `LFG-DEV` | [Complete developer-gate evidence](../evidence/l1-540938d9f/README.md) for `540938d9f` | L1 PASS for the verified Linux configuration. The earlier unseparated aggregate remains FAIL. |
 | `LFG-INSTALL` | Installer source work in M1; historical normal install HTTP500 | L2 actual normal release-profile installation/Codex provisioning/artifact/readiness/usable World/restoration |
 | `LFG-PRODUCT` | [Baseline smoke S1–S5](../evidence/baseline-behaviors-and-smoke-scenarios.md), [ledger](../evidence/canonical-issue-ledger.md), policy/auth/security owners; M1 ordinary source | L3 complete applicable ordinary shell/shim/World/policy/config/trace clauses with installed proof; no full RG-UAA/CONFIG/OBS or D2/D3 promotion |
 | `LFG-CATALOG` | Implemented bounded importer/cache; selection remains configured | L3 actual installed bounded refresh/coherent publication/invalid/last-valid/offline/freshness/unchanged selection |
@@ -79,7 +81,7 @@ Original [checkpoint clauses](../slices/tasks/ongoing-work-completion-checkpoint
 | 5 — genuine Workspace/PF | R09/R10/R17 | M1 source five-population proof accepted; installed PF L3 still required |
 | 6 — protected E3 composition | R11/R12/R13/R18 | DEFERRED for preview only; exact assertions/security/refusals preserved, larger obligation owed |
 | 7 — B3.2/B4/E2-RM closure | R14 | Reuse completed E2-RM work and B2.2 historical acceptance with their recorded proof/closure limits; do not reopen them. Mandatory current B3.2/B4 complete clause map/proof L3; original B3.2/B4 terminal paperwork unresolved, no endless recovery predecessor or false closure |
-| 8 — source/install/P1/protected/provider | R15/R16/R17/R18/R19 | M1 source published/support resolved; L1–L5 ordinary integrated/install/catalog/PF/provider/authorized-publication axes remain. Protected part R18 DEFERRED |
+| 8 — source/install/P1/protected/provider | R15/R16/R17/R18/R19 | M1 source published/support resolved; L1 ordinary developer gate verified at `540938d9f`. Current-candidate L2–L5 qualification remains open. Protected part R18 DEFERRED |
 | 9 — ledger/report/STOP | R20 | L5 scoped preview report/STOP; never original all-nine completion |
 | Admission / continuation | R01 | Fresh L0 binding replaces old owner/HOLD/dirty-three instructions only for this preview |
 

@@ -7,13 +7,13 @@
 <!-- linux-preview-overlay:A16:start -->
 ## Linux preview applicability (2026-11-05)
 
-**Refresh: 2026-11-05.** Preparation started clean at `23771505e781fe8e2702863267a23719562df9cf`, branch `feat/runtime-refactor-e3-f-retained-codex-implementation`, in the exact W named by [preview decision](../linux-first-codex-release/DECISION.md). Current work is documentation preparation; future L0–L5 require actual admission under [successor roadmap](../linux-first-codex-release/ROADMAP.md). The older refresh and component/current-status rows below are dated historical snapshots, not dispatch instructions.
+**Refresh: 2026-11-05.** Preparation started clean at `23771505e781fe8e2702863267a23719562df9cf`, branch `feat/runtime-refactor-e3-f-retained-codex-implementation`, in the exact W named by [preview decision](../linux-first-codex-release/DECISION.md). The November 5 preparation was documentation-only. The [successor roadmap](../linux-first-codex-release/ROADMAP.md) records the verified L1 result and the remaining qualification phases. The older refresh and component/current-status rows below are dated historical snapshots, not dispatch instructions.
 
 | Current axis | Status / canonical pointer |
 | --- | --- |
 | M1 integrated source / publication | Accepted/published `91cd0f53`, tested original-map `46055570…`; [accepted M1 source record](../milestones/milestone-1-source-completion-2026-11-05.md) and [M1 source/proof manifest](../milestones/milestone-1-source-manifest-2026-11-05.json) |
 | Retained support / former dirty-three | Committed/pushed tests `a0a8decb7`, provenance `23771505`; [committed retained-support review](../milestones/retained-test-support-review-2026-11-05.md); historical M1 exclusions remain exact |
-| Ordinary Linux developer gate | OPEN; historical R15 aggregate FAIL, 59 older failing targets/suites not 59 current bugs; every ordinary obligation and green standard configuration required by [complete L1 developer coverage](../linux-first-codex-release/ROADMAP.md#complete-developer-coverage-map) |
+| Ordinary Linux developer gate | PASS at `540938d9f` on 2026-11-27. The [L1 closeout evidence](../evidence/l1-540938d9f/README.md) records the complete verified run and the earlier unseparated failure. |
 | Source installer / installed product/catalog/PF/controls | Current candidate UNQUALIFIED; historical `eee66706…` HTTP500 remains failed, not a current diagnosis; [successor roadmap](../linux-first-codex-release/ROADMAP.md) L2/L3 |
 | Live provider/model | OPEN; M1 controlled native harnesses had zero provider requests; separately released bounded actual-account L4 |
 | Protected E3 | A–E preserved; E3-F/R11–R13/R18/F1–F14 DEFERRED, unaccepted/unclosed; [E3 owner](../slices/e3-agent-config-projection-and-gateway-adoption.md) |
