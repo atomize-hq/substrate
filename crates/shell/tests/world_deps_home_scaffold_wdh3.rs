@@ -6,13 +6,9 @@ use support::substrate_shell_driver;
 
 use assert_cmd::prelude::*;
 use std::fs;
-#[cfg(target_os = "linux")]
-use std::io::Write as _;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::process::Command;
-#[cfg(target_os = "linux")]
-use std::process::{Output, Stdio};
 use tempfile::{Builder, TempDir};
 use transport_api_types::{InstallBootstrapContextCarrierV1, InstallBootstrapContextV1};
 
@@ -116,41 +112,6 @@ fn assert_is_file(path: &Path) {
         "expected file at {}, but it was missing or not a file",
         path.display()
     );
-}
-
-#[cfg(target_os = "linux")]
-fn lima_private_home_fallback() -> String {
-    let script = fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/mac/lima-warm.sh"),
-    )
-    .expect("read Lima provisioner");
-    let marker = "python3 - \"${SUBSTRATE_GUEST_HOME}\" <<'PY'\n";
-    let (_, after_marker) = script
-        .split_once(marker)
-        .expect("find embedded Lima private-home provisioner");
-    let (program, _) = after_marker
-        .split_once("\nPY\nEOF")
-        .expect("find end of embedded Lima private-home provisioner");
-    program.to_string()
-}
-
-#[cfg(target_os = "linux")]
-fn run_lima_private_home_fallback(program: &str, target: &Path) -> Output {
-    let mut child = Command::new("python3")
-        .arg("-")
-        .arg(target)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("start embedded Lima private-home provisioner");
-    child
-        .stdin
-        .take()
-        .expect("open provisioner stdin")
-        .write_all(program.as_bytes())
-        .expect("write provisioner program");
-    child.wait_with_output().expect("wait for provisioner")
 }
 
 #[test]
@@ -283,99 +244,108 @@ fn test_bootstrap_creation_is_exact_0700_across_umasks() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn test_lima_fallback_creation_and_idempotence() {
-    let program = lima_private_home_fallback();
-    let tmp = private_temp_dir("substrate-lima-home-");
-    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    let target = tmp.path().join("home");
+fn test_linux_install_bootstrap_creates_private_home_idempotently() {
+    let tmp = private_temp_dir("substrate-home-idempotence-");
+    let target = tmp.path().join(".substrate");
 
-    assert!(run_lima_private_home_fallback(&program, &target)
-        .status
-        .success());
-    assert!(run_lima_private_home_fallback(&program, &target)
-        .status
-        .success());
-    let metadata = fs::symlink_metadata(&target).unwrap();
-    assert_eq!(metadata.mode() & 0o7777, 0o700);
-    assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
+    install_bootstrap_driver(tmp.path(), &target)
+        .assert()
+        .success();
+    let created = fs::symlink_metadata(&target).expect("stat created private home");
+    assert_eq!(created.mode() & 0o7777, 0o700);
+    assert_eq!(created.uid(), unsafe { libc::geteuid() });
+
+    install_bootstrap_driver(tmp.path(), &target)
+        .assert()
+        .success();
+    let reopened = fs::symlink_metadata(&target).expect("stat reopened private home");
+    assert_eq!(reopened.ino(), created.ino());
+    assert_eq!(reopened.dev(), created.dev());
+    assert_eq!(reopened.mode(), created.mode());
+    assert_eq!(reopened.uid(), created.uid());
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-fn test_lima_fallback_rejects_invalid_existing_home_without_mutation() {
-    let program = lima_private_home_fallback();
-    let tmp = private_temp_dir("substrate-lima-invalid-");
-    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    let target = tmp.path().join("home");
-    fs::create_dir(&target).unwrap();
-    fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+fn test_linux_install_bootstrap_preserves_invalid_existing_home() {
+    let tmp = private_temp_dir("substrate-home-invalid-");
+    let target = tmp.path().join(".substrate");
+    fs::create_dir(&target).expect("create invalid private home");
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o755))
+        .expect("set invalid private home mode");
+    let before = fs::symlink_metadata(&target).expect("stat invalid private home");
 
-    let output = run_lima_private_home_fallback(&program, &target);
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("wrong-mode"));
+    install_bootstrap_driver(tmp.path(), &target)
+        .assert()
+        .code(5)
+        .stderr(predicates::str::contains("wrong-mode"));
+    let after = fs::symlink_metadata(&target).expect("stat preserved invalid private home");
+    assert_eq!(after.ino(), before.ino());
+    assert_eq!(after.mode() & 0o7777, 0o755);
     assert_eq!(
-        fs::symlink_metadata(&target).unwrap().mode() & 0o7777,
-        0o755
+        fs::read_dir(&target)
+            .expect("inspect preserved home")
+            .count(),
+        0
     );
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-fn test_lima_fallback_rejects_unsafe_parent_without_creation() {
-    let program = lima_private_home_fallback();
-    let tmp = private_temp_dir("substrate-lima-parent-");
-    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o770)).unwrap();
-    let target = tmp.path().join("home");
+fn test_linux_install_bootstrap_rejects_unsafe_parent_without_creation() {
+    let tmp = private_temp_dir("substrate-home-unsafe-parent-");
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o770))
+        .expect("set unsafe parent mode");
+    let target = tmp.path().join(".substrate");
 
-    let output = run_lima_private_home_fallback(&program, &target);
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("unsafe"));
+    install_bootstrap_driver(tmp.path(), &target)
+        .assert()
+        .code(5)
+        .stderr(predicates::str::contains("wrong-mode"));
     assert!(!target.exists());
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-fn test_lima_fallback_accepts_non_grant_parent_acl() {
-    let program = lima_private_home_fallback();
-    let tmp = private_temp_dir("substrate-lima-parent-acl-");
-    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+fn test_linux_install_bootstrap_accepts_non_grant_parent_acl() {
+    let tmp = private_temp_dir("substrate-home-parent-acl-");
     let foreign_uid = unsafe { libc::geteuid() }.saturating_add(1);
     Command::new("setfacl")
         .args(["-m", &format!("u:{foreign_uid}:---")])
         .arg(tmp.path())
         .assert()
         .success();
-    let target = tmp.path().join("home");
+    let target = tmp.path().join(".substrate");
 
-    let output = run_lima_private_home_fallback(&program, &target);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    install_bootstrap_driver(tmp.path(), &target)
+        .assert()
+        .success();
     assert_eq!(
-        fs::symlink_metadata(&target).unwrap().mode() & 0o7777,
+        fs::symlink_metadata(&target)
+            .expect("stat private home")
+            .mode()
+            & 0o7777,
         0o700
     );
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-fn test_lima_fallback_rejects_parent_acl_grant() {
-    let program = lima_private_home_fallback();
-    let tmp = private_temp_dir("substrate-lima-parent-acl-grant-");
-    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+fn test_linux_install_bootstrap_rejects_parent_acl_write_grant() {
+    let tmp = private_temp_dir("substrate-home-parent-acl-grant-");
     let foreign_uid = unsafe { libc::geteuid() }.saturating_add(1);
+    // The Linux ancestor contract denies effective write authority, including write-only ACLs.
     Command::new("setfacl")
-        .args(["-m", &format!("u:{foreign_uid}:--x")])
+        .args(["-m", &format!("u:{foreign_uid}:-w-")])
         .arg(tmp.path())
         .assert()
         .success();
-    let target = tmp.path().join("home");
+    let target = tmp.path().join(".substrate");
 
-    let output = run_lima_private_home_fallback(&program, &target);
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("foreign-acl"));
+    install_bootstrap_driver(tmp.path(), &target)
+        .assert()
+        .code(5)
+        .stderr(predicates::str::contains("foreign-acl"));
     assert!(!target.exists());
 }
 
