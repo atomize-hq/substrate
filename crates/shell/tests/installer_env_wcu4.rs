@@ -48,17 +48,23 @@ fn installer_scripts_do_not_export_substrate_override_by_default() {
 
 #[test]
 fn installer_scripts_export_substrate_home_for_runtime_state() {
-    let release_windows_installer = read_repo_file("scripts/windows/install-substrate.ps1");
-    assert!(
-        release_windows_installer.contains("`$env:SUBSTRATE_HOME = `$substrateRoot"),
-        "windows release installer profile must export SUBSTRATE_HOME so runtime state follows the install prefix"
-    );
-
-    let dev_windows_installer = read_repo_file("scripts/windows/dev-install-substrate.ps1");
-    assert!(
-        dev_windows_installer.contains("`$env:SUBSTRATE_HOME = '$Prefix'"),
-        "windows dev installer profile must export SUBSTRATE_HOME so runtime state follows the install prefix"
-    );
+    for path in [
+        "scripts/windows/install-substrate.ps1",
+        "scripts/windows/dev-install-substrate.ps1",
+    ] {
+        let installer = read_repo_file(path);
+        assert!(
+            installer.contains(
+                r#"$prefixLiteral = $InstallContext.SelectedHostPrefix.Replace("'", "''")"#
+            ),
+            "{path} must escape the selected install prefix for the generated profile"
+        );
+        assert!(
+            installer.contains("`$env:SUBSTRATE_HOME = '$prefixLiteral'")
+                && installer.contains("`$env:SUBSTRATE_ROOT = '$prefixLiteral'"),
+            "{path} must project the selected prefix as both SUBSTRATE_HOME and SUBSTRATE_ROOT"
+        );
+    }
 
     let unix_installer = read_repo_file("scripts/substrate/install-substrate.sh");
     assert!(
