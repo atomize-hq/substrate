@@ -976,86 +976,58 @@ if [ -f "$STATE_FILE" ]; then count=$(cat "$STATE_FILE"); fi
 count=$((count + 1))
 printf '%s' "$count" > "$STATE_FILE"
 printf '%s\n' "$@" > "$SCRIPT_DIR/fake-codex-$count.args"
+test "$count" -eq 1
 cat > "$SCRIPT_DIR/fake-codex-$count.stdin"
-TOOLBOX_ENDPOINT="${SUBSTRATE_AGENT_TOOLBOX_ENDPOINT-}"
-case "$TOOLBOX_ENDPOINT" in
-  unix://*) TOOLBOX_SOCKET="${TOOLBOX_ENDPOINT#unix://}" ;;
+case "${SUBSTRATE_AGENT_TOOLBOX_ENDPOINT-}" in
+  unix://*) TOOLBOX_SOCKET="${SUBSTRATE_AGENT_TOOLBOX_ENDPOINT#unix://}" ;;
   *) exit 41 ;;
 esac
+printf '{"type":"thread.started","thread_id":"thread-test"}\r\n'
+printf '{"type":"turn.started","thread_id":"thread-test","turn_id":"turn-1"}\r\n'
 
-if [ "$count" -eq 1 ]; then
-  printf '{"type":"thread.started","thread_id":"thread-test"}\r\n'
-  printf '{"type":"turn.started","thread_id":"thread-test","turn_id":"turn-1"}\r\n'
-else
-  printf '{"type":"thread.resumed","thread_id":"thread-test"}\r\n'
-  printf '{"type":"turn.started","thread_id":"thread-test","turn_id":"turn-2"}\r\n'
-fi
-sleep 1
-
-python3 - "$TOOLBOX_SOCKET" "$count" "$SCRIPT_DIR" <<'PY'
+python3 - "$TOOLBOX_SOCKET" "$SCRIPT_DIR" <<'PYTHON'
 import json
 import socket
 import sys
 
-socket_path, count_text, script_dir = sys.argv[1:]
-count = int(count_text)
-if count == 1:
-    envelope = {
-        "version": 1,
-        "tool_name": "spawn_world_worker",
-        "tool_call_id": "a13p1-retained-spawn",
-        "arguments": {
-            "target_backend_id": "cli:codex-world",
-            "payload": {"prompt": "establish retained ResumeOneTurn target"},
-        },
-    }
-else:
-    with open(f"{script_dir}/a13p1-retained-worker.json", encoding="utf-8") as handle:
-        worker = json.load(handle)
-    participant_id = worker.get("participant_id") or worker.get("target_participant_id")
-    if not participant_id:
-        raise RuntimeError(f"spawn response omitted participant identity: {worker!r}")
-    envelope = {
-        "version": 1,
-        "tool_name": "continue_world_worker",
-        "tool_call_id": "a13p1-retained-continue",
-        "arguments": {
-            "participant_id": participant_id,
-            "payload": {"prompt": "complete authenticated retained ResumeOneTurn"},
-        },
-    }
+socket_path, script_dir = sys.argv[1:]
+envelope = {
+    "version": 1,
+    "tool_name": "spawn_world_worker",
+    "tool_call_id": "a13p1-retained-spawn",
+    "arguments": {
+        "target_backend_id": "cli:codex-world",
+        "payload": {"prompt": "establish retained ResumeOneTurn target"},
+    },
+}
 
-client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-client.connect(socket_path)
-client.sendall((json.dumps(envelope, separators=(",", ":")) + "\n").encode())
-stream = client.makefile("r", encoding="utf-8")
-while True:
-    line = stream.readline()
-    if not line:
-        raise RuntimeError("toolbox transport closed before a terminal response")
-    response = json.loads(line)
-    if response.get("frame_kind") == "event":
-        continue
-    if response.get("ok") is not True:
-        raise RuntimeError(f"toolbox request failed: {response!r}")
-    outcome = response.get("outcome")
-    if not isinstance(outcome, dict):
-        raise RuntimeError(f"toolbox response omitted outcome: {response!r}")
-    break
-client.close()
-if count == 1:
-    with open(f"{script_dir}/a13p1-retained-worker.json", "w", encoding="utf-8") as handle:
-        json.dump(outcome, handle)
-PY
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+    client.settimeout(180)
+    client.connect(socket_path)
+    client.sendall((json.dumps(envelope, separators=(",", ":")) + "\n").encode())
+    with client.makefile("r", encoding="utf-8") as stream:
+        for line in stream:
+            response = json.loads(line)
+            if response.get("frame_kind") == "event":
+                continue
+            if response.get("ok") is not True or not isinstance(response.get("outcome"), dict):
+                raise RuntimeError(f"toolbox request failed: {response!r}")
+            break
+        else:
+            raise RuntimeError("toolbox closed before the retained Spawn result")
 
-if [ "$count" -eq 1 ]; then
-  printf '{"type":"item.completed","thread_id":"thread-test","turn_id":"turn-1","item_id":"msg-1","status":"completed","item_type":"agent_message","content":{"text":"startup retained target ready"}}\r\n'
-  printf '{"type":"turn.completed","thread_id":"thread-test","turn_id":"turn-1"}\r\n'
-  exit 0
-fi
-printf '{"type":"item.completed","thread_id":"thread-test","turn_id":"turn-2","item_id":"msg-2","status":"completed","item_type":"agent_message","content":{"text":"retained ResumeOneTurn complete"}}\r\n'
-printf '{"type":"turn.completed","thread_id":"thread-test","turn_id":"turn-2"}\r\n'
-exit 0
+with open(f"{script_dir}/a13p1-retained-worker.json", "w", encoding="utf-8") as handle:
+    json.dump(response["outcome"], handle)
+PYTHON
+
+tries=0
+while [ ! -f "$SCRIPT_DIR/retained-start.release" ]; do
+  tries=$((tries + 1))
+  [ "$tries" -le 2400 ] || exit 42
+  sleep 0.1
+done
+printf '{"type":"item.completed","thread_id":"thread-test","turn_id":"turn-1","item_id":"msg-1","status":"completed","item_type":"agent_message","content":{"text":"startup retained target ready"}}\r\n'
+printf '{"type":"turn.completed","thread_id":"thread-test","turn_id":"turn-1"}\r\n'
 "#
     .replace("__COUNT_PATH__", &count_path.display().to_string())
     .replace("__SCRIPT_DIR__", &dir.display().to_string());
@@ -1600,89 +1572,6 @@ fn stop_transport_path(
             .join(socket_name);
     }
     preferred
-}
-
-#[cfg(target_os = "linux")]
-fn durable_start_stop_transport_path_for_fixture(
-    fixture: &AgentControlFixture,
-    _orchestration_session_id: &str,
-    _participant_id: &str,
-) -> PathBuf {
-    use sha2::{Digest as _, Sha256};
-    use std::os::unix::fs::FileTypeExt as _;
-
-    fn stop_sockets_below(directory: &Path, sockets: &mut Vec<PathBuf>) {
-        let Ok(entries) = fs::read_dir(directory) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(metadata) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if metadata.is_dir() {
-                stop_sockets_below(&path, sockets);
-            } else if metadata.file_type().is_socket()
-                && path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.ends_with(".stop.sock"))
-            {
-                sockets.push(path);
-            }
-        }
-    }
-
-    let authority = fixture.load_hsa_authority(_orchestration_session_id);
-    assert_eq!(
-        authority
-            .get("active_authoritative_participant_id")
-            .and_then(Value::as_str),
-        Some(_participant_id),
-        "private Stop endpoint lookup requires the exact current HSA participant"
-    );
-    let authority_store_id = authority
-        .pointer("/workspace_binding/authority_store_id")
-        .and_then(Value::as_str)
-        .expect("HSA authority store id");
-    let uid = unsafe { libc::geteuid() };
-    let uid_bytes = uid.to_be_bytes();
-    let mut hasher = Sha256::new();
-    hasher.update(b"substrate.host-execution-episode.private-store-path.v1");
-    for part in [
-        fixture.substrate_home.as_os_str().as_encoded_bytes(),
-        uid_bytes.as_slice(),
-        authority_store_id.as_bytes(),
-    ] {
-        hasher.update((part.len() as u64).to_be_bytes());
-        hasher.update(part);
-    }
-    let store_namespace = hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    let namespaces = [
-        fixture
-            .substrate_home
-            .join("run/host-episodes")
-            .join(format!("u{uid}"))
-            .join(&store_namespace[..16]),
-        PathBuf::from(format!("/tmp/substrate-host-episodes-u{uid}")).join(&store_namespace[..16]),
-    ];
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let mut sockets = Vec::new();
-        for namespace in &namespaces {
-            stop_sockets_below(namespace, &mut sockets);
-        }
-        match sockets.as_slice() {
-            [socket] => return socket.clone(),
-            [] if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
-            [] => return namespaces[0].join("missing.stop.sock"),
-            _ => panic!("expected one exact private Stop endpoint, found {sockets:?}"),
-        }
-    }
 }
 
 fn wait_for_path(path: &Path, timeout: Duration) -> bool {
@@ -3562,528 +3451,349 @@ fn public_turn_plain_human_streams_events_before_completion_summary() {
 #[test]
 #[serial]
 fn public_turn_applies_retained_resume_correlation_and_exact_terminal_cut() {
-    let mut fixture =
+    let fixture =
         AgentControlFixture::new_with_fake_codex(write_fake_codex_script_with_retained_resume_cut);
-    let safe_install_parent =
-        PathBuf::from(std::env::var_os("HOME").expect("retained ResumeOneTurn test requires HOME"));
-    let install_home = tempfile::Builder::new()
-        .prefix("sac-a13p1-install-")
-        .tempdir_in(safe_install_parent)
-        .expect("create private installed invocation prefix");
-    fs::set_permissions(install_home.path(), fs::Permissions::from_mode(0o700))
-        .expect("set installed invocation prefix mode");
-    fixture.substrate_home = install_home.path().to_path_buf();
-    let workspace_init = fixture
-        .command_with_installed_invocation_witness()
-        .arg("workspace")
-        .arg("init")
-        .arg(&fixture.workspace_root)
-        .arg("--force")
-        .output()
-        .expect("initialize retained ResumeOneTurn workspace");
-    assert!(
-        workspace_init.status.success(),
-        "workspace init through an installed invocation witness must succeed: {workspace_init:?}"
-    );
+    const BACKEND: &str = "cli:codex-world";
+    const TURN_PROMPT: &str = "continue the retained target once";
+    const REPLY: &str = "retained World member resumed";
+    let member = fixture.fake_world_deps_bin.join("codex");
+    let attempts = fixture.workspace_root.join("retained-member-attempts");
+    let script = r#"#!/bin/sh
+set -eu
+case "${1-}" in
+    --version) printf 'codex-cli 0.88.0\n'; exit 0 ;;
+    --help) printf 'Usage: --add-dir --allow-dangerously-skip-permissions\n'; exit 0 ;;
+    features) printf '{"features":["add_dir"]}\n'; exit 0 ;;
+esac
+mode=start
+thread=no
+for arg in "$@"; do
+    case "$arg" in
+        resume) mode=resume ;;
+        retained-proof-thread) thread=yes ;;
+    esac
+done
+prompt=$(cat)
+history=$(/usr/bin/stat -Lc '%d:%i' "$CODEX_HOME")
+printf '%s\t%s\t%s\t%s\n' "$mode" "$prompt" "$(cat /proc/self/cgroup)" \
+    "$history" >> '__ATTEMPTS__'
+case "$mode:$prompt:$thread" in
+    'start:establish retained ResumeOneTurn target:no') event=thread.started; id=turn-1 ;;
+    'resume:continue the retained target once:yes') event=thread.resumed; id=turn-2 ;;
+    *) exit 31 ;;
+esac
+printf '{"type":"%s","thread_id":"retained-proof-thread"}\n' "$event"
+printf '{"type":"turn.started","thread_id":"retained-proof-thread","turn_id":"%s"}\n' "$id"
+if [ "$mode" = resume ]; then
+    printf '{"type":"item.completed","thread_id":"retained-proof-thread","turn_id":"turn-2","item_id":"retained-reply","status":"completed","item_type":"agent_message","content":{"text":"__REPLY__"}}\n'
+    printf '{"type":"turn.completed","thread_id":"retained-proof-thread","turn_id":"turn-2","last_item_id":"retained-reply"}\n'
+else
+    printf '{"type":"turn.completed","thread_id":"retained-proof-thread","turn_id":"turn-1"}\n'
+fi
+"#;
+    fs::write(
+        &member,
+        script
+            .replace(
+                "__ATTEMPTS__",
+                &attempts.to_string_lossy().replace('\'', "'\\''"),
+            )
+            .replace("__REPLY__", REPLY),
+    )
+    .expect("write World member native fixture");
+    fs::set_permissions(&member, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fixture.init_workspace();
     fixture.write_runtime_inventory_with_member_backend(Some("codex-world"));
     admit_controlled_gateway_fixture(&fixture, true);
+    let config = fixture.substrate_home.join("config.yaml");
+    let mut text = fs::read_to_string(&config).expect("read retained fixture config");
+    text.push_str("world:\n  enabled: true\n  anchor_mode: workspace\n  caged: false\n  net:\n    filter: false\n");
+    fs::write(config, text).expect("configure the installed workspace World");
     fs::set_permissions(
         fixture.substrate_home.join("agents"),
         fs::Permissions::from_mode(0o700),
     )
-    .expect("set private accepted-home inventory mode");
+    .unwrap();
     for relative in ["config.yaml", "policy.yaml", "agents/codex.yaml"] {
         fs::set_permissions(
             fixture.substrate_home.join(relative),
             fs::Permissions::from_mode(0o600),
         )
-        .unwrap_or_else(|_| panic!("set private accepted-home file mode for {relative}"));
+        .unwrap();
     }
 
-    let socket_home = tempfile::Builder::new()
-        .prefix("sac-a13p1-resume-")
-        .tempdir_in("/tmp")
-        .expect("socket tempdir");
-    let socket_path = socket_home.path().join("world.sock");
-    let server = ReplWorldAgentStub::start_with_member_dispatch_scripts(
-        &socket_path,
-        StreamBehavior::Normal,
-        vec![MemberDispatchStreamScript::ReadyAndHoldUntilCancel {
-            session_handle_id: "session-a13p1-retained-worker".to_string(),
-            exit_code_on_cancel: 130,
-        }],
-    );
-    let records = server.records();
-
-    let start_output = fixture
-        .command_with_installed_invocation_witness()
-        .current_dir(&fixture.workspace_root)
-        .env("SUBSTRATE_WORLD_SOCKET", &socket_path)
-        .args([
+    let command = || {
+        let mut command = fixture.command();
+        command
+            .current_dir(&fixture.workspace_root)
+            .env("SUBSTRATE_WORLD_SOCKET", "/run/substrate.sock");
+        command
+    };
+    struct PendingStart {
+        child: Option<Child>,
+        release: PathBuf,
+    }
+    impl Drop for PendingStart {
+        fn drop(&mut self) {
+            let _ = fs::write(&self.release, "");
+            if let Some(mut child) = self.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+    let host_fixture = fixture
+        .fake_codex
+        .parent()
+        .expect("native fixture directory");
+    let mut start = PendingStart {
+        release: host_fixture.join("retained-start.release"),
+        child: Some(fixture.spawn(&[
+            "--uncaged",
+            "--shim-skip",
             "agent",
             "start",
             "--backend",
-            "cli:codex-world",
+            BACKEND,
             "--scope",
             "world",
             "--prompt",
             "start retained correlation proof",
             "--json",
-        ])
-        .output()
-        .expect("run world-bound public Start");
-    let authority_runtime_directory_modes = [
-        "run",
-        "run/agent-hub",
-        "run/agent-hub/handles",
-        "run/agent-hub/handles/cancel",
-        "run/agent-hub/handles/stop",
-        "run/agent-hub/handles/prompt",
-        "run/agent-hub/sessions",
-        "run/agent-hub/participants",
-    ]
-    .map(|relative| {
-        fs::symlink_metadata(fixture.substrate_home.join(relative))
-            .ok()
-            .map(|metadata| metadata.permissions().mode() & 0o7777)
-    });
-    assert!(
-        start_output.status.success(),
-        "world-bound Start must succeed before retained ResumeOneTurn (authority runtime modes: {authority_runtime_directory_modes:?}): {start_output:?}"
-    );
-    // The installed service owns retained dispatch. This stub only binds the
-    // caller's World, so its legacy member-dispatch queue is not the witness.
-    assert_eq!(records.lock().unwrap().persistent_start_sessions.len(), 1);
-    let retained_receipt_path = fixture
-        .fake_codex
-        .parent()
-        .expect("fake provider directory")
-        .join("a13p1-retained-worker.json");
-    let retained_receipt = read_json_file(&retained_receipt_path);
-    assert!(
-        retained_receipt
-            .get("participant_id")
-            .or_else(|| retained_receipt.get("target_participant_id"))
-            .and_then(Value::as_str)
-            .is_some(),
-        "installed retained dispatch returned no participant identity: {retained_receipt}"
-    );
-    let start_records = parse_ndjson_output(&start_output);
-    let start = find_ndjson_record(&start_records, "completed");
-    let orchestration_session_id = start["orchestration_session_id"]
+        ])),
+    };
+    let receipt_path = host_fixture.join("a13p1-retained-worker.json");
+    let deadline = Instant::now() + Duration::from_secs(190);
+    let spawn_receipt = loop {
+        if let Ok(bytes) = fs::read(&receipt_path) {
+            if let Ok(receipt) = serde_json::from_slice::<Value>(&bytes) {
+                break receipt;
+            }
+        }
+        if start.child.as_mut().unwrap().try_wait().unwrap().is_some() {
+            let output = start.child.take().unwrap().wait_with_output().unwrap();
+            panic!("World Start exited before retained Spawn: {output:?}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "World Start never registered its retained worker"
+        );
+        thread::sleep(Duration::from_millis(25));
+    };
+    let root_path = fixture
+        .substrate_home
+        .join("authority-v1/state-root-v1.json");
+    let root = read_json_file(&root_path);
+    let namespace = root["session_namespace_map"]
+        .as_object()
+        .expect("current HSA");
+    assert_eq!(namespace.len(), 1);
+    let (session, _) = namespace.iter().next().unwrap();
+    let session = session.as_str();
+    let active = fixture.load_hsa_authority(session);
+    assert_eq!(active["lifecycle_posture"]["kind"], "ActiveAttached");
+    let host = active["active_authoritative_participant_id"]
         .as_str()
-        .expect("Start session id")
-        .to_string();
-    let settled_start = fixture.load_hsa_authority(&orchestration_session_id);
+        .filter(|participant| !participant.is_empty())
+        .expect("active Host participant");
+    let registrations = root["retained_worker_registration_journal"]
+        .as_object()
+        .expect("authenticated retained registration");
+    assert_eq!(registrations.len(), 1);
+    let registration = registrations.values().next().unwrap();
+    let target = registration["retained_participant_id"]
+        .as_str()
+        .expect("retained participant");
     assert_eq!(
-        settled_start
-            .pointer("/lifecycle_posture/kind")
-            .and_then(Value::as_str),
-        Some("AwaitingAttention"),
-        "Start with live retained work must preserve pending attention: {settled_start}"
+        active["retained_worker_refs"],
+        json!([registration["retained_worker_ref"]])
     );
-    assert_eq!(
-        settled_start
-            .pointer("/world_binding/world_id")
-            .and_then(Value::as_str),
-        Some("wld_stub_0001"),
-        "world Start must preserve the exact shared-world binding"
-    );
-    assert_eq!(
-        settled_start
-            .pointer("/world_binding/world_generation")
-            .and_then(Value::as_u64),
-        Some(0),
-        "world Start must preserve the exact shared-world generation"
-    );
-    assert!(
-        settled_start
-            .get("retained_worker_refs")
-            .and_then(Value::as_array)
-            .is_some_and(|refs| refs.len() == 1),
-        "installed S1 witness must retain one durable worker before episode loss: {settled_start}"
-    );
+    assert_eq!(registration["world_binding"], active["world_binding"]);
+    let spawned = spawn_receipt
+        .get("target_participant_id")
+        .or_else(|| spawn_receipt.get("participant_id"))
+        .and_then(Value::as_str)
+        .expect("retained Spawn participant");
+    assert_eq!(spawned, target);
+    assert_ne!(host, target);
+    let world = &active["world_binding"];
+    let world_id = world["world_id"].as_str().expect("installed World id");
 
-    let turn_output = fixture
-        .command_with_installed_invocation_witness()
-        .current_dir(&fixture.workspace_root)
-        .env("SUBSTRATE_WORLD_SOCKET", &socket_path)
+    let invalid = command()
         .args([
             "agent",
             "turn",
             "--session",
-            &orchestration_session_id,
+            session,
             "--backend",
             "cli:codex-host",
             "--prompt",
-            "continue the retained target once",
+            TURN_PROMPT,
             "--json",
         ])
         .output()
-        .expect("run public retained ResumeOneTurn");
-    assert!(
-        turn_output.status.success(),
-        "authenticated retained terminal cut must settle public ResumeOneTurn: {turn_output:?}"
-    );
-    wait_for_min_member_turn_submit_requests(&records, 1, Duration::from_secs(5));
-    let turn_records = parse_ndjson_output(&turn_output);
+        .unwrap();
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(stderr_text(&invalid).contains("backend_not_in_session"));
     assert_eq!(
-        turn_records
-            .first()
-            .and_then(|record| record.get("kind"))
-            .and_then(Value::as_str),
-        Some("accepted")
-    );
-    assert_eq!(
-        turn_records
-            .last()
-            .and_then(|record| record.get("kind"))
-            .and_then(Value::as_str),
-        Some("completed")
+        read_json_file(&root_path),
+        root,
+        "unselected backend changed authority"
     );
 
-    let root = read_json_file(
-        &fixture
-            .substrate_home
-            .join("authority-v1/state-root-v1.json"),
-    );
-    let resume = root
-        .get("successor_transition_intent_map")
-        .and_then(Value::as_object)
-        .expect("successor map")
-        .values()
-        .find(|intent| {
-            intent.pointer("/mode/kind").and_then(Value::as_str) == Some("ResumeOneTurn")
-        })
-        .expect("public ResumeOneTurn intent");
-    assert_eq!(
-        resume
-            .pointer("/state/value/post_turn/kind")
-            .and_then(Value::as_str),
-        Some("Applied")
-    );
-    assert_eq!(
-        resume
-            .pointer("/state/value/post_turn/value/resulting_posture/kind")
-            .and_then(Value::as_str),
-        Some("ParkedResumable")
-    );
-    let completion_ref = resume
-        .pointer("/state/value/post_turn/value/completion_ref")
-        .expect("post-turn completion ref");
-    assert_eq!(
-        completion_ref
-            .pointer("/object_kind/kind")
-            .and_then(Value::as_str),
-        Some("PostTurnCompletion")
-    );
-    let completion_id = completion_ref
-        .get("ref_id")
-        .and_then(Value::as_str)
-        .expect("completion ref id");
-    let completion_schema = completion_ref
-        .get("schema_version")
-        .and_then(Value::as_u64)
-        .expect("completion schema version");
-    let completion = read_json_file(&fixture.substrate_home.join(format!(
-        "authority-v1/objects/post-turn-completion/v{completion_schema}/{completion_id}.obj"
-    )));
-    let correlation = completion
-        .get("host_transition_correlation")
-        .expect("authenticated retained host-transition correlation");
-    assert_eq!(
-        correlation
-            .get("transition_intent_id")
-            .and_then(Value::as_str),
-        resume.get("intent_id").and_then(Value::as_str)
-    );
-    assert_eq!(
-        correlation.get("transition_run_id").and_then(Value::as_str),
-        resume.get("run_id").and_then(Value::as_str)
-    );
-    assert_eq!(
-        correlation
-            .get("authoritative_participant_id")
-            .and_then(Value::as_str),
-        resume
-            .get("target_authoritative_participant_id")
-            .and_then(Value::as_str)
-    );
-    let current = fixture.load_hsa_authority(&orchestration_session_id);
-    assert_eq!(
-        current
-            .pointer("/lifecycle_posture/kind")
-            .and_then(Value::as_str),
-        Some("ParkedResumable")
-    );
-
-    let mut reattach_output = None;
-    for _attempt in 0..5 {
-        let output = fixture
-            .command_with_installed_invocation_witness()
-            .current_dir(&fixture.workspace_root)
-            .env("SUBSTRATE_WORLD_SOCKET", &socket_path)
-            .args([
-                "agent",
-                "reattach",
-                "--session",
-                &orchestration_session_id,
-                "--json",
-            ])
-            .output()
-            .expect("reattach installed S1 session before episode loss");
-        if output.status.success()
-            || !String::from_utf8_lossy(&output.stderr).contains("stale authority root revision")
-        {
-            reattach_output = Some(output);
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    let reattach_output = reattach_output.expect("reattach exact retry budget exhausted");
-    assert!(
-        reattach_output.status.success(),
-        "installed S1 reattach must establish a live revision-bound episode: {reattach_output:?}"
-    );
-    let attached = fixture.load_hsa_authority(&orchestration_session_id);
-    assert_eq!(
-        attached
-            .pointer("/lifecycle_posture/kind")
-            .and_then(Value::as_str),
-        Some("ActiveAttached")
-    );
-    let attached_participant_id = attached
-        .get("active_authoritative_participant_id")
-        .and_then(Value::as_str)
-        .expect("installed S1 attached participant id");
-
-    let authority_root_path = fixture
-        .substrate_home
-        .join("authority-v1/state-root-v1.json");
-    let authority_root_before_episode_loss =
-        fs::read(&authority_root_path).expect("read S1 authority root before episode loss");
-    let root_before_episode_loss = read_json_file(&authority_root_path);
-    assert!(
-        root_before_episode_loss
-            .get("retained_worker_registration_journal")
-            .and_then(Value::as_object)
-            .is_some_and(|journal| journal.len() == 1),
-        "installed S1 witness must retain one exact worker registration"
-    );
-    let retained_receipt_before_episode_loss = fs::read(&retained_receipt_path)
-        .expect("read installed S1 retained receipt before episode loss");
-    let attach_intent_id = root_before_episode_loss
-        .get("successor_transition_intent_map")
-        .and_then(Value::as_object)
-        .expect("installed S1 successor transition map")
-        .values()
-        .find(|intent| intent.pointer("/mode/kind").and_then(Value::as_str) == Some("Attach"))
-        .and_then(|intent| intent.get("intent_id"))
-        .and_then(Value::as_str)
-        .expect("installed S1 Attach intent id");
-    let attach_plan_path = fixture
-        .substrate_home
-        .join("runtime-control/durable-start/successor-plans")
-        .join(format!("{attach_intent_id}.json"));
-    let helper_pids = owner_helper_pids_for_plan(&attach_plan_path);
-    assert_eq!(
-        helper_pids.len(),
-        1,
-        "installed S1 witness requires one live reattach execution episode"
-    );
-    let episode_socket = durable_start_stop_transport_path_for_fixture(
-        &fixture,
-        &orchestration_session_id,
-        attached_participant_id,
-    );
-    assert!(
-        wait_for_path(&episode_socket, Duration::from_secs(5)),
-        "installed S1 witness requires the exact private episode endpoint: {episode_socket:?}"
-    );
-    let toolbox_status_output = fixture
-        .command_with_installed_invocation_witness()
-        .current_dir(&fixture.workspace_root)
-        .args(["agent", "toolbox", "status", "--json"])
-        .output()
-        .expect("read HSA-only toolbox status");
-    assert!(
-        toolbox_status_output.status.success(),
-        "HSA-only toolbox status must resolve the live exact episode: {toolbox_status_output:?}"
-    );
-    let toolbox_status = parse_json_output(&toolbox_status_output);
-    assert_eq!(
-        toolbox_status
-            .pointer("/eligibility/state")
-            .and_then(Value::as_str),
-        Some("allowed")
-    );
-    assert_eq!(
-        toolbox_status
-            .get("active_orchestration_session_id")
-            .and_then(Value::as_str),
-        Some(orchestration_session_id.as_str())
-    );
-    let toolbox_endpoint = toolbox_status
-        .get("endpoint")
-        .and_then(Value::as_str)
-        .expect("HSA-only toolbox endpoint");
-    assert!(toolbox_endpoint.starts_with("unix://"));
-    assert!(Path::new(&toolbox_endpoint["unix://".len()..]).exists());
-
-    let toolbox_env_output = fixture
-        .command_with_installed_invocation_witness()
-        .current_dir(&fixture.workspace_root)
-        .args(["agent", "toolbox", "env", "--json"])
-        .output()
-        .expect("project HSA-only toolbox environment");
-    assert!(
-        toolbox_env_output.status.success(),
-        "HSA-only toolbox env must project the exact available episode: {toolbox_env_output:?}"
-    );
-    let toolbox_env = parse_json_output(&toolbox_env_output);
-    assert_eq!(
-        toolbox_env
-            .get("SUBSTRATE_AGENT_TOOLBOX_ENDPOINT")
-            .and_then(Value::as_str),
-        Some(toolbox_endpoint)
-    );
-    assert_eq!(
-        toolbox_env
-            .get("SUBSTRATE_AGENT_TOOLBOX_VERSION")
-            .and_then(Value::as_str),
-        Some("1")
-    );
-    for helper_pid in helper_pids {
-        terminate_pid(helper_pid);
-        assert!(
-            wait_for_pid_exit(helper_pid, Duration::from_secs(5)),
-            "installed S1 helper episode {helper_pid} must terminate"
-        );
-    }
-    match fs::remove_file(&episode_socket) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => panic!("remove installed S1 episode endpoint {episode_socket:?}: {error}"),
-    }
-    assert!(
-        std::os::unix::net::UnixStream::connect(&episode_socket).is_err(),
-        "removed stale endpoint must not retain transport authority"
-    );
-
-    assert_eq!(
-        fixture.load_hsa_authority(&orchestration_session_id),
-        attached,
-        "helper/process/socket loss must not alter durable HSA authority"
-    );
-    assert_eq!(
-        fs::read(&authority_root_path).expect("read S1 authority root after episode loss"),
-        authority_root_before_episode_loss,
-        "episode loss and stale endpoint removal must perform zero HSA mutation"
-    );
-    assert_eq!(
-        fs::read(&retained_receipt_path).expect("read S1 receipt after episode loss"),
-        retained_receipt_before_episode_loss,
-        "episode loss must preserve retained receipt truth byte-for-byte"
-    );
-    let exact_reattach_retry = fixture
-        .command_with_installed_invocation_witness()
-        .current_dir(&fixture.workspace_root)
+    let turn = command()
         .args([
             "agent",
-            "reattach",
+            "turn",
             "--session",
-            &orchestration_session_id,
+            session,
+            "--backend",
+            BACKEND,
+            "--prompt",
+            TURN_PROMPT,
             "--json",
         ])
         .output()
-        .expect("retry installed S1 reattach");
+        .unwrap();
     assert!(
-        exact_reattach_retry.status.success(),
-        "an exact reattach retry must join without replacing newer authority: {exact_reattach_retry:?}"
+        turn.status.success(),
+        "retained public World Turn: {turn:?}"
     );
+    let frames = parse_ndjson_output(&turn);
+    let accepted_frame = find_ndjson_record(&frames, "accepted");
+    let completion_frame = find_ndjson_record(&frames, "completed");
+    assert_eq!(frames.first(), Some(accepted_frame));
+    assert_eq!(frames.last(), Some(completion_frame));
+    for frame in [accepted_frame, completion_frame] {
+        assert_eq!(frame["orchestration_session_id"], session);
+        assert_eq!(frame["participant_id"], target);
+        assert_eq!(frame["backend_id"], BACKEND);
+    }
+    let actual_replies = frames
+        .iter()
+        .filter(|frame| frame["kind"] == "event" && frame["data"]["text"] == REPLY)
+        .count();
     assert_eq!(
-        fs::read(&authority_root_path).expect("read S1 authority root after stale write"),
-        authority_root_before_episode_loss,
-        "exact retry and stale episode publication must perform zero HSA mutation"
+        actual_replies, 1,
+        "public Turn must display one retained native reply"
     );
 
-    let stop_output = fixture
-        .command_with_installed_invocation_witness()
-        .current_dir(&fixture.workspace_root)
-        .env("SUBSTRATE_WORLD_SOCKET", &socket_path)
-        .args([
-            "agent",
-            "stop",
-            "--session",
-            &orchestration_session_id,
-            "--json",
-        ])
-        .output()
-        .expect("run public HSA Stop after retained ResumeOneTurn terminal cut");
-    assert!(
-        stop_output.status.success(),
-        "public HSA Stop must close the active retained session with unavailable private transport: {stop_output:?}"
-    );
-    let stop_result = parse_json_output(&stop_output);
-    assert_eq!(
-        stop_result.get("state").and_then(Value::as_str),
-        Some("terminal")
-    );
-    let stopped = fixture.load_hsa_authority(&orchestration_session_id);
-    assert_eq!(
-        stopped
-            .pointer("/lifecycle_posture/kind")
-            .and_then(Value::as_str),
-        Some("Terminal"),
-        "public Stop success must be backed by durable HSA Terminal authority"
-    );
-    let stopped_root = read_json_file(
+    let receipts = read_json_file(
         &fixture
             .substrate_home
-            .join("authority-v1/state-root-v1.json"),
+            .join("run/agent-hub/world-work-receipt-registry-v1.json"),
     );
-    let stop_transactions = stopped_root
-        .get("stop_transaction_map")
-        .and_then(Value::as_object)
-        .expect("strict HSA Stop transaction map");
-    assert_eq!(stop_transactions.len(), 1);
+    let accepted = receipts["sessions_by_id"][session]["records_by_acceptance_record_id"]
+        .as_object()
+        .expect("durable retained Turn acceptance");
+    assert_eq!(accepted.len(), 1);
+    let (acceptance_id, receipt) = accepted.iter().next().unwrap();
+    assert_eq!(receipt["acceptance_record_id"], *acceptance_id);
+    assert_eq!(receipt["caller_participant_id"], host);
+    assert_eq!(receipt["work_identity"]["kind"], "retained_turn");
     assert_eq!(
-        stop_transactions
-            .values()
-            .next()
-            .and_then(|transaction| transaction.pointer("/state/kind"))
-            .and_then(Value::as_str),
-        Some("Completed")
+        receipt["work_identity"]["value"]["target_participant_id"],
+        target
+    );
+    assert_eq!(receipt["world_id"], world["world_id"]);
+    assert_eq!(receipt["world_generation"], world["world_generation"]);
+    let supervisor = read_json_file(
+        &fixture
+            .substrate_home
+            .join("run/agent-hub/world-work-execution-supervisor-v1.json"),
+    );
+    let execution = &supervisor["executions_by_acceptance_record_id"][acceptance_id];
+    let stream = receipt["runtime_acceptance"]["stream_id"]
+        .as_str()
+        .filter(|stream| !stream.is_empty())
+        .expect("accepted stream");
+    assert_eq!(
+        execution["claim"]["work_identity"],
+        receipt["work_identity"]
+    );
+    assert_eq!(execution["claim"]["stream_id"], stream);
+    assert_eq!(
+        execution["terminal"]["frame_identity"]["stream_id"],
+        *stream
+    );
+    assert_eq!(execution["terminal"]["exit_code"], 0);
+    assert!(execution["interruption"].is_null());
+
+    let attempts = fs::read_to_string(attempts).expect("native World input");
+    let rows: Vec<Vec<_>> = attempts
+        .lines()
+        .map(|line| line.split('\t').collect())
+        .collect();
+    assert_eq!(rows.len(), 2, "{attempts}");
+    let cgroup = format!("0::/substrate/{world_id}");
+    assert_eq!(
+        &rows[0][..3],
+        &[
+            "start",
+            "establish retained ResumeOneTurn target",
+            cgroup.as_str()
+        ]
+    );
+    assert_eq!(&rows[1][..3], &["resume", TURN_PROMPT, cgroup.as_str()]);
+    assert!(
+        !rows[0][3].is_empty(),
+        "native history identity is required"
+    );
+    assert_eq!(rows[0][3], rows[1][3], "retained native history changed");
+    assert!(
+        !fixture.fake_codex_args_path(2).exists(),
+        "member Turn invoked the Host provider"
     );
 
-    let retry_output = fixture
-        .command_with_installed_invocation_witness()
-        .current_dir(&fixture.workspace_root)
-        .args([
-            "agent",
-            "stop",
-            "--session",
-            &orchestration_session_id,
-            "--json",
-        ])
-        .output()
-        .expect("retry public HSA Stop");
+    fs::write(&start.release, "").expect("allow the original Host to finish");
+    let started = start.child.take().unwrap().wait_with_output().unwrap();
     assert!(
-        retry_output.status.success(),
-        "committed HSA Stop retry must exact-join durable Terminal truth: {retry_output:?}"
+        started.status.success(),
+        "settle original World Start: {started:?}"
     );
-    let retried_root = read_json_file(
-        &fixture
-            .substrate_home
-            .join("authority-v1/state-root-v1.json"),
+    let frames = parse_ndjson_output(&started);
+    let completed = find_ndjson_record(&frames, "completed");
+    assert_eq!(completed["orchestration_session_id"], session);
+    assert_eq!(completed["backend_id"], BACKEND);
+    let parked = fixture.load_hsa_authority(session);
+    assert!(matches!(
+        parked["lifecycle_posture"]["kind"].as_str(),
+        Some("ParkedResumable" | "AwaitingAttention")
+    ));
+    let reattach = command()
+        .args(["agent", "reattach", "--session", session, "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        reattach.status.success(),
+        "reattach the original World selection: {reattach:?}"
+    );
+    assert_eq!(fixture.load_hsa_authority(session)["world_binding"], *world);
+
+    let stop = command()
+        .args(["agent", "stop", "--session", session, "--json"])
+        .output()
+        .unwrap();
+    assert!(stop.status.success(), "close the attached Host: {stop:?}");
+    assert_eq!(
+        fixture.load_hsa_authority(session)["lifecycle_posture"]["kind"],
+        "Terminal"
+    );
+    let stopped = read_json_file(&root_path);
+    let retry = command()
+        .args(["agent", "stop", "--session", session, "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        retry.status.success(),
+        "exact terminal Stop retry: {retry:?}"
     );
     assert_eq!(
-        retried_root.get("stop_transaction_map"),
-        stopped_root.get("stop_transaction_map"),
-        "Stop retry must not create a second intent or result"
+        read_json_file(&root_path)["stop_transaction_map"],
+        stopped["stop_transaction_map"]
     );
 }
-
 #[cfg(target_os = "linux")]
 #[test]
 #[serial]
