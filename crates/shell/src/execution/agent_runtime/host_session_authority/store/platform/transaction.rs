@@ -592,7 +592,9 @@ impl ReadOnlyVersionedAuthorityTransactionV1<'_> {
         }
         match &self.decoded_root {
             VersionedStateRoot::V2(root) => self.capture_typed_object(root, reference, context),
-            VersionedStateRoot::V3(root) => self.capture_typed_object(root, reference, context),
+            VersionedStateRoot::V3(root) => {
+                self.capture_typed_object(root.as_ref(), reference, context)
+            }
             VersionedStateRoot::V1(_) => Err(typed_object_read_error(
                 "typed object snapshot requires StateRootV2 or StateRootV3",
             )),
@@ -6465,7 +6467,7 @@ impl DirectHostInboxTransactionV1<'_, '_> {
             .layout
             .read_object_bytes(reference)
             .map_err(|_| BootstrapError("read direct-host Resume typed object"))?;
-        verify_object_bytes(self.layout, root, reference, &bytes, None, false)?;
+        verify_object_bytes(self.layout, root.as_ref(), reference, &bytes, None, false)?;
         Ok(bytes)
     }
 
@@ -6512,7 +6514,7 @@ impl DirectHostInboxTransactionV1<'_, '_> {
         reference.schema_version = super::object_persistence::canonical_schema_version(bytes)?;
         publish_or_join_orphan(
             self.layout,
-            root,
+            root.as_ref(),
             &reference,
             bytes,
             None,
@@ -6571,6 +6573,7 @@ impl DirectHostInboxTransactionV1<'_, '_> {
                 "direct-host helper token requires V3 authority",
             ));
         };
+        let root = root.as_ref();
         if root.successor_transition_intent_map.get(&intent.intent_id) != Some(intent) {
             return Err(BootstrapError("direct-host helper token intent changed"));
         }
@@ -6630,7 +6633,9 @@ impl DirectHostInboxTransactionV1<'_, '_> {
             ));
         }
         self.verify()?;
-        if self.locked_root.as_ref() != Some(&VersionedStateRoot::V3(exact_current.clone())) {
+        if !matches!(self.locked_root.as_ref(), Some(VersionedStateRoot::V3(locked))
+            if locked.as_ref() == exact_current)
+        {
             return Err(BootstrapError(
                 "direct-host Resume exact authority root changed",
             ));
@@ -6638,11 +6643,11 @@ impl DirectHostInboxTransactionV1<'_, '_> {
         let semantic = VersionedSemanticTransaction {
             layout: self.layout,
             trusted_root: self.trusted_root,
-            root: VersionedStateRoot::V3(exact_current.clone()),
+            root: VersionedStateRoot::V3(Box::new(exact_current.clone())),
             legacy: LegacyObservation::capture(self.layout.bootstrap)
                 .map_err(|_| BootstrapError("capture direct-host Resume publication exclusions"))?,
         };
-        let candidate = VersionedStateRoot::V3(proposed.clone());
+        let candidate = VersionedStateRoot::V3(Box::new(proposed.clone()));
         semantic.validate_publication_candidate(exact_current.root_revision, &candidate)?;
         semantic.reconcile()?;
         publish_versioned_replacement_root(
@@ -7469,7 +7474,9 @@ impl CurrentHostRunReadViewV1<'_, '_> {
         }
         match self.decoded_root {
             VersionedStateRoot::V2(root) => self.capture_typed_object(root, reference, context),
-            VersionedStateRoot::V3(root) => self.capture_typed_object(root, reference, context),
+            VersionedStateRoot::V3(root) => {
+                self.capture_typed_object(root.as_ref(), reference, context)
+            }
             VersionedStateRoot::V1(_) => Err(typed_object_read_error(
                 "current Host run requires V2 or V3",
             )),

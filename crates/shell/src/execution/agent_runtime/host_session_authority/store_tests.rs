@@ -1223,7 +1223,7 @@ fn strict_v3_upgrade_preserves_v2_maps_and_joins_exact_retry_only() {
     .unwrap() else {
         panic!("published V3 root must decode through the V3 discriminator")
     };
-    assert_eq!(decoded, upgraded);
+    assert_eq!(decoded.as_ref(), &upgraded);
     assert_eq!(
         platform::upgrade_v2_root_to_v3_test(root.path(), &v2).unwrap(),
         upgraded
@@ -1242,7 +1242,7 @@ fn strict_v3_upgrade_preserves_v2_maps_and_joins_exact_retry_only() {
     else {
         panic!("reopened exact root must remain V3")
     };
-    assert_eq!(reopened_root, upgraded);
+    assert_eq!(reopened_root.as_ref(), &upgraded);
 }
 
 #[test]
@@ -5183,10 +5183,10 @@ mod typed_object_snapshot {
                 let VersionedStateRoot::V2(current) = &frozen else {
                     panic!("expected V2")
                 };
-                frozen = VersionedStateRoot::V3(
+                frozen = VersionedStateRoot::V3(Box::new(
                     upgrade_v2_root_to_v3_exact_current_opened(&opened, current, || Ok(()))
                         .unwrap(),
-                );
+                ));
             }
             Self {
                 home,
@@ -6314,14 +6314,14 @@ mod typed_object_snapshot {
             if position >= 2 {
                 let (mut fixture, references) = published(false);
                 if let VersionedStateRoot::V2(root) = &fixture.frozen {
-                    fixture.frozen = VersionedStateRoot::V3(
+                    fixture.frozen = VersionedStateRoot::V3(Box::new(
                         upgrade_v2_root_to_v3_exact_current_opened(
                             &fixture.opened,
                             root,
                             || Ok(()),
                         )
                         .unwrap(),
-                    );
+                    ));
                 }
                 if position == 3 {
                     use crate::execution::agent_runtime::host_session_authority::schema::{

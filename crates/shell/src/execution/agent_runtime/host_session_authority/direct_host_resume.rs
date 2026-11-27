@@ -3099,7 +3099,7 @@ pub(crate) fn assert_direct_host_released_reconciliation_for_test(
     );
     assert_eq!(std::fs::read(&transport).unwrap(), original);
     let root_path = home.join("authority-v1/state-root-v1.json");
-    let bytes = VersionedStateRoot::V3(released.clone())
+    let bytes = VersionedStateRoot::V3(Box::new(released.clone()))
         .to_canonical_bytes()
         .unwrap();
     std::fs::write(&root_path, &bytes).unwrap();

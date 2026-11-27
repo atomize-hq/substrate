@@ -366,7 +366,7 @@ mod linux {
             authority.trusted_root(),
             |snapshot| {
                 Ok(match snapshot.captured_root() {
-                    VersionedStateRoot::V3(root) => Ok(root.clone()),
+                    VersionedStateRoot::V3(root) => Ok(root.as_ref().clone()),
                     _ => Err(anyhow::anyhow!(
                         "REPL bootstrap requires existing V3 authority"
                     )),
@@ -385,7 +385,8 @@ mod linux {
             |snapshot| {
                 Ok((|| {
                     ensure!(
-                        snapshot.captured_root() == &VersionedStateRoot::V3(root.clone()),
+                        matches!(snapshot.captured_root(), VersionedStateRoot::V3(captured)
+                            if captured.as_ref() == root),
                         "REPL retirement authority moved"
                     );
                     facade::exact_v3_authority_history_with_reader(root, session, |reference| {

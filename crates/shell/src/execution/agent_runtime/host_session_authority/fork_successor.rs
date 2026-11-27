@@ -243,7 +243,7 @@ impl HostSessionAuthority {
         match store::read_opened_root_v2_or_v3(self.trusted_root()).map_err(|error| {
             ForkSuccessorAllocationError(format!("read fork successor authority root: {error}"))
         })? {
-            VersionedStateRoot::V3(root) => Ok(root),
+            VersionedStateRoot::V3(root) => Ok(*root),
             VersionedStateRoot::V1(_) | VersionedStateRoot::V2(_) => {
                 Err(ForkSuccessorAllocationError(
                     "fork successor allocation requires strict StateRootV3".into(),

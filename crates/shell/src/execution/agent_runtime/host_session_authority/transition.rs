@@ -1908,7 +1908,7 @@ impl HostSessionAuthority {
 
     pub(crate) fn read_a12b_root(&self) -> Result<StateRootV3, TransitionProtocolError> {
         match store::read_opened_root_v2_or_v3(self.trusted_root()).map_err(protocol_error)? {
-            VersionedStateRoot::V3(root) => Ok(root),
+            VersionedStateRoot::V3(root) => Ok(*root),
             VersionedStateRoot::V2(root) => store::upgrade_v2_root_to_v3_exact_current_opened(
                 self.trusted_root(),
                 &root,

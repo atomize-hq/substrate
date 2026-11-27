@@ -580,7 +580,7 @@ mod linux {
         let workspace = TrustedWorkspaceRoot::open_exact(&start.workspace_binding.workspace_root)?;
         gateway.revalidate()?;
         workspace.revalidate()?;
-        Ok((root, source, handle.internal_uaa_session_id, workspace))
+        Ok((*root, source, handle.internal_uaa_session_id, workspace))
     }
 
     fn commitment(domain: &[u8], value: &str) -> String {

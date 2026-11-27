@@ -264,7 +264,7 @@ pub(crate) struct HostSessionStopIntentV1 {
 pub(crate) enum VersionedStateRoot {
     V1(StateRootV1),
     V2(StateRootV2),
-    V3(StateRootV3),
+    V3(Box<StateRootV3>),
 }
 
 impl VersionedStateRoot {

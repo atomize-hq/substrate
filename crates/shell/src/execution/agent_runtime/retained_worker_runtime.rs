@@ -7164,10 +7164,10 @@ fn decode_held_retained_admission_source(
         if matched_issuers.contains(&request.issuer_request_id) {
             continue;
         }
-        if request.orchestration_session_id == session_id {
-            if in_current_world(&request.world_binding)? {
-                unclassified.push(request.retained_participant_id.clone());
-            }
+        if request.orchestration_session_id == session_id
+            && in_current_world(&request.world_binding)?
+        {
+            unclassified.push(request.retained_participant_id.clone());
         }
         unclassified_registration_ids.insert(request.registration_id.clone());
     }

@@ -537,7 +537,8 @@ mod imp {
             shared_world: Option<transport_api_types::SharedWorldOwnerSpec>,
             #[cfg(target_os = "linux")]
             #[serde(skip_serializing_if = "Option::is_none")]
-            repl_replacement: Option<transport_api_types::OrdinaryReplWorldReplacementRequestV1>,
+            repl_replacement:
+                Option<Box<transport_api_types::OrdinaryReplWorldReplacementRequestV1>>,
             world_network: transport_api_types::WorldNetworkRoutingV1,
             cols: u16,
             rows: u16,
@@ -926,7 +927,7 @@ mod imp {
             env,
             policy_snapshot: Box::new(policy_snapshot),
             shared_world,
-            repl_replacement,
+            repl_replacement: repl_replacement.map(Box::new),
             world_network,
             cols,
             rows,

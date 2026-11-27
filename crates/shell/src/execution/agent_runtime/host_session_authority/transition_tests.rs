@@ -2976,7 +2976,7 @@ fn strict_v3_reopen_rejects_successor_lineage_drift() {
         Path::new(&request.workspace_binding.authority_store_root.physical_path);
     fs::write(
         authority_root_path.join("authority-v1/state-root-v1.json"),
-        super::store_schema::VersionedStateRoot::V3(tampered_root)
+        super::store_schema::VersionedStateRoot::V3(Box::new(tampered_root))
             .to_canonical_bytes()
             .unwrap(),
     )
@@ -3738,7 +3738,7 @@ fn strict_v3_current_authority_resolution_rejects_unproven_r0_descendant_mutatio
         Path::new(&request.workspace_binding.authority_store_root.physical_path);
     fs::write(
         authority_root_path.join("authority-v1/state-root-v1.json"),
-        super::store_schema::VersionedStateRoot::V3(tampered_root)
+        super::store_schema::VersionedStateRoot::V3(Box::new(tampered_root))
             .to_canonical_bytes()
             .unwrap(),
     )
@@ -4602,7 +4602,7 @@ fn successor_resume_complete_cut_join_and_current_resolution_survive_released_tr
     fs::remove_file(&transport_path).unwrap();
     fs::write(
         authority_root_path.join("authority-v1/state-root-v1.json"),
-        super::store_schema::VersionedStateRoot::V3(released_root.clone())
+        super::store_schema::VersionedStateRoot::V3(Box::new(released_root.clone()))
             .to_canonical_bytes()
             .unwrap(),
     )

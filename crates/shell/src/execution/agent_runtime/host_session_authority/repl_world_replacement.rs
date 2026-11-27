@@ -53,7 +53,7 @@ enum ReplWorldReplacementStateV1 {
     Pending,
     Committed {
         next_nonce_sha256: String,
-        policy: AuthorityObjectRefV1,
+        policy: Box<AuthorityObjectRefV1>,
         authority_after: AuthorityObjectCommitmentV1,
         committed_at: TimestampV1,
     },
@@ -245,7 +245,7 @@ pub(super) fn has_reconciled_policy(
         .and_then(|world| committed_replacement(root, &authority.orchestration_session_id, world))
         .is_some_and(|entry| {
             matches!(&entry.state, ReplWorldReplacementStateV1::Committed { policy, .. }
-            if authority.current_policy_ref.as_ref() == Some(policy)
+            if authority.current_policy_ref.as_ref() == Some(policy.as_ref())
                 && authority.current_policy_revision.as_ref() == Some(&entry.operation_id))
         })
 }
@@ -625,7 +625,7 @@ mod linux {
                 .context("REPL World replacement disappeared")?
                 .state = ReplWorldReplacementStateV1::Committed {
                 next_nonce_sha256: digest(next_nonce),
-                policy: reference.clone(),
+                policy: Box::new(reference.clone()),
                 authority_after: authority_record_commitment(&after)?,
                 committed_at,
             };

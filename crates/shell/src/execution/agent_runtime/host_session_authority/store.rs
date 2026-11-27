@@ -1882,7 +1882,7 @@ mod platform {
                 .map_err(|_| BootstrapError("revalidate V3 fixture legacy custody"))?;
             root.revalidate()
                 .map_err(|_| BootstrapError("revalidate V3 fixture physical root"))?;
-            Ok(before)
+            Ok(*before)
         })
     }
 
@@ -1932,7 +1932,7 @@ mod platform {
                             "locked V2 authority root differs from exact observed root",
                         ));
                     }
-                    let candidate = VersionedStateRoot::V3(candidate_v3.clone());
+                    let candidate = VersionedStateRoot::V3(Box::new(candidate_v3.clone()));
                     transaction
                         .validate_publication_candidate(exact_current.root_revision, &candidate)?;
                     transaction.reconcile()?;
@@ -1952,9 +1952,9 @@ mod platform {
                     )?;
                     Ok(candidate_v3.clone())
                 }
-                VersionedStateRoot::V3(locked) if locked == &candidate_v3 => {
+                VersionedStateRoot::V3(locked) if locked.as_ref() == &candidate_v3 => {
                     transaction.reconcile()?;
-                    Ok(locked.clone())
+                    Ok(locked.as_ref().clone())
                 }
                 VersionedStateRoot::V3(_) => Err(BootstrapError(
                     "current authority root does not match the exact V3 retry candidate",
@@ -2301,6 +2301,7 @@ mod platform {
             let VersionedStateRoot::V3(root) = &transaction.root else {
                 return Err(BootstrapError("A1.2b objects require strict StateRootV3"));
             };
+            let root = root.as_ref();
             let reference =
                 generated_object_ref_v3(transaction.layout, root, object_kind, bytes, context)?;
             validate_orphan_candidate(transaction.layout, root, &reference, bytes, context)?;
@@ -2395,6 +2396,7 @@ mod platform {
             let VersionedStateRoot::V3(root) = &transaction.root else {
                 return Err(BootstrapError("A1.2b objects require strict StateRootV3"));
             };
+            let root = root.as_ref();
             validate_orphan_candidate(transaction.layout, root, reference, bytes, context)?;
             transaction.reconcile()?;
             publish_or_join_orphan(
@@ -2460,9 +2462,12 @@ mod platform {
                 VersionedStateRoot::V2(root) => {
                     read_typed_object_present_v2_or_v3(transaction.layout, root, reference, context)
                 }
-                VersionedStateRoot::V3(root) => {
-                    read_typed_object_present_v2_or_v3(transaction.layout, root, reference, context)
-                }
+                VersionedStateRoot::V3(root) => read_typed_object_present_v2_or_v3(
+                    transaction.layout,
+                    root.as_ref(),
+                    reference,
+                    context,
+                ),
                 VersionedStateRoot::V1(_) => Err(BootstrapError(
                     "A1.2a objects require strict StateRootV2 or StateRootV3",
                 )),
@@ -2547,12 +2552,12 @@ mod platform {
             let VersionedStateRoot::V3(locked) = &transaction.root else {
                 return Err(BootstrapError("A1.2b mutation requires strict StateRootV3"));
             };
-            if locked != exact_current {
+            if locked.as_ref() != exact_current {
                 return Err(BootstrapError(
                     "locked V3 authority root differs from exact observed root",
                 ));
             }
-            let candidate = VersionedStateRoot::V3(proposed.clone());
+            let candidate = VersionedStateRoot::V3(Box::new(proposed.clone()));
             transaction.validate_publication_candidate(exact_current.root_revision, &candidate)?;
             transaction.reconcile()?;
             publish_versioned_replacement_root(
