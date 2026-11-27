@@ -36199,8 +36199,7 @@ agents:
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "current_thread")]
     #[serial]
-    async fn active_ephemeral_terminal_wait_allows_multiple_waiters_to_observe_same_terminal_truth()
-    {
+    async fn active_ephemeral_cancellation_joins_one_delivery_and_observes_same_terminal_truth() {
         let substrate_home = secure_authority_tempdir();
         substrate_home.install_as_home();
         write_allowed_world_dispatch_policy(
@@ -36286,7 +36285,7 @@ agents:
             server,
             socket_home,
             &socket_path,
-            "multiple terminal waiters",
+            "joined ephemeral cancellation",
             async {
                 let store_for_one = store.clone();
                 let waiter_one = tasks_for_test.spawn(async move {
@@ -36296,26 +36295,35 @@ agents:
                     )
                     .await
                 });
-                let mut waiter_two_request =
-                    sample_ephemeral_cancel_world_dispatch_request("task-run-shared");
-                waiter_two_request.request_id = Some("req_cancel_ephemeral_waiter_two".to_string());
-                waiter_two_request.idempotency_key =
-                    Some("idem_cancel_ephemeral_waiter_two".to_string());
-                let store_for_two = store.clone();
-                let waiter_two = tasks_for_test.spawn(async move {
-                    dispatch_orchestrator_world_request(&store_for_two, waiter_two_request).await
-                });
+                timeout(Duration::from_secs(3), cancel_seen_rx.recv())
+                    .await
+                    .expect("first cancel reaches transport before deadline")
+                    .expect("observe first transport delivery");
 
-                cancel_seen_rx
-                    .recv()
-                    .await
-                    .expect("first waiter reaches cancel");
-                cancel_seen_rx
-                    .recv()
-                    .await
-                    .expect("second waiter reaches cancel");
+                let mut joined_request =
+                    sample_ephemeral_cancel_world_dispatch_request("task-run-shared");
+                joined_request.request_id = Some("req_cancel_ephemeral_waiter_two".to_string());
+                joined_request.idempotency_key =
+                    Some("idem_cancel_ephemeral_waiter_two".to_string());
+                let WorldDispatchOutcomeV1::CancelWorldWork(pending) = timeout(
+                    Duration::from_secs(3),
+                    dispatch_orchestrator_world_request(&store, joined_request.clone()),
+                )
+                .await
+                .expect("joined cancellation returns before terminal publication")
+                .expect("join original cancellation") else {
+                    panic!("expected cancel_world_work outcome");
+                };
+                assert_eq!(
+                    pending.state,
+                    CancelWorldWorkTerminalStateV1::CancelAcceptedPendingCloseout
+                );
+                assert!(pending.terminal.is_none());
                 assert!(!waiter_one.is_finished());
-                assert!(!waiter_two.is_finished());
+                assert!(matches!(
+                    cancel_seen_rx.try_recv(),
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+                ));
                 let terminal = b21_test_cancelled_exit_frame(
                     "rts_shell_world_dispatch_fixture",
                     "task-run-shared",
@@ -36331,20 +36339,41 @@ agents:
                     )
                     .expect("journal one exact terminal for both waiters");
 
-                for waiter in [waiter_one, waiter_two] {
-                    let WorldDispatchOutcomeV1::CancelWorldWork(outcome) = waiter
+                let WorldDispatchOutcomeV1::CancelWorldWork(delivered) =
+                    timeout(Duration::from_secs(3), waiter_one)
                         .await
-                        .expect("waiter dispatch joins")
-                        .expect("waiter observes durable terminal")
-                    else {
-                        panic!("expected cancel_world_work outcome")
-                    };
-                    assert_eq!(
-                        outcome.state,
-                        CancelWorldWorkTerminalStateV1::CancelledViaLiveTransport
-                    );
-                    assert_eq!(outcome.target_participant_id, "task-run-shared");
-                }
+                        .expect("original cancellation observes closeout before deadline")
+                        .expect("original cancel dispatch joins")
+                        .expect("original cancellation observes durable terminal")
+                else {
+                    panic!("expected cancel_world_work outcome");
+                };
+                assert_eq!(
+                    delivered.state,
+                    CancelWorldWorkTerminalStateV1::CancelledViaLiveTransport
+                );
+
+                let WorldDispatchOutcomeV1::CancelWorldWork(retry) = timeout(
+                    Duration::from_secs(3),
+                    dispatch_orchestrator_world_request(&store, joined_request),
+                )
+                .await
+                .expect("joined request observes closeout before deadline")
+                .expect("retry joined cancellation after terminal publication") else {
+                    panic!("expected cancel_world_work outcome");
+                };
+                assert_eq!(retry.state, CancelWorldWorkTerminalStateV1::AlreadyTerminal);
+                assert_eq!(delivered.target_participant_id, "task-run-shared");
+                assert_eq!(delivered.target_participant_id, retry.target_participant_id);
+                assert!(delivered.cancel_request_id.is_some());
+                assert_eq!(delivered.cancel_request_id, pending.cancel_request_id);
+                assert_eq!(delivered.cancel_request_id, retry.cancel_request_id);
+                assert!(delivered.terminal.is_some());
+                assert_eq!(delivered.terminal, retry.terminal);
+                assert!(matches!(
+                    cancel_seen_rx.try_recv(),
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+                ));
                 let observation = authority
                     .execution_supervisor
                     .inspect_observation_by_acceptance_id(&claim.acceptance_record_id)
