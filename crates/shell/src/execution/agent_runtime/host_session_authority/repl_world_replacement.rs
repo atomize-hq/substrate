@@ -532,7 +532,7 @@ mod linux {
         /// spec through the installed service's exact physical preparation.
         ///
         /// ```no_run
-        /// # use shell::AuthenticatedOrdinarySelectionV1;
+        /// # use substrate_shell::AuthenticatedOrdinarySelectionV1;
         /// # fn check(owner: &AuthenticatedOrdinarySelectionV1, wire: &transport_api_types::OrdinaryReplWorldReplacementRequestV1) -> anyhow::Result<()> {
         /// owner.with_installed_ordinary_repl_world_replacement_v1(wire, |_source| Ok(()))
         /// # }
