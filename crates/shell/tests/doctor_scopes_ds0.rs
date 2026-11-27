@@ -881,11 +881,10 @@ fn host_doctor_uses_installed_witness_under_conflicting_ambient() {
         .expect("secure installed witness prefix");
     std::fs::set_permissions(&selected_bin, std::fs::Permissions::from_mode(0o755))
         .expect("secure installed witness bin");
-    std::fs::write(
-        selected_prefix.join("config.yaml"),
+    support::write_world_deps_fixture_file(
+        &selected_prefix.join("config.yaml"),
         "world:\n  enabled: false\n",
-    )
-    .expect("write selected Host config");
+    );
     let installed_witness = selected_bin.join("substrate");
     std::os::unix::fs::symlink(support::binary_path(), &installed_witness)
         .expect("create canonical installed-product witness");
