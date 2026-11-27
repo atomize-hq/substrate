@@ -35091,8 +35091,7 @@ agents:
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "current_thread")]
     #[serial]
-    async fn dispatch_contract_cancel_world_work_returns_typed_closeout_after_authoritative_cancel()
-    {
+    async fn dispatch_contract_legacy_cancel_reports_pending_without_exact_terminal_evidence() {
         let substrate_home = secure_authority_tempdir();
         substrate_home.install_as_home();
         write_allowed_world_dispatch_policy(
@@ -35186,24 +35185,14 @@ agents:
         assert_eq!(outcome.world_generation, 2);
         assert_eq!(
             outcome.state,
-            CancelWorldWorkTerminalStateV1::CancelledViaLiveTransport
+            CancelWorldWorkTerminalStateV1::CancelAcceptedPendingCloseout
         );
-        let closeout = outcome.closeout.as_ref().expect("retained cancel closeout");
-        assert_eq!(
-            closeout.participant_state,
-            Some(AgentRuntimeSessionState::Invalidated)
-        );
-        assert_eq!(
-            closeout.session_state,
-            Some(OrchestrationSessionState::Invalidated)
-        );
-        assert!(
-            outcome
-                .summary
-                .contains("dedicated private owner cancel surface"),
-            "summary should stay explicit about the dedicated cancel seam: {}",
-            outcome.summary
-        );
+        assert!(outcome.closeout.is_none());
+        assert!(outcome.terminal_ref.is_none());
+        assert!(outcome.terminal.is_none());
+        assert!(outcome
+            .summary
+            .contains("durable cancelled closeout is still pending"));
 
         let session_after = store
             .load_orchestration_session("sess_dispatch")
