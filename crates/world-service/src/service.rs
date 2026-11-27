@@ -4657,7 +4657,7 @@ fn describe_workspace_entry(
         WorldFsEntryTypeV1::Unknown
     };
 
-    let size = (entry_type == WorldFsEntryTypeV1::RegularFile).then(|| meta.len());
+    let size = (entry_type == WorldFsEntryTypeV1::RegularFile).then_some(meta.len());
     let contents_b64 = if include_contents && entry_type == WorldFsEntryTypeV1::RegularFile {
         Some(BASE64.encode(read_bytes()?))
     } else {
