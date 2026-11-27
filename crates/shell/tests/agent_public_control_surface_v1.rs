@@ -14137,7 +14137,9 @@ impl CurrentHsaStopEpisode {
             "hold this accepted Turn until exact Stop",
             "--json",
         ]));
-        let deadline = Instant::now() + Duration::from_secs(15);
+        // Input acceptance can precede native launch while the authenticated
+        // gateway settles. Wait for the provider files as well as the HSA cut.
+        let deadline = Instant::now() + Duration::from_secs(30);
         let (root, intent) = loop {
             episode.active = episode.fixture.load_hsa_authority(&episode.session);
             let root = episode.root();
