@@ -5,15 +5,11 @@ mod support;
 
 use serde_json::Value;
 use serial_test::serial;
-#[cfg(target_os = "linux")]
-use std::collections::VecDeque;
 use std::fs;
 use std::io::Write;
 #[cfg(target_os = "linux")]
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::PermissionsExt;
-#[cfg(target_os = "linux")]
-use std::os::unix::net::UnixListener;
 #[cfg(target_os = "linux")]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -246,7 +242,7 @@ fn wait_for_min_records(
     );
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn wait_for_min_member_dispatch_requests(
     records: &Arc<Mutex<support::ReplWorldAgentRecords>>,
     min_requests: usize,
@@ -269,7 +265,7 @@ fn wait_for_min_member_dispatch_requests(
     );
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn wait_for_min_member_turn_submit_requests(
     records: &Arc<Mutex<support::ReplWorldAgentRecords>>,
     min_requests: usize,
@@ -1360,487 +1356,6 @@ fn send_execute_cancel_request(path: &Path, span_id: &str) -> String {
 }
 
 #[cfg(target_os = "linux")]
-fn read_http_request(stream: &mut UnixStream) -> Option<(Vec<u8>, String, Vec<u8>)> {
-    let mut buffer = Vec::new();
-    let mut header_end = None;
-    let mut expected_len = None;
-
-    for _ in 0..64 {
-        let mut chunk = [0u8; 1024];
-        let read = stream.read(&mut chunk).ok()?;
-        if read == 0 {
-            break;
-        }
-        buffer.extend_from_slice(&chunk[..read]);
-
-        if header_end.is_none() {
-            if let Some(pos) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
-                header_end = Some(pos + 4);
-                let header = String::from_utf8_lossy(&buffer[..pos + 4]).to_string();
-                expected_len = header.lines().find_map(|line| {
-                    let (key, value) = line.split_once(':')?;
-                    if key.eq_ignore_ascii_case("content-length") {
-                        value.trim().parse::<usize>().ok()
-                    } else {
-                        None
-                    }
-                });
-            }
-        }
-
-        if let Some(end) = header_end {
-            if let Some(len) = expected_len {
-                if buffer.len() >= end + len {
-                    let header = String::from_utf8_lossy(&buffer[..end]).to_string();
-                    let body = buffer[end..end + len].to_vec();
-                    return Some((buffer[..end + len].to_vec(), header, body));
-                }
-            } else {
-                let header = String::from_utf8_lossy(&buffer[..end]).to_string();
-                return Some((buffer[..end].to_vec(), header, Vec::new()));
-            }
-        }
-    }
-
-    None
-}
-
-#[cfg(target_os = "linux")]
-fn write_http_stream_start(stream: &mut UnixStream) {
-    stream
-        .write_all(
-            b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
-        )
-        .expect("write stream response headers");
-    stream.flush().expect("flush stream response headers");
-}
-
-#[cfg(target_os = "linux")]
-fn write_chunked_frame(stream: &mut UnixStream, frame: &transport_api_types::ExecuteStreamFrame) {
-    let mut payload = serde_json::to_vec(frame).expect("serialize stream frame");
-    payload.push(b'\n');
-    let header = format!("{:X}\r\n", payload.len());
-    stream
-        .write_all(header.as_bytes())
-        .expect("write chunk header");
-    stream.write_all(&payload).expect("write chunk payload");
-    stream.write_all(b"\r\n").expect("write chunk terminator");
-    stream.flush().expect("flush chunked frame");
-}
-
-#[cfg(target_os = "linux")]
-fn finish_chunked_stream(stream: &mut UnixStream) {
-    stream
-        .write_all(b"0\r\n\r\n")
-        .expect("finish chunked stream");
-    stream.flush().expect("flush finished chunked stream");
-}
-
-#[cfg(target_os = "linux")]
-#[derive(Clone, Debug)]
-enum MemberTurnInterceptScript {
-    ControlAck,
-    GenericReply,
-    DriftedControlAckWorldId(String),
-    UnsupportedWorkerEvent {
-        event_class: String,
-        message: String,
-    },
-}
-
-#[cfg(target_os = "linux")]
-#[derive(Clone, Debug)]
-struct ForkChildPersistenceConfig {
-    substrate_home: PathBuf,
-    child_session_handle_id: String,
-}
-
-#[cfg(target_os = "linux")]
-fn runtime_frame_identity(frame_sequence: u64) -> transport_api_types::RuntimeFrameIdentityV1 {
-    transport_api_types::RuntimeFrameIdentityV1 {
-        schema_version: transport_api_types::RUNTIME_FRAME_IDENTITY_SCHEMA_VERSION_V1,
-        stream_id: "rts_repl_world_first_fixture".to_string(),
-        frame_sequence,
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn runtime_event_identity(event_sequence: u64) -> transport_api_types::RuntimeEventIdentityV1 {
-    transport_api_types::RuntimeEventIdentityV1 {
-        event_id: format!("evt_repl_world_first_fixture_{event_sequence}"),
-        event_sequence,
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn member_stream_event(
-    event_class: &str,
-    message: &str,
-    submit: &transport_api_types::MemberTurnSubmitRequestV1,
-    world_id: Option<&str>,
-) -> substrate_common::agent_events::AgentEvent {
-    substrate_common::agent_events::AgentEvent {
-        ts: chrono::Utc::now(),
-        kind: substrate_common::agent_events::AgentEventKind::TaskProgress,
-        data: serde_json::json!({
-            "event_class": event_class,
-            "payload": {
-                "message": message
-            }
-        }),
-        agent_id: "codex".to_string(),
-        orchestration_session_id: submit.orchestration_session_id.clone(),
-        run_id: submit.run_id.clone(),
-        parent_run_id: None,
-        participant_id: Some(submit.participant_id.clone()),
-        parent_participant_id: None,
-        resumed_from_participant_id: None,
-        backend_id: Some(submit.backend_id.clone()),
-        thread_id: Some("thread-control-43".to_string()),
-        role: Some("member".to_string()),
-        world_id: Some(world_id.unwrap_or(&submit.world_id).to_string()),
-        world_generation: Some(submit.world_generation),
-        cmd_id: None,
-        span_id: Some("member-turn-span".to_string()),
-        event_identity: Some(runtime_event_identity(1)),
-        worker_event: None,
-        channel: Some("worker.reply".to_string()),
-        identity_tuple: None,
-        placement_posture: None,
-        project: None,
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn control_ack_stream_event(
-    submit: &transport_api_types::MemberTurnSubmitRequestV1,
-) -> substrate_common::agent_events::AgentEvent {
-    member_stream_event("control_ack", "prepare_handoff received", submit, None)
-}
-
-#[cfg(target_os = "linux")]
-fn generic_reply_stream_event(
-    participant_id: &str,
-    backend_id: &str,
-    orchestration_session_id: &str,
-    world_id: &str,
-    world_generation: u64,
-) -> substrate_common::agent_events::AgentEvent {
-    substrate_common::agent_events::AgentEvent {
-        ts: chrono::Utc::now(),
-        kind: substrate_common::agent_events::AgentEventKind::TaskProgress,
-        data: serde_json::json!({
-            "type": "item.completed",
-            "thread_id": "thread-direct",
-            "turn_id": "turn-fork-command",
-            "item_id": "msg-fork-command",
-            "status": "completed",
-            "item_type": "agent_message",
-            "content": {
-                "text": "fork command delivered"
-            }
-        }),
-        agent_id: "codex".to_string(),
-        orchestration_session_id: orchestration_session_id.to_string(),
-        run_id: "req_toolbox_fork_command".to_string(),
-        parent_run_id: None,
-        participant_id: Some(participant_id.to_string()),
-        parent_participant_id: None,
-        resumed_from_participant_id: None,
-        backend_id: Some(backend_id.to_string()),
-        thread_id: Some("thread-direct".to_string()),
-        role: Some("member".to_string()),
-        world_id: Some(world_id.to_string()),
-        world_generation: Some(world_generation),
-        cmd_id: None,
-        span_id: Some("member-turn-span".to_string()),
-        event_identity: Some(runtime_event_identity(1)),
-        worker_event: None,
-        channel: Some("worker.reply".to_string()),
-        identity_tuple: None,
-        placement_posture: None,
-        project: None,
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn persist_test_fork_child_participant_manifest(
-    config: &ForkChildPersistenceConfig,
-    member_dispatch: &transport_api_types::MemberDispatchRequest,
-) {
-    let member_dispatch = member_dispatch.common();
-    let source_participant_id = member_dispatch
-        .parent_participant_id
-        .expect("fork child persistence requires source parent_participant_id");
-    let mut child = read_participant_manifest(&config.substrate_home, source_participant_id);
-    let timestamp = chrono::Utc::now().to_rfc3339();
-
-    child["participant_id"] = Value::String(member_dispatch.participant_id.to_string());
-    child["orchestration_session_id"] =
-        Value::String(member_dispatch.orchestration_session_id.to_string());
-    child["state"] = Value::String("ready".to_string());
-    child["opened_at"] = Value::String(timestamp.clone());
-    child["last_transition_at"] = Value::String(timestamp.clone());
-    child["world_id"] = Value::String(member_dispatch.world_id.to_string());
-    child["world_generation"] = Value::from(member_dispatch.world_generation);
-    child["orchestrator_participant_id"] =
-        Value::String(member_dispatch.orchestrator_participant_id.to_string());
-    child["parent_participant_id"] = Value::String(source_participant_id.to_string());
-    child["resumed_from_participant_id"] = Value::Null;
-    child["fork_source_participant_id"] = Value::Null;
-
-    let internal = child
-        .get_mut("internal")
-        .and_then(Value::as_object_mut)
-        .expect("child participant internal object");
-    internal.insert(
-        "lease_token".to_string(),
-        Value::String(format!("lease_{}", member_dispatch.participant_id)),
-    );
-    internal.insert(
-        "uaa_session_id".to_string(),
-        Value::String(config.child_session_handle_id.clone()),
-    );
-    internal.insert(
-        "latest_run_id".to_string(),
-        Value::String(member_dispatch.run_id.to_string()),
-    );
-    internal.insert(
-        "last_heartbeat_at".to_string(),
-        Value::String(timestamp.clone()),
-    );
-    internal.insert("last_event_at".to_string(), Value::String(timestamp));
-
-    let participant_path = canonical_participant_path(
-        &config.substrate_home,
-        member_dispatch.orchestration_session_id,
-        member_dispatch.participant_id,
-    );
-    if let Some(parent) = participant_path.parent() {
-        fs::create_dir_all(parent).expect("create canonical participant dir");
-    }
-    fs::write(
-        participant_path,
-        serde_json::to_vec_pretty(&child).expect("serialize persisted fork child manifest"),
-    )
-    .expect("write persisted fork child manifest");
-}
-
-#[cfg(target_os = "linux")]
-fn start_member_turn_intercept_proxy_with_scripts(
-    listen_path: &Path,
-    backend_path: &Path,
-    scripts: Vec<MemberTurnInterceptScript>,
-) -> (
-    Arc<Mutex<Vec<transport_api_types::MemberTurnSubmitRequestV1>>>,
-    Arc<AtomicBool>,
-    std::thread::JoinHandle<()>,
-) {
-    start_member_turn_intercept_proxy_with_scripts_and_fork_child_persistence(
-        listen_path,
-        backend_path,
-        scripts,
-        None,
-    )
-}
-
-#[cfg(target_os = "linux")]
-fn start_member_turn_intercept_proxy_with_scripts_and_fork_child_persistence(
-    listen_path: &Path,
-    backend_path: &Path,
-    scripts: Vec<MemberTurnInterceptScript>,
-    fork_child_persistence: Option<ForkChildPersistenceConfig>,
-) -> (
-    Arc<Mutex<Vec<transport_api_types::MemberTurnSubmitRequestV1>>>,
-    Arc<AtomicBool>,
-    std::thread::JoinHandle<()>,
-) {
-    let _ = fs::remove_file(listen_path);
-    let listener = UnixListener::bind(listen_path)
-        .unwrap_or_else(|_| panic!("bind proxy socket {}", listen_path.display()));
-    listener
-        .set_nonblocking(true)
-        .expect("set proxy listener nonblocking");
-
-    let intercepted_requests = Arc::new(Mutex::new(Vec::new()));
-    let intercepted_requests_for_thread = Arc::clone(&intercepted_requests);
-    let scripted_responses = Arc::new(Mutex::new(VecDeque::from(scripts)));
-    let scripted_responses_for_thread = Arc::clone(&scripted_responses);
-    let fork_child_persistence = fork_child_persistence.map(Arc::new);
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let shutdown_for_thread = Arc::clone(&shutdown);
-    let backend_path = backend_path.to_path_buf();
-
-    let handle = std::thread::spawn(move || {
-        while !shutdown_for_thread.load(Ordering::SeqCst) {
-            match listener.accept() {
-                Ok((mut client, _addr)) => {
-                    let backend_path = backend_path.clone();
-                    let intercepted_requests = Arc::clone(&intercepted_requests_for_thread);
-                    let scripted_responses = Arc::clone(&scripted_responses_for_thread);
-                    let fork_child_persistence = fork_child_persistence.clone();
-                    std::thread::spawn(move || {
-                        let Some((raw_request, header, body)) = read_http_request(&mut client)
-                        else {
-                            return;
-                        };
-                        let first_line = header.lines().next().unwrap_or("");
-                        if first_line.starts_with("POST /v1/member_turn/stream ") {
-                            let parsed: transport_api_types::MemberTurnSubmitRequestV1 =
-                                serde_json::from_slice(&body)
-                                    .expect("parse intercepted member turn submit");
-                            intercepted_requests
-                                .lock()
-                                .expect("lock intercepted member turn submits")
-                                .push(parsed.clone());
-
-                            if let Some(script) = scripted_responses
-                                .lock()
-                                .expect("lock scripted member turn responses")
-                                .pop_front()
-                            {
-                                let event = match script {
-                                    MemberTurnInterceptScript::ControlAck => {
-                                        control_ack_stream_event(&parsed)
-                                    }
-                                    MemberTurnInterceptScript::GenericReply => {
-                                        generic_reply_stream_event(
-                                            &parsed.participant_id,
-                                            &parsed.backend_id,
-                                            &parsed.orchestration_session_id,
-                                            &parsed.world_id,
-                                            parsed.world_generation,
-                                        )
-                                    }
-                                    MemberTurnInterceptScript::DriftedControlAckWorldId(
-                                        world_id,
-                                    ) => member_stream_event(
-                                        "control_ack",
-                                        "prepare_handoff received",
-                                        &parsed,
-                                        Some(&world_id),
-                                    ),
-                                    MemberTurnInterceptScript::UnsupportedWorkerEvent {
-                                        event_class,
-                                        message,
-                                    } => member_stream_event(&event_class, &message, &parsed, None),
-                                };
-
-                                write_http_stream_start(&mut client);
-                                write_chunked_frame(
-                                    &mut client,
-                                    &transport_api_types::ExecuteStreamFrame::Start {
-                                        frame_identity: runtime_frame_identity(1),
-                                        span_id: "member-turn-span".to_string(),
-                                    },
-                                );
-                                write_chunked_frame(
-                                    &mut client,
-                                    &transport_api_types::ExecuteStreamFrame::Event {
-                                        frame_identity: runtime_frame_identity(2),
-                                        event,
-                                    },
-                                );
-                                write_chunked_frame(
-                                    &mut client,
-                                    &transport_api_types::ExecuteStreamFrame::Exit {
-                                        frame_identity: runtime_frame_identity(3),
-                                        event_identity: runtime_event_identity(2),
-                                        terminal_identity:
-                                            transport_api_types::RuntimeTerminalIdentityV1::from(
-                                                &runtime_event_identity(2),
-                                            ),
-                                        exit: 0,
-                                        span_id: "member-turn-span".to_string(),
-                                        scopes_used: Vec::new(),
-                                        fs_diff: None,
-                                        process_telemetry:
-                                            transport_api_types::ProcessTelemetry::default(),
-                                    },
-                                );
-                                finish_chunked_stream(&mut client);
-                                return;
-                            }
-                        }
-                        if first_line.starts_with("POST /v1/execute/stream ") {
-                            if let Some(config) = fork_child_persistence.as_deref() {
-                                if let Ok(parsed) = serde_json::from_slice::<
-                                    transport_api_types::ExecuteRequest,
-                                >(&body)
-                                {
-                                    if let Some(member_dispatch) = parsed.member_dispatch.as_ref() {
-                                        if member_dispatch.common().parent_participant_id.is_some()
-                                        {
-                                            persist_test_fork_child_participant_manifest(
-                                                config,
-                                                member_dispatch,
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        let deadline = Instant::now() + Duration::from_secs(2);
-                        let mut backend = loop {
-                            match UnixStream::connect(&backend_path) {
-                                Ok(stream) => break stream,
-                                Err(err) if Instant::now() < deadline => {
-                                    let _ = err;
-                                    std::thread::sleep(Duration::from_millis(10));
-                                }
-                                Err(_) => {
-                                    panic!("connect backend socket {}", backend_path.display())
-                                }
-                            }
-                        };
-                        backend
-                            .write_all(&raw_request)
-                            .expect("forward proxied request");
-                        backend.flush().expect("flush proxied request");
-
-                        let mut client_reader =
-                            client.try_clone().expect("clone proxied client reader");
-                        let mut backend_writer =
-                            backend.try_clone().expect("clone proxied backend writer");
-                        let upstream = std::thread::spawn(move || {
-                            let _ = std::io::copy(&mut client_reader, &mut backend_writer);
-                            let _ = backend_writer.shutdown(std::net::Shutdown::Write);
-                        });
-
-                        let _ = std::io::copy(&mut backend, &mut client);
-                        let _ = client.shutdown(std::net::Shutdown::Write);
-                        let _ = upstream.join();
-                    });
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(_) => break,
-            }
-        }
-    });
-
-    (intercepted_requests, shutdown, handle)
-}
-
-#[cfg(target_os = "linux")]
-fn start_member_turn_intercept_proxy(
-    listen_path: &Path,
-    backend_path: &Path,
-) -> (
-    Arc<Mutex<Vec<transport_api_types::MemberTurnSubmitRequestV1>>>,
-    Arc<AtomicBool>,
-    std::thread::JoinHandle<()>,
-) {
-    start_member_turn_intercept_proxy_with_scripts(
-        listen_path,
-        backend_path,
-        vec![MemberTurnInterceptScript::ControlAck],
-    )
-}
-
-#[cfg(target_os = "linux")]
 fn read_repl_authority_root(substrate_home: &Path) -> Value {
     let path = substrate_home.join("authority-v1/state-root-v1.json");
     let bytes = fs::read(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
@@ -1982,7 +1497,7 @@ fn orchestration_session_path(substrate_home: &Path, orchestration_session_id: &
         .join("session.json")
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn canonical_participants_dir(substrate_home: &Path, orchestration_session_id: &str) -> PathBuf {
     sessions_dir(substrate_home)
         .join(orchestration_session_id)
@@ -1994,16 +1509,6 @@ fn canonical_obligations_dir(substrate_home: &Path, orchestration_session_id: &s
     sessions_dir(substrate_home)
         .join(orchestration_session_id)
         .join("obligations")
-}
-
-#[cfg(target_os = "linux")]
-fn canonical_participant_path(
-    substrate_home: &Path,
-    orchestration_session_id: &str,
-    participant_id: &str,
-) -> PathBuf {
-    canonical_participants_dir(substrate_home, orchestration_session_id)
-        .join(format!("{participant_id}.json"))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2038,24 +1543,6 @@ fn wait_for_orchestration_session_posture(
             substrate_home,
             orchestration_session_id,
         ))
-    );
-}
-
-#[cfg(target_os = "linux")]
-fn assert_session_world_binding(
-    session: &Value,
-    expected_world_id: Option<&str>,
-    expected_world_generation: Option<u64>,
-) {
-    assert_eq!(
-        session.pointer("/world_id").and_then(Value::as_str),
-        expected_world_id,
-        "unexpected persisted parent world_id: {session:?}"
-    );
-    assert_eq!(
-        session.pointer("/world_generation").and_then(Value::as_u64),
-        expected_world_generation,
-        "unexpected persisted parent world_generation: {session:?}"
     );
 }
 
@@ -2098,67 +1585,7 @@ fn read_participant_manifest(substrate_home: &Path, participant_id: &str) -> Val
         .expect("parse participant manifest")
 }
 
-#[cfg(target_os = "linux")]
-fn write_live_world_member_manifest(
-    substrate_home: &Path,
-    orchestration_session_id: &str,
-    participant_id: &str,
-    orchestrator_participant_id: &str,
-    world_id: &str,
-    world_generation: u64,
-) {
-    fs::create_dir_all(canonical_participants_dir(
-        substrate_home,
-        orchestration_session_id,
-    ))
-    .expect("create canonical participants dir");
-    let ts = "2026-04-30T12:00:00Z";
-    let payload = serde_json::json!({
-        "participant_id": participant_id,
-        "orchestration_session_id": orchestration_session_id,
-        "agent_id": "codex-world",
-        "backend_id": "cli:codex-world",
-        "role": "member",
-        "protocol": "substrate.agent.session",
-        "execution": { "scope": "world" },
-        "state": "ready",
-        "opened_at": ts,
-        "last_transition_at": ts,
-        "world_id": world_id,
-        "world_generation": world_generation,
-        "parent_session_handle_id": Value::Null,
-        "resumed_from_session_handle_id": Value::Null,
-        "orchestrator_participant_id": orchestrator_participant_id,
-        "internal": {
-            "resolved_agent_kind": "codex",
-            "resolved_binary_path": "/usr/bin/codex",
-            "shell_owner_pid": std::process::id(),
-            "lease_token": format!("lease_{participant_id}"),
-            "uaa_session_id": "uaa_session",
-            "latest_run_id": Value::Null,
-            "cancel_supported": true,
-            "control_owner_retained": true,
-            "event_stream_active": true,
-            "completion_observer_retained": true,
-            "ownership_mode": "member_runtime",
-            "ownership_valid": true,
-            "ownership_verified_at": ts,
-            "last_heartbeat_at": ts,
-            "last_event_at": ts,
-            "terminal_observed_at": Value::Null,
-            "termination_reason": Value::Null,
-            "last_error_bucket": Value::Null,
-            "last_error_message": Value::Null
-        }
-    });
-    fs::write(
-        canonical_participant_path(substrate_home, orchestration_session_id, participant_id),
-        serde_json::to_vec_pretty(&payload).expect("serialize participant manifest"),
-    )
-    .expect("write participant manifest");
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn session_participant_manifests(
     substrate_home: &Path,
     orchestration_session_id: &str,
@@ -2313,30 +1740,7 @@ fn assert_no_persisted_host_orchestrator_state_for_interval(
     }
 }
 
-#[cfg(target_os = "linux")]
-fn live_world_member_generations_for_session(
-    substrate_home: &Path,
-    orchestration_session_id: &str,
-) -> Vec<(String, u64)> {
-    let mut live = session_participant_manifests(substrate_home, orchestration_session_id)
-        .into_iter()
-        .filter(|manifest| manifest.get("role").and_then(Value::as_str) == Some("member"))
-        .filter(|manifest| {
-            manifest.pointer("/execution/scope").and_then(Value::as_str) == Some("world")
-        })
-        .filter(participant_is_authoritative_live)
-        .filter_map(|manifest| {
-            Some((
-                manifest.get("participant_id")?.as_str()?.to_string(),
-                manifest.get("world_generation")?.as_u64()?,
-            ))
-        })
-        .collect::<Vec<_>>();
-    live.sort();
-    live
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn world_member_manifests_for_session(
     substrate_home: &Path,
     orchestration_session_id: &str,
@@ -2356,7 +1760,7 @@ fn world_member_manifests_for_session(
     manifests
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn authoritative_live_participant_manifests_for_session(
     substrate_home: &Path,
     orchestration_session_id: &str,
@@ -2373,7 +1777,7 @@ fn authoritative_live_participant_manifests_for_session(
     manifests
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn authoritative_live_participant_manifest_for_backend<'a>(
     manifests: &'a [Value],
     backend_id: &str,
@@ -2384,7 +1788,7 @@ fn authoritative_live_participant_manifest_for_backend<'a>(
         .unwrap_or_else(|| panic!("missing authoritative-live participant for {backend_id}"))
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn authoritative_live_world_member_manifests_for_session(
     substrate_home: &Path,
     orchestration_session_id: &str,
@@ -2438,7 +1842,7 @@ fn assert_world_member_absent_for_interval(
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn wait_for_live_world_member_count(
     substrate_home: &Path,
     orchestration_session_id: &str,
@@ -2463,48 +1867,6 @@ fn wait_for_live_world_member_count(
             substrate_home,
             orchestration_session_id
         ),
-    );
-}
-
-#[cfg(target_os = "linux")]
-fn wait_for_world_restarted_alert_without_stale_liveness(
-    trace_path: &Path,
-    substrate_home: &Path,
-    orchestration_session_id: &str,
-    stale_generation: u64,
-    timeout: Duration,
-) -> Value {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        let events = read_trace_lenient(trace_path);
-        let alert = events.into_iter().find(|event| {
-            event.get("event_type").and_then(Value::as_str) == Some("agent_event")
-                && event.get("kind").and_then(Value::as_str) == Some("alert")
-                && event.pointer("/data/code").and_then(Value::as_str) == Some("world_restarted")
-                && event
-                    .get("orchestration_session_id")
-                    .and_then(Value::as_str)
-                    == Some(orchestration_session_id)
-        });
-        let stale_live =
-            live_world_member_generations_for_session(substrate_home, orchestration_session_id)
-                .into_iter()
-                .filter(|(_, generation)| *generation == stale_generation)
-                .collect::<Vec<_>>();
-        if let Some(alert) = alert {
-            assert!(
-                stale_live.is_empty(),
-                "world_restarted published before stale generation {stale_generation} invalidated: alert={alert:?} stale_live={stale_live:?}"
-            );
-            return alert;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-
-    panic!(
-        "timed out waiting for world_restarted without stale live generation {stale_generation}; live={:?}; trace={:?}",
-        live_world_member_generations_for_session(substrate_home, orchestration_session_id),
-        read_trace_lenient(trace_path),
     );
 }
 
@@ -2924,7 +2286,7 @@ fn launch_host_runtime_via_targeted_turn(repl: &mut PtyRepl, backend_id: &str) {
         .expect("prompt after targeted host launch");
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn launch_world_member_via_targeted_turn(
     repl: &mut PtyRepl,
     records: &Arc<Mutex<support::ReplWorldAgentRecords>>,

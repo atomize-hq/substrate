@@ -238,39 +238,6 @@ impl AgentControlFixture {
         cmd
     }
 
-    #[cfg(target_os = "linux")]
-    fn spawn_with_installed_invocation_witness(&self, args: &[&str]) -> Child {
-        ensure_substrate_built();
-        let install_bin = self.substrate_home.join("bin");
-        fs::create_dir_all(&install_bin).expect("create installed invocation bin");
-        let witness = install_bin.join("substrate");
-        if !witness.exists() {
-            std::os::unix::fs::symlink(binary_path(), &witness)
-                .expect("create installed invocation witness");
-        }
-        std::process::Command::new(witness)
-            .env("HOME", &self.home)
-            .env("USERPROFILE", &self.home)
-            .env("SUBSTRATE_HOME", &self.substrate_home)
-            .env(
-                "SUBSTRATE_WORLD_DEPS_GUEST_BIN_DIR",
-                &self.fake_world_deps_bin,
-            )
-            .env("SUBSTRATE_MANAGER_MANIFEST", manager_manifest_path())
-            .env("SHIM_TRACE_LOG", self.trace_path())
-            .env_remove("SHIM_ORIGINAL_PATH")
-            .env_remove("SUBSTRATE_WORLD")
-            .env_remove("SUBSTRATE_WORLD_ENABLED")
-            .env_remove("SUBSTRATE_WORLD_ID")
-            .env("SUBSTRATE_OVERRIDE_WORLD", "disabled")
-            .current_dir(&self.workspace_root)
-            .args(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn installed substrate invocation")
-    }
-
     fn init_workspace(&self) {
         let output = self
             .command()
@@ -1278,7 +1245,7 @@ fn stderr_text(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).to_string()
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 fn spawn_private_stop_transport_once(path: &Path, outcome: &str) -> std::thread::JoinHandle<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).unwrap_or_else(|_| {
@@ -1537,6 +1504,7 @@ fn expected_toolbox_endpoint(substrate_home: &Path, orchestration_session_id: &s
     format!("unix://{}", path.display())
 }
 
+#[cfg(target_os = "macos")]
 fn compact_stop_transport_fragment(id: &str) -> String {
     let normalized = id
         .chars()
@@ -1552,6 +1520,7 @@ fn compact_stop_transport_fragment(id: &str) -> String {
     )
 }
 
+#[cfg(target_os = "macos")]
 fn stop_transport_path(
     fixture: &AgentControlFixture,
     orchestration_session_id: &str,

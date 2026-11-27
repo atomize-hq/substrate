@@ -44,7 +44,7 @@ fn write_trace_with_options(
     cwd: &Path,
     options: TraceOptions,
 ) -> PathBuf {
-    let trace = trace_path(&fixture);
+    let trace = trace_path(fixture);
     let mut entry = json!({
         "ts": "2025-01-01T00:00:00Z",
         "event_type": "command_complete",
