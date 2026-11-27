@@ -835,9 +835,9 @@ fn host_doctor_help_wiring_is_present() {
 
 #[test]
 fn host_doctor_json_matches_envelope_v1_when_available() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
 
-    let mut cmd = support::substrate_command_for_home(&fixture);
+    let mut cmd = support::substrate_command_for_secure_home(&fixture);
     let output = cmd
         .arg("host")
         .arg("doctor")
@@ -1024,9 +1024,9 @@ fn world_doctor_json_matches_envelope_v1_when_available() {
 
 #[test]
 fn host_doctor_json_emits_disable_attribution_root_fields_when_disabled() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
 
-    let mut cmd = support::substrate_command_for_home(&fixture);
+    let mut cmd = support::substrate_command_for_secure_home(&fixture);
     cmd.env_remove("SUBSTRATE_OVERRIDE_WORLD");
     let output = cmd
         .arg("host")
@@ -1057,9 +1057,9 @@ fn host_doctor_json_emits_disable_attribution_root_fields_when_disabled() {
 
 #[test]
 fn world_doctor_json_emits_disable_attribution_root_fields_when_disabled() {
-    let fixture = ShellEnvFixture::new();
+    let fixture = ShellEnvFixture::new_secure();
 
-    let mut cmd = support::substrate_command_for_home(&fixture);
+    let mut cmd = support::substrate_command_for_secure_home(&fixture);
     cmd.env("SUBSTRATE_OVERRIDE_WORLD", "disabled");
     let output = cmd
         .arg("world")
