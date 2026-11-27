@@ -3296,6 +3296,7 @@ fn c3_targeted_world_turn_reuses_surviving_same_backend_fork_child_after_source_
     const SOURCE_NATIVE: &str = "c3-retained-source";
     const CHILD_NATIVE: &str = "c3-retained-fork-child";
     const CONTINUE_OUTPUT: &str = "C3_FORK_CHILD_CONTINUED";
+    const CONTINUE_REPLY_TIMEOUT: Duration = Duration::from_secs(300);
     const FORK_PROMPT: &str = "bootstrap a retained child for the follow-up route";
 
     let temp = repl_fixture_dir("substrate-c3-targeted-world-fork-child-submit-");
@@ -3549,9 +3550,15 @@ fn c3_targeted_world_turn_reuses_surviving_same_backend_fork_child_after_source_
     assert_eq!(read_c3_live_fork_native_log(&native_log), after_fork);
 
     let prompt_count = repl.output_string().matches("substrate> ").count();
+    let continue_started = Instant::now();
     repl.send_line(&format!("::{BACKEND} second"));
-    repl.wait_for_output(CONTINUE_OUTPUT, Duration::from_secs(180))
+    // The installed debug fixture authenticates the retained turn and runs its native probes.
+    repl.wait_for_output(CONTINUE_OUTPUT, CONTINUE_REPLY_TIMEOUT)
         .expect("terminal Continue surfaced the surviving child's native reply");
+    eprintln!(
+        "installed retained Fork fixture child replied in {:?}",
+        continue_started.elapsed()
+    );
     wait_for_c3_terminal_member_prompt(repl, prompt_count);
     let turns = read_c3_live_fork_native_log(&native_log);
     assert_eq!(
