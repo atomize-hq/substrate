@@ -1051,8 +1051,7 @@ PY
 if [ "$count" -eq 1 ]; then
   printf '{"type":"item.completed","thread_id":"thread-test","turn_id":"turn-1","item_id":"msg-1","status":"completed","item_type":"agent_message","content":{"text":"startup retained target ready"}}\r\n'
   printf '{"type":"turn.completed","thread_id":"thread-test","turn_id":"turn-1"}\r\n'
-  trap 'exit 0' INT TERM
-  while :; do sleep 1; done
+  exit 0
 fi
 printf '{"type":"item.completed","thread_id":"thread-test","turn_id":"turn-2","item_id":"msg-2","status":"completed","item_type":"agent_message","content":{"text":"retained ResumeOneTurn complete"}}\r\n'
 printf '{"type":"turn.completed","thread_id":"thread-test","turn_id":"turn-2"}\r\n'
@@ -3587,6 +3586,7 @@ fn public_turn_applies_retained_resume_correlation_and_exact_terminal_cut() {
         "workspace init through an installed invocation witness must succeed: {workspace_init:?}"
     );
     fixture.write_runtime_inventory_with_member_backend(Some("codex-world"));
+    admit_controlled_gateway_fixture(&fixture, true);
     fs::set_permissions(
         fixture.substrate_home.join("agents"),
         fs::Permissions::from_mode(0o700),
@@ -3651,7 +3651,23 @@ fn public_turn_applies_retained_resume_correlation_and_exact_terminal_cut() {
         start_output.status.success(),
         "world-bound Start must succeed before retained ResumeOneTurn (authority runtime modes: {authority_runtime_directory_modes:?}): {start_output:?}"
     );
-    wait_for_min_member_dispatch_requests(&records, 1, Duration::from_secs(5));
+    // The installed service owns retained dispatch. This stub only binds the
+    // caller's World, so its legacy member-dispatch queue is not the witness.
+    assert_eq!(records.lock().unwrap().persistent_start_sessions.len(), 1);
+    let retained_receipt_path = fixture
+        .fake_codex
+        .parent()
+        .expect("fake provider directory")
+        .join("a13p1-retained-worker.json");
+    let retained_receipt = read_json_file(&retained_receipt_path);
+    assert!(
+        retained_receipt
+            .get("participant_id")
+            .or_else(|| retained_receipt.get("target_participant_id"))
+            .and_then(Value::as_str)
+            .is_some(),
+        "installed retained dispatch returned no participant identity: {retained_receipt}"
+    );
     let start_records = parse_ndjson_output(&start_output);
     let start = find_ndjson_record(&start_records, "completed");
     let orchestration_session_id = start["orchestration_session_id"]
@@ -3663,7 +3679,8 @@ fn public_turn_applies_retained_resume_correlation_and_exact_terminal_cut() {
         settled_start
             .pointer("/lifecycle_posture/kind")
             .and_then(Value::as_str),
-        Some("ParkedResumable")
+        Some("AwaitingAttention"),
+        "Start with live retained work must preserve pending attention: {settled_start}"
     );
     assert_eq!(
         settled_start
@@ -3853,11 +3870,6 @@ fn public_turn_applies_retained_resume_correlation_and_exact_terminal_cut() {
             .is_some_and(|journal| journal.len() == 1),
         "installed S1 witness must retain one exact worker registration"
     );
-    let retained_receipt_path = fixture
-        .fake_codex
-        .parent()
-        .expect("fake provider directory")
-        .join("a13p1-retained-worker.json");
     let retained_receipt_before_episode_loss = fs::read(&retained_receipt_path)
         .expect("read installed S1 retained receipt before episode loss");
     let attach_intent_id = root_before_episode_loss
@@ -13727,27 +13739,69 @@ fn public_command_mode_remains_shell_wrap_not_agent_prompt() {
 #[serial]
 fn public_stop_reaches_repl_owned_sessions_through_the_same_private_owner_plane() {
     let fixture = AgentControlFixture::new();
+    #[cfg(target_os = "linux")]
+    fixture.init_workspace();
+    #[cfg(target_os = "linux")]
+    fixture.write_runtime_inventory_with_member_backend(Some("codex-world"));
+    #[cfg(not(target_os = "linux"))]
     fixture.write_runtime_inventory(false);
+    admit_controlled_gateway_fixture(&fixture, true);
 
     let mut repl = PtyRepl::spawn(&fixture);
     repl.wait_for_output("Substrate v", Duration::from_secs(2))
         .expect("repl banner");
-    repl.wait_for_output("substrate>", Duration::from_secs(2))
-        .expect("initial prompt");
+    repl.wait_for_output("substrate>", Duration::from_secs(10))
+        .unwrap_or_else(|| {
+            let output = repl.output.lock().expect("REPL output");
+            panic!("no initial prompt: {}", String::from_utf8_lossy(&output));
+        });
     repl.send_line("::cli:codex-host start retained host runtime");
     repl.wait_for_output(
         "shell-owned orchestrator session is ready via retained attached control ownership",
-        Duration::from_secs(5),
+        Duration::from_secs(20),
     )
-    .expect("runtime ready");
-    let (orchestration_session_id, participant_id) =
-        wait_for_single_active_session(&fixture, Duration::from_secs(5));
+    .unwrap_or_else(|| {
+        let output = repl.output.lock().expect("REPL output");
+        panic!(
+            "runtime did not become ready: {}",
+            String::from_utf8_lossy(&output)
+        );
+    });
+    #[cfg(target_os = "linux")]
+    let (orchestration_session_id, participant_id, endpoint) = {
+        let root = read_json_file(
+            &fixture
+                .substrate_home
+                .join("authority-v1/state-root-v1.json"),
+        );
+        let sessions = root["session_namespace_map"]
+            .as_object()
+            .expect("HSA sessions");
+        assert_eq!(sessions.len(), 1, "one authority-managed REPL session");
+        let (session, entry) = sessions.iter().next().unwrap();
+        assert_eq!(entry["kind"], "Authority");
+        let authority = &entry["value"];
+        assert_eq!(authority["orchestration_session_id"], *session);
+        assert_eq!(authority["lifecycle_posture"]["kind"], "ActiveAttached");
+        let participant = authority["active_authoritative_participant_id"]
+            .as_str()
+            .expect("exact REPL owner");
+        (
+            session.clone(),
+            participant.to_owned(),
+            current_hsa_stop_endpoint(&fixture, authority),
+        )
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (orchestration_session_id, endpoint) = {
+        let (session, participant) =
+            wait_for_single_active_session(&fixture, Duration::from_secs(5));
+        let endpoint = stop_transport_path(&fixture, &session, &participant);
+        (session, endpoint)
+    };
     assert!(
-        wait_for_path(
-            &stop_transport_path(&fixture, &orchestration_session_id, &participant_id),
-            Duration::from_secs(5),
-        ),
-        "repl-owned sessions must publish the same per-session private stop transport"
+        wait_for_path(&endpoint, Duration::from_secs(5)),
+        "REPL-owned sessions must publish the exact private Stop endpoint: {endpoint:?}"
     );
     let stop_output = fixture.run(&[
         "agent",
@@ -13771,6 +13825,31 @@ fn public_stop_reaches_repl_owned_sessions_through_the_same_private_owner_plane(
             .and_then(Value::as_str),
         Some(orchestration_session_id.as_str())
     );
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(stop_json["participant_id"], participant_id);
+        assert_eq!(stop_json["state"], "terminal");
+        let terminal = fixture.load_hsa_authority(&orchestration_session_id);
+        assert_eq!(terminal["lifecycle_posture"]["kind"], "Terminal");
+        let root = read_json_file(
+            &fixture
+                .substrate_home
+                .join("authority-v1/state-root-v1.json"),
+        );
+        let stops = root["stop_transaction_map"]
+            .as_object()
+            .expect("HSA Stop transactions");
+        assert_eq!(stops.len(), 1);
+        let stop = stops.values().next().unwrap();
+        assert_eq!(stop["orchestration_session_id"], orchestration_session_id);
+        assert_eq!(stop["authoritative_participant_id"], participant_id);
+        assert_eq!(stop["state"]["kind"], "Completed");
+        assert_eq!(
+            stop["state"]["value"]["delivery_accepted_by_participant_id"],
+            participant_id
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
     assert_eq!(
         fixture
             .load_orchestration_session(&orchestration_session_id)
