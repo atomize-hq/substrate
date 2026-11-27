@@ -30413,21 +30413,85 @@ config:
     }
 
     #[cfg(target_os = "linux")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[serial]
-    async fn dispatch_contract_continue_world_worker_persists_fork_request_without_allocating_child_worker(
+    async fn assert_supervised_continue_obligations(
+        expected_events: &[(
+            substrate_common::agent_events::WorldWorkerEventClassV1,
+            OrchestrationObligationKind,
+            &str,
+        )],
     ) {
-        let _env_guard = world_env_guard();
-        let socket_home = tempdir().expect("socket tempdir");
-        let socket_path = socket_home.path().join("persist-fork-request.sock");
-        let listener = UnixListener::bind(&socket_path).expect("bind stub world socket");
-        let server = tokio::spawn(async move {
-            while let Ok((mut stream, _addr)) = listener.accept().await {
-                let Some((header, body)) = read_http_request(&mut stream).await else {
-                    continue;
-                };
-                let first_line = header.lines().next().unwrap_or("");
+        use substrate_common::agent_events::WorldWorkerEventClassV1 as EventClass;
+        use transport_api_types::ExecuteStreamFrame;
 
+        let _env_guard = world_env_guard();
+        let _world_codex_guard = EnvVarGuard::set_path(
+            "SUBSTRATE_WORLD_DEPS_GUEST_BIN_DIR",
+            test_world_codex_runtime_bin().as_path(),
+        );
+        let substrate_home = secure_authority_tempdir();
+        substrate_home.install_as_home();
+        write_allowed_world_dispatch_policy_with_host_credentials(
+            substrate_home.path(),
+            "cli:codex-world",
+            &["spawn_world_worker", "continue_world_worker"],
+            &["retained"],
+        );
+        let policy_path = substrate_home.path().join("policy.yaml");
+        let follow_up_allowed = expected_events.iter().any(|(class, _, _)| {
+            matches!(
+                class,
+                EventClass::FollowUpQuestion | EventClass::AttentionRequired
+            )
+        });
+        let blocked_allowed = expected_events
+            .iter()
+            .any(|(class, _, _)| *class == EventClass::Blocked);
+        let fork_allowed = expected_events
+            .iter()
+            .any(|(class, _, _)| *class == EventClass::ForkRequest);
+        let mut policy = fs::read_to_string(&policy_path).expect("read Continue policy");
+        policy.push_str(&format!(
+            "    obligations:\n      follow_up_allowed: {follow_up_allowed}\n      blocked_allowed: {blocked_allowed}\n    fork:\n      requests_allowed: {fork_allowed}\n"
+        ));
+        fs::write(policy_path, policy).expect("write Continue event policy");
+        write_pending_admission_world_inventory(substrate_home.path());
+        let workspace_root = tempdir().expect("Continue workspace");
+        activate_b_owned_dispatch_authority(
+            substrate_home.path(),
+            workspace_root.path(),
+            "sess_dispatch",
+            "orch_dispatch",
+            "cli:codex",
+            "world-17",
+            2,
+        );
+        let store = AgentRuntimeStateStore::new().expect("state store");
+        let (participant_id, _) =
+            seed_routable_e2_spawn_source("req-obligation-source", "orch_dispatch", "world-17", 2);
+        let admissions_path = substrate_home
+            .path()
+            .join("authority-v1/retained-worker-admission-v1/registry-v1.json");
+        let admissions_before = fs::read(&admissions_path).expect("read initial worker admissions");
+
+        let socket_home = tempdir().expect("Continue socket home");
+        let socket_path = socket_home.path().join("world.sock");
+        let listener = UnixListener::bind(&socket_path).expect("bind Continue socket");
+        let frames: Vec<_> = expected_events
+            .iter()
+            .map(|(class, _, message)| {
+                json!({
+                    "event_class": class,
+                    "payload": { "message": message },
+                })
+            })
+            .collect();
+        let server = tokio::spawn(async move {
+            let (mut stream, submitted) = loop {
+                let (mut stream, _) = listener.accept().await.expect("accept Continue request");
+                let (header, body) = read_http_request(&mut stream)
+                    .await
+                    .expect("read Continue request");
+                let first_line = header.lines().next().expect("Continue request line");
                 if first_line.starts_with("GET /v1/capabilities ") {
                     write_http_json(
                         &mut stream,
@@ -30437,319 +30501,219 @@ config:
                     .await;
                     continue;
                 }
+                assert!(first_line.starts_with("POST /v1/member_turn/stream "));
+                let submitted: transport_api_types::MemberTurnSubmitRequestV1 =
+                    serde_json::from_slice(&body).expect("decode Continue request");
+                break (stream, submitted);
+            };
+            let span_id = "member-turn-span".to_string();
+            write_http_stream_start(&mut stream).await;
+            write_chunked_frame(
+                &mut stream,
+                &ExecuteStreamFrame::Start {
+                    frame_identity: test_runtime_frame_identity(1),
+                    span_id: span_id.clone(),
+                },
+            )
+            .await;
 
-                if first_line.starts_with("POST /v1/member_turn/stream ") {
-                    let parsed: transport_api_types::MemberTurnSubmitRequestV1 =
-                        serde_json::from_slice(&body).expect("member turn submit request");
-                    write_http_stream_start(&mut stream).await;
-                    write_chunked_frame(
-                        &mut stream,
-                        &transport_api_types::ExecuteStreamFrame::Start {
-                            frame_identity: test_runtime_frame_identity(1),
-                            span_id: "member-turn-span".to_string(),
-                        },
-                    )
-                    .await;
-                    write_chunked_frame(
-                        &mut stream,
-                        &transport_api_types::ExecuteStreamFrame::Event {
-                            frame_identity: test_runtime_frame_identity(2),
-                            event: sample_continue_stream_event_for_run(
-                                &parsed.run_id,
-                                serde_json::json!({
-                                    "event_class": "fork_request",
-                                    "payload": {
-                                        "message": "please allocate a child later"
-                                    }
-                                }),
-                            ),
-                        },
-                    )
-                    .await;
-                    write_chunked_frame(
-                        &mut stream,
-                        &transport_api_types::ExecuteStreamFrame::Exit {
-                            frame_identity: test_runtime_frame_identity(3),
-                            event_identity: test_runtime_event_identity(2),
-                            terminal_identity: test_runtime_terminal_identity(2),
-                            exit: 0,
-                            span_id: "member-turn-span".to_string(),
-                            scopes_used: Vec::new(),
-                            fs_diff: None,
-                            process_telemetry: Default::default(),
-                        },
-                    )
-                    .await;
-                    finish_chunked_stream(&mut stream).await;
-                    break;
-                }
-
-                write_http_json(&mut stream, "404 Not Found", r#"{"error":"not_found"}"#).await;
+            let terminal_sequence = frames.len() as u64 + 1;
+            for (index, data) in frames.into_iter().enumerate() {
+                let event_identity = test_runtime_event_identity(index as u64 + 1);
+                let frame_identity = test_runtime_frame_identity(index as u64 + 2);
+                let frame = ExecuteStreamFrame::Event {
+                    event: sample_typed_continue_stream_event_for_request(
+                        &submitted,
+                        frame_identity.clone(),
+                        event_identity,
+                        data,
+                    ),
+                    frame_identity,
+                };
+                write_chunked_frame(&mut stream, &frame).await;
+                write_chunked_frame(&mut stream, &frame).await;
             }
+            write_chunked_frame(
+                &mut stream,
+                &ExecuteStreamFrame::Exit {
+                    frame_identity: test_runtime_frame_identity(terminal_sequence + 1),
+                    event_identity: test_runtime_event_identity(terminal_sequence),
+                    terminal_identity: test_runtime_terminal_identity(terminal_sequence),
+                    exit: 0,
+                    span_id,
+                    scopes_used: Vec::new(),
+                    fs_diff: None,
+                    process_telemetry: Default::default(),
+                },
+            )
+            .await;
+            finish_chunked_stream(&mut stream).await;
         });
-
         let _socket_guard = EnvVarGuard::set_path("SUBSTRATE_WORLD_SOCKET", &socket_path);
-        let substrate_home = install_secure_substrate_home();
-        fs::write(
-            substrate_home.path().join("policy.yaml"),
-            r#"id: test-global-policy
-name: Test Global Policy
-agents:
-  allowed_backends:
-    - "cli:codex-world"
-  world_dispatch:
-    enabled: true
-    allowed_backends:
-      - "cli:codex-world"
-    allowed_actions:
-      - "continue_world_worker"
-    allowed_modes:
-      - "retained"
-    same_session_only: true
-    same_world_binding_only: true
-    allow_capability_narrowing: false
-    max_live_retained_workers: 4
-    max_concurrent_ephemeral: 4
-    fork:
-      requests_allowed: true
-"#,
+        let mut request = sample_continue_world_dispatch_request();
+        request.target_participant_id = Some(participant_id.clone());
+        let (principal, _) = crate::execution::install_bootstrap::current_unix_principal_and_home()
+            .expect("resolve Continue principal");
+        let outcome = timeout(
+            Duration::from_secs(5),
+            dispatch_orchestrator_world_request_for_principal(&store, request, principal),
         )
-        .expect("write fork-request policy");
-        let store = AgentRuntimeStateStore::new().expect("state store");
-        persist_authoritative_continue_dispatch_state(&store, socket_home.path(), "world-17", 2);
+        .await
+        .expect("dispatch Continue before fixture deadline")
+        .expect("dispatch supervised Continue");
+        let WorldDispatchOutcomeV1::AcceptedForeground(receipt) = outcome else {
+            panic!("supervised Continue must return an accepted work receipt");
+        };
+        let AcceptedForegroundReceiptV1::Retained(receipt) = *receipt else {
+            panic!("supervised Continue must return a retained receipt");
+        };
+        assert_eq!(receipt.target_participant_id, participant_id);
+        timeout(Duration::from_secs(5), server)
+            .await
+            .expect("complete Continue stream before fixture deadline")
+            .expect("join Continue stream server");
 
-        let live_before = store
-            .list_live_participants_for_session("sess_dispatch")
-            .expect("list live participants before continue");
-        let outcome = dispatch_real_continue_world_worker_request(
-            &store,
-            "req_continue_fork_request",
-            "idem_continue_fork_request",
-            "world-17",
-            2,
+        let authority = store
+            .resolve_world_work_registry_authority(
+                "sess_dispatch",
+                "orch_dispatch",
+                "world-17",
+                2,
+                Some((&participant_id, "cli:codex-world")),
+            )
+            .expect("resolve Continue receipt authority");
+        let terminal = wait_for_b21_terminal(
+            &authority.execution_supervisor,
+            &receipt.acceptance_record_id,
         )
         .await;
-        let live_after = store
-            .list_live_participants_for_session("sess_dispatch")
-            .expect("list live participants after continue");
+        assert_eq!(terminal.exit_code, 0);
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let state = store
+                    .load_obligation_ledger_state("sess_dispatch", &receipt.acceptance_record_id)
+                    .expect("read Continue obligation ledger");
+                if state.is_some_and(|state| {
+                    state.terminal_event_sequence == Some(terminal.event_identity.event_sequence)
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("materialize the Continue obligation ledger through the terminal cut");
 
-        assert_eq!(outcome.thread_id.as_deref(), Some("thread-direct"));
-        assert_eq!(
-            outcome.worker_event.as_ref().map(|event| event.event_class),
-            Some(ContinueWorldWorkerEventClassV1::ForkRequest)
-        );
-        let obligation = store
-            .load_obligation(
+        let events = store
+            .list_materialized_obligation_ledger_events(
                 "sess_dispatch",
-                "obl_continue_req_continue_fork_request_fork_request",
+                &receipt.acceptance_record_id,
             )
-            .expect("load fork-request obligation")
-            .expect("fork-request obligation exists");
-        assert_eq!(obligation.kind, OrchestrationObligationKind::ForkRequest);
+            .expect("read materialized Continue events");
+        let obligations = store
+            .list_materialized_obligation_ledger_obligations(
+                "sess_dispatch",
+                &receipt.acceptance_record_id,
+            )
+            .expect("read materialized Continue obligations");
+        assert_eq!(events.len(), expected_events.len());
         assert_eq!(
-            obligation
+            obligations.len(),
+            expected_events.len(),
+            "replay must not duplicate an obligation"
+        );
+        for (index, (class, kind, message)) in expected_events.iter().enumerate() {
+            let event = &events[index];
+            let identity = test_runtime_event_identity(index as u64 + 1);
+            assert_eq!(event.event_class, *class);
+            assert_eq!(
+                event.source_journal_event.event_sequence,
+                identity.event_sequence
+            );
+            let obligation = obligations
+                .iter()
+                .find(|obligation| {
+                    event.obligation_id.as_deref() == Some(obligation.obligation_id.as_str())
+                })
+                .expect("event has exactly one durable obligation");
+            assert_eq!(obligation.kind, *kind);
+            assert_eq!(
+                obligation.source_participant_id.as_deref(),
+                Some(participant_id.as_str())
+            );
+            assert_eq!(obligation.target_backend_id.as_deref(), Some("cli:codex"));
+            assert_eq!(
+                obligation.ingress_source_kind.as_deref(),
+                Some("world_work_execution_supervisor")
+            );
+            assert_eq!(
+                obligation.ingress_source_id.as_deref(),
+                Some(event.source_journal_event.journal_entry_id.as_str())
+            );
+            assert_eq!(obligation.ingress_received_at, Some(obligation.created_at));
+            assert_eq!(
+                obligation.causation_event_id.as_deref(),
+                Some(identity.event_id.as_str())
+            );
+            assert_eq!(
+                obligation.causation_message_id.as_deref(),
+                Some(receipt.message_id.as_str())
+            );
+            assert_eq!(
+                obligation.causation_request_id.as_deref(),
+                Some(receipt.request_id.as_str())
+            );
+            assert_eq!(obligation.world_id.as_deref(), Some("world-17"));
+            assert_eq!(obligation.world_generation, Some(2));
+            let payload = obligation
                 .payload
                 .as_ref()
-                .and_then(|payload| payload.pointer("/payload/message"))
-                .and_then(serde_json::Value::as_str),
-            Some("please allocate a child later")
-        );
-        assert_eq!(
-            live_after.len(),
-            live_before.len(),
-            "accepted fork_request must not allocate a child worker"
-        );
-        assert_eq!(
-            live_after
-                .iter()
-                .filter(|participant| participant.handle.role == "member")
-                .count(),
-            1,
-            "accepted fork_request must leave exactly one retained member live"
-        );
+                .expect("Continue obligation payload");
+            assert_eq!(payload["event_class"], json!(class));
+            assert_eq!(payload["thread_id"], "thread-direct");
+            assert_eq!(payload["payload"]["message"], *message);
+        }
+        if fork_allowed {
+            assert_eq!(
+                fs::read(admissions_path).expect("read final worker admissions"),
+                admissions_before,
+                "a fork request must leave the existing worker admission intact and allocate no child",
+            );
+        }
+    }
 
-        server.await.expect("stub world server task");
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn dispatch_contract_continue_world_worker_persists_fork_request_without_allocating_child_worker(
+    ) {
+        assert_supervised_continue_obligations(&[(
+            substrate_common::agent_events::WorldWorkerEventClassV1::ForkRequest,
+            OrchestrationObligationKind::ForkRequest,
+            "please allocate a child later",
+        )])
+        .await;
     }
 
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn dispatch_contract_continue_world_worker_preserves_fork_request_when_blocked_follows() {
-        let _env_guard = world_env_guard();
-        let socket_home = tempdir().expect("socket tempdir");
-        let socket_path = socket_home
-            .path()
-            .join("preserve-fork-request-then-blocked.sock");
-        let listener = UnixListener::bind(&socket_path).expect("bind stub world socket");
-        let server = tokio::spawn(async move {
-            while let Ok((mut stream, _addr)) = listener.accept().await {
-                let Some((header, body)) = read_http_request(&mut stream).await else {
-                    continue;
-                };
-                let first_line = header.lines().next().unwrap_or("");
+        use substrate_common::agent_events::WorldWorkerEventClassV1 as EventClass;
 
-                if first_line.starts_with("GET /v1/capabilities ") {
-                    write_http_json(
-                        &mut stream,
-                        "200 OK",
-                        r#"{"schema_version":1,"policy_snapshot_v1_supported":true}"#,
-                    )
-                    .await;
-                    continue;
-                }
-
-                if first_line.starts_with("POST /v1/member_turn/stream ") {
-                    let parsed: transport_api_types::MemberTurnSubmitRequestV1 =
-                        serde_json::from_slice(&body).expect("member turn submit request");
-                    write_http_stream_start(&mut stream).await;
-                    write_chunked_frame(
-                        &mut stream,
-                        &transport_api_types::ExecuteStreamFrame::Start {
-                            frame_identity: test_runtime_frame_identity(1),
-                            span_id: "member-turn-span".to_string(),
-                        },
-                    )
-                    .await;
-                    write_chunked_frame(
-                        &mut stream,
-                        &transport_api_types::ExecuteStreamFrame::Event {
-                            frame_identity: test_runtime_frame_identity(2),
-                            event: sample_continue_stream_event_for_run(
-                                &parsed.run_id,
-                                serde_json::json!({
-                                    "event_class": "fork_request",
-                                    "payload": {
-                                        "message": "please allocate a child later"
-                                    }
-                                }),
-                            ),
-                        },
-                    )
-                    .await;
-                    write_chunked_frame(
-                        &mut stream,
-                        &transport_api_types::ExecuteStreamFrame::Event {
-                            frame_identity: test_runtime_frame_identity(3),
-                            event: substrate_common::agent_events::AgentEvent {
-                                event_identity: Some(test_runtime_event_identity(2)),
-                                ..sample_continue_stream_event_for_run(
-                                    &parsed.run_id,
-                                    serde_json::json!({
-                                        "event_class": "blocked",
-                                        "payload": {
-                                            "message": "waiting on host"
-                                        }
-                                    }),
-                                )
-                            },
-                        },
-                    )
-                    .await;
-                    write_chunked_frame(
-                        &mut stream,
-                        &transport_api_types::ExecuteStreamFrame::Exit {
-                            frame_identity: test_runtime_frame_identity(4),
-                            event_identity: test_runtime_event_identity(3),
-                            terminal_identity: test_runtime_terminal_identity(3),
-                            exit: 0,
-                            span_id: "member-turn-span".to_string(),
-                            scopes_used: Vec::new(),
-                            fs_diff: None,
-                            process_telemetry: Default::default(),
-                        },
-                    )
-                    .await;
-                    finish_chunked_stream(&mut stream).await;
-                    break;
-                }
-
-                write_http_json(&mut stream, "404 Not Found", r#"{"error":"not_found"}"#).await;
-            }
-        });
-
-        let _socket_guard = EnvVarGuard::set_path("SUBSTRATE_WORLD_SOCKET", &socket_path);
-        let substrate_home = install_secure_substrate_home();
-        fs::write(
-            substrate_home.path().join("policy.yaml"),
-            r#"id: test-global-policy
-name: Test Global Policy
-agents:
-  allowed_backends:
-    - "cli:codex-world"
-  world_dispatch:
-    enabled: true
-    allowed_backends:
-      - "cli:codex-world"
-    allowed_actions:
-      - "continue_world_worker"
-    allowed_modes:
-      - "retained"
-    same_session_only: true
-    same_world_binding_only: true
-    allow_capability_narrowing: false
-    max_live_retained_workers: 4
-    max_concurrent_ephemeral: 4
-    obligations:
-      blocked_allowed: true
-    fork:
-      requests_allowed: true
-"#,
-        )
-        .expect("write mixed-sequence policy");
-        let store = AgentRuntimeStateStore::new().expect("state store");
-        persist_authoritative_continue_dispatch_state(&store, socket_home.path(), "world-17", 2);
-
-        let live_before = store
-            .list_live_participants_for_session("sess_dispatch")
-            .expect("list live participants before continue");
-        let outcome = dispatch_real_continue_world_worker_request(
-            &store,
-            "req_continue_fork_request_then_blocked",
-            "idem_continue_fork_request_then_blocked",
-            "world-17",
-            2,
-        )
+        assert_supervised_continue_obligations(&[
+            (
+                EventClass::ForkRequest,
+                OrchestrationObligationKind::ForkRequest,
+                "please allocate a child later",
+            ),
+            (
+                EventClass::Blocked,
+                OrchestrationObligationKind::Blocked,
+                "waiting on host",
+            ),
+        ])
         .await;
-        let live_after = store
-            .list_live_participants_for_session("sess_dispatch")
-            .expect("list live participants after continue");
-
-        assert_eq!(outcome.thread_id.as_deref(), Some("thread-direct"));
-        assert_eq!(
-            outcome.worker_event.as_ref().map(|event| event.event_class),
-            Some(ContinueWorldWorkerEventClassV1::ForkRequest)
-        );
-        let obligation = store
-            .load_obligation(
-                "sess_dispatch",
-                "obl_continue_req_continue_fork_request_then_blocked_fork_request",
-            )
-            .expect("load fork-request obligation")
-            .expect("fork-request obligation exists");
-        assert_eq!(obligation.kind, OrchestrationObligationKind::ForkRequest);
-        assert_eq!(
-            obligation
-                .payload
-                .as_ref()
-                .and_then(|payload| payload.pointer("/payload/message"))
-                .and_then(serde_json::Value::as_str),
-            Some("please allocate a child later")
-        );
-        assert_eq!(
-            live_after.len(),
-            live_before.len(),
-            "mixed request-like stream must not allocate a child worker"
-        );
-        assert_eq!(
-            live_after
-                .iter()
-                .filter(|participant| participant.handle.role == "member")
-                .count(),
-            1,
-            "mixed request-like stream must leave exactly one retained member live"
-        );
-
-        server.await.expect("stub world server task");
     }
 
     #[cfg(target_os = "linux")]
@@ -30757,267 +30721,26 @@ agents:
     #[serial]
     async fn dispatch_contract_continue_world_worker_persists_packet_three_worker_obligations_exactly_once_on_live_path(
     ) {
-        struct Case {
-            event_class: ContinueWorldWorkerEventClassV1,
-            expected_kind: OrchestrationObligationKind,
-            expected_message: &'static str,
-            exact_event_id: Option<&'static str>,
-            exact_message_id: Option<&'static str>,
-        }
+        use substrate_common::agent_events::WorldWorkerEventClassV1 as EventClass;
 
         for case in [
-            Case {
-                event_class: ContinueWorldWorkerEventClassV1::AttentionRequired,
-                expected_kind: OrchestrationObligationKind::FollowUpRequired,
-                expected_message: "needs host attention",
-                exact_event_id: Some("evt-live-attention"),
-                exact_message_id: Some("msg-live-attention"),
-            },
-            Case {
-                event_class: ContinueWorldWorkerEventClassV1::FollowUpQuestion,
-                expected_kind: OrchestrationObligationKind::FollowUpRequired,
-                expected_message: "need host confirmation",
-                exact_event_id: Some("evt-live-follow-up"),
-                exact_message_id: Some("msg-live-follow-up"),
-            },
-            Case {
-                event_class: ContinueWorldWorkerEventClassV1::Blocked,
-                expected_kind: OrchestrationObligationKind::Blocked,
-                expected_message: "waiting on host",
-                exact_event_id: None,
-                exact_message_id: None,
-            },
+            (
+                EventClass::AttentionRequired,
+                OrchestrationObligationKind::FollowUpRequired,
+                "needs host attention",
+            ),
+            (
+                EventClass::FollowUpQuestion,
+                OrchestrationObligationKind::FollowUpRequired,
+                "need host confirmation",
+            ),
+            (
+                EventClass::Blocked,
+                OrchestrationObligationKind::Blocked,
+                "waiting on host",
+            ),
         ] {
-            let _env_guard = world_env_guard();
-            let socket_home = tempdir().expect("socket tempdir");
-            let socket_path = socket_home.path().join(format!(
-                "live-persist-{}.sock",
-                continue_worker_event_label(case.event_class)
-            ));
-            let listener = UnixListener::bind(&socket_path).expect("bind stub world socket");
-            let event_class = case.event_class;
-            let expected_message = case.expected_message;
-            let server = tokio::spawn(async move {
-                while let Ok((mut stream, _addr)) = listener.accept().await {
-                    let Some((header, body)) = read_http_request(&mut stream).await else {
-                        continue;
-                    };
-                    let first_line = header.lines().next().unwrap_or("");
-
-                    if first_line.starts_with("GET /v1/capabilities ") {
-                        write_http_json(
-                            &mut stream,
-                            "200 OK",
-                            r#"{"schema_version":1,"policy_snapshot_v1_supported":true}"#,
-                        )
-                        .await;
-                        continue;
-                    }
-
-                    if first_line.starts_with("POST /v1/member_turn/stream ") {
-                        let parsed: transport_api_types::MemberTurnSubmitRequestV1 =
-                            serde_json::from_slice(&body).expect("member turn submit request");
-                        write_http_stream_start(&mut stream).await;
-                        write_chunked_frame(
-                            &mut stream,
-                            &transport_api_types::ExecuteStreamFrame::Start {
-                                frame_identity: test_runtime_frame_identity(1),
-                                span_id: "member-turn-span".to_string(),
-                            },
-                        )
-                        .await;
-                        write_chunked_frame(
-                            &mut stream,
-                            &transport_api_types::ExecuteStreamFrame::Event {
-                                frame_identity: test_runtime_frame_identity(2),
-                                event: sample_continue_stream_event_for_run(
-                                    &parsed.run_id,
-                                    json!({
-                                        "event_class": continue_worker_event_label(event_class),
-                                        "payload": {
-                                            "message": expected_message,
-                                            "event_id": case.exact_event_id,
-                                            "message_id": case.exact_message_id
-                                        }
-                                    }),
-                                ),
-                            },
-                        )
-                        .await;
-                        write_chunked_frame(
-                            &mut stream,
-                            &transport_api_types::ExecuteStreamFrame::Exit {
-                                frame_identity: test_runtime_frame_identity(3),
-                                event_identity: test_runtime_event_identity(2),
-                                terminal_identity: test_runtime_terminal_identity(2),
-                                exit: 0,
-                                span_id: "member-turn-span".to_string(),
-                                scopes_used: Vec::new(),
-                                fs_diff: None,
-                                process_telemetry: Default::default(),
-                            },
-                        )
-                        .await;
-                        finish_chunked_stream(&mut stream).await;
-                        break;
-                    }
-
-                    write_http_json(&mut stream, "404 Not Found", r#"{"error":"not_found"}"#).await;
-                }
-            });
-
-            let _socket_guard = EnvVarGuard::set_path("SUBSTRATE_WORLD_SOCKET", &socket_path);
-            let substrate_home = install_secure_substrate_home();
-            fs::write(
-                substrate_home.path().join("policy.yaml"),
-                format!(
-                    r#"id: test-global-policy
-name: Test Global Policy
-agents:
-  allowed_backends:
-    - "cli:codex-world"
-  world_dispatch:
-    enabled: true
-    allowed_backends:
-      - "cli:codex-world"
-    allowed_actions:
-      - "continue_world_worker"
-    allowed_modes:
-      - "retained"
-    same_session_only: true
-    same_world_binding_only: true
-    allow_capability_narrowing: false
-    max_live_retained_workers: 4
-    max_concurrent_ephemeral: 4
-    obligations:
-      follow_up_allowed: {}
-      blocked_allowed: {}
-"#,
-                    matches!(
-                        case.event_class,
-                        ContinueWorldWorkerEventClassV1::FollowUpQuestion
-                    ),
-                    matches!(case.event_class, ContinueWorldWorkerEventClassV1::Blocked),
-                ),
-            )
-            .expect("write packet-three live-path policy");
-            let store = AgentRuntimeStateStore::new().expect("state store");
-            persist_authoritative_continue_dispatch_state(
-                &store,
-                socket_home.path(),
-                "world-17",
-                2,
-            );
-
-            let request_id = format!(
-                "req_continue_packet_three_{}",
-                continue_worker_event_label(case.event_class)
-            );
-            let outcome = dispatch_real_continue_world_worker_request(
-                &store,
-                &request_id,
-                &format!("idem_{request_id}"),
-                "world-17",
-                2,
-            )
-            .await;
-
-            assert_eq!(outcome.thread_id.as_deref(), Some("thread-direct"));
-            assert_eq!(
-                outcome.worker_event.as_ref().map(|event| event.event_class),
-                Some(case.event_class)
-            );
-            assert_eq!(
-                outcome
-                    .worker_event
-                    .as_ref()
-                    .and_then(|event| event.payload.get("message"))
-                    .and_then(serde_json::Value::as_str),
-                Some(expected_message)
-            );
-
-            let obligation = store
-                .load_obligation(
-                    "sess_dispatch",
-                    &format!(
-                        "obl_continue_{}_{}",
-                        request_id,
-                        continue_world_worker_event_kind_slug(case.expected_kind)
-                    ),
-                )
-                .expect("load packet-three live-path obligation")
-                .expect("packet-three live-path obligation exists");
-            assert_eq!(obligation.kind, case.expected_kind);
-            assert_eq!(
-                obligation.source_participant_id.as_deref(),
-                Some("ash_member")
-            );
-            assert_eq!(
-                obligation.target_backend_id.as_deref(),
-                Some("cli:codex-world")
-            );
-            assert_eq!(
-                obligation.ingress_source_kind.as_deref(),
-                Some("local_runtime")
-            );
-            assert_eq!(
-                obligation.ingress_source_id.as_deref(),
-                Some(request_id.as_str())
-            );
-            assert_eq!(obligation.ingress_received_at, Some(obligation.created_at));
-            assert_eq!(
-                obligation.causation_event_id.as_deref(),
-                case.exact_event_id
-            );
-            assert_eq!(
-                obligation.causation_message_id.as_deref(),
-                case.exact_message_id
-            );
-            assert_eq!(
-                obligation.causation_request_id.as_deref(),
-                Some(request_id.as_str())
-            );
-            assert_eq!(obligation.world_id.as_deref(), Some("world-17"));
-            assert_eq!(obligation.world_generation, Some(2));
-            assert_eq!(
-                obligation
-                    .payload
-                    .as_ref()
-                    .and_then(|payload| payload.get("event_class"))
-                    .and_then(serde_json::Value::as_str),
-                Some(continue_worker_event_label(case.event_class))
-            );
-            assert_eq!(
-                obligation
-                    .payload
-                    .as_ref()
-                    .and_then(|payload| payload.pointer("/payload/message"))
-                    .and_then(serde_json::Value::as_str),
-                Some(expected_message)
-            );
-
-            let obligations = store
-                .list_obligations("sess_dispatch")
-                .expect("list packet-three live-path obligations");
-            let matching: Vec<_> = obligations
-                .into_iter()
-                .filter(|obligation| {
-                    obligation.obligation_id
-                        == format!(
-                            "obl_continue_{}_{}",
-                            request_id,
-                            continue_world_worker_event_kind_slug(case.expected_kind)
-                        )
-                })
-                .collect();
-            assert_eq!(
-                matching.len(),
-                1,
-                "accepted {} must persist exactly one durable obligation",
-                continue_worker_event_label(case.event_class)
-            );
-
-            server.await.expect("stub world server task");
+            assert_supervised_continue_obligations(&[case]).await;
         }
     }
 
