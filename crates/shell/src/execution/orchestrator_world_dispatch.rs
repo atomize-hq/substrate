@@ -34199,11 +34199,14 @@ agents:
         assert_eq!(outcome.target_backend_id, "cli:codex-world");
         assert_eq!(outcome.world_id, "world-17");
         assert_eq!(outcome.world_generation, 2);
-        let snapshot = outcome.snapshot.as_ref().expect("shared inspect snapshot");
-        assert_eq!(
-            snapshot.participant_state,
-            AgentRuntimeSessionState::Running
-        );
+        assert!(outcome.snapshot.is_none());
+        let snapshot = outcome
+            .ephemeral_snapshot
+            .as_ref()
+            .expect("exact session's ephemeral inspect snapshot");
+        assert_eq!(snapshot.state, ActiveTaskStateV1::Running);
+        assert!(snapshot.authoritative_live);
+        assert!(snapshot.cancel_supported);
     }
 
     #[cfg(target_os = "linux")]
