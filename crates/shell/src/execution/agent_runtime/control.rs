@@ -6499,6 +6499,21 @@ fn recover_authority_managed_stop_episode(
     if current.caller.participant_id != delivery.authoritative_participant_id {
         anyhow::bail!("recovered Stop episode participant is not current HSA authority");
     }
+    // A missing revision-bound endpoint is not evidence that the live REPL
+    // has stopped. Only its native owner can prove its current attempt settled.
+    let root = authority
+        .read_a12b_root()
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    if root.start_transaction_map.values().any(|start| {
+        start.orchestration_session_id == delivery.orchestration_session_id
+            && start.authoritative_participant_id == delivery.authoritative_participant_id
+            && root
+                .transition_intent_map
+                .get(&start.start_intent_id)
+                .is_some_and(|intent| intent.caller.kind == HostSessionTransitionCallerKindV1::Repl)
+    }) {
+        anyhow::bail!("REPL Stop requires its live, exact native owner endpoint");
+    }
     let (episode, binding) = host_execution_episode_for_authority(
         &current,
         HostExecutionEpisodeKindV1::SyntheticOrRecoveredEpisode,

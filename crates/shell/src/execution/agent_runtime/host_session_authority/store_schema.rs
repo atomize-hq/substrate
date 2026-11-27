@@ -2144,6 +2144,29 @@ impl StateRootV3 {
                 .repl_bootstrap_worlds
                 .get(&transaction.orchestration_session_id)
                 .is_some_and(|record| record.retires_transaction(transaction));
+            // An attached REPL can Stop its inaugural native attempt before
+            // recording an inaugural turn terminal. Its checked Stop advances
+            // the session, while the registered Start remains at its predecessor.
+            let repl_stop_predecessor = if intent.caller.kind
+                == super::schema::HostSessionTransitionCallerKindV1::Repl
+                && matches!(
+                    transaction.state,
+                    StartTransactionStateV1::ContinuationRegistered { .. }
+                )
+                && authority.lifecycle_posture == HostSessionPostureV1::Terminal
+            {
+                self.stop_transaction_map.values().find_map(|stop| {
+                    (stop.orchestration_session_id == transaction.orchestration_session_id
+                        && stop.authoritative_participant_id
+                            == transaction.authoritative_participant_id
+                        && stop.authority_before.lifecycle_posture
+                            == HostSessionPostureV1::ActiveAttached
+                        && matches!(stop.state, HostSessionStopIntentStateV1::Completed { .. }))
+                    .then_some(stop.authority_before.as_ref())
+                })
+            } else {
+                None
+            };
             let (expected_revision, expected_ref, expected_posture, settled) =
                 match &transaction.state {
                     StartTransactionStateV1::PromptNotSubmitted
@@ -2199,6 +2222,8 @@ impl StateRootV3 {
                     .ok_or(StoreSchemaError(
                         "Start transaction has no authenticated authority prefix",
                     ))?
+            } else if let Some(predecessor) = repl_stop_predecessor {
+                predecessor
             } else if self.has_world_controller_start(authority) && !historical {
                 world_history = self.reconstruct_world_controller_authority_history(authority)?;
                 &world_history

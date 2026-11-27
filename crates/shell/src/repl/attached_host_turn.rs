@@ -19,8 +19,8 @@ use super::{
     reopen_bound_host_session_authority, runtime_manifest_snapshot,
     selected_prompt_bridge_for_runtime, turn_lifecycle_observation, AsyncReplAgentRuntime,
     AuthoritativeStartLifecycleStateV1, AuthoritativeStartTerminalEvidenceV1, ReplPrinter,
-    ResolvedCurrentAuthorityV1, RuntimeAuthorityContext, RuntimeOrchestrationContext,
-    TurnLifecyclePhaseV1,
+    ResolvedCurrentAuthorityV1, RetainedRunControl, RuntimeAuthorityContext,
+    RuntimeOrchestrationContext, TurnLifecyclePhaseV1,
 };
 
 fn terminal_evidence(event: &AuthoritativeStartTerminalEvidenceV1) -> ReplAttachedNativeTerminalV1 {
@@ -142,13 +142,20 @@ pub(super) async fn submit(
         )]),
         ..AgentWrapperRunRequest::default()
     };
-    let permit = run.admit_input(input_id, prompt)?;
+    let RetainedRunControl::Local(retained) = &runtime.retained_control else {
+        anyhow::bail!("attached REPL Host must own its native attempt");
+    };
+    let stop_owner = retained
+        .stop_owner
+        .as_ref()
+        .ok_or_else(|| anyhow!("attached REPL Host has no exact native Stop owner"))?;
+    let attempt = bridge.native_attempt();
+    let permit = stop_owner.admit(attempt.clone(), || run.admit_input(input_id, prompt))?;
     permit.revalidate_before_effect()?;
     printer.print(format!(
         "submitted targeted follow-up turn to {}",
         runtime.descriptor.backend_id
     ));
-    let attempt = bridge.native_attempt();
     let control = match bridge
         .run_authority_managed_resume_one_turn_control(run.native_session_id(), request, &attempt)
         .await

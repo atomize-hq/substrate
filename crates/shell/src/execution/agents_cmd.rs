@@ -2937,19 +2937,41 @@ fn run_hsa_stop(args: &AgentSessionControlArgs, authority: &HostSessionAuthority
             "authority_conflict: non-active HSA Stop unexpectedly requires private delivery"
         ));
     }
-    let transport_path = durable_start_stop_transport_path(&args.session, &participant_id)
-        .map_err(|error| config_model::user_error(error.to_string()))?;
     let delivery = stop_delivery(&intent);
-    let runtime = TokioRuntimeBuilder::new_current_thread()
-        .enable_all()
-        .build()
-        .context("failed to initialize HSA Stop transport runtime")?;
-    let outcome = runtime
-        .block_on(request_private_authority_managed_stop(
-            &transport_path,
-            &delivery,
-        ))
-        .map_err(|error| config_model::user_error(format!("owner_unreachable: {error:#}")))?;
+    let sent = (|| {
+        let transport_path = durable_start_stop_transport_path(&args.session, &participant_id)
+            .map_err(|error| config_model::user_error(error.to_string()))?;
+        let runtime = TokioRuntimeBuilder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("failed to initialize HSA Stop transport runtime")?;
+        runtime
+            .block_on(request_private_authority_managed_stop(
+                &transport_path,
+                &delivery,
+            ))
+            .map_err(|error| config_model::user_error(format!("owner_unreachable: {error:#}")))
+    })();
+    let outcome = match sent {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            // Completion can replace the revision-bound transport while this
+            // retry connects. Rejoin only the exact already-completed delivery.
+            let completed = authority
+                .stop_transaction_for_session(&args.session)
+                .map_err(|error| config_model::user_error(error.to_string()))?
+                .is_some_and(|transaction| {
+                    matches!(
+                        transaction.state,
+                        HostSessionStopIntentStateV1::Completed { .. }
+                    ) && stop_delivery(&transaction) == delivery
+                });
+            if !completed {
+                return Err(error);
+            }
+            crate::execution::agent_runtime::control::PrivateStopOutcome::AlreadyTerminal
+        }
+    };
     match outcome {
         crate::execution::agent_runtime::control::PrivateStopOutcome::Accepted
         | crate::execution::agent_runtime::control::PrivateStopOutcome::AlreadyTerminal => {}

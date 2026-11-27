@@ -317,6 +317,7 @@ mod linux {
             ensure!(!prompt.is_empty(), "empty typed REPL input");
             let prompt_sha256 = commitment(b"substrate.repl-attached.prompt.v1", prompt);
             let root = self.read_current()?;
+            self.require_no_stop(&root)?;
             self.ready_ledger(&root)?;
             let mut next = root.clone();
             next.attached_repl_turns
@@ -329,6 +330,17 @@ mod linux {
                 input_id: input_id.to_owned(),
                 prompt_sha256,
             })
+        }
+
+        fn require_no_stop(&self, root: &StateRootV3) -> Result<()> {
+            ensure!(
+                !root
+                    .stop_transaction_map
+                    .values()
+                    .any(|intent| { intent.orchestration_session_id == self.session }),
+                "attached REPL Host has an issued Stop"
+            );
+            Ok(())
         }
 
         fn ready_ledger<'root>(
@@ -420,6 +432,7 @@ mod linux {
         /// Rejoin the still-pending exact input immediately before its one native effect.
         pub(crate) fn revalidate_before_effect(&self) -> Result<()> {
             let root = self.run.read_current()?;
+            self.run.require_no_stop(&root)?;
             self.require_pending(self.run.ready_ledger(&root)?)?;
             Ok(())
         }

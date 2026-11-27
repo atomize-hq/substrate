@@ -24,6 +24,9 @@ use std::time::{Duration, Instant};
 #[path = "attached_host_turn.rs"]
 mod attached_host_turn;
 #[cfg(target_os = "linux")]
+#[path = "authority_stop.rs"]
+mod authority_stop;
+#[cfg(target_os = "linux")]
 #[path = "terminal_world_turn.rs"]
 mod terminal_world_turn;
 #[cfg(target_os = "linux")]
@@ -2176,6 +2179,8 @@ impl StartupPromptBackchannel {
 // long-lived tasks that own the non-clonable `run_control.handle` facets. A manifest
 // may only advertise a live orchestrator session while all three remain retained.
 struct LocalRetainedRunControl {
+    #[cfg(target_os = "linux")]
+    stop_owner: Option<Arc<authority_stop::NativeStopOwner>>,
     cancel: PromptFulfillmentCancelHandle,
     detach_requested: Option<Arc<AtomicBool>>,
     terminal: crate::execution::prompt_fulfillment::NativeTerminalObservation,
@@ -6171,6 +6176,8 @@ async fn wait_for_hidden_owner_helper_completion(
                 uaa_session_handle_id: uaa_session_handle_id.clone(),
                 host_toolbox_surface_authoritative: Arc::clone(&host_toolbox_surface_authoritative),
                 retained_control: RetainedRunControl::Local(LocalRetainedRunControl {
+                    #[cfg(target_os = "linux")]
+                    stop_owner: None,
                     cancel: control.cancel.clone(),
                     detach_requested: control.detach_requested.clone(),
                     terminal: control.terminal.clone(),
@@ -6374,6 +6381,8 @@ async fn wait_for_hidden_owner_helper_local_runtime(
                 uaa_session_handle_id: uaa_session_handle_id.to_string(),
                 host_toolbox_surface_authoritative: Arc::clone(host_toolbox_surface_authoritative),
                 retained_control: RetainedRunControl::Local(LocalRetainedRunControl {
+                    #[cfg(target_os = "linux")]
+                    stop_owner: None,
                     cancel: retained_control.cancel.clone(),
                     detach_requested: retained_control.detach_requested.clone(),
                     terminal: retained_control.terminal.clone(),
@@ -6433,6 +6442,8 @@ async fn wait_for_hidden_owner_helper_local_runtime(
                                 host_toolbox_surface_authoritative,
                             ),
                             retained_control: RetainedRunControl::Local(LocalRetainedRunControl {
+                                #[cfg(target_os = "linux")]
+                                stop_owner: None,
                                 cancel: retained_control.cancel.clone(),
                                 detach_requested: retained_control.detach_requested.clone(),
                                 terminal: retained_control.terminal.clone(),
@@ -6647,6 +6658,8 @@ async fn wait_for_hidden_owner_helper_local_runtime(
                                 host_toolbox_surface_authoritative,
                             ),
                             retained_control: RetainedRunControl::Local(LocalRetainedRunControl {
+                                #[cfg(target_os = "linux")]
+                                stop_owner: None,
                                 cancel: retained_control.cancel.clone(),
                                 detach_requested: retained_control.detach_requested.clone(),
                                 terminal: retained_control.terminal.clone(),
@@ -8833,6 +8846,7 @@ async fn start_host_orchestrator_runtime_with_prepared_prompt_and_toolbox_reques
             message: "missing host prompt-fulfillment bridge for retained startup".to_string(),
         });
     };
+    let native_attempt = prompt_fulfillment.native_attempt();
     let control_result = {
         let (orchestration_session_id, caller_participant_id) = {
             let manifest_guard = manifest.lock().expect("runtime manifest mutex poisoned");
@@ -8920,7 +8934,6 @@ async fn start_host_orchestrator_runtime_with_prepared_prompt_and_toolbox_reques
             },
             extensions: startup_extensions,
         };
-        let native_attempt = prompt_fulfillment.native_attempt();
         let startup_control = async {
             if authenticated_start {
                 let RuntimeAuthorityContext::Bound(resolved) = &startup_context.authority else {
@@ -10630,6 +10643,9 @@ async fn start_host_orchestrator_runtime_with_prepared_prompt_and_toolbox_reques
         native_helper_closeout,
     ));
     let mut retained_control = LocalRetainedRunControl {
+        #[cfg(target_os = "linux")]
+        stop_owner: (repl_typed_start && authority_managed && !runtime_owns_private_stop)
+            .then(|| Arc::new(authority_stop::NativeStopOwner::new(native_attempt))),
         cancel,
         detach_requested,
         terminal: retained_terminal,
@@ -11051,17 +11067,34 @@ async fn start_host_orchestrator_runtime_with_prepared_prompt_and_toolbox_reques
     let (private_stop_rx, stop_owner_task) = if runtime_owns_private_stop {
         (Some(stop_rx), None)
     } else {
-        (
-            None,
-            Some(spawn_local_private_stop_owner(
+        let owner_task = match &startup_context.authority {
+            #[cfg(target_os = "linux")]
+            RuntimeAuthorityContext::Bound(bound) if retained_control.stop_owner.is_some() => {
+                Arc::clone(
+                    retained_control
+                        .stop_owner
+                        .as_ref()
+                        .expect("REPL Stop owner"),
+                )
+                .spawn(
+                    Arc::clone(bound),
+                    stop_transport.path().to_path_buf(),
+                    Arc::clone(&shutdown_requested),
+                    Arc::clone(&startup_context.orchestration_session),
+                    Arc::clone(&manifest),
+                    stop_rx,
+                )
+            }
+            _ => spawn_local_private_stop_owner(
                 startup_context.store.clone(),
                 Arc::clone(&startup_context.orchestration_session),
                 Arc::clone(&manifest),
                 Arc::clone(&shutdown_requested),
                 retained_control.cancel.clone(),
                 stop_rx,
-            )),
-        )
+            ),
+        };
+        (None, Some(owner_task))
     };
     let prompt_owner_task = spawn_local_private_prompt_owner(
         {
@@ -18593,6 +18626,16 @@ async fn shutdown_host_orchestrator_runtime_with_mode(
         let _ = task.await;
     }
     if let Some(mut stop_transport) = runtime.stop_transport.take() {
+        #[cfg(target_os = "linux")]
+        if matches!(&runtime.retained_control, RetainedRunControl::Local(control) if control.stop_owner.is_some())
+        {
+            let _ = stop_transport
+                .close_owned(None, LOCAL_RETAINED_STOP_COMPLETION_TIMEOUT)
+                .await;
+        } else {
+            stop_transport.close().await;
+        }
+        #[cfg(not(target_os = "linux"))]
         stop_transport.close().await;
     }
     if let Some(task) = runtime.stop_owner_task.take() {

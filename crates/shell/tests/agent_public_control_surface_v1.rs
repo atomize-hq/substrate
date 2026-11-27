@@ -13738,16 +13738,59 @@ fn public_command_mode_remains_shell_wrap_not_agent_prompt() {
 #[test]
 #[serial]
 fn public_stop_reaches_repl_owned_sessions_through_the_same_private_owner_plane() {
+    #[cfg(target_os = "linux")]
+    let fixture = AgentControlFixture::new_with_fake_codex(|dir| write_repl_stop_codex(dir, false));
+    #[cfg(not(target_os = "linux"))]
     let fixture = AgentControlFixture::new();
+    assert_public_stop_reaches_repl(&fixture, false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn public_stop_cleans_up_the_live_repl_follow_up() {
+    let fixture = AgentControlFixture::new_with_fake_codex(|dir| write_repl_stop_codex(dir, true));
+    assert_public_stop_reaches_repl(&fixture, true);
+}
+
+#[cfg(target_os = "linux")]
+fn write_repl_stop_codex(dir: &Path, follow_up: bool) -> PathBuf {
+    let path = if follow_up {
+        write_fake_codex_script_with_finite_start(dir)
+    } else {
+        write_fake_codex_script(dir)
+    };
+    let mut script = fs::read_to_string(&path).expect("read existing Codex fixture");
+    let stdin = "cat > \"$SCRIPT_DIR/fake-codex-$count.stdin\"";
+    assert_eq!(script.matches(stdin).count(), 1);
+    script = script.replace(
+        stdin,
+        &format!("printf '%s' \"$$\" > \"$SCRIPT_DIR/fake-codex-$count.pid\"\n{stdin}"),
+    );
+    if follow_up {
+        let start = script
+            .find("\nprintf '{\"type\":\"thread.resumed\"")
+            .unwrap();
+        let reply = script[start..]
+            .find("\nprintf '{\"type\":\"item.completed\"")
+            .unwrap();
+        script.truncate(start + reply);
+        script.push_str("\ntrap 'exit 0' INT TERM\nwhile :; do sleep 1; done\n");
+    }
+    fs::write(&path, script).expect("write observable Codex fixture");
+    path
+}
+
+fn assert_public_stop_reaches_repl(fixture: &AgentControlFixture, _follow_up: bool) {
     #[cfg(target_os = "linux")]
     fixture.init_workspace();
     #[cfg(target_os = "linux")]
     fixture.write_runtime_inventory_with_member_backend(Some("codex-world"));
     #[cfg(not(target_os = "linux"))]
     fixture.write_runtime_inventory(false);
-    admit_controlled_gateway_fixture(&fixture, true);
+    admit_controlled_gateway_fixture(fixture, true);
 
-    let mut repl = PtyRepl::spawn(&fixture);
+    let mut repl = PtyRepl::spawn(fixture);
     repl.wait_for_output("Substrate v", Duration::from_secs(2))
         .expect("repl banner");
     repl.wait_for_output("substrate>", Duration::from_secs(10))
@@ -13789,13 +13832,13 @@ fn public_stop_reaches_repl_owned_sessions_through_the_same_private_owner_plane(
         (
             session.clone(),
             participant.to_owned(),
-            current_hsa_stop_endpoint(&fixture, authority),
+            current_hsa_stop_endpoint(fixture, authority),
         )
     };
     #[cfg(not(target_os = "linux"))]
     let (orchestration_session_id, endpoint) = {
         let (session, participant) =
-            wait_for_single_active_session(&fixture, Duration::from_secs(5));
+            wait_for_single_active_session(fixture, Duration::from_secs(5));
         let endpoint = stop_transport_path(&fixture, &session, &participant);
         (session, endpoint)
     };
@@ -13803,6 +13846,41 @@ fn public_stop_reaches_repl_owned_sessions_through_the_same_private_owner_plane(
         wait_for_path(&endpoint, Duration::from_secs(5)),
         "REPL-owned sessions must publish the exact private Stop endpoint: {endpoint:?}"
     );
+    #[cfg(target_os = "linux")]
+    let process = {
+        if _follow_up {
+            let root_path = fixture
+                .substrate_home
+                .join("authority-v1/state-root-v1.json");
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while read_json_file(&root_path)["attached_repl_turns"][&orchestration_session_id]
+                .is_null()
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "inaugural REPL attempt did not settle"
+                );
+                thread::sleep(Duration::from_millis(25));
+            }
+            repl.send_line("::cli:codex-host hold the current native follow-up");
+        }
+        let attempt = if _follow_up { 2 } else { 1 };
+        let native = fixture
+            .fake_codex
+            .parent()
+            .unwrap()
+            .join(format!("fake-codex-{attempt}.pid"));
+        assert!(
+            wait_for_path(&native, Duration::from_secs(30)),
+            "native attempt was never launched"
+        );
+        let pid = fs::read_to_string(native).unwrap().parse::<u32>().unwrap();
+        assert!(
+            pid_is_alive(pid),
+            "the exact native attempt must still be live"
+        );
+        pid
+    };
     let stop_output = fixture.run(&[
         "agent",
         "stop",
@@ -13812,7 +13890,8 @@ fn public_stop_reaches_repl_owned_sessions_through_the_same_private_owner_plane(
     ]);
     assert!(
         stop_output.status.success(),
-        "public stop should succeed against a REPL-owned owner plane: {stop_output:?}"
+        "public Stop across the authenticated REPL endpoint: {stop_output:?}; REPL: {}",
+        String::from_utf8_lossy(&repl.output.lock().expect("REPL output"))
     );
     let stop_json = parse_json_output(&stop_output);
     assert_eq!(
@@ -13827,6 +13906,10 @@ fn public_stop_reaches_repl_owned_sessions_through_the_same_private_owner_plane(
     );
     #[cfg(target_os = "linux")]
     {
+        assert!(
+            wait_for_pid_exit(process, Duration::from_secs(5)),
+            "claimed Terminal before the exact native attempt stopped"
+        );
         assert_eq!(stop_json["participant_id"], participant_id);
         assert_eq!(stop_json["state"], "terminal");
         let terminal = fixture.load_hsa_authority(&orchestration_session_id);
