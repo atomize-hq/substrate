@@ -58,10 +58,9 @@ mod http {
 
     fn body() -> Vec<u8> {
         serde_json::to_vec(&serde_json::json!({
-            "models":{"lab/base":{"id":"lab/base","name":"Base","description":"Metadata"}},
-            "providers":{"public":{"id":"public","name":"Public","npm":"never-executed","doc":"https://example.invalid","env":["NEVER_READ"],"models":{
-                "offered":{"id":"offered","name":"Offered","description":"Metadata","canonical_model_id":"lab/base","attachment":false,"reasoning":false,"tool_call":true,"open_weights":false,"release_date":"2026-01-01","last_updated":"2026-01-01","modalities":{"input":["text"],"output":["text"]},"limit":{"context":1000,"output":100}}
-            }}}
+            "public":{"id":"public","name":"Public","doc":"https://example.invalid","env":["NEVER_READ"],"models":{
+                "offered":{"id":"offered","name":"Offered","description":"Metadata","canonical_id":"invented/unverified","type":"chat","open_weights":false,"release_date":"2026-01-01","last_updated":"2026-01-01","modalities":{"input":["text"],"output":["text"]},"limit":{"context":1000,"output":100},"capabilities":{},"api":{},"recommended_api":"chat-completions"}
+            }}
         })).unwrap()
     }
 
@@ -283,9 +282,7 @@ mod http {
         let server = Server::ok(body());
         test_support::refresh(home.path(), &server.origin, Duration::from_secs(3)).unwrap();
         server.finish();
-        let mut removed = serde_json::from_slice::<Value>(&body()).unwrap();
-        removed["models"] = serde_json::json!({});
-        removed["providers"] = serde_json::json!({});
+        let removed = serde_json::json!({});
         let server = Server::new(
             "200 OK",
             "",
@@ -955,7 +952,7 @@ fn test_installed_catalog_refresh_and_offline() {
     assert_eq!(refreshed["available"], true);
     assert_eq!(
         refreshed["origin"],
-        "https://models.dev/catalog.json?type=chat"
+        "https://models.dev/experimental/v2.0/api.json?type=chat"
     );
     let snapshot = profile.accepted_home.join("model-catalog/snapshot.json");
     let valid = fs::read(&snapshot).unwrap();

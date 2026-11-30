@@ -127,31 +127,44 @@ network requests. A missing cache reports `available: false`; it does not preven
 agent selection.
 
 Refresh makes one unauthenticated request to
-`https://models.dev/catalog.json?type=chat`. It uses normal certificate validation,
-refuses redirects, disables ambient proxy credentials and connection reuse, and
-has a 15-second total network deadline. There are no background refreshes, provider
-probes, or configurable production origins. Responses are bounded to 32 MiB after
-decompression. Invalid UTF-8, duplicate keys (including ignored fields), nesting
-beyond 32 levels, text or IDs beyond 4096 bytes, more than 4096 providers or 131072
-offerings/canonical models, conflicting map identities, and dangling canonical
-attributions refuse publication. Missing upstream model types mean `chat`;
-explicit non-chat entries refuse the selected filter.
+`https://models.dev/experimental/v2.0/api.json?type=chat`. It uses normal
+certificate validation, refuses redirects, disables ambient proxies and connection
+reuse, and has a 15-second total network deadline. There are no background
+refreshes, provider probes, or configurable production origins. Responses are
+bounded to 32 MiB after decompression. Invalid UTF-8, duplicate keys (including
+ignored fields), nesting beyond 32 levels, text or IDs beyond 4096 bytes, more
+than 4096 providers or 131072 offerings, invalid identity controls, conflicting
+map identities, and invalid required fields refuse publication. Opaque IDs retain
+printable spaces exactly; they are never trimmed or interpreted as paths or routes.
 
-The normalized snapshot retains provider/offering/canonical identities, labels,
-descriptions and advisory status. Offering IDs remain distinct from optional
-canonical model attribution. Upstream endpoint URLs, packages and headers are
-never executed or used for routing. Metadata does not grant compatibility,
-authentication, entitlement, policy, billing, or model availability authority.
-Configured supported selections and pinned sessions remain independent of public
-catalog membership. Refresh never writes defaults, profiles, aliases, agent
-configuration or session records, and never selects a fallback.
+The v2 snapshot retains each selected provider ID and label and each offering ID,
+label, description, type, optional status, and optional `canonical_id`. Other
+source fields are syntax-, size-, depth-, and duplicate-checked but are not
+semantically validated or retained. Optional `canonical_id` values are unverified assertions by the upstream
+response, not resolved or independently verified canonical models. Even a
+well-formed invented ID can be accepted as a claim. The snapshot records origin,
+schema and source digest for provenance; TLS authenticates the response origin,
+not the truth of a claim or the deployed generator revision. V2 creates no
+canonical model inventory. Existing v1 snapshots retain their distinct validated
+attribution semantics and remain readable offline until a successful replacement.
+The selected v2 chat view differs from v1: upstream omits the former
+`google-vertex-anthropic` and `azure-cognitive-services` providers, and its audio
+classification differs. No v1 provider aliases are synthesized.
+
+Source URLs, packages and headers are inert and never used for routing. Metadata
+does not grant compatibility, authentication, entitlement, policy, billing, or
+model availability authority. Configured supported selections and pinned sessions
+remain independent of public catalog membership. Refresh never writes defaults,
+profiles, aliases, agent configuration or session records, and never selects a
+fallback.
 
 Storage is descriptor-relative under `<accepted-product-home>/model-catalog/`:
 one `snapshot.json`, an optional bounded `refresh-failure.json`, and at most one
 `publication.stage`. A directory lock serializes refreshes. Publication validates
 the home, directory, file ownership/modes/ACLs, single-link regular files and held
-preimages, then writes and fsyncs a same-directory stage before atomic rename and
-directory fsync. There is one committed snapshot bounded to 32 MiB, a failure
+preimages and verifies that the exact serialized snapshot can be decoded within
+the storage bounds before it writes and fsyncs a same-directory stage, followed
+by atomic rename and directory fsync. There is one committed snapshot bounded to 32 MiB, a failure
 record bounded to 4 KiB, and one stage bounded to 32 MiB, within the 64 MiB
 committed / 32 MiB staging / 96 MiB peak ceilings. Interrupted stages are removed
 only by a subsequent explicit refresh after validation. Unknown or unsafe storage

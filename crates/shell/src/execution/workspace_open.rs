@@ -3737,6 +3737,15 @@ fn absence_offer_v1(
     let native = context
         .owner_binding()
         .map_err(|_| anyhow::anyhow!("Denied"))?;
+    // Offer only when the selected root satisfies the same custody requirements as apply.
+    let custody = super::workspace_read_cut::directory(selected, native.owner.uid)?;
+    anyhow::ensure!(
+        EntryIdentity::held(&custody).map_err(|_| anyhow::anyhow!("Changed root"))? == root,
+        "Changed root"
+    );
+    guard
+        .revalidate()
+        .map_err(|_| anyhow::anyhow!("Changed boundary"))?;
     Ok(transport_api_types::WorkspaceInitializationOfferV1 {
         schema_version: 1,
         native_context: context.carrier.clone(),
@@ -4326,6 +4335,22 @@ mod r09_r10_tests {
         let value = workspace_open_native_v1(carrier, selected);
         assert_eq!(value["state"], "InitializationOffered", "{value}");
         serde_json::from_value(value["offer"].clone()).unwrap()
+    }
+    #[test]
+    #[serial_test::serial]
+    fn workspace_open_absent_under_sticky_ancestor_refuses_without_effects() {
+        let (temp, _selected, carrier) = fixture(true);
+        let ancestor = temp.path().join("sticky-ancestor");
+        let selected = ancestor.join("workspace");
+        fs::create_dir(&ancestor).unwrap();
+        fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o1700)).unwrap();
+        fs::create_dir(&selected).unwrap();
+        fs::set_permissions(&selected, fs::Permissions::from_mode(0o700)).unwrap();
+        let before = snapshot(temp.path());
+        let reply = workspace_open_native_v1(&carrier, &selected);
+        assert_eq!(snapshot(temp.path()), before, "refused open is read-only");
+        assert_eq!(reply["state"], "Refused", "{reply}");
+        assert!(!selected.join(".substrate").exists());
     }
     #[test]
     #[serial_test::serial]

@@ -8259,6 +8259,10 @@ fn start_runtime_with_ordinary_owner(
         None => None,
     };
     ctx.revalidate_ordinary_effect()?;
+    configure_gateway_auth_bundle_inheritance(
+        &mut command,
+        auth_bundle_handoff._read_fd.as_raw_fd(),
+    );
     let mut child = command
         .spawn()
         .with_context(|| format!("failed to spawn {}", binary_path.display()))
@@ -8715,7 +8719,7 @@ fn prepare_ordinary_gateway_auth_bundle_handoff(
         .map_err(|error| GatewayRuntimeFailure::policy(error.to_string()))?;
     let encoded = serde_json::to_vec(&bundle)
         .map_err(|error| GatewayRuntimeFailure::transient(error.to_string()))?;
-    let (read_fd, mut write_file) = create_inherited_auth_bundle_pipe()
+    let (read_fd, mut write_file) = create_gateway_auth_bundle_pipe()
         .map_err(|error| GatewayRuntimeFailure::transient(error.to_string()))?;
     write_file
         .write_all(&encoded)
@@ -8792,7 +8796,7 @@ fn prepare_gateway_auth_bundle_handoff(
     let encoded = serde_json::to_vec(&bundle)
         .context("failed to encode gateway auth bundle")
         .map_err(|err| GatewayRuntimeFailure::transient(err.to_string()))?;
-    let (read_fd, mut write_file) = create_inherited_auth_bundle_pipe()
+    let (read_fd, mut write_file) = create_gateway_auth_bundle_pipe()
         .map_err(|err| GatewayRuntimeFailure::transient(err.to_string()))?;
     write_file
         .write_all(&encoded)
@@ -8804,6 +8808,33 @@ fn prepare_gateway_auth_bundle_handoff(
         fd_env_value: read_fd.as_raw_fd().to_string(),
         _read_fd: read_fd,
     })
+}
+
+// The parent never makes this reader inheritable: other service children can
+// spawn concurrently while the credential bundle is held here.
+fn create_gateway_auth_bundle_pipe() -> Result<(OwnedFd, fs::File)> {
+    let mut fds = [-1; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("failed to create auth bundle pipe");
+    }
+    let reader = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let writer = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    Ok((reader, fs::File::from(writer)))
+}
+
+fn configure_gateway_auth_bundle_inheritance(command: &mut Command, fd: i32) {
+    use std::os::unix::process::CommandExt;
+    // Only async-signal-safe fcntl calls occur between fork and exec. The
+    // caller keeps the owning reader alive until spawn returns.
+    unsafe {
+        command.pre_exec(move || {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
 }
 
 fn create_inherited_auth_bundle_pipe() -> Result<(OwnedFd, fs::File)> {
@@ -9191,6 +9222,149 @@ mod tests {
         GatewayApiEnvIntegratedAuthV1, GatewayCliCodexIntegratedAuthV1,
         GatewayIntegratedAuthPayloadV1,
     };
+
+    // Executed in a separate test process so the parent can inspect actual exec inheritance.
+    #[test]
+    fn fc01_exec_child() {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(mode) = std::env::var("FC01_CHILD_MODE") else {
+            return;
+        };
+        if mode == "unrelated" {
+            let dev: u64 = std::env::var("FC01_DEV").unwrap().parse().unwrap();
+            let ino: u64 = std::env::var("FC01_INO").unwrap().parse().unwrap();
+            let inherited = fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .filter_map(|entry| fs::metadata(entry.ok()?.path()).ok())
+                .any(|metadata| metadata.dev() == dev && metadata.ino() == ino);
+            assert!(!inherited, "unrelated exec inherited auth pipe identity");
+            println!("FC01_UNRELATED_EXECUTED");
+        } else if mode == "receiver" {
+            let fd: i32 = std::env::var("FC01_FD").unwrap().parse().unwrap();
+            let expected = std::env::var("FC01_EXPECTED").unwrap();
+            assert!(
+                unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0,
+                "receiver fd missing"
+            );
+            let mut reader = unsafe { fs::File::from_raw_fd(fd) };
+            let mut actual = Vec::new();
+            reader.read_to_end(&mut actual).unwrap();
+            assert_eq!(actual, expected.as_bytes(), "bundle and EOF");
+            println!("FC01_RECEIVER_EXECUTED");
+        } else {
+            panic!("unknown child mode");
+        }
+    }
+
+    fn fc01_run_child(mut command: Command) -> std::process::Output {
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if child.try_wait().unwrap().is_some() {
+                return child.wait_with_output().unwrap();
+            }
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                let _ = child.wait();
+                panic!("FC01 child did not exit before timeout");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn fc01_gateway_auth_reader_is_receiver_scoped() {
+        use std::os::unix::fs::MetadataExt;
+        let binding = resolve_gateway_backend_binding(API_OPENAI_BACKEND).unwrap();
+        let auth = openai_integrated_auth_payload("fc01-dummy-only");
+        let expected = serde_json::to_string(
+            &resolve_integrated_auth_handoff(binding, Some(auth.clone()))
+                .unwrap()
+                .bundle,
+        )
+        .unwrap();
+        let handoff = prepare_gateway_auth_bundle_handoff(binding, Some(auth)).unwrap();
+        let fd = handoff._read_fd.as_raw_fd();
+        let metadata = fs::metadata(format!("/proc/self/fd/{fd}")).unwrap();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert!(flags >= 0);
+        let child = |mode: &str| {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .arg("--exact")
+                .arg("gateway_runtime::tests::fc01_exec_child")
+                .arg("--nocapture")
+                .env("FC01_CHILD_MODE", mode);
+            command
+        };
+        let mut unrelated_command = child("unrelated");
+        unrelated_command
+            .env("FC01_DEV", metadata.dev().to_string())
+            .env("FC01_INO", metadata.ino().to_string());
+        let unrelated = fc01_run_child(unrelated_command);
+        let mut receiver = child("receiver");
+        receiver
+            .env("FC01_FD", fd.to_string())
+            .env("FC01_EXPECTED", expected);
+        configure_gateway_auth_bundle_inheritance(&mut receiver, fd);
+        let received = fc01_run_child(receiver);
+        let parent_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert!(parent_flags >= 0 && parent_flags & libc::FD_CLOEXEC != 0);
+        drop(handoff);
+        let remaining_identity = fs::metadata(format!("/proc/self/fd/{fd}"))
+            .ok()
+            .map(|m| (m.dev(), m.ino()));
+        assert_ne!(remaining_identity, Some((metadata.dev(), metadata.ino())));
+        assert!(
+            received.status.success(),
+            "receiver: {}",
+            String::from_utf8_lossy(&received.stdout)
+        );
+        assert!(String::from_utf8_lossy(&received.stdout).contains("FC01_RECEIVER_EXECUTED"));
+        assert!(
+            unrelated.status.success(),
+            "unrelated: {} {}",
+            String::from_utf8_lossy(&unrelated.stdout),
+            String::from_utf8_lossy(&unrelated.stderr)
+        );
+        assert!(String::from_utf8_lossy(&unrelated.stdout).contains("FC01_UNRELATED_EXECUTED"));
+        assert_ne!(
+            flags & libc::FD_CLOEXEC,
+            0,
+            "parent reader must remain CLOEXEC"
+        );
+    }
+
+    #[test]
+    fn fc01_pre_exec_failure_aborts_spawn_and_cleans_parent_reader() {
+        use std::os::unix::fs::MetadataExt;
+        let binding = resolve_gateway_backend_binding(API_OPENAI_BACKEND).unwrap();
+        assert!(prepare_gateway_auth_bundle_handoff(binding, None).is_err());
+        let handoff = prepare_gateway_auth_bundle_handoff(
+            binding,
+            Some(openai_integrated_auth_payload("fc01-dummy-only")),
+        )
+        .unwrap();
+        let fd = handoff._read_fd.as_raw_fd();
+        let metadata = fs::metadata(format!("/proc/self/fd/{fd}")).unwrap();
+        let mut command = Command::new("/bin/true");
+        configure_gateway_auth_bundle_inheritance(&mut command, -1);
+        let error = command
+            .spawn()
+            .expect_err("invalid child fd must abort spawn");
+        assert_eq!(error.raw_os_error(), Some(libc::EBADF));
+        let parent_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert!(parent_flags >= 0 && parent_flags & libc::FD_CLOEXEC != 0);
+        drop(handoff);
+        let remaining_identity = fs::metadata(format!("/proc/self/fd/{fd}"))
+            .ok()
+            .map(|m| (m.dev(), m.ino()));
+        assert_ne!(remaining_identity, Some((metadata.dev(), metadata.ino())));
+    }
 
     // Nonsecret equality fixture, following the unchanged E3-D namespace-test precedent.
     fn e3f_namespace_identity(world_id: &str) -> config_projection::ConfigProjectionIdentityV1 {

@@ -20,7 +20,8 @@ use std::fs::{File, Metadata};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::MetadataExt;
 
-const ORIGIN: &str = "https://models.dev/catalog.json?type=chat";
+const ORIGIN: &str = "https://models.dev/experimental/v2.0/api.json?type=chat";
+const LEGACY_ORIGIN: &str = "https://models.dev/catalog.json?type=chat";
 const BODY_LIMIT: usize = 32 * 1024 * 1024;
 const TEXT_LIMIT: usize = 4096;
 const PROVIDER_LIMIT: usize = 4096;
@@ -125,6 +126,9 @@ struct Model {
     kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     canonical_model_id: Option<String>,
+    // This v2 value is an upstream assertion, not a resolved model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    canonical_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     status: Option<String>,
 }
@@ -157,6 +161,7 @@ fn identity(value: &str) -> Result<()> {
 }
 
 impl Catalog {
+    #[cfg(test)]
     fn parse(bytes: &[u8]) -> Result<Self> {
         let value = strict_json(bytes)?;
         validate_upstream_shape(&value)?;
@@ -174,6 +179,7 @@ impl Catalog {
         let mut offerings = 0usize;
         for (key, model) in &self.models {
             model.validate(key)?;
+            ensure!(model.canonical_id.is_none(), "v2 claim in legacy catalog");
             ensure!(
                 model.canonical_model_id.is_none(),
                 "canonical model cannot be an offering"
@@ -192,6 +198,7 @@ impl Catalog {
             ensure!(offerings <= MODEL_LIMIT, "too many offerings");
             for (key, model) in &provider.models {
                 model.validate(key)?;
+                ensure!(model.canonical_id.is_none(), "v2 claim in legacy catalog");
                 if let Some(canonical) = &model.canonical_model_id {
                     identity(canonical)?;
                     ensure!(
@@ -205,6 +212,140 @@ impl Catalog {
     }
 }
 
+// v2 identities are opaque; printable spaces are significant and never trimmed.
+fn v2_identity(value: &str) -> Result<()> {
+    ensure!(
+        !value.is_empty() && value.len() <= TEXT_LIMIT && !value.chars().any(char::is_control),
+        "invalid catalog identity"
+    );
+    Ok(())
+}
+
+// Only these local descriptive fields have v2 semantics here. Other fields
+// were already checked by strict_json for syntax, duplicates, depth and size.
+fn validate_v2_providers(value: &Value) -> Result<()> {
+    let providers = value
+        .as_object()
+        .context("v2 providers must be an object")?;
+    ensure!(providers.len() <= PROVIDER_LIMIT, "too many providers");
+    let mut count = 0usize;
+    for (key, provider) in providers {
+        v2_identity(key)?;
+        let provider = provider.as_object().context("provider must be an object")?;
+        for field in ["id", "name"] {
+            ensure!(
+                provider
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty()),
+                "missing/string provider field {field}"
+            );
+        }
+        ensure!(
+            provider["id"].as_str() == Some(key),
+            "provider identity mismatch"
+        );
+        let models = provider
+            .get("models")
+            .and_then(Value::as_object)
+            .context("missing offering map")?;
+        ensure!(!models.is_empty(), "provider has no offerings");
+        count = count
+            .checked_add(models.len())
+            .context("offering count overflow")?;
+        ensure!(count <= MODEL_LIMIT, "too many offerings");
+        for (key, model) in models {
+            v2_identity(key)?;
+            let model = model.as_object().context("model must be an object")?;
+            for field in ["id", "name", "description", "type"] {
+                ensure!(
+                    model
+                        .get(field)
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty()),
+                    "missing/string model field {field}"
+                );
+            }
+            ensure!(
+                model["id"].as_str() == Some(key),
+                "model map key/id mismatch"
+            );
+            ensure!(model["type"] == "chat", "catalog violates chat type filter");
+            if let Some(claim) = model.get("canonical_id") {
+                v2_identity(claim.as_str().context("canonical_id must be a string")?)?;
+            }
+            if let Some(status) = model.get("status") {
+                ensure!(status.is_string(), "model status must be a string");
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Catalog {
+    fn parse_v2(bytes: &[u8]) -> Result<Self> {
+        let mut value = strict_json(bytes)?;
+        validate_v2_providers(&value)?;
+        // Project explicitly: source-only fields, including legacy-looking names,
+        // never enter the normalized v2 cache or acquire local semantics.
+        for provider in value
+            .as_object_mut()
+            .context("v2 providers must be an object")?
+            .values_mut()
+        {
+            let provider = provider
+                .as_object_mut()
+                .context("provider must be an object")?;
+            for model in provider
+                .get_mut("models")
+                .and_then(Value::as_object_mut)
+                .context("missing offering map")?
+                .values_mut()
+            {
+                model
+                    .as_object_mut()
+                    .context("model must be an object")?
+                    .retain(|key, _| {
+                        [
+                            "id",
+                            "name",
+                            "description",
+                            "type",
+                            "status",
+                            "canonical_id",
+                        ]
+                        .contains(&key.as_str())
+                    });
+            }
+            provider.retain(|key, _| ["id", "name", "models"].contains(&key.as_str()));
+        }
+        let providers = serde_json::from_value(value)?;
+        let catalog = Self {
+            models: BTreeMap::new(),
+            providers,
+        };
+        catalog.validate_v2()?;
+        Ok(catalog)
+    }
+
+    fn validate_v2(&self) -> Result<()> {
+        ensure!(
+            self.models.is_empty(),
+            "v2 has no canonical model inventory"
+        );
+        for provider in self.providers.values() {
+            for model in provider.models.values() {
+                ensure!(
+                    model.canonical_model_id.is_none(),
+                    "legacy attribution in v2 snapshot"
+                );
+            }
+        }
+        validate_v2_providers(&serde_json::to_value(&self.providers)?)
+    }
+}
+
+#[cfg(test)]
 fn validate_upstream_shape(value: &Value) -> Result<()> {
     let root = value.as_object().context("catalog must be an object")?;
     let models = root
@@ -251,6 +392,7 @@ fn validate_upstream_shape(value: &Value) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn string_array(value: &Value) -> Result<()> {
     ensure!(
         value
@@ -261,6 +403,7 @@ fn string_array(value: &Value) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn validate_model_shape(value: &Value, offering: bool) -> Result<()> {
     let model = value.as_object().context("model must be an object")?;
     for field in ["id", "name", "description"] {
@@ -382,11 +525,15 @@ struct Snapshot {
 impl Snapshot {
     fn validate(&self) -> Result<()> {
         ensure!(
-            self.version == 1
-                && self.origin == ORIGIN
-                && self.type_filter == "chat"
-                && self.normalizer == "substrate-models-dev-v1"
-                && self.upstream_schema == "models.dev/catalog-v1",
+            self.type_filter == "chat"
+                && ((self.version == 1
+                    && self.origin == LEGACY_ORIGIN
+                    && self.normalizer == "substrate-models-dev-v1"
+                    && self.upstream_schema == "models.dev/catalog-v1")
+                    || (self.version == 2
+                        && self.origin == ORIGIN
+                        && self.normalizer == "substrate-models-dev-v2"
+                        && self.upstream_schema == "models.dev/experimental-v2.0-chat")),
             "unknown catalog provenance"
         );
         ensure!(
@@ -398,7 +545,11 @@ impl Snapshot {
             self.http_status == 200 && self.decoded_bytes <= BODY_LIMIT,
             "invalid source response bounds/status"
         );
-        self.catalog.validate()?;
+        if self.version == 1 {
+            self.catalog.validate()?;
+        } else {
+            self.catalog.validate_v2()?;
+        }
         ensure!(
             self.normalized_sha256 == digest(&serde_json::to_vec(&self.catalog)?),
             "catalog content digest mismatch"
@@ -407,7 +558,15 @@ impl Snapshot {
     }
 
     fn decode(bytes: &[u8]) -> Result<Self> {
-        let snapshot: Self = serde_json::from_value(strict_json(bytes)?)?;
+        let value = strict_json(bytes)?;
+        if value.get("version").and_then(Value::as_u64) == Some(2) {
+            let providers = value
+                .get("catalog")
+                .and_then(|c| c.get("providers"))
+                .context("missing v2 provider map")?;
+            validate_v2_providers(providers)?;
+        }
+        let snapshot: Self = serde_json::from_value(value)?;
         snapshot.validate()?;
         Ok(snapshot)
     }
@@ -484,18 +643,18 @@ fn fetch(origin: &str, timeout: Duration) -> Result<Snapshot> {
         Instant::now() < deadline,
         "catalog refresh deadline exceeded"
     );
-    let catalog = Catalog::parse(&body)?;
+    let catalog = Catalog::parse_v2(&body)?;
     ensure!(
         Instant::now() < deadline,
         "catalog refresh deadline exceeded during validation"
     );
     let normalized_sha256 = digest(&serde_json::to_vec(&catalog)?);
     Ok(Snapshot {
-        version: 1,
+        version: 2,
         origin: ORIGIN.to_owned(),
         type_filter: "chat".to_owned(),
-        normalizer: "substrate-models-dev-v1".to_owned(),
-        upstream_schema: "models.dev/catalog-v1".to_owned(),
+        normalizer: "substrate-models-dev-v2".to_owned(),
+        upstream_schema: "models.dev/experimental-v2.0-chat".to_owned(),
         fetched_utc: Utc::now(),
         http_status: 200,
         decoded_bytes: body.len(),
@@ -748,6 +907,9 @@ impl Cache {
         let result = (|| {
             let snapshot = fetch(origin, timeout)?;
             let bytes = serde_json::to_vec(&snapshot)?;
+            // Validate exactly what status and future refreshes will read before
+            // replacing the last valid preimage, including wrapper depth and size.
+            Snapshot::decode(&bytes)?;
             self.publish(
                 SNAPSHOT,
                 &bytes,
@@ -822,6 +984,16 @@ impl Cache {
             status["clock_uncertain"] = Value::Bool(uncertain);
             status["stale"] =
                 Value::Bool(uncertain || failure.is_some() || age.num_seconds() >= 24 * 60 * 60);
+            status["origin"] = Value::String(snapshot.origin.clone());
+            status["upstream_schema"] = Value::String(snapshot.upstream_schema.clone());
+            status["canonical_identity"] = Value::String(
+                if snapshot.version == 2 {
+                    "unverified_upstream_claim"
+                } else {
+                    "legacy_validated_attribution"
+                }
+                .to_owned(),
+            );
             status["http_status"] = Value::from(snapshot.http_status);
             status["decoded_bytes"] = Value::from(snapshot.decoded_bytes);
             status["source_sha256"] = Value::String(snapshot.source_sha256);
@@ -829,7 +1001,11 @@ impl Cache {
             status["etag"] = serde_json::to_value(snapshot.etag)?;
             status["last_modified"] = serde_json::to_value(snapshot.last_modified)?;
             status["provider_count"] = Value::from(snapshot.catalog.providers.len());
-            status["model_count"] = Value::from(snapshot.catalog.models.len());
+            status["model_count"] = if snapshot.version == 1 {
+                Value::from(snapshot.catalog.models.len())
+            } else {
+                Value::Null
+            };
             status["offering_count"] = Value::from(
                 snapshot
                     .catalog
@@ -1088,6 +1264,352 @@ mod tests {
             .contains("count exceeds"));
     }
 
+    fn v2_fixture() -> Value {
+        serde_json::json!({"provider name":{"id":"provider name","name":"Provider","doc":"inert","env":[],"models":{
+            "Claude Haiku 5.5":{"id":"Claude Haiku 5.5","name":"Label","description":"Details","type":"chat","canonical_id":"invented/canonical model","open_weights":false,"release_date":"2026","last_updated":"2026","modalities":{"input":["text"],"output":["text"]},"limit":{"context":1000,"output":100},"capabilities":{},"api":{},"recommended_api":"chat","experimental":{"inert":"preserved"}}
+        }}})
+    }
+
+    #[test]
+    fn model_catalog_v2_preserves_opaque_ids_and_unverified_claim() {
+        let input = v2_fixture();
+        let catalog = Catalog::parse_v2(&serde_json::to_vec(&input).unwrap()).unwrap();
+        assert!(catalog.models.is_empty());
+        let model = &catalog.providers["provider name"].models["Claude Haiku 5.5"];
+        assert_eq!(
+            model.canonical_id.as_deref(),
+            Some("invented/canonical model")
+        );
+        assert!(model.canonical_model_id.is_none());
+        let stored = serde_json::to_value(&catalog.providers).unwrap();
+        assert_eq!(
+            stored,
+            serde_json::json!({"provider name":{"id":"provider name","name":"Provider","models":{
+                "Claude Haiku 5.5":{"id":"Claude Haiku 5.5","name":"Label","description":"Details","type":"chat","canonical_id":"invented/canonical model"}
+            }}})
+        );
+        let mut optional = input.clone();
+        optional["provider name"]["models"]["Claude Haiku 5.5"]
+            .as_object_mut()
+            .unwrap()
+            .remove("canonical_id");
+        assert!(Catalog::parse_v2(&serde_json::to_vec(&optional).unwrap()).is_ok());
+    }
+
+    #[test]
+    fn model_catalog_v2_rejects_invalid_shape_identity_and_claims() {
+        let input = v2_fixture();
+        let mut cases = Vec::new();
+        for invalid in ["", "bad\nname", "x".repeat(TEXT_LIMIT + 1).as_str()] {
+            let mut v = input.clone();
+            v["provider name"]["models"]["Claude Haiku 5.5"]["canonical_id"] = invalid.into();
+            cases.push(v);
+        }
+        for invalid in ["", "bad\nname"] {
+            let mut v = input.clone();
+            let mut provider = v.as_object_mut().unwrap().remove("provider name").unwrap();
+            provider["id"] = invalid.into();
+            v.as_object_mut().unwrap().insert(invalid.into(), provider);
+            cases.push(v);
+            let mut v = input.clone();
+            let models = v["provider name"]["models"].as_object_mut().unwrap();
+            let mut model = models.remove("Claude Haiku 5.5").unwrap();
+            model["id"] = invalid.into();
+            models.insert(invalid.into(), model);
+            cases.push(v);
+        }
+        let mut v = input.clone();
+        v["provider name"]["id"] = "other".into();
+        cases.push(v);
+        let mut v = input.clone();
+        v["provider name"]["models"]["Claude Haiku 5.5"]["id"] = "other".into();
+        cases.push(v);
+        let mut v = input.clone();
+        v["provider name"]["models"]["Claude Haiku 5.5"]["canonical_id"] = 42.into();
+        cases.push(v);
+        let mut v = input.clone();
+        v["provider name"]["models"]["Claude Haiku 5.5"]["type"] = "audio".into();
+        cases.push(v);
+        let mut v = input.clone();
+        v["provider name"]["models"]["Claude Haiku 5.5"]["status"] = Value::Null;
+        cases.push(v);
+        for v in cases {
+            assert!(Catalog::parse_v2(&serde_json::to_vec(&v).unwrap()).is_err());
+        }
+        assert!(Catalog::parse_v2(br#"{"p":{},"p":{}}"#).is_err());
+        assert!(Catalog::parse_v2(&[0xff]).is_err());
+    }
+
+    #[test]
+    fn model_catalog_legacy_snapshot_is_not_reinterpreted_as_v2() {
+        let old = snapshot();
+        let bytes = serde_json::to_vec(&old).unwrap();
+        let decoded = Snapshot::decode(&bytes).unwrap();
+        assert_eq!(decoded.version, 1);
+        assert_eq!(
+            decoded.catalog.providers["host"].models["route/model"]
+                .canonical_model_id
+                .as_deref(),
+            Some("lab/base")
+        );
+        let mut changed: Value = serde_json::from_slice(&bytes).unwrap();
+        changed["version"] = 2.into();
+        changed["origin"] = ORIGIN.into();
+        changed["normalizer"] = "substrate-models-dev-v2".into();
+        changed["upstream_schema"] = "models.dev/experimental-v2.0-chat".into();
+        assert!(Snapshot::decode(&serde_json::to_vec(&changed).unwrap()).is_err());
+    }
+
+    #[test]
+    fn model_catalog_v2_snapshot_requires_raw_required_fields() {
+        let catalog = Catalog::parse_v2(&serde_json::to_vec(&v2_fixture()).unwrap()).unwrap();
+        let mut snap = snapshot();
+        snap.version = 2;
+        snap.origin = ORIGIN.into();
+        snap.normalizer = "substrate-models-dev-v2".into();
+        snap.upstream_schema = "models.dev/experimental-v2.0-chat".into();
+        snap.catalog = catalog;
+        snap.normalized_sha256 = digest(&serde_json::to_vec(&snap.catalog).unwrap());
+        let mut value = serde_json::to_value(&snap).unwrap();
+        value["catalog"]["providers"]["provider name"]["models"]["Claude Haiku 5.5"]
+            .as_object_mut()
+            .unwrap()
+            .remove("type");
+        // Recomputing the digest after serde's v1-compatible default must not hide the missing v2 field.
+        let reconstructed: Catalog = serde_json::from_value(value["catalog"].clone()).unwrap();
+        value["normalized_sha256"] = digest(&serde_json::to_vec(&reconstructed).unwrap()).into();
+        assert!(Snapshot::decode(&serde_json::to_vec(&value).unwrap()).is_err());
+    }
+
+    #[test]
+    fn model_catalog_failed_v2_refresh_retains_legacy_snapshot_bytes() {
+        use std::io::Write;
+        let home = home();
+        let cache = cache(home.path());
+        let old = serde_json::to_vec(&snapshot()).unwrap();
+        cache.publish(SNAPSHOT, &old, None, BODY_LIMIT).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}/catalog", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 4096];
+            assert!(stream.read(&mut request).unwrap() > 0);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n{bad")
+                .unwrap();
+        });
+        assert!(cache.refresh(&origin, Duration::from_secs(3)).is_err());
+        server.join().unwrap();
+        assert_eq!(cache.read(SNAPSHOT, BODY_LIMIT).unwrap().unwrap().0, old);
+        let status = cache.status(Utc::now()).unwrap();
+        assert_eq!(status["available"], true);
+        assert_eq!(status["offline"], true);
+        assert_eq!(status["origin"], LEGACY_ORIGIN);
+        assert_eq!(status["canonical_identity"], "legacy_validated_attribution");
+    }
+
+    #[test]
+    #[ignore = "requires the exact captured upstream response via SUBSTRATE_CATALOG_CAPTURE"]
+    fn model_catalog_v2_captured_response_inventory() {
+        let bytes = std::fs::read(
+            std::env::var_os("SUBSTRATE_CATALOG_CAPTURE").expect("capture path required"),
+        )
+        .unwrap();
+        let source = strict_json(&bytes).unwrap();
+        let catalog = Catalog::parse_v2(&bytes).unwrap();
+        assert_eq!(
+            digest(&bytes),
+            "c8c18dc7ece112a970145d52f5ebf32ac8ee85a80281d626c82fded6c7cbc5c3"
+        );
+        assert_eq!(catalog.providers.len(), 325);
+        assert_eq!(
+            catalog
+                .providers
+                .values()
+                .map(|p| p.models.len())
+                .sum::<usize>(),
+            9609
+        );
+        let stored = serde_json::to_value(&catalog.providers).unwrap();
+        let source_providers = source.as_object().unwrap();
+        for (provider_id, provider) in stored.as_object().unwrap() {
+            let source_provider = &source_providers[provider_id];
+            assert_eq!(provider["id"], source_provider["id"]);
+            assert_eq!(provider["name"], source_provider["name"]);
+            assert_eq!(provider.as_object().unwrap().len(), 3);
+            let source_models = source_provider["models"].as_object().unwrap();
+            let models = provider["models"].as_object().unwrap();
+            assert_eq!(models.len(), source_models.len());
+            for (id, model) in models {
+                let original = &source_models[id];
+                for field in [
+                    "id",
+                    "name",
+                    "description",
+                    "type",
+                    "status",
+                    "canonical_id",
+                ] {
+                    assert_eq!(
+                        model.get(field),
+                        original.get(field),
+                        "{provider_id}/{id}: {field}"
+                    );
+                }
+                assert_eq!(
+                    model.as_object().unwrap().len(),
+                    4 + usize::from(original.get("status").is_some())
+                        + usize::from(original.get("canonical_id").is_some())
+                );
+            }
+        }
+        assert!(catalog.models.is_empty());
+    }
+
+    #[test]
+    fn model_catalog_repair_ignored_v2_fields_are_not_retained_or_semantically_validated() {
+        let mut value = v2_fixture();
+        let model = &mut value["provider name"]["models"]["Claude Haiku 5.5"];
+        model["capabilities"] = serde_json::json!({"system_updates":42});
+        model["api"] = 17.into();
+        model["cost"] = "inert".into();
+        let catalog = Catalog::parse_v2(&serde_json::to_vec(&value).unwrap()).unwrap();
+        let stored = serde_json::to_value(&catalog.providers).unwrap();
+        let model = &stored["provider name"]["models"]["Claude Haiku 5.5"];
+        assert!(model.get("capabilities").is_none());
+        assert!(model.get("api").is_none());
+        assert!(model.get("cost").is_none());
+        assert!(model.get("experimental").is_none());
+        assert_eq!(model["canonical_id"], "invented/canonical model");
+        value["provider name"]["models"]["Claude Haiku 5.5"]["status"] = 42.into();
+        assert!(Catalog::parse_v2(&serde_json::to_vec(&value).unwrap()).is_err());
+        assert!(Catalog::parse_v2(br#"{"ignored":{"x":1,"x":2}}"#).is_err());
+    }
+
+    #[test]
+    fn model_catalog_repair_source_depth_boundary_keeps_published_snapshot_readable() {
+        use std::io::Write;
+        fn refresh_body(cache: &Cache, body: Vec<u8>) -> Result<Value> {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let origin = format!("http://{}/catalog", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0; 4096];
+                assert!(stream.read(&mut request).unwrap() > 0);
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                stream.write_all(&body).unwrap();
+            });
+            let result = cache.refresh(&origin, Duration::from_secs(3));
+            server.join().unwrap();
+            result
+        }
+        fn body_at_depth(depth: usize) -> Vec<u8> {
+            let mut value = v2_fixture();
+            let mut nested = Value::Null;
+            for _ in 0..depth - 5 {
+                nested = Value::Array(vec![nested]);
+            }
+            value["provider name"]["models"]["Claude Haiku 5.5"]["probe"] = nested;
+            serde_json::to_vec(&value).unwrap()
+        }
+        let home = home();
+        let cache = cache(home.path());
+        refresh_body(&cache, serde_json::to_vec(&v2_fixture()).unwrap()).unwrap();
+        for depth in [31, 32] {
+            let body = body_at_depth(depth);
+            assert!(strict_json(&body).is_ok(), "source depth {depth}");
+            assert!(refresh_body(&cache, body).is_ok(), "source depth {depth}");
+            assert_eq!(cache.status(Utc::now()).unwrap()["available"], true);
+            let bytes = cache.read(SNAPSHOT, BODY_LIMIT).unwrap().unwrap().0;
+            Snapshot::decode(&bytes).unwrap();
+        }
+        let before = cache.read(SNAPSHOT, BODY_LIMIT).unwrap().unwrap().0;
+        let mut invalid = v2_fixture();
+        invalid["provider name"]["models"]["Claude Haiku 5.5"]["status"] = 42.into();
+        assert!(refresh_body(&cache, serde_json::to_vec(&invalid).unwrap()).is_err());
+        assert_eq!(cache.read(SNAPSHOT, BODY_LIMIT).unwrap().unwrap().0, before);
+        let too_deep = body_at_depth(33);
+        assert!(strict_json(&too_deep).is_err());
+        assert!(refresh_body(&cache, too_deep).is_err());
+        assert_eq!(cache.read(SNAPSHOT, BODY_LIMIT).unwrap().unwrap().0, before);
+        assert_eq!(cache.status(Utc::now()).unwrap()["available"], true);
+    }
+
+    #[test]
+    fn model_catalog_repair_oversize_snapshot_preflight_retains_last_valid() {
+        use std::io::Write;
+        let home = home();
+        let cache = cache(home.path());
+        let previous = serde_json::to_vec(&snapshot()).unwrap();
+        cache
+            .publish(SNAPSHOT, &previous, None, BODY_LIMIT)
+            .unwrap();
+
+        // Make a valid, near-limit source whose normalized fields alone fit,
+        // but whose serialized snapshot wrapper exceeds the same storage cap.
+        let mut body = String::from(r#"{"p":{"id":"p","name":"P","models":{"#);
+        let target = BODY_LIMIT - 128;
+        let suffix = "}}}";
+        let mut index = 0usize;
+        loop {
+            let separator = if index == 0 { "" } else { "," };
+            let start =
+                format!(r#"{separator}"m{index}":{{"id":"m{index}","name":"N","description":""#);
+            let end = r#"","type":"chat"}"#;
+            let remaining = target - body.len() - suffix.len() - start.len() - end.len();
+            let last = remaining <= TEXT_LIMIT;
+            let length = if last {
+                remaining
+            } else if remaining - TEXT_LIMIT < 128 {
+                remaining - 128
+            } else {
+                TEXT_LIMIT
+            };
+            body.push_str(&start);
+            body.push_str(&"x".repeat(length));
+            body.push_str(end);
+            index += 1;
+            if last {
+                break;
+            }
+        }
+        body.push_str(suffix);
+        assert_eq!(body.len(), target);
+        assert!(Catalog::parse_v2(body.as_bytes()).is_ok());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}/catalog", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 4096];
+            assert!(stream.read(&mut request).unwrap() > 0);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(body.as_bytes()).unwrap();
+        });
+        let error = cache.refresh(&origin, Duration::from_secs(60)).unwrap_err();
+        server.join().unwrap();
+        assert!(
+            error.to_string().contains("catalog exceeds 32 MiB"),
+            "{error:#}"
+        );
+        assert_eq!(
+            cache.read(SNAPSHOT, BODY_LIMIT).unwrap().unwrap().0,
+            previous
+        );
+        let status = cache.status(Utc::now()).unwrap();
+        assert_eq!(status["available"], true);
+        assert_eq!(status["offline"], true);
+    }
+
     fn home() -> tempfile::TempDir {
         use std::os::unix::fs::PermissionsExt;
         let parent = std::env::var_os("SUBSTRATE_A1_TEST_PARENT")
@@ -1109,7 +1631,7 @@ mod tests {
         let catalog = Catalog::parse(&fixture()).unwrap();
         Snapshot {
             version: 1,
-            origin: ORIGIN.into(),
+            origin: LEGACY_ORIGIN.into(),
             type_filter: "chat".into(),
             normalizer: "substrate-models-dev-v1".into(),
             upstream_schema: "models.dev/catalog-v1".into(),
@@ -1404,8 +1926,8 @@ mod tests {
         );
         let cache = cache(home.path());
         for body in [
-            fixture(),
-            br#"{"models":{},"providers":{}}"#.to_vec(),
+            serde_json::to_vec(&v2_fixture()).unwrap(),
+            br#"{}"#.to_vec(),
             b"{bad".to_vec(),
         ] {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
