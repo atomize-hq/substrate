@@ -1,11 +1,16 @@
 //! Shared request/response models and error types for the Agent API.
 
 mod ordinary_initial_control;
+mod ordinary_retained_parked;
 pub use ordinary_initial_control::{
     OrdinaryInitialBootstrapControlDeliveryV1, OrdinaryInitialBootstrapControlOperationV1,
     OrdinaryInitialBootstrapControlRequestV1, OrdinaryInitialBootstrapControlResponseV1,
     OrdinaryInitialBootstrapProcessCloseoutV1, OrdinaryInitialBootstrapRetirementObservationV1,
     OrdinaryInitialBootstrapRetirementV1,
+};
+pub use ordinary_retained_parked::{
+    OrdinaryRetainedParkedRequestV1, OrdinaryRetainedParkedResponseV1,
+    OrdinaryRetainedReleaseWitnessV1,
 };
 
 mod ordinary_work_cancel;

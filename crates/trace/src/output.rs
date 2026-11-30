@@ -9,16 +9,31 @@ use crate::span::Span;
 pub struct TraceOutput {
     pub(crate) writer: BufWriter<File>,
     pub(crate) path: PathBuf,
+    product_private: bool,
 }
 
 impl TraceOutput {
-    pub(crate) fn new(path: impl AsRef<Path>) -> Result<Self> {
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+    pub(crate) fn new(path: impl AsRef<Path>, product_private: bool) -> Result<Self> {
+        let file = Self::open(path.as_ref(), product_private)?;
 
         Ok(TraceOutput {
             writer: BufWriter::new(file),
             path: path.as_ref().to_path_buf(),
+            product_private,
         })
+    }
+
+    fn open(path: &Path, product_private: bool) -> Result<File> {
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        if product_private {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        #[cfg(not(unix))]
+        let _ = product_private;
+        Ok(options.open(path)?)
     }
 
     pub(crate) fn max_bytes() -> u64 {
@@ -68,7 +83,7 @@ impl TraceOutput {
                 let _ = fs::rename(&path, &bak);
 
                 // Recreate fresh file and swap writer to new handle
-                let file = OpenOptions::new().create(true).append(true).open(&path)?;
+                let file = Self::open(&path, self.product_private)?;
                 self.writer = BufWriter::new(file);
             }
         }

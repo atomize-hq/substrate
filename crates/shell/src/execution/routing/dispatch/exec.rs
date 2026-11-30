@@ -591,7 +591,8 @@ pub(crate) fn execute_command(
                         }
                         let mut completion_extra = json!({
                             log_schema::EXIT_CODE: code,
-                            log_schema::DURATION_MS: start_time.elapsed().as_millis()
+                            log_schema::DURATION_MS: start_time.elapsed().as_millis(),
+                            "pty": true
                         });
                         if let Some(span_id) = completion_span_id.as_ref() {
                             completion_extra["span_id"] = json!(span_id);

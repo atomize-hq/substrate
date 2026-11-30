@@ -36,7 +36,8 @@ use world_api::SharedWorldBindingSnapshot;
 use crate::e3_child_security::{E3PrivilegedChildExclusionV1, HeldNonE3PrivilegedChildLeaseV1};
 use crate::gateway_runtime::{prepare_linux_world_entry_launcher, LinuxWorldPlacementContext};
 use crate::member_turn_join::{
-    MemberTurnJoinError, MemberTurnJoinLeader, MemberTurnJoinRegistry, MemberTurnJoinStateV1,
+    CheckedReleaseNativeIdentityV1, MemberTurnJoinError, MemberTurnJoinLeader,
+    MemberTurnJoinRegistry, MemberTurnJoinReservation, MemberTurnJoinStateV1,
     MemberTurnJoinSubscription,
 };
 use crate::prompt_fulfillment::{
@@ -181,11 +182,21 @@ struct ActiveMemberRuntime {
     protocol: serde_json::Value,
     bootstrap: Mutex<Option<ActiveBootstrapRuntime>>,
     active_turn_span_id: Mutex<Option<String>>,
+    ordinary_parked_release: Mutex<Option<OrdinaryParkedReleaseV1>>,
     uaa_session_id: Mutex<Option<String>>,
     e2_launch_activation: Option<E2MemberLaunchActivationCarrierV1>,
     authenticated_worker_cap_identity: Mutex<Option<RetainedTurnWorkerCapIdentity>>,
     #[allow(dead_code)]
     privileged_child_exclusion_lease: Arc<HeldNonE3PrivilegedChildLeaseV1>,
+}
+
+/// Proof held only by the native member that released this exact turn slot.
+/// The current member, session and idle history must still be checked when it
+/// is consumed; this marker alone does not establish current availability.
+struct OrdinaryParkedReleaseV1 {
+    acceptance: transport_api_types::WorldWorkAcceptanceContextV1,
+    span_id: String,
+    native_session_id: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -275,7 +286,8 @@ struct PendingOrdinaryBootstrapV1 {
 struct ActiveSubmittedTurn {
     terminal: NativeTerminalObservation,
     ordinary_effect: Option<Arc<crate::service::OrdinaryWorldEffectContextV1>>,
-    ordinary_native_home: Option<Arc<PreparedOrdinaryNativeHomeV1>>,
+    ordinary_native_home: Mutex<Option<Arc<PreparedOrdinaryNativeHomeV1>>>,
+    pending_home_release: Mutex<Option<OrdinaryNativeHistoryUseClosedV1>>,
     participant_id: String,
     cancel: AgentWrapperCancelHandle,
     last_signal: Mutex<Option<String>>,
@@ -459,6 +471,44 @@ struct OrdinaryNativeHistoryUseV1 {
 /// cannot establish that another worker's use is absent or that reuse is safe.
 #[derive(Clone)]
 struct OrdinaryNativeHistoryUseClosedV1(Arc<std::sync::atomic::AtomicBool>);
+
+fn take_owned_native_home<T, U>(
+    slot: &Mutex<Option<Arc<T>>>,
+    observe: impl FnOnce(&T) -> U,
+) -> Result<(Arc<T>, U)> {
+    let mut held = slot
+        .lock()
+        .map_err(|_| anyhow!("ordinary turn native home poisoned"))?;
+    let home = held
+        .as_ref()
+        .ok_or_else(|| anyhow!("ordinary turn native home unavailable"))?;
+    let observation = observe(home);
+    let home = held
+        .take()
+        .ok_or_else(|| anyhow!("ordinary turn native home disappeared"))?;
+    Ok((home, observation))
+}
+
+/// Caller holds the exact slot lock throughout publication. On any failure the
+/// same slot is restored before another owner can observe or reserve it.
+fn publish_after_checked_slot_release<T>(
+    slot: &mut Option<String>,
+    span_id: &str,
+    publish: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    anyhow::ensure!(
+        slot.as_deref() == Some(span_id),
+        "ordinary release slot changed"
+    );
+    *slot = None;
+    match publish() {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            *slot = Some(span_id.to_owned());
+            Err(error)
+        }
+    }
+}
 impl OrdinaryNativeHistoryUseClosedV1 {
     fn is_closed(&self) -> bool {
         self.0.load(std::sync::atomic::Ordering::Acquire)
@@ -2625,6 +2675,7 @@ impl MemberRuntimeManager {
                     .map(|reservation| Arc::clone(&reservation.pending.control)),
             })),
             active_turn_span_id: Mutex::new(None),
+            ordinary_parked_release: Mutex::new(None),
             uaa_session_id: Mutex::new(None),
             e2_launch_activation: dispatch.e2_launch_activation.clone(),
             authenticated_worker_cap_identity: Mutex::new(pinned_e2_activation),
@@ -3240,7 +3291,8 @@ impl MemberRuntimeManager {
         let turn = Arc::new(ActiveSubmittedTurn {
             terminal: terminal.clone(),
             ordinary_effect,
-            ordinary_native_home,
+            ordinary_native_home: Mutex::new(ordinary_native_home),
+            pending_home_release: Mutex::new(None),
             participant_id: active.participant_id.clone(),
             cancel,
             last_signal: Mutex::new(None),
@@ -3566,6 +3618,11 @@ impl MemberRuntimeManager {
         let span_id = reservation.span_id().to_string();
         let stream_id = reservation.stream_id().to_string();
         let binding = active.binding.clone();
+        let ordinary_acceptance = ordinary_effect.as_ref().and(req.acceptance_context.clone());
+        let witness_registry = MemberTurnJoinRegistry::clone(registry);
+        let witness_reservation = reservation.clone();
+        let witness_request = req.clone();
+        let original_native_session_id = uaa_session_id;
         tokio::spawn(async move {
             let mut _turn_policy_launcher = turn_policy_launcher;
             if let Some(effect) = ordinary_effect.as_ref() {
@@ -3669,7 +3726,8 @@ impl MemberRuntimeManager {
             let turn = Arc::new(ActiveSubmittedTurn {
                 terminal: terminal.clone(),
                 ordinary_effect,
-                ordinary_native_home,
+                ordinary_native_home: Mutex::new(ordinary_native_home),
+                pending_home_release: Mutex::new(None),
                 participant_id: active.participant_id.clone(),
                 cancel,
                 last_signal: Mutex::new(None),
@@ -3721,6 +3779,11 @@ impl MemberRuntimeManager {
             let raw_completion = completion.await;
             let native_terminal = terminal.wait().await;
             let completion = native_terminal.enclosing_result(raw_completion);
+            let clean_ordinary_completion = ordinary_acceptance.is_some()
+                && native_terminal.require_checked().is_ok()
+                && completion
+                    .as_ref()
+                    .is_ok_and(|value| value.status.success());
             if let Ok(ref completion) = completion {
                 if let Some(session_id) =
                     surfaced_uaa_session_id_from_data(completion.data.as_ref())
@@ -3764,8 +3827,79 @@ impl MemberRuntimeManager {
                     }
                 }
             }
+            // Component-only barrier at the actual publication/release seam.
+            // It holds no registry or slot lock while awaiting the test owner.
+            #[cfg(test)]
+            if !persistence_failed && clean_ordinary_completion {
+                if let Some(root) = std::env::var_os("SUBSTRATE_TEST_ORDINARY_ROOT") {
+                    let root = Path::new(&root);
+                    if root.join("pause-c07-after-exit").is_file() {
+                        if fs::write(root.join("c07-exit-slot-held"), &span_id).is_err()
+                            || tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                                while !root.join("release-c07-after-exit").is_file() {
+                                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                                }
+                            })
+                            .await
+                            .is_err()
+                        {
+                            persistence_failed = true;
+                            tracing::error!("component C07 release barrier failed");
+                        }
+                    }
+                }
+            }
             if persistence_failed {
                 let _ = leader.mark_launch_indeterminate("frame_persistence_failed_v1");
+            }
+            if !persistence_failed && clean_ordinary_completion {
+                if ordinary_acceptance.is_some() {
+                    #[cfg(test)]
+                    let injected_failure = std::env::var_os("SUBSTRATE_TEST_ORDINARY_ROOT")
+                        .is_some_and(|root| {
+                            Path::new(&root).join("fail-c07-checked-release").is_file()
+                        });
+                    #[cfg(not(test))]
+                    let injected_failure = false;
+                    if injected_failure {
+                        tracing::warn!("ordinary checked release failure injected");
+                        return;
+                    }
+                    let closed = match manager
+                        .begin_ordinary_home_release(
+                            &active,
+                            &turn,
+                            &span_id,
+                            &original_native_session_id,
+                        )
+                        .await
+                    {
+                        Ok(closed) => closed,
+                        Err(error) => {
+                            tracing::warn!(error = %error, "ordinary home release could not begin");
+                            return;
+                        }
+                    };
+                    // Keep the exact turn registered and its slot occupied;
+                    // no synchronous lock is held while other home clones drain.
+                    while !closed.is_closed() {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    if let Err(error) = manager.commit_ordinary_release(
+                        &active,
+                        &turn,
+                        &span_id,
+                        &original_native_session_id,
+                        &closed,
+                        &witness_registry,
+                        &witness_reservation,
+                        &witness_request,
+                    ) {
+                        tracing::warn!(error = %error, "ordinary durable release remains quarantined");
+                    }
+                    return;
+                }
+                tracing::warn!("ordinary clean turn slot release could not be confirmed");
             }
             manager.unregister_turn(&span_id);
         });
@@ -4150,9 +4284,13 @@ impl MemberRuntimeManager {
             .read()
             .map_err(|_| anyhow!("ordinary turn registry lock poisoned"))?;
         for turn in turns.values() {
-            if let (Some(effect), Some(home)) = (&turn.ordinary_effect, &turn.ordinary_native_home)
-            {
+            if let Some(effect) = &turn.ordinary_effect {
                 if &effect.authenticated_runtime() == runtime {
+                    let home = turn
+                        .ordinary_native_home
+                        .lock()
+                        .map_err(|_| anyhow!("ordinary turn native home poisoned"))?;
+                    let Some(home) = home.as_ref() else { continue };
                     effect.revalidate_for_effect()?;
                     home.revalidate()?;
                     return Ok((Arc::clone(effect), Arc::clone(&home.gateway)));
@@ -4227,6 +4365,173 @@ impl MemberRuntimeManager {
             .by_participant_id
             .insert(active.participant_id.clone(), active);
         Ok(())
+    }
+
+    /// Refuse historical release reads while this exact turn still owns native
+    /// control or its slot. A later distinct turn is not this historical turn.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn require_no_live_exact_turn(
+        &self,
+        request: &transport_api_types::OrdinaryRetainedParkedRequestV1,
+    ) -> Result<()> {
+        let turns = self
+            .active_turns_by_span_id
+            .read()
+            .map_err(|_| anyhow!("ordinary turn registry poisoned"))?;
+        anyhow::ensure!(
+            !turns.contains_key(&request.runtime_submission_id),
+            "ordinary historical release remains live or quarantined"
+        );
+        let members = self
+            .active_members
+            .read()
+            .map_err(|_| anyhow!("ordinary member registry poisoned"))?;
+        if let Some(active) = members
+            .by_participant_id
+            .get(&request.target_participant_id)
+        {
+            let slot = active
+                .active_turn_span_id
+                .lock()
+                .map_err(|_| anyhow!("ordinary turn slot poisoned"))?;
+            anyhow::ensure!(
+                slot.as_deref() != Some(request.runtime_submission_id.as_str()),
+                "ordinary historical release still owns its slot"
+            );
+        }
+        Ok(())
+    }
+
+    /// Inspect only the current native owner. Registry custody is acquired
+    /// before HSA, matching Stop's lock order; no transport occurs here.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn inspect_ordinary_parked_turn(
+        &self,
+        request: &transport_api_types::OrdinaryRetainedParkedRequestV1,
+        peer_uid: u32,
+    ) -> Result<bool> {
+        request.validate().map_err(anyhow::Error::msg)?;
+        let registry = self
+            .active_members
+            .read()
+            .map_err(|_| anyhow!("member registry poisoned"))?;
+        let Some(active) = registry
+            .by_participant_id
+            .get(&request.target_participant_id)
+        else {
+            return Ok(false);
+        };
+        let Some(effect) = active.ordinary_effect.as_ref() else {
+            return Ok(false);
+        };
+        effect.with_ordinary_parked_assertion(request, peer_uid, || {
+            let Some(activation) = active.e2_launch_activation.as_ref() else {
+                return Ok(false);
+            };
+            let cap = active
+                .authenticated_worker_cap_identity
+                .lock()
+                .map_err(|_| anyhow!("ordinary parked cap poisoned"))?;
+            if active.orchestration_session_id != request.orchestration_session_id
+                || active.backend_id != request.target_backend_id
+                || active.binding.orchestration_session_id != request.orchestration_session_id
+                || active.binding.world_id != request.world_id
+                || active.binding.world_generation != request.world_generation
+                || active.binding.binding_state != world_api::SharedWorldBindingState::Active
+                || cap.as_ref()
+                    != Some(&RetainedTurnWorkerCapIdentity {
+                        commitment_ref: activation.immutable_worker_cap_ref.clone(),
+                        created_revision: activation.immutable_worker_cap_created_revision,
+                        application_revision: activation.immutable_worker_cap_application_revision,
+                    })
+                || !registry
+                    .by_retained_key
+                    .get(&RetainedMemberKey::from_active(active))
+                    .is_some_and(|slot| slot.contains(&active.participant_id))
+            {
+                return Ok(false);
+            }
+            let bootstrap = active
+                .bootstrap
+                .lock()
+                .map_err(|_| anyhow!("ordinary parked bootstrap poisoned"))?;
+            if bootstrap.is_some() {
+                return Ok(false);
+            }
+            let slot = active
+                .active_turn_span_id
+                .lock()
+                .map_err(|_| anyhow!("ordinary parked slot poisoned"))?;
+            if slot.is_some() {
+                return Ok(false);
+            }
+            let released = active
+                .ordinary_parked_release
+                .lock()
+                .map_err(|_| anyhow!("ordinary parked release poisoned"))?;
+            let Some(released) = released.as_ref() else {
+                return Ok(false);
+            };
+            if released.acceptance.proposed_acceptance_record_id != request.acceptance_record_id
+                || released.acceptance.request_id != request.active_run_id
+                || released.acceptance.message_id.as_deref() != Some(request.message_id.as_str())
+                || released.span_id != request.runtime_submission_id
+                || active.uaa_session_id().as_deref() != Some(released.native_session_id.as_str())
+            {
+                return Ok(false);
+            }
+            let home = active
+                .ordinary_native_home
+                .lock()
+                .map_err(|_| anyhow!("ordinary parked home poisoned"))?;
+            if home.is_some() {
+                return Ok(false);
+            }
+            let Some(history) = active.ordinary_native_history.as_ref() else {
+                return Ok(false);
+            };
+            history.require_original_worker(
+                effect.ordinary_start_selection(),
+                &effect.authenticated_runtime(),
+                effect.requested_selection(),
+            )?;
+            if history.in_use.0.load(std::sync::atomic::Ordering::Acquire) != 0 {
+                return Ok(false);
+            }
+            let handoff = history
+                .handoff_terminal
+                .latest
+                .lock()
+                .map_err(|_| anyhow!("ordinary parked listener poisoned"))?;
+            if !handoff.as_ref().is_some_and(|(run, result)| {
+                run == &request.active_run_id && *result == Some("joined_used")
+            }) {
+                return Ok(false);
+            }
+            Ok(true)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn component_exact_slot_is_held(
+        &self,
+        request: &transport_api_types::OrdinaryRetainedParkedRequestV1,
+    ) -> Result<bool> {
+        let registry = self
+            .active_members
+            .read()
+            .map_err(|_| anyhow!("component member registry poisoned"))?;
+        let Some(active) = registry
+            .by_participant_id
+            .get(&request.target_participant_id)
+        else {
+            return Ok(false);
+        };
+        let slot = active
+            .active_turn_span_id
+            .lock()
+            .map_err(|_| anyhow!("component slot poisoned"))?;
+        Ok(slot.as_deref() == Some(request.runtime_submission_id.as_str()))
     }
 
     /// Explicit ordinary parked-member retirement. Source permission and the
@@ -4729,6 +5034,326 @@ impl MemberRuntimeManager {
         }
     }
 
+    /// Begin draining the exact home without removing the registered control
+    /// owner or releasing its slot. It first checks this turn's native terminal;
+    /// the caller must recheck cancellation and authority after the
+    /// observed home lease closes. This does not publish a release witness.
+    #[allow(dead_code)]
+    async fn begin_ordinary_home_release(
+        &self,
+        active: &Arc<ActiveMemberRuntime>,
+        turn: &Arc<ActiveSubmittedTurn>,
+        span_id: &str,
+        native_session_id: &str,
+    ) -> Result<OrdinaryNativeHistoryUseClosedV1> {
+        // Await only before taking any owner or slot lock.
+        let terminal = turn.terminal.wait().await;
+        terminal.require_checked()?;
+        anyhow::ensure!(
+            terminal
+                .raw
+                .as_ref()
+                .is_ok_and(|result| result.status.success()),
+            "ordinary home release native result is not clean"
+        );
+        let turns = self
+            .active_turns_by_span_id
+            .write()
+            .map_err(|_| anyhow!("ordinary turn registry poisoned"))?;
+        anyhow::ensure!(
+            turns
+                .get(span_id)
+                .is_some_and(|actual| Arc::ptr_eq(actual, turn)),
+            "ordinary turn owner changed"
+        );
+        let members = self
+            .active_members
+            .read()
+            .map_err(|_| anyhow!("ordinary member registry poisoned"))?;
+        anyhow::ensure!(
+            members
+                .by_participant_id
+                .get(&active.participant_id)
+                .is_some_and(|actual| Arc::ptr_eq(actual, active))
+                && turn.participant_id == active.participant_id,
+            "ordinary member owner changed"
+        );
+        let slot = active
+            .active_turn_span_id
+            .lock()
+            .map_err(|_| anyhow!("ordinary turn slot poisoned"))?;
+        let signal = turn
+            .last_signal
+            .lock()
+            .map_err(|_| anyhow!("ordinary cancellation signal poisoned"))?;
+        let session = active
+            .uaa_session_id
+            .lock()
+            .map_err(|_| anyhow!("ordinary native session poisoned"))?;
+        anyhow::ensure!(
+            slot.as_deref() == Some(span_id)
+                && signal.is_none()
+                && session.as_deref() == Some(native_session_id)
+                && turn.ordinary_effect.is_some(),
+            "ordinary release slot, cancellation, session or effect changed"
+        );
+        let history = active
+            .ordinary_native_history
+            .as_ref()
+            .ok_or_else(|| anyhow!("ordinary release history missing"))?;
+        let mut pending = turn
+            .pending_home_release
+            .lock()
+            .map_err(|_| anyhow!("ordinary pending home release poisoned"))?;
+        anyhow::ensure!(
+            pending.is_none(),
+            "ordinary home release is already pending"
+        );
+        let (home, closed) = take_owned_native_home(&turn.ordinary_native_home, |home| {
+            (
+                Arc::ptr_eq(&home.history, history),
+                home._history_use.closed_observation(),
+            )
+        })?;
+        if !closed.0 {
+            // Keep the exact lease on this turn when the history join fails.
+            *turn
+                .ordinary_native_home
+                .lock()
+                .map_err(|_| anyhow!("ordinary turn native home poisoned"))? = Some(home);
+            anyhow::bail!("ordinary release history owner changed");
+        }
+        let closed = closed.1;
+        *pending = Some(closed.clone());
+        drop(pending);
+        drop(session);
+        drop(signal);
+        drop(slot);
+        drop(members);
+        drop(turns);
+        drop(home);
+        Ok(closed)
+    }
+
+    /// Commit the service-owned half of a clean release. The map entry and
+    /// occupied slot quarantine any error, including uncertain publication.
+    fn commit_ordinary_release(
+        &self,
+        active: &Arc<ActiveMemberRuntime>,
+        turn: &Arc<ActiveSubmittedTurn>,
+        span_id: &str,
+        native_session_id: &str,
+        closed: &OrdinaryNativeHistoryUseClosedV1,
+        registry: &MemberTurnJoinRegistry,
+        reservation: &MemberTurnJoinReservation,
+        submit: &MemberTurnSubmitRequestV1,
+    ) -> Result<()> {
+        let mut turns = self
+            .active_turns_by_span_id
+            .write()
+            .map_err(|_| anyhow!("ordinary turn registry poisoned"))?;
+        anyhow::ensure!(
+            turns
+                .get(span_id)
+                .is_some_and(|actual| Arc::ptr_eq(actual, turn)),
+            "ordinary release turn owner changed"
+        );
+        let members = self
+            .active_members
+            .read()
+            .map_err(|_| anyhow!("ordinary member registry poisoned"))?;
+        anyhow::ensure!(
+            members
+                .by_participant_id
+                .get(&active.participant_id)
+                .is_some_and(|actual| Arc::ptr_eq(actual, active))
+                && turn.participant_id == active.participant_id,
+            "ordinary release member owner changed"
+        );
+        // Existing live assertion acquires these in this same order.
+        let cap = active
+            .authenticated_worker_cap_identity
+            .lock()
+            .map_err(|_| anyhow!("ordinary worker cap poisoned"))?;
+        let bootstrap = active
+            .bootstrap
+            .lock()
+            .map_err(|_| anyhow!("ordinary bootstrap poisoned"))?;
+        let mut slot = active
+            .active_turn_span_id
+            .lock()
+            .map_err(|_| anyhow!("ordinary turn slot poisoned"))?;
+        let signal = turn
+            .last_signal
+            .lock()
+            .map_err(|_| anyhow!("ordinary cancellation signal poisoned"))?;
+        let session = active
+            .uaa_session_id
+            .lock()
+            .map_err(|_| anyhow!("ordinary native session poisoned"))?;
+        let pending = turn
+            .pending_home_release
+            .lock()
+            .map_err(|_| anyhow!("ordinary pending home release poisoned"))?;
+        let home = turn
+            .ordinary_native_home
+            .lock()
+            .map_err(|_| anyhow!("ordinary turn native home poisoned"))?;
+        let activation = active
+            .e2_launch_activation
+            .as_ref()
+            .ok_or_else(|| anyhow!("ordinary activation missing"))?;
+        let carrier = submit
+            .policy_snapshot_carrier
+            .as_ref()
+            .ok_or_else(|| anyhow!("ordinary turn carrier missing"))?;
+        anyhow::ensure!(
+            slot.as_deref() == Some(span_id)
+                && signal.is_none()
+                && session.as_deref() == Some(native_session_id)
+                && home.is_none()
+                && bootstrap.is_none()
+                && pending
+                    .as_ref()
+                    .is_some_and(|actual| Arc::ptr_eq(&actual.0, &closed.0))
+                && closed.is_closed()
+                && reservation.span_id() == span_id
+                && active.binding.orchestration_session_id == submit.orchestration_session_id
+                && active.binding.world_id == submit.world_id
+                && active.binding.world_generation == submit.world_generation
+                && active.binding.binding_state == world_api::SharedWorldBindingState::Active
+                && members
+                    .by_retained_key
+                    .get(&RetainedMemberKey::from_active(active))
+                    .is_some_and(|actual| actual.contains(&active.participant_id))
+                && cap.as_ref()
+                    == Some(&RetainedTurnWorkerCapIdentity {
+                        commitment_ref: activation.immutable_worker_cap_ref.clone(),
+                        created_revision: activation.immutable_worker_cap_created_revision,
+                        application_revision: activation.immutable_worker_cap_application_revision,
+                    })
+                && carrier.immutable_worker_cap_ref == activation.immutable_worker_cap_ref
+                && carrier.immutable_worker_cap_created_revision
+                    == activation.immutable_worker_cap_created_revision
+                && carrier.immutable_worker_cap_application_revision
+                    == activation.immutable_worker_cap_application_revision,
+            "ordinary release owner, slot, cap or native session changed"
+        );
+        let bootstrap_effect = active
+            .ordinary_effect
+            .as_ref()
+            .ok_or_else(|| anyhow!("ordinary bootstrap effect missing"))?;
+        let turn_effect = turn
+            .ordinary_effect
+            .as_ref()
+            .ok_or_else(|| anyhow!("ordinary turn effect missing"))?;
+        let history = active
+            .ordinary_native_history
+            .as_ref()
+            .ok_or_else(|| anyhow!("ordinary history missing"))?;
+        history.require_original_worker(
+            bootstrap_effect.ordinary_start_selection(),
+            &bootstrap_effect.authenticated_runtime(),
+            bootstrap_effect.requested_selection(),
+        )?;
+        anyhow::ensure!(
+            history.in_use.0.load(std::sync::atomic::Ordering::Acquire) == 0,
+            "ordinary native history remains in use or is poisoned"
+        );
+        let handoff = history
+            .handoff_terminal
+            .latest
+            .lock()
+            .map_err(|_| anyhow!("ordinary handoff terminal poisoned"))?;
+        anyhow::ensure!(
+            handoff.as_ref().is_some_and(
+                |(run, result)| run == &submit.run_id && *result == Some("joined_used")
+            ),
+            "ordinary native handoff did not join this exact turn"
+        );
+        let metadata = history.directory.metadata()?;
+        let native = CheckedReleaseNativeIdentityV1 {
+            start: turn_effect.ordinary_start_selection().clone(),
+            runtime: turn_effect.authenticated_runtime(),
+            native_session_id: native_session_id.to_owned(),
+            history_device: metadata.dev(),
+            history_inode: metadata.ino(),
+        };
+        publish_after_checked_slot_release(&mut slot, span_id, || {
+            // Closed receipt thread projection is deliberately fixed at None;
+            // the eventual Parked projector must consume this exact value.
+            registry
+                .publish_checked_release(reservation, submit, native, None)
+                .map(|_| ())
+                .map_err(anyhow::Error::new)
+        })?;
+        turns.remove(span_id);
+        Ok(())
+    }
+
+    /// Close one exact clean ordinary turn while preventing a concurrent
+    /// cancellation, retirement or new slot reservation from passing the join.
+    #[allow(dead_code)]
+    fn release_ordinary_parked_turn(
+        &self,
+        active: &Arc<ActiveMemberRuntime>,
+        turn: &Arc<ActiveSubmittedTurn>,
+        span_id: &str,
+        acceptance: transport_api_types::WorldWorkAcceptanceContextV1,
+        native_session_id: &str,
+    ) -> bool {
+        let Ok(mut turns) = self.active_turns_by_span_id.write() else {
+            return false;
+        };
+        if !turns
+            .get(span_id)
+            .is_some_and(|actual| Arc::ptr_eq(actual, turn))
+        {
+            return false;
+        }
+        let Ok(members) = self.active_members.read() else {
+            return false;
+        };
+        if !members
+            .by_participant_id
+            .get(&active.participant_id)
+            .is_some_and(|actual| Arc::ptr_eq(actual, active))
+        {
+            return false;
+        }
+        let Ok(mut slot) = active.active_turn_span_id.lock() else {
+            return false;
+        };
+        let Ok(signal) = turn.last_signal.lock() else {
+            return false;
+        };
+        let Ok(session) = active.uaa_session_id.lock() else {
+            return false;
+        };
+        let Ok(mut released) = active.ordinary_parked_release.lock() else {
+            return false;
+        };
+        let Ok(home) = turn.ordinary_native_home.lock() else {
+            return false;
+        };
+        if slot.as_deref() != Some(span_id)
+            || signal.is_some()
+            || session.as_deref() != Some(native_session_id)
+            || active.ordinary_native_history.is_none()
+            || home.is_none()
+        {
+            return false;
+        }
+        turns.remove(span_id);
+        *slot = None;
+        *released = Some(OrdinaryParkedReleaseV1 {
+            acceptance,
+            span_id: span_id.to_owned(),
+            native_session_id: native_session_id.to_owned(),
+        });
+        true
+    }
+
     fn reserve_turn_slot(&self, active: &Arc<ActiveMemberRuntime>, span_id: &str) -> Result<()> {
         // Retirement owns the write side. Keep this read lock through slot
         // reservation so a stale cloned member cannot launch after removal.
@@ -4760,6 +5385,12 @@ impl MemberRuntimeManager {
             ))
             .into());
         }
+        // An old completion cannot certify availability after a distinct turn
+        // has acquired this native slot.
+        *active
+            .ordinary_parked_release
+            .lock()
+            .map_err(|_| anyhow!("ordinary parked release lock poisoned"))? = None;
         *guard = Some(span_id.to_string());
         Ok(())
     }
@@ -8384,6 +9015,69 @@ fi
         manager.unregister_member("slot-owner");
     }
 
+    #[test]
+    fn test_historical_release_refuses_same_slot_and_allows_distinct_later_slot() {
+        let manager = MemberRuntimeManager::new();
+        let root = tempfile::tempdir().unwrap();
+        let member = sample_active_member_runtime(&root, "slot-owner", "bootstrap-original");
+        member.close_bootstrap();
+        manager.register_member(Arc::clone(&member)).unwrap();
+        let request = transport_api_types::OrdinaryRetainedParkedRequestV1 {
+            schema_version: 1,
+            authority_store_id: "authority".into(),
+            orchestration_session_id: "orch_123".into(),
+            caller_participant_id: "ash_orchestrator".into(),
+            target_participant_id: "slot-owner".into(),
+            target_backend_id: "cli:codex".into(),
+            world_id: "world_123".into(),
+            world_generation: 7,
+            acceptance_record_id: "acceptance".into(),
+            active_run_id: "run".into(),
+            message_id: "message".into(),
+            runtime_submission_id: "old-span".into(),
+        };
+        manager.reserve_turn_slot(&member, "old-span").unwrap();
+        assert!(manager.require_no_live_exact_turn(&request).is_err());
+        manager.clear_reserved_turn_slot(&member, "old-span");
+        manager.reserve_turn_slot(&member, "later-span").unwrap();
+        assert!(manager.require_no_live_exact_turn(&request).is_ok());
+        manager.clear_reserved_turn_slot(&member, "later-span");
+        manager.unregister_member("slot-owner");
+    }
+
+    #[test]
+    fn test_release_slot_quarantines_before_and_after_uncertain_publication() {
+        let manager = MemberRuntimeManager::new();
+        let root = tempfile::tempdir().unwrap();
+        let member = sample_active_member_runtime(&root, "slot-owner", "bootstrap-original");
+        member.close_bootstrap();
+        manager.register_member(Arc::clone(&member)).unwrap();
+        manager.reserve_turn_slot(&member, "old-span").unwrap();
+        for after_write in [false, true] {
+            let mut held = member.active_turn_span_id.lock().unwrap();
+            let published = root.path().join("synthetic-publication");
+            let result: Result<()> =
+                publish_after_checked_slot_release(&mut held, "old-span", || {
+                    if after_write {
+                        std::fs::write(&published, b"visible").unwrap();
+                    }
+                    anyhow::bail!("synthetic publication failure");
+                });
+            assert!(result.is_err());
+            assert_eq!(held.as_deref(), Some("old-span"));
+            drop(held);
+            assert!(manager.reserve_turn_slot(&member, "later-span").is_err());
+            assert_eq!(published.exists(), after_write);
+        }
+        let mut held = member.active_turn_span_id.lock().unwrap();
+        publish_after_checked_slot_release(&mut held, "old-span", || Ok(())).unwrap();
+        assert!(held.is_none());
+        drop(held);
+        manager.reserve_turn_slot(&member, "later-span").unwrap();
+        manager.clear_reserved_turn_slot(&member, "later-span");
+        manager.unregister_member("slot-owner");
+    }
+
     fn sample_active_member_runtime(
         temp_dir: &tempfile::TempDir,
         participant_id: &str,
@@ -8453,6 +9147,7 @@ fi
                 initial_control: None,
             })),
             active_turn_span_id: Mutex::new(None),
+            ordinary_parked_release: Mutex::new(None),
             uaa_session_id: Mutex::new(None),
             e2_launch_activation: None,
             authenticated_worker_cap_identity: Mutex::new(None),
@@ -10958,7 +11653,8 @@ printf '{"type":"turn.completed","thread_id":"route-component"}\n'
                     Arc::new(ActiveSubmittedTurn {
                         terminal: terminal.clone(),
                         ordinary_effect: None,
-                        ordinary_native_home: None,
+                        ordinary_native_home: Mutex::new(None),
+                        pending_home_release: Mutex::new(None),
                         participant_id: "structural-route-worker".into(),
                         cancel: cancel.clone(),
                         last_signal: Mutex::new(None),
@@ -12163,5 +12859,37 @@ mod initial_fork_join_tests {
         .await
         .unwrap();
         drop(OrdinaryNativeHistoryUseV1::acquire(in_use).unwrap());
+    }
+
+    #[test]
+    fn test_pending_home_take_waits_for_exact_history_lease_clone() {
+        use std::sync::atomic::Ordering;
+        let state = Arc::new(OrdinaryNativeHistoryStateV1::default());
+        let home = Arc::new(OrdinaryNativeHistoryUseV1::acquire(Arc::clone(&state)).unwrap());
+        let external = Arc::clone(&home);
+        let slot = Mutex::new(Some(home));
+        let (owned, closed) =
+            take_owned_native_home(&slot, |use_| use_.closed_observation()).unwrap();
+        assert!(slot.lock().unwrap().is_none());
+        drop(owned);
+        assert!(!closed.is_closed());
+        assert_eq!(state.0.load(Ordering::Acquire), 1);
+        drop(external);
+        assert!(closed.is_closed());
+        assert_eq!(state.0.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn test_pending_home_take_rejects_poisoned_or_missing_home() {
+        let empty = Mutex::<Option<Arc<OrdinaryNativeHistoryUseV1>>>::new(None);
+        assert!(take_owned_native_home(&empty, |use_| use_.closed_observation()).is_err());
+        let poisoned = Arc::new(Mutex::<Option<Arc<OrdinaryNativeHistoryUseV1>>>::new(None));
+        let child = Arc::clone(&poisoned);
+        let _ = std::thread::spawn(move || {
+            let _guard = child.lock().unwrap();
+            panic!("poison owned test mutex");
+        })
+        .join();
+        assert!(take_owned_native_home(&poisoned, |use_| use_.closed_observation()).is_err());
     }
 }

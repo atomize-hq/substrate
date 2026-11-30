@@ -509,6 +509,16 @@ pub(crate) type InstalledReplTerminalProducerCheckV1 = dyn for<'a> Fn(substrate_
 
 #[cfg(target_os = "linux")]
 impl OrdinaryWorldEffectContextV1 {
+    pub(crate) fn with_ordinary_parked_assertion(
+        &self,
+        request: &transport_api_types::OrdinaryRetainedParkedRequestV1,
+        peer_uid: u32,
+        inspect_owner: impl FnOnce() -> Result<bool>,
+    ) -> Result<bool> {
+        self.bootstrap
+            .with_ordinary_parked_assertion(request, peer_uid, inspect_owner)
+    }
+
     pub(crate) fn adopt_stored_initial_bootstrap_controls(
         &self,
         span_id: &str,
@@ -2882,6 +2892,71 @@ impl WorldService {
     ) -> Result<transport_api_types::OrdinaryRetainedWorkerStopResponseV1> {
         self.member_runtime
             .retire_ordinary_member(request, peer_uid)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn inspect_ordinary_parked_turn(
+        &self,
+        request: &transport_api_types::OrdinaryRetainedParkedRequestV1,
+        peer_uid: u32,
+    ) -> Result<bool> {
+        self.member_runtime
+            .inspect_ordinary_parked_turn(request, peer_uid)
+    }
+
+    /// Authenticate a service-owned historical release without asserting that
+    /// its former worker is currently idle or capable of accepting new work.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn read_ordinary_release_witness(
+        &self,
+        request: &transport_api_types::OrdinaryRetainedParkedRequestV1,
+        peer_uid: u32,
+    ) -> Result<transport_api_types::OrdinaryRetainedReleaseWitnessV1> {
+        request.validate().map_err(anyhow::Error::msg)?;
+        self.member_runtime.require_no_live_exact_turn(request)?;
+        let registry = self
+            .member_turn_join
+            .as_ref()
+            .ok_or_else(|| anyhow!("ordinary release registry unavailable"))?;
+        let witness = registry
+            .read_checked_release(request)
+            .map_err(anyhow::Error::new)?
+            .ok_or_else(|| anyhow!("ordinary release witness unavailable"))?;
+        let selected = self.authenticate_ordinary_start_selection(&witness.native.start)?;
+        anyhow::ensure!(peer_uid != 0
+            && [&selected.native_principal(), &selected.requested_principal()].iter().all(|principal|
+                matches!(principal, transport_api_types::PlatformPrincipalV1::Unix { uid, .. } if *uid == peer_uid))
+            && selected.authority_store_id() == request.authority_store_id
+            && selected.orchestration_session_id() == request.orchestration_session_id
+            && selected.current_participant_id() == request.caller_participant_id
+            && selected.current_backend_id() == selected.native_selection().backend_id
+            && selected.requested_selection().backend_id == request.target_backend_id
+            && selected.original_world_binding() == Some((request.world_id.as_str(), request.world_generation))
+            && selected.current_world_binding() == Some((request.world_id.as_str(), request.world_generation)),
+            "ordinary historical release caller, principal, selection or World changed");
+        let response = transport_api_types::OrdinaryRetainedReleaseWitnessV1 {
+            schema_version: 1,
+            request: witness.request,
+            stream_id: witness.stream_id,
+            worker_cap_ref: witness.worker_cap_ref,
+            worker_cap_created_revision: witness.worker_cap_created_revision,
+            worker_cap_application_revision: witness.worker_cap_application_revision,
+            policy_snapshot_hash: witness.policy_snapshot_hash,
+            policy_snapshot_revision: witness.policy_snapshot_revision,
+            closed_thread_id: witness.closed_thread_id,
+        };
+        response.validate().map_err(anyhow::Error::msg)?;
+        selected.revalidate()?;
+        self.member_runtime.require_no_live_exact_turn(request)?;
+        Ok(response)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn component_exact_slot_is_held(
+        &self,
+        request: &transport_api_types::OrdinaryRetainedParkedRequestV1,
+    ) -> Result<bool> {
+        self.member_runtime.component_exact_slot_is_held(request)
     }
 
     /// Dedicated ordinary intake. Neither endpoint choice nor a DTO confers

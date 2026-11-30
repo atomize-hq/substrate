@@ -26,6 +26,9 @@ use transport_api_types::{
     RUNTIME_FRAME_IDENTITY_SCHEMA_VERSION_V1,
 };
 
+mod checked_release;
+pub(crate) use checked_release::CheckedReleaseNativeIdentityV1;
+
 const TURN_KEY_DOMAIN: &[u8] = b"substrate.world-service.e2-member-turn-key.v1";
 const REQUEST_DIGEST_DOMAIN: &[u8] = b"substrate.world-service.e2-member-turn-request.v1";
 const REGISTRY_DIRECTORY: &str = "member-turn-join-v1";
@@ -34,6 +37,7 @@ const KEY_FILE: &str = "digest-key-v1.json";
 const REGISTRY_LOCK_FILE: &str = "registry.lock";
 const RECORDS_DIRECTORY: &str = "records";
 const RECORD_FILE: &str = "record-v1.json";
+const CHECKED_RELEASE_FILE: &str = "checked-release-v1.json";
 const FRAMES_DIRECTORY: &str = "frames";
 const LEADER_LOCK_FILE: &str = "leader.lock";
 const PRIVATE_DIRECTORY_MODE: libc::mode_t = 0o700;
@@ -207,6 +211,8 @@ struct MemberTurnJoinRecordV1 {
     last_frame_sequence: u64,
     retained_bytes: u64,
     frame_chain_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checked_release_sha256: Option<String>,
 }
 
 impl MemberTurnJoinRecordV1 {
@@ -224,6 +230,10 @@ impl MemberTurnJoinRecordV1 {
             || self.message_id.trim().is_empty()
             || self.frame_chain_sha256.len() != 64
             || !is_lower_hex(&self.frame_chain_sha256)
+            || self
+                .checked_release_sha256
+                .as_ref()
+                .is_some_and(|digest| digest.len() != 64 || !is_lower_hex(digest))
         {
             anyhow::bail!("member-turn durable record is invalid");
         }
@@ -239,6 +249,11 @@ impl MemberTurnJoinRecordV1 {
                 | MemberTurnJoinStateV1::FailedBeforeLaunch { .. }
         ) {
             anyhow::bail!("pre-Start member-turn state contains durable frames");
+        }
+        if self.checked_release_sha256.is_some()
+            && !matches!(self.state, MemberTurnJoinStateV1::Completed { .. })
+        {
+            anyhow::bail!("checked release commitment requires a completed turn");
         }
         match self.state {
             MemberTurnJoinStateV1::Started if self.last_frame_sequence == 0 => {
@@ -721,6 +736,7 @@ impl MemberTurnJoinRegistry {
             last_frame_sequence: 0,
             retained_bytes: 0,
             frame_chain_sha256: "0".repeat(64),
+            checked_release_sha256: None,
         };
         record.validate(&record_id).map_err(join_unsafe)?;
         if self
@@ -1478,6 +1494,19 @@ impl MemberTurnJoinRegistry {
                 if expected_id != record_id {
                     anyhow::bail!("member-turn record key HMAC mismatch");
                 }
+                if let Some(digest) =
+                    checked_release::validate_existing(self, &record_directory, &record)?
+                {
+                    if record.checked_release_sha256.is_none() {
+                        record.checked_release_sha256 = Some(digest);
+                        record.record_revision = record
+                            .record_revision
+                            .checked_add(1)
+                            .ok_or_else(|| anyhow::anyhow!("member-turn revision exhausted"))?;
+                        replace_json(&record_directory, RECORD_FILE, &record)?;
+                        self.revalidate_root()?;
+                    }
+                }
                 if !acceptance_record_ids.insert(record.acceptance_record_id.clone())
                     || !stream_ids.insert(record.stream_id.clone())
                     || !span_ids.insert(record.span_id.clone())
@@ -1747,11 +1776,16 @@ fn open_or_initialize_digest_key(
 fn validate_record_layout(directory: &TrustedDirectory) -> anyhow::Result<()> {
     let mut entries = directory.entries()?;
     entries.sort();
-    let expected = [
+    let mut expected = vec![
         FRAMES_DIRECTORY.to_string(),
         LEADER_LOCK_FILE.to_string(),
         RECORD_FILE.to_string(),
     ];
+    if entries.contains(&CHECKED_RELEASE_FILE.to_string()) {
+        directory.open_file(CHECKED_RELEASE_FILE)?;
+        expected.push(CHECKED_RELEASE_FILE.to_string());
+        expected.sort();
+    }
     if entries != expected {
         anyhow::bail!("member-turn record layout contains unknown entries");
     }
@@ -1855,6 +1889,14 @@ fn read_record(
     let bytes = directory.open_file(RECORD_FILE)?.read_all()?;
     let record: MemberTurnJoinRecordV1 = decode_exact_json(&bytes)?;
     record.validate(record_id)?;
+    if let Some(expected) = &record.checked_release_sha256 {
+        let witness = directory.open_file(CHECKED_RELEASE_FILE)?.read_all()?;
+        if lowercase_hex(&Sha256::digest(&witness)) != *expected {
+            anyhow::bail!(
+                "checked release witness is missing or differs from its record commitment"
+            );
+        }
+    }
     Ok(record)
 }
 
@@ -2171,10 +2213,12 @@ fn recognized_temp_name(name: &str) -> bool {
     else {
         return false;
     };
-    (matches!(target, FORMAT_FILE | KEY_FILE | RECORD_FILE)
-        || target
-            .strip_suffix(".frame")
-            .is_some_and(|digits| digits.len() == 20 && digits.bytes().all(|b| b.is_ascii_digit())))
+    (matches!(
+        target,
+        FORMAT_FILE | KEY_FILE | RECORD_FILE | CHECKED_RELEASE_FILE
+    ) || target
+        .strip_suffix(".frame")
+        .is_some_and(|digits| digits.len() == 20 && digits.bytes().all(|b| b.is_ascii_digit())))
         && nonce.len() == 32
         && is_lower_hex(nonce)
 }
@@ -4439,5 +4483,316 @@ mod tests {
             Err(MemberTurnJoinError::Unsafe(_))
         ));
         assert!(live.read_next_now().is_err());
+    }
+
+    mod checked_release_tests {
+        use super::*;
+        use crate::member_turn_join::checked_release::CheckedReleaseNativeIdentityV1;
+        use transport_api_types::{
+            OrdinaryGatewayRuntimeIdentityV1, OrdinaryStartSelectionCarrierV1,
+            RuntimeEventIdentityV1, RuntimeTerminalIdentityV1,
+        };
+
+        fn native(submit: &MemberTurnSubmitRequestV1) -> CheckedReleaseNativeIdentityV1 {
+            CheckedReleaseNativeIdentityV1 {
+                start: OrdinaryStartSelectionCarrierV1 {
+                    schema_version: 1,
+                    authority_store_id: "authority-store-join".into(),
+                    original_start_intent_id: "start-fixture".into(),
+                    original_start_issuer_request_id: format!("req_{}", "b".repeat(64)),
+                    original_session_id: submit.orchestration_session_id.clone(),
+                    context_sha256: "c".repeat(64),
+                    native_selection_sha256: "d".repeat(64),
+                    requested_selection_sha256: "e".repeat(64),
+                },
+                runtime: OrdinaryGatewayRuntimeIdentityV1::WorldWorker {
+                    orchestration_session_id: submit.orchestration_session_id.clone(),
+                    caller_participant_id: submit.orchestrator_participant_id.clone(),
+                    participant_id: submit.participant_id.clone(),
+                    backend_id: submit.backend_id.clone(),
+                    run_id: submit.run_id.clone(),
+                    world_id: submit.world_id.clone(),
+                    world_generation: submit.world_generation,
+                },
+                native_session_id: "native-session".into(),
+                history_device: 3,
+                history_inode: 42,
+            }
+        }
+
+        fn complete(
+            registry: &MemberTurnJoinRegistry,
+            submit: &MemberTurnSubmitRequestV1,
+            exit: i32,
+        ) -> MemberTurnJoinReservation {
+            let reservation = registry.reserve(submit).unwrap();
+            let mut leader = registry.try_become_leader(&reservation).unwrap().unwrap();
+            leader.mark_call_entered().unwrap();
+            leader.publish_frame(&start(&reservation)).unwrap();
+            let event_identity = RuntimeEventIdentityV1 {
+                event_id: "evt_checked_release".into(),
+                event_sequence: 1,
+            };
+            leader
+                .publish_frame(&ExecuteStreamFrame::Exit {
+                    frame_identity: RuntimeFrameIdentityV1 {
+                        schema_version: RUNTIME_FRAME_IDENTITY_SCHEMA_VERSION_V1,
+                        stream_id: reservation.stream_id().into(),
+                        frame_sequence: 2,
+                    },
+                    terminal_identity: RuntimeTerminalIdentityV1::from(&event_identity),
+                    event_identity,
+                    exit,
+                    span_id: reservation.span_id().into(),
+                    scopes_used: Vec::new(),
+                    fs_diff: None,
+                    process_telemetry: Default::default(),
+                })
+                .unwrap();
+            reservation
+        }
+
+        fn witness_path(root: &Path, reservation: &MemberTurnJoinReservation) -> PathBuf {
+            root.join(REGISTRY_DIRECTORY)
+                .join(RECORDS_DIRECTORY)
+                .join(&reservation.record_id()[..2])
+                .join(&reservation.record_id()[2..])
+                .join(CHECKED_RELEASE_FILE)
+        }
+
+        #[test]
+        fn test_checked_release_storage_exact_join_and_restart() {
+            let root = tempfile::tempdir().unwrap();
+            let registry = MemberTurnJoinRegistry::open(root.path()).unwrap();
+            let submit = request();
+            let reservation = complete(&registry, &submit, 0);
+            let witness = registry
+                .publish_checked_release(
+                    &reservation,
+                    &submit,
+                    native(&submit),
+                    Some("thread-one".into()),
+                )
+                .unwrap();
+            assert_eq!(
+                registry
+                    .publish_checked_release(
+                        &reservation,
+                        &submit,
+                        native(&submit),
+                        Some("thread-one".into())
+                    )
+                    .unwrap(),
+                witness
+            );
+            assert_eq!(
+                registry.read_checked_release(&witness.request).unwrap(),
+                Some(witness.clone())
+            );
+            let stored = std::fs::read(witness_path(root.path(), &reservation)).unwrap();
+            assert!(!String::from_utf8_lossy(&stored).contains(&submit.prompt));
+            let mut changed = witness.request.clone();
+            changed.world_generation += 1;
+            assert!(registry.read_checked_release(&changed).is_err());
+            let mut different_native = native(&submit);
+            different_native.history_inode += 1;
+            assert!(registry
+                .publish_checked_release(
+                    &reservation,
+                    &submit,
+                    different_native,
+                    Some("thread-one".into())
+                )
+                .is_err());
+            assert!(registry
+                .publish_checked_release(&reservation, &submit, native(&submit), None)
+                .is_err());
+            drop(registry);
+            let reopened = MemberTurnJoinRegistry::open(root.path()).unwrap();
+            assert_eq!(
+                reopened.read_checked_release(&witness.request).unwrap(),
+                Some(witness)
+            );
+        }
+
+        #[test]
+        fn test_checked_release_storage_refuses_missing_nonclean_and_changed_request() {
+            let root = tempfile::tempdir().unwrap();
+            let registry = MemberTurnJoinRegistry::open(root.path()).unwrap();
+            let submit = request();
+            let reservation = complete(&registry, &submit, 1);
+            assert!(registry
+                .publish_checked_release(&reservation, &submit, native(&submit), None)
+                .is_err());
+            assert!(!witness_path(root.path(), &reservation).exists());
+            let mut changed = submit.clone();
+            changed.prompt.push_str(" altered");
+            assert!(registry
+                .publish_checked_release(&reservation, &changed, native(&submit), None)
+                .is_err());
+        }
+
+        #[test]
+        fn test_checked_release_storage_rejects_corruption_and_recovers_temp() {
+            let root = tempfile::tempdir().unwrap();
+            let registry = MemberTurnJoinRegistry::open(root.path()).unwrap();
+            let submit = request();
+            let reservation = complete(&registry, &submit, 0);
+            let witness = registry
+                .publish_checked_release(&reservation, &submit, native(&submit), None)
+                .unwrap();
+            let path = witness_path(root.path(), &reservation);
+            let temp = path
+                .parent()
+                .unwrap()
+                .join(format!(".{CHECKED_RELEASE_FILE}--{}.tmp", "a".repeat(32)));
+            std::fs::write(&temp, b"partial").unwrap();
+            std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600)).unwrap();
+            drop(registry);
+            let reopened = MemberTurnJoinRegistry::open(root.path()).unwrap();
+            assert!(!temp.exists());
+            assert_eq!(
+                reopened.read_checked_release(&witness.request).unwrap(),
+                Some(witness.clone())
+            );
+            std::fs::write(&path, b"{\"partial\":true}").unwrap();
+            assert!(reopened.read_checked_release(&witness.request).is_err());
+            drop(reopened);
+            assert!(MemberTurnJoinRegistry::open(root.path()).is_err());
+        }
+
+        #[test]
+        fn test_checked_release_storage_missing_witness_and_live_key_fail_closed() {
+            let root = tempfile::tempdir().unwrap();
+            let registry = MemberTurnJoinRegistry::open(root.path()).unwrap();
+            let submit = request();
+            let reservation = complete(&registry, &submit, 0);
+            let witness = registry
+                .publish_checked_release(&reservation, &submit, native(&submit), None)
+                .unwrap();
+            std::fs::remove_file(witness_path(root.path(), &reservation)).unwrap();
+            assert!(registry.read_checked_release(&witness.request).is_err());
+            assert!(registry
+                .publish_checked_release(&reservation, &submit, native(&submit), None)
+                .is_err());
+            std::fs::remove_file(root.path().join(REGISTRY_DIRECTORY).join(KEY_FILE)).unwrap();
+            assert!(registry.read_checked_release(&witness.request).is_err());
+            assert!(registry
+                .publish_checked_release(&reservation, &submit, native(&submit), None)
+                .is_err());
+            drop(registry);
+            assert!(MemberTurnJoinRegistry::open(root.path()).is_err());
+        }
+
+        #[test]
+        fn test_checked_release_storage_rejects_canonical_mac_tampering() {
+            let root = tempfile::tempdir().unwrap();
+            let registry = MemberTurnJoinRegistry::open(root.path()).unwrap();
+            let submit = request();
+            let reservation = complete(&registry, &submit, 0);
+            let witness = registry
+                .publish_checked_release(&reservation, &submit, native(&submit), None)
+                .unwrap();
+            let path = witness_path(root.path(), &reservation);
+            let old = std::fs::read_to_string(&path).unwrap();
+            let changed = old.replace("native-session", "native-sessioN");
+            assert_ne!(old, changed);
+            std::fs::write(path, changed).unwrap();
+            assert!(registry.read_checked_release(&witness.request).is_err());
+        }
+
+        #[test]
+        fn test_checked_release_storage_rejects_rewritten_valid_terminal_journal() {
+            let root = tempfile::tempdir().unwrap();
+            let registry = MemberTurnJoinRegistry::open(root.path()).unwrap();
+            let submit = request();
+            let reservation = complete(&registry, &submit, 0);
+            let witness = registry
+                .publish_checked_release(&reservation, &submit, native(&submit), None)
+                .unwrap();
+            let directory = registry
+                .open_record_directory(reservation.record_id())
+                .unwrap();
+            let frames = directory.open_directory(FRAMES_DIRECTORY).unwrap();
+            let start_bytes = frames
+                .open_file(&frame_file_name(1))
+                .unwrap()
+                .read_all()
+                .unwrap();
+            let exit_file = frames.open_file(&frame_file_name(2)).unwrap();
+            let mut frame: ExecuteStreamFrame =
+                serde_json::from_slice(&exit_file.read_all().unwrap()).unwrap();
+            let ExecuteStreamFrame::Exit {
+                ref mut event_identity,
+                ref mut terminal_identity,
+                ..
+            } = frame
+            else {
+                panic!("expected Exit")
+            };
+            event_identity.event_id = "evt_rewritten".into();
+            *terminal_identity = RuntimeTerminalIdentityV1::from(&*event_identity);
+            let exit_bytes = frame.canonical_ndjson_bytes().unwrap();
+            std::fs::write(
+                witness_path(root.path(), &reservation)
+                    .parent()
+                    .unwrap()
+                    .join(FRAMES_DIRECTORY)
+                    .join(frame_file_name(2)),
+                &exit_bytes,
+            )
+            .unwrap();
+            let mut record = read_record(&directory, reservation.record_id()).unwrap();
+            record.retained_bytes = (start_bytes.len() + exit_bytes.len()) as u64;
+            let first = next_frame_chain_hash(&"0".repeat(64), &start_bytes).unwrap();
+            record.frame_chain_sha256 = next_frame_chain_hash(&first, &exit_bytes).unwrap();
+            replace_json(&directory, RECORD_FILE, &record).unwrap();
+            validate_frame_journal(&directory, &record).unwrap();
+            assert!(registry.read_checked_release(&witness.request).is_err());
+        }
+
+        #[test]
+        fn test_checked_release_storage_recovers_published_unanchored_witness() {
+            let root = tempfile::tempdir().unwrap();
+            let registry = MemberTurnJoinRegistry::open(root.path()).unwrap();
+            let submit = request();
+            let reservation = complete(&registry, &submit, 0);
+            let witness = registry
+                .publish_checked_release(&reservation, &submit, native(&submit), None)
+                .unwrap();
+            // Reproduce the bytes visible after witness rename but before the
+            // record commitment; no successful Parked handoff occurred here.
+            let directory = registry
+                .open_record_directory(reservation.record_id())
+                .unwrap();
+            let mut record = read_record(&directory, reservation.record_id()).unwrap();
+            record.checked_release_sha256 = None;
+            replace_json(&directory, RECORD_FILE, &record).unwrap();
+            assert!(registry.read_checked_release(&witness.request).is_err());
+            drop(registry);
+            let reopened = MemberTurnJoinRegistry::open(root.path()).unwrap();
+            assert_eq!(
+                reopened.read_checked_release(&witness.request).unwrap(),
+                Some(witness)
+            );
+        }
+
+        #[test]
+        fn test_checked_release_commitment_requires_completed_record() {
+            let root = tempfile::tempdir().unwrap();
+            let registry = MemberTurnJoinRegistry::open(root.path()).unwrap();
+            let submit = request();
+            let reservation = complete(&registry, &submit, 0);
+            registry
+                .publish_checked_release(&reservation, &submit, native(&submit), None)
+                .unwrap();
+            let directory = registry
+                .open_record_directory(reservation.record_id())
+                .unwrap();
+            let mut record = read_record(&directory, reservation.record_id()).unwrap();
+            record.state = MemberTurnJoinStateV1::Started;
+            replace_json(&directory, RECORD_FILE, &record).unwrap();
+            assert!(read_record(&directory, reservation.record_id()).is_err());
+        }
     }
 }

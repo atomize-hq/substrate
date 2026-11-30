@@ -877,6 +877,68 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    async fn test_ordinary_parked_assertion_rejects_unauthenticated_peer_before_body() {
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let state = tempfile::tempdir().unwrap();
+        let service = WorldService::new_with_member_turn_state_root_for_test(state.path()).unwrap();
+        let polled = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&polled);
+        let body = futures_util::stream::once(async move {
+            observed.store(true, Ordering::SeqCst);
+            Ok::<_, std::io::Error>(hyper::body::Bytes::from_static(b"untrusted-body"))
+        });
+        let request = hyper::Request::post("/v1/ordinary/member_turn/stream")
+            .header("x-substrate-ordinary-parked-check", "v1")
+            .body(hyper::Body::wrap_stream(body))
+            .unwrap();
+        let response =
+            handlers::ordinary_member_turn_stream(axum::extract::State(service), request)
+                .await
+                .unwrap_err()
+                .into_response();
+        assert_eq!(response.status(), hyper::StatusCode::FORBIDDEN);
+        assert!(!polled.load(Ordering::SeqCst));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_ordinary_release_read_rejects_unauthenticated_peer_before_body() {
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let state = tempfile::tempdir().unwrap();
+        let service = WorldService::new_with_member_turn_state_root_for_test(state.path()).unwrap();
+        let polled = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&polled);
+        let body = futures_util::stream::once(async move {
+            observed.store(true, Ordering::SeqCst);
+            Ok::<_, std::io::Error>(hyper::body::Bytes::from_static(b"untrusted-body"))
+        });
+        let request = hyper::Request::post("/v1/ordinary/member_turn/stream")
+            .header("x-substrate-ordinary-parked-check", "v2")
+            .body(hyper::Body::wrap_stream(body))
+            .unwrap();
+        let response =
+            handlers::ordinary_member_turn_stream(axum::extract::State(service), request)
+                .await
+                .unwrap_err()
+                .into_response();
+        assert_eq!(response.status(), hyper::StatusCode::FORBIDDEN);
+        assert!(!polled.load(Ordering::SeqCst));
+    }
+
+    /// Test-only process entrypoint for the actual service/slot component. It
+    /// uses the caller's inherited peer-authenticated socket; the test runner
+    /// itself is not the production main/capability-parking entrypoint.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "private no-NIC authenticated component fixture only"]
+    async fn test_ordinary_durable_service_component_entrypoint() {
+        run_world_service().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
     async fn test_ordinary_initial_stream_refuses_missing_peer_before_body() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let state = tempfile::tempdir().unwrap();

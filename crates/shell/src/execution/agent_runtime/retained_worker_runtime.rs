@@ -7676,6 +7676,36 @@ impl RetainedWorkerRuntime {
     }
 }
 
+/// Require this exact native bootstrap activation in the already-held source.
+/// This confirms historical identity only; the service still checks its
+/// currently registered native member and slot separately.
+#[cfg(target_os = "linux")]
+pub(crate) fn require_exact_ordinary_bootstrap_completion_from_sources_v1(
+    snapshot: &super::host_session_authority::store::AcceptedWorkAuthorityPhysicalSnapshotV1,
+    registry_bytes: Option<&[u8]>,
+    keys: &[(String, Vec<u8>)],
+    session: &str,
+    world: &WorldBindingV1,
+    activation: &transport_api_types::E2MemberLaunchActivationCarrierV1,
+) -> Result<(), RetainedWorkerRuntimeError> {
+    let (sources, _) =
+        decode_held_retained_admission_source(snapshot, registry_bytes, keys, session, world)?;
+    if !sources
+        .completed_bootstraps
+        .iter()
+        .any(|completed| completed == activation)
+        || sources
+            .retired_bootstraps
+            .iter()
+            .any(|retired| retired == activation)
+    {
+        return Err(RetainedWorkerRuntimeError(
+            "ordinary exact bootstrap completion unavailable".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Source facts only. Neither R0 registration nor checked bootstrap completion
 /// establishes current native liveness or logical retirement.
 #[cfg(target_os = "linux")]

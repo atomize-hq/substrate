@@ -53,6 +53,23 @@ async fn ordinary_configured_service_worker() {
     let member_turn_join = Some(MemberTurnJoinRegistry::open(&root.join("turn-state")).unwrap());
     let replay = RuntimeReplayRegistry::with_durable_e2(member_turn_join.clone());
     let backend = Arc::new(world::LinuxLocalBackend::new());
+    let component_spec = root.join("component-world-spec.json");
+    if component_spec.is_file() {
+        let spec: world_api::WorldSpec =
+            serde_json::from_slice(&std::fs::read(component_spec).unwrap()).unwrap();
+        let held = backend
+            .find_compatible_session(&spec)
+            .unwrap()
+            .expect("actual component World must be recoverable");
+        let expected: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(root.join("component-world-generation.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(held.shared_binding.as_ref().unwrap()).unwrap(),
+            expected["selected_actual_binding"]
+        );
+    }
     let fixture_digest = std::fs::read_to_string(root.join("native-fixture.sha256")).unwrap();
     let native_name = std::fs::read_to_string(root.join("native-fixture-name")).unwrap();
     assert!(matches!(native_name.as_str(), "codex" | "claude"));
@@ -124,6 +141,20 @@ async fn ordinary_configured_service_worker() {
             "/v1/ordinary/member_turn/stream",
             post(crate::handlers::ordinary_member_turn_stream),
         )
+        // Component-only transport substitution: the manager and HSA reader
+        // remain real; this does not test the installed root/peer connector.
+        .route(
+            "/fixture/ordinary-parked",
+            post(|axum::extract::State(service): axum::extract::State<WorldService>,
+                  axum::Json(request): axum::Json<transport_api_types::OrdinaryRetainedParkedRequestV1>| async move {
+                use axum::response::IntoResponse as _;
+                let slot_held = service.component_exact_slot_is_held(&request).unwrap();
+                match service.inspect_ordinary_parked_turn(&request, unsafe { libc::geteuid() }) {
+                    Ok(parked) => axum::Json(serde_json::json!({"parked":parked, "slot_held":slot_held, "refused":false})).into_response(),
+                    Err(_) => axum::Json(serde_json::json!({"parked":false, "slot_held":slot_held, "refused":true})).into_response(),
+                }
+            }),
+        )
         .layer(middleware::from_fn(
             move |request: Request<Body>, next: Next<Body>| {
                 let capture_root = capture_root.clone();
@@ -186,7 +217,11 @@ async fn ordinary_configured_service_worker() {
                     assert!(!String::from_utf8_lossy(&bytes).contains("synthetic-ordinary-token"));
                     assert!(!String::from_utf8_lossy(&bytes)
                         .contains("synthetic-ordinary-anthropic-key"));
-                    let error_body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    let error_body: serde_json::Value = serde_json::from_slice(&bytes)
+                        .unwrap_or_else(|_| serde_json::json!({
+                            "non_json_error": String::from_utf8_lossy(&bytes),
+                        }));
+                    eprintln!("component service refusal: path={response_path} status={} body={error_body}", parts.status);
                     let mut errors = std::fs::OpenOptions::new()
                         .create(true)
                         .append(true)

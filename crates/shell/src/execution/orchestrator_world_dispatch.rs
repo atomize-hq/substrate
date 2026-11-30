@@ -5840,6 +5840,160 @@ impl OrdinaryWorldTurnAdmissionV1 {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl OrdinaryWorldExecuteAdmissionV1 {
+    /// Join an existing accepted turn to current, nonreconciling authority and
+    /// policy while the service synchronously inspects its actual native owner.
+    /// The callback performs no transport or publication.
+    ///
+    /// ```no_run
+    /// # fn check(admission: &substrate_shell::OrdinaryWorldExecuteAdmissionV1,
+    /// # request: &transport_api_types::OrdinaryRetainedParkedRequestV1, uid: u32) -> anyhow::Result<bool> {
+    /// admission.with_ordinary_parked_assertion(request, uid, || Ok(false))
+    /// # }
+    /// ```
+    pub fn with_ordinary_parked_assertion(
+        &self,
+        request: &transport_api_types::OrdinaryRetainedParkedRequestV1,
+        peer_uid: u32,
+        inspect_owner: impl FnOnce() -> Result<bool>,
+    ) -> Result<bool> {
+        use crate::execution::agent_runtime::host_session_authority::store_schema::VersionedStateRoot;
+        use crate::execution::agent_runtime::retained_worker_runtime::{
+            read_ordinary_retained_worker_from_sources_v1,
+            require_exact_ordinary_bootstrap_completion_from_sources_v1,
+            require_ordinary_retained_target_open_from_sources, OrdinaryRetainedWorkerReadV1,
+        };
+        use crate::execution::agent_runtime::state_store::{
+            authenticate_ordinary_world_work_session_cut_v1, AcceptedWorldWorkIdentityV1,
+            WorldWorkSubmissionIdentityV1,
+        };
+        use crate::execution::agent_runtime::world_work_execution_supervisor::require_ordinary_turn_without_cancellation_v1;
+
+        request.validate().map_err(anyhow::Error::msg)?;
+        let member = self
+            .request
+            .member_dispatch
+            .as_ref()
+            .and_then(transport_api_types::MemberDispatchRequest::as_v1)
+            .context("ordinary parked assertion omitted original member")?;
+        let activation = member
+            .e2_launch_activation
+            .as_ref()
+            .context("ordinary parked assertion omitted retained activation")?;
+        anyhow::ensure!(peer_uid != 0 && [&self.selection.native_principal(), &self.selection.requested_principal()]
+            .iter().all(|principal| matches!(principal, transport_api_types::PlatformPrincipalV1::Unix { uid, .. } if *uid == peer_uid)),
+            "ordinary parked assertion peer differs from original principal");
+        self.selection.with_ordinary_inspection_sources_v1(|context, facts| {
+            let world = facts.current.authority.world_binding.as_ref()
+                .context("ordinary parked current World absent")?;
+            anyhow::ensure!(request.authority_store_id == facts.current.observation.authority_store_id
+                && request.orchestration_session_id == context.orchestration_session_id
+                && request.caller_participant_id == facts.current.caller.participant_id
+                && facts.current.caller.descriptor.backend_id == context.selections.native.backend_id
+                && facts.current.caller.descriptor.agent_id == context.selections.native.realized_agent_id
+                && request.target_backend_id == context.selections.requested.backend_id
+                && request.target_participant_id == member.participant_id
+                && request.target_backend_id == member.backend_id
+                && request.world_id == world.world_id && request.world_generation == world.world_generation
+                && member.world_id == request.world_id && member.world_generation == request.world_generation,
+                "ordinary parked original/current identity differs");
+            facts.with_retained_sources(|snapshot, admission, keys, supervisor| -> Result<bool> {
+                let root = VersionedStateRoot::decode(snapshot.hsa_state_root_bytes())?;
+                require_ordinary_retained_target_open_from_sources(
+                    &root, admission.context("ordinary parked admission absent")?, keys,
+                    &request.orchestration_session_id, &request.target_participant_id,
+                ).map_err(|error| anyhow::anyhow!("{error}"))?;
+                let start = ordinary_start_selection_carrier(&self.selection)?;
+                require_exact_ordinary_bootstrap_completion_from_sources_v1(
+                    snapshot, admission, keys, &request.orchestration_session_id, world, activation,
+                ).map_err(|error| anyhow::anyhow!("{error}"))?;
+                let row = read_ordinary_retained_worker_from_sources_v1(snapshot, admission, keys,
+                    &request.orchestration_session_id, world, &request.target_participant_id, &start)
+                    .map_err(|error| anyhow::anyhow!("{error}"))?;
+                let registration = row.inspection_registration().context("ordinary parked R0 absent")?;
+                let graph = facts.retained_target_graph(&registration.registration_id, &request.target_participant_id)
+                    .map_err(|error| anyhow::anyhow!("{error}"))?;
+                row.validate_inspected_graph(&graph).map_err(|error| anyhow::anyhow!("{error}"))?;
+                let bootstrap_matches = match &row {
+                    OrdinaryRetainedWorkerReadV1::Spawn { record, native_bootstrap_completed, .. } =>
+                        *native_bootstrap_completed && record.bootstrap_run_id == activation.bootstrap_run_id,
+                    OrdinaryRetainedWorkerReadV1::Fork { record, native_bootstrap_completed, .. } =>
+                        *native_bootstrap_completed && record.activation == *activation,
+                };
+                anyhow::ensure!(bootstrap_matches && graph.descriptor.backend_id == request.target_backend_id
+                    && graph.descriptor.agent_id == context.selections.requested.realized_agent_id,
+                    "ordinary parked original native target differs");
+                let cut = authenticate_ordinary_world_work_session_cut_v1(snapshot, &request.orchestration_session_id, world)?;
+                let record = cut.acceptances().iter().find(|record|
+                    record.acceptance_record_id == request.acceptance_record_id)
+                    .context("ordinary parked exact acceptance absent")?;
+                let proposal = cut.proposals().iter().find(|proposal|
+                    proposal.acceptance_context.proposed_acceptance_record_id == record.acceptance_record_id)
+                    .context("ordinary parked exact proposal absent")?;
+                let WorldWorkSubmissionIdentityV1::RetainedTurn { validated_dispatch_request, .. } = &proposal.submission_identity else {
+                    anyhow::bail!("ordinary parked proposal family differs");
+                };
+                anyhow::ensure!(record.authority_store_id == request.authority_store_id
+                    && record.caller_participant_id == request.caller_participant_id
+                    && record.caller_backend_id == context.selections.native.backend_id
+                    && record.target_backend_id == request.target_backend_id
+                    && record.world_id == request.world_id && record.world_generation == request.world_generation
+                    && matches!(&record.work_identity, AcceptedWorldWorkIdentityV1::RetainedTurn {
+                        active_run_id, message_id, target_participant_id,
+                    } if active_run_id == &request.active_run_id && message_id == &request.message_id
+                        && target_participant_id == &request.target_participant_id)
+                    && record.runtime_acceptance.runtime_submission_id.as_deref() == Some(request.runtime_submission_id.as_str()),
+                    "ordinary parked accepted turn differs");
+                let key = DispatchPolicyCommitmentLookupKeyV1 {
+                    authority_store_id: record.authority_store_id.clone(),
+                    orchestration_session_id: record.orchestration_session_id.clone(),
+                    request_id: record.request_id.clone(),
+                    subject: DispatchPolicyCommitmentSubjectKeyV1::RetainedWorkerTurn {
+                        active_run_id: request.active_run_id.clone(), message_id: request.message_id.clone(),
+                    },
+                };
+                let AcceptedWorkReceiptMaterialResolutionV1::Resolved(material) =
+                    crate::execution::agent_runtime::dispatch_policy_commitment::resolve_accepted_work_receipt_material_from_snapshot(snapshot, &key, record)
+                        .map_err(|error| anyhow::anyhow!("{error:?}"))?
+                    else { anyhow::bail!("ordinary parked E2 material unavailable"); };
+                let cap = material.retained_worker_cap().context("ordinary parked retained cap absent")?;
+                let cap_ref = cap.cap_ref();
+                anyhow::ensure!(activation.immutable_worker_cap_ref.authority_store_id == cap_ref.authority_store_id
+                    && activation.immutable_worker_cap_ref.commitment_id == cap_ref.commitment_id
+                    && activation.immutable_worker_cap_ref.exact_linkage_hash == cap_ref.exact_linkage_hash,
+                    "ordinary parked actual worker cap differs from accepted turn cap");
+                let accepted_policy: transport_api_types::PolicySnapshotV3 =
+                    serde_json::from_slice(material.policy_snapshot_bytes())?;
+                let observed = require_ordinary_turn_without_cancellation_v1(snapshot, supervisor, record)?;
+                anyhow::ensure!(observed.claim.runtime_submission_id == request.runtime_submission_id
+                    && observed.terminal.as_ref().is_some_and(|terminal| terminal.exit_code == 0),
+                    "ordinary parked terminal is unavailable or nonclean");
+                let verify_policy = || -> Result<()> {
+                    let workspace = Path::new(&context.workspace_binding.workspace_root.physical_path);
+                    let home = self.selection.held_authority().bootstrap_home();
+                    let policy = crate::execution::policy_model::resolve_effective_policy_for_bootstrap_home(workspace, &home)?;
+                    enforce_world_dispatch_read_or_effect_policy(validated_dispatch_request, &policy)?;
+                    anyhow::ensure!(policy.agents_world_dispatch_allow_capability_narrowing
+                        || validated_dispatch_request.dispatch_policy_narrowing.is_none(),
+                        "ordinary parked current policy revoked narrowing");
+                    let current = crate::execution::policy_snapshot::resolve_policy_snapshot_for_bootstrap_home(workspace, &home)?;
+                    anyhow::ensure!(current.snapshot_hash == facts.current.current_policy.canonical_policy_snapshot_sha256,
+                        "ordinary parked policy differs from current authority");
+                    crate::execution::agent_runtime::dispatch_policy_commitment::ordinary_policy_snapshot_within_current_v1(
+                        &current.snapshot, &accepted_policy,
+                    ).map_err(|error| anyhow::anyhow!("{error}"))?;
+                    Ok(())
+                };
+                verify_policy()?;
+                let result = inspect_owner()?;
+                verify_policy()?;
+                Ok(result)
+            }).map_err(|error| anyhow::anyhow!("ordinary parked source custody refused: {error}"))?
+        })
+    }
+}
+
 /// Resolve current held-root policy and pinned runtime material without any E2
 /// initialization/publication or World effect.
 #[cfg(target_os = "linux")]
@@ -10550,6 +10704,8 @@ async fn continue_ordinary_observed_member_turn(
         }).map_err(|error| anyhow::anyhow!("ordinary public source custody refused: {error}"))?
     })?;
     if let Some((receipt, accepted)) = historical {
+        let receipt = project_ordinary_native_parked_v1(receipt, &accepted).await?;
+        selection.revalidate()?;
         return Ok(WorldLanePublicMemberTurnObservationV1 { receipt, accepted });
     }
 
@@ -10601,6 +10757,86 @@ async fn continue_ordinary_observed_member_turn(
         }).map_err(|error| anyhow::anyhow!("ordinary public source custody refused: {error}"))?
     })?;
     Ok(WorldLanePublicMemberTurnObservationV1 { receipt, accepted })
+}
+
+#[cfg(target_os = "linux")]
+#[cfg(test)]
+pub(crate) type OrdinaryParkedFixtureV1 = Box<
+    dyn Fn(
+            transport_api_types::OrdinaryRetainedParkedRequestV1,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool>> + Send>>
+        + Send
+        + Sync,
+>;
+
+#[cfg(all(target_os = "linux", test))]
+tokio::task_local! {
+    pub(crate) static ORDINARY_PARKED_COMPONENT_FIXTURE: OrdinaryParkedFixtureV1;
+}
+
+#[cfg(target_os = "linux")]
+async fn project_ordinary_native_parked_v1(
+    mut receipt: ActiveRetainedTurnReceiptV1,
+    record: &WorldWorkAcceptanceRecordV1,
+) -> Result<ActiveRetainedTurnReceiptV1> {
+    // An independently authenticated nonclean terminal remains a nonclean
+    // terminal. Neither a generic Exit nor an unavailable owner proves Parked.
+    if matches!(
+        receipt.state,
+        ActiveRetainedTurnStateV1::Failed
+            | ActiveRetainedTurnStateV1::Cancelled
+            | ActiveRetainedTurnStateV1::Stopped
+    ) {
+        return Ok(receipt);
+    }
+    let runtime_submission_id = record
+        .runtime_acceptance
+        .runtime_submission_id
+        .clone()
+        .context("ordinary historical release runtime identity unavailable")?;
+    anyhow::ensure!(
+        receipt.runtime_acceptance == record.runtime_acceptance,
+        "ordinary historical release acceptance differs"
+    );
+    let request = transport_api_types::OrdinaryRetainedParkedRequestV1 {
+        schema_version: 1,
+        authority_store_id: record.authority_store_id.clone(),
+        orchestration_session_id: receipt.orchestration_session_id.clone(),
+        caller_participant_id: receipt.orchestrator_participant_id.clone(),
+        target_participant_id: receipt.target_participant_id.clone(),
+        target_backend_id: receipt.target_backend_id.clone(),
+        world_id: receipt.world_id.clone(),
+        world_generation: receipt.world_generation,
+        acceptance_record_id: receipt.acceptance_record_id.clone(),
+        active_run_id: receipt.active_run_id.clone(),
+        message_id: receipt.message_id.clone(),
+        runtime_submission_id,
+    };
+    let client = transport_api_client::AgentClient::unix_socket("/run/substrate.sock")
+        .context("ordinary historical release transport unavailable")?;
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        client.read_ordinary_retained_release(&request),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("ordinary historical release witness unavailable"))?
+    .map_err(|_| anyhow::anyhow!("ordinary historical release witness unavailable"))?;
+    let witness = response.witness();
+    anyhow::ensure!(
+        witness.request == request
+            && witness.stream_id == receipt.runtime_acceptance.stream_id
+            && witness.worker_cap_ref.authority_store_id == record.authority_store_id
+            && witness.worker_cap_ref.exact_linkage_hash == receipt.worker_policy_cap_hash
+            && witness.policy_snapshot_hash == receipt.turn_policy_snapshot_hash
+            && witness.policy_snapshot_revision == receipt.turn_policy_revision,
+        "ordinary historical release differs from authenticated accepted work"
+    );
+    receipt.thread_id = witness.closed_thread_id.clone();
+    receipt.state = ActiveRetainedTurnStateV1::Parked;
+    receipt.state_revision = retained_turn_state_revision(receipt.state);
+    receipt.cancel_supported = false;
+    receipt.terminal = None;
+    Ok(receipt)
 }
 
 #[cfg(target_os = "linux")]
@@ -10907,8 +11143,13 @@ async fn world_lane_continue_ordinary_world_worker_inner(
             Some(store),
             Some(&registry.execution_supervisor),
         )?;
+        let AcceptedForegroundReceiptV1::Retained(receipt) = receipt else {
+            anyhow::bail!("ordinary retained accepted receipt family mismatch");
+        };
+        let receipt = project_ordinary_native_parked_v1(receipt, record).await?;
+        inputs.selection.revalidate()?;
         return Ok(WorldDispatchOutcomeV1::AcceptedForeground(Box::new(
-            receipt,
+            AcceptedForegroundReceiptV1::Retained(receipt),
         )));
     }
     let proposal = resolve_retained_acceptance_proposal(

@@ -31,6 +31,88 @@ pub use transport::{build_connector, Connector, Transport, TransportMode};
 #[error("stale_linkage: the retained member's World placement no longer matches its authority")]
 pub struct OrdinaryMemberTurnStaleLinkageV1;
 
+/// Response obtained over the authenticated installed World-service stream.
+/// This type cannot be constructed from a decoded transport payload.
+pub struct OrdinaryRetainedParkedServiceResponseV1 {
+    parked: bool,
+}
+
+/// Historical witness obtained only through the authenticated Root connector.
+pub struct OrdinaryRetainedReleaseServiceResponseV1 {
+    witness: transport_api_types::OrdinaryRetainedReleaseWitnessV1,
+}
+
+impl OrdinaryRetainedReleaseServiceResponseV1 {
+    /// This is evidence only; the caller must join host acceptance and policy.
+    pub fn witness(&self) -> &transport_api_types::OrdinaryRetainedReleaseWitnessV1 {
+        &self.witness
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod ordinary_retained_parked_client_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_parked_assertion_refuses_alternate_socket_before_connect() {
+        let client = AgentClient::unix_socket("/tmp/untrusted-parked-socket").unwrap();
+        let request = transport_api_types::OrdinaryRetainedParkedRequestV1 {
+            schema_version: 1,
+            authority_store_id: "authority".into(),
+            orchestration_session_id: "session".into(),
+            caller_participant_id: "caller".into(),
+            target_participant_id: "target".into(),
+            target_backend_id: "backend".into(),
+            world_id: "world".into(),
+            world_generation: 0,
+            acceptance_record_id: "acceptance".into(),
+            active_run_id: "run".into(),
+            message_id: "message".into(),
+            runtime_submission_id: "span".into(),
+        };
+        let error = match client.inspect_ordinary_retained_parked(&request).await {
+            Ok(_) => panic!("alternate socket unexpectedly authenticated"),
+            Err(error) => error,
+        };
+        assert!(error
+            .to_string()
+            .contains("ordinary_parked_unsupported_configuration"));
+    }
+
+    #[tokio::test]
+    async fn test_release_read_refuses_alternate_socket_before_connect() {
+        let client = AgentClient::unix_socket("/tmp/untrusted-release-socket").unwrap();
+        let request = transport_api_types::OrdinaryRetainedParkedRequestV1 {
+            schema_version: 1,
+            authority_store_id: "authority".into(),
+            orchestration_session_id: "session".into(),
+            caller_participant_id: "caller".into(),
+            target_participant_id: "target".into(),
+            target_backend_id: "backend".into(),
+            world_id: "world".into(),
+            world_generation: 0,
+            acceptance_record_id: "acceptance".into(),
+            active_run_id: "run".into(),
+            message_id: "message".into(),
+            runtime_submission_id: "span".into(),
+        };
+        let error = match client.read_ordinary_retained_release(&request).await {
+            Ok(_) => panic!("alternate socket unexpectedly authenticated"),
+            Err(error) => error,
+        };
+        assert!(error
+            .to_string()
+            .contains("ordinary_release_unsupported_configuration"));
+    }
+}
+
+impl OrdinaryRetainedParkedServiceResponseV1 {
+    /// Whether the current native owner confirmed this exact turn's release.
+    pub fn is_parked(&self) -> bool {
+        self.parked
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OrdinaryMemberTurnRefusal<'a> {
@@ -127,6 +209,139 @@ async fn host_gateway_turn_once(connector: &dyn Connector, bytes: Vec<u8>) -> Re
 }
 
 impl AgentClient {
+    /// Read an exact historical release over the installed Root-peer socket.
+    /// The returned evidence does not assert current worker availability.
+    ///
+    /// ```no_run
+    /// # async fn read(client: &transport_api_client::AgentClient, request: &transport_api_types::OrdinaryRetainedParkedRequestV1) -> anyhow::Result<()> {
+    /// let _ = client.read_ordinary_retained_release(request).await?.witness();
+    /// # Ok(()) }
+    /// ```
+    pub async fn read_ordinary_retained_release(
+        &self,
+        request: &transport_api_types::OrdinaryRetainedParkedRequestV1,
+    ) -> Result<OrdinaryRetainedReleaseServiceResponseV1> {
+        if !cfg!(target_os = "linux")
+            || !matches!(&self.transport, Transport::UnixSocket { path } if path == Path::new("/run/substrate.sock"))
+        {
+            return Err(anyhow!("ordinary_release_unsupported_configuration"));
+        }
+        request
+            .validate()
+            .map_err(|_| anyhow!("ordinary_release_invalid_request"))?;
+        #[cfg(target_os = "linux")]
+        {
+            let bytes = serde_json::to_vec(request)
+                .map_err(|_| anyhow!("ordinary_release_invalid_request"))?;
+            anyhow::ensure!(bytes.len() <= 32768, "ordinary_release_invalid_request");
+            let mut builder =
+                hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new());
+            builder
+                .pool_max_idle_per_host(0)
+                .retry_canceled_requests(false);
+            let client = builder.build(HostGatewayInstanceConnectorV3);
+            let outgoing = Request::builder()
+                .method(Method::POST)
+                .uri("http://localhost/v1/ordinary/member_turn/stream")
+                .header("content-type", "application/json")
+                .header("x-substrate-ordinary-parked-check", "v2")
+                .body(Full::new(Bytes::from(bytes)))?;
+            let response = client
+                .request(outgoing)
+                .await
+                .map_err(|_| anyhow!("ordinary_release_transport_unavailable"))?;
+            anyhow::ensure!(
+                response.status().is_success(),
+                "ordinary_release_unavailable"
+            );
+            let bytes = http_body_util::Limited::new(response.into_body(), 32768)
+                .collect()
+                .await
+                .map_err(|_| anyhow!("ordinary_release_invalid_response"))?
+                .to_bytes();
+            let witness: transport_api_types::OrdinaryRetainedReleaseWitnessV1 =
+                serde_json::from_slice(&bytes)
+                    .map_err(|_| anyhow!("ordinary_release_invalid_response"))?;
+            witness
+                .validate()
+                .map_err(|_| anyhow!("ordinary_release_invalid_response"))?;
+            anyhow::ensure!(
+                &witness.request == request,
+                "ordinary_release_wrong_binding"
+            );
+            Ok(OrdinaryRetainedReleaseServiceResponseV1 { witness })
+        }
+        #[cfg(not(target_os = "linux"))]
+        Err(anyhow!("ordinary_release_unsupported_configuration"))
+    }
+
+    /// Inspect a previously accepted ordinary turn over the authenticated
+    /// installed World-service connection without submitting work.
+    ///
+    /// ```no_run
+    /// # async fn check(client: &transport_api_client::AgentClient, request: &transport_api_types::OrdinaryRetainedParkedRequestV1) -> anyhow::Result<()> {
+    /// let _ = client.inspect_ordinary_retained_parked(request).await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn inspect_ordinary_retained_parked(
+        &self,
+        request: &transport_api_types::OrdinaryRetainedParkedRequestV1,
+    ) -> Result<OrdinaryRetainedParkedServiceResponseV1> {
+        if !cfg!(target_os = "linux")
+            || !matches!(&self.transport, Transport::UnixSocket { path } if path == Path::new("/run/substrate.sock"))
+        {
+            return Err(anyhow!("ordinary_parked_unsupported_configuration"));
+        }
+        request
+            .validate()
+            .map_err(|_| anyhow!("ordinary_parked_invalid_request"))?;
+        #[cfg(target_os = "linux")]
+        {
+            let bytes = serde_json::to_vec(request)
+                .map_err(|_| anyhow!("ordinary_parked_invalid_request"))?;
+            anyhow::ensure!(bytes.len() <= 32768, "ordinary_parked_invalid_request");
+            let mut builder =
+                hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new());
+            builder
+                .pool_max_idle_per_host(0)
+                .retry_canceled_requests(false);
+            let client = builder.build(HostGatewayInstanceConnectorV3);
+            let outgoing = Request::builder()
+                .method(Method::POST)
+                .uri("http://localhost/v1/ordinary/member_turn/stream")
+                .header("content-type", "application/json")
+                .header("x-substrate-ordinary-parked-check", "v1")
+                .body(Full::new(Bytes::from(bytes)))?;
+            let response = client
+                .request(outgoing)
+                .await
+                .map_err(|_| anyhow!("ordinary_parked_transport_unknown"))?;
+            anyhow::ensure!(
+                response.status().is_success(),
+                "ordinary_parked_refused_or_unknown"
+            );
+            let bytes = http_body_util::Limited::new(response.into_body(), 32768)
+                .collect()
+                .await
+                .map_err(|_| anyhow!("ordinary_parked_invalid_response"))?
+                .to_bytes();
+            let response: transport_api_types::OrdinaryRetainedParkedResponseV1 =
+                serde_json::from_slice(&bytes)
+                    .map_err(|_| anyhow!("ordinary_parked_invalid_response"))?;
+            let parked = match response {
+                transport_api_types::OrdinaryRetainedParkedResponseV1::Parked {
+                    request: echoed,
+                } => {
+                    anyhow::ensure!(&echoed == request, "ordinary_parked_wrong_binding");
+                    true
+                }
+                transport_api_types::OrdinaryRetainedParkedResponseV1::Unavailable {} => false,
+            };
+            Ok(OrdinaryRetainedParkedServiceResponseV1 { parked })
+        }
+        #[cfg(not(target_os = "linux"))]
+        Err(anyhow!("ordinary_parked_unsupported_configuration"))
+    }
     /// Observe one exact existing destination over the authenticated native UDS.
     /// No execution or later-use authority is returned.
     ///

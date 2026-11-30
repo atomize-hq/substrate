@@ -678,6 +678,31 @@ pub(crate) fn decode_ordinary_accepted_observation(
     )
 }
 
+/// Refuse a parked projection when the exact accepted turn has any accepted
+/// cancellation, including one whose delivery has not reached the service.
+#[cfg(target_os = "linux")]
+pub(crate) fn require_ordinary_turn_without_cancellation_v1(
+    snapshot: &super::host_session_authority::store::AcceptedWorkAuthorityPhysicalSnapshotV1,
+    supervisor_bytes: Option<&[u8]>,
+    acceptance: &WorldWorkAcceptanceRecordV1,
+) -> Result<WorldWorkExecutionObservationV1> {
+    let observation = decode_ordinary_accepted_observation(snapshot, supervisor_bytes, acceptance)?;
+    let state: WorldWorkExecutionSupervisorStateV1 =
+        super::host_session_authority::canonical_json::from_slice(
+            supervisor_bytes.ok_or_else(|| anyhow::anyhow!("ordinary Supervisor absent"))?,
+        )?;
+    state.validate(&acceptance.authority_store_id)?;
+    let execution = state
+        .executions_by_acceptance_record_id
+        .get(&acceptance.acceptance_record_id)
+        .ok_or_else(|| anyhow::anyhow!("ordinary Supervisor exact turn absent"))?;
+    anyhow::ensure!(
+        execution.claim.matches_acceptance(acceptance) && execution.cancellation.is_none(),
+        "ordinary turn has cancellation or a mismatched Supervisor claim"
+    );
+    Ok(observation)
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct WorldWorkExecutionSupervisor {
     storage: WorldWorkExecutionSupervisorStorageV1,

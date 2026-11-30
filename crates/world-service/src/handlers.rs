@@ -454,8 +454,72 @@ pub async fn member_turn_stream(
 /// Submit an ordinary retained turn. Decoding grants no configured authority.
 pub(crate) async fn ordinary_member_turn_stream(
     State(service): State<WorldService>,
-    body: Bytes,
+    request: axum::http::Request<hyper::Body>,
 ) -> Result<Response, MemberTurnSubmitErrorResponse> {
+    use axum::extract::FromRequest;
+    let assertion = match request.headers().get("x-substrate-ordinary-parked-check") {
+        None => 0,
+        Some(value) if value == "v1" => 1,
+        Some(value) if value == "v2" => 2,
+        Some(_) => {
+            return Err(MemberTurnSubmitErrorResponse::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_assertion",
+            ))
+        }
+    };
+    if assertion != 0 {
+        #[cfg(target_os = "linux")]
+        {
+            let forbidden = || {
+                MemberTurnSubmitErrorResponse::new(StatusCode::FORBIDDEN, "installed_peer_required")
+            };
+            let verify_peer = ordinary_initial_peer_verifier(&service, request.extensions())
+                .ok_or_else(forbidden)?;
+            verify_peer().ok_or_else(forbidden)?;
+            let body = Bytes::from_request(request, &service).await.map_err(|_| {
+                MemberTurnSubmitErrorResponse::new(StatusCode::BAD_REQUEST, "invalid_body")
+            })?;
+            let peer_uid = verify_peer().ok_or_else(forbidden)?;
+            let exact: transport_api_types::OrdinaryRetainedParkedRequestV1 =
+                serde_json::from_slice(&body).map_err(|_| {
+                    MemberTurnSubmitErrorResponse::new(StatusCode::BAD_REQUEST, "invalid_json")
+                })?;
+            if assertion == 2 {
+                let witness = service
+                    .read_ordinary_release_witness(&exact, peer_uid)
+                    .map_err(|_| {
+                        MemberTurnSubmitErrorResponse::new(
+                            StatusCode::FORBIDDEN,
+                            "release_witness_unavailable",
+                        )
+                    })?;
+                if verify_peer() != Some(peer_uid) {
+                    return Err(forbidden());
+                }
+                return Ok(ResponseJson(witness).into_response());
+            }
+            let parked = service
+                .inspect_ordinary_parked_turn(&exact, peer_uid)
+                .map_err(|_| {
+                    MemberTurnSubmitErrorResponse::new(StatusCode::FORBIDDEN, "assertion_refused")
+                })?;
+            let response = if parked {
+                transport_api_types::OrdinaryRetainedParkedResponseV1::Parked { request: exact }
+            } else {
+                transport_api_types::OrdinaryRetainedParkedResponseV1::Unavailable {}
+            };
+            return Ok(ResponseJson(response).into_response());
+        }
+        #[cfg(not(target_os = "linux"))]
+        return Err(MemberTurnSubmitErrorResponse::new(
+            StatusCode::FORBIDDEN,
+            "unsupported_assertion",
+        ));
+    }
+    let body = Bytes::from_request(request, &service)
+        .await
+        .map_err(|_| MemberTurnSubmitErrorResponse::new(StatusCode::BAD_REQUEST, "invalid_body"))?;
     // Decode the received bytes directly: no Value roundtrip can erase duplicate
     // fields in the request or nested carrier before its strict typed codec.
     let req: transport_api_types::OrdinaryMemberTurnSubmitRequestV1 = serde_json::from_slice(&body)

@@ -2340,6 +2340,11 @@ pub(crate) fn translate_ordinary_host_tool_invocation_request_v1(
             request.arguments,
             WorldDispatchPayloadV1::WorkerInspect,
         )?,
+        HostToolNameV1::CancelWorldWork => decode_follow_up_arguments_v1(
+            tool_name,
+            request.arguments,
+            WorldDispatchPayloadV1::WorkerCancel,
+        )?,
         _ => {
             return translate_host_tool_invocation_request_to_internal_dispatch_request_v1(
                 store,
@@ -2351,8 +2356,12 @@ pub(crate) fn translate_ordinary_host_tool_invocation_request_v1(
     };
     let (target_participant_id, exact_target) = match handle {
         HostToolFollowUpHandleV1::RetainedWorker(handle) => (Some(handle.participant_id), None),
-        HostToolFollowUpHandleV1::ExactTarget(target) => (None, Some(target)),
-        HostToolFollowUpHandleV1::ActiveTask(_) => {
+        HostToolFollowUpHandleV1::ExactTarget(target)
+            if tool_name != HostToolNameV1::CancelWorldWork =>
+        {
+            (None, Some(target))
+        }
+        HostToolFollowUpHandleV1::ExactTarget(_) | HostToolFollowUpHandleV1::ActiveTask(_) => {
             let dispatch_request = translate_follow_up_tool_with_policy_narrowing_v1(
                 store,
                 metadata,
@@ -2374,7 +2383,7 @@ pub(crate) fn translate_ordinary_host_tool_invocation_request_v1(
 
     // The held Start projects the dispatch identity. The operation still checks
     // the selected participant against retained authority before a Continue,
-    // Inspect, or Stop can affect or report a World worker.
+    // Inspect, Cancel, or Stop can affect or report a World worker.
     let dispatch_request = selection.with_ordinary_inspection_sources_v1(|context, facts| {
         let current = &facts.current;
         let world = current.authority.world_binding.as_ref().ok_or_else(|| {

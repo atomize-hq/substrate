@@ -576,6 +576,42 @@ async fn frames(
         .collect()
 }
 
+fn component_parked_probe(
+    socket: PathBuf,
+    observations: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+) -> crate::execution::orchestrator_world_dispatch::OrdinaryParkedFixtureV1 {
+    Box::new(move |request| {
+        let socket = socket.clone();
+        let observations = Arc::clone(&observations);
+        Box::pin(async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let request_identity = serde_json::to_value(&request)?;
+            let mut stream = tokio::net::UnixStream::connect(socket).await?;
+            let body = serde_json::to_vec(&request)?;
+            let headers = format!("POST /fixture/ordinary-parked HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            stream.write_all(headers.as_bytes()).await?;
+            stream.write_all(&body).await?;
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).await?;
+            let boundary = response
+                .windows(4)
+                .position(|bytes| bytes == b"\r\n\r\n")
+                .context("component parked HTTP response incomplete")?;
+            anyhow::ensure!(
+                response.starts_with(b"HTTP/1.1 200"),
+                "component parked probe refused"
+            );
+            let mut value: serde_json::Value = serde_json::from_slice(&response[boundary + 4..])?;
+            let parked = value["parked"]
+                .as_bool()
+                .context("component parked result missing")?;
+            value["request"] = request_identity;
+            observations.lock().unwrap().push(value);
+            Ok(parked)
+        })
+    })
+}
+
 // Failure-only projection: do not export protocol bodies, event data or error text.
 fn retain_initial_fork_readiness_failure(
     terminal: &mut tokio::task::JoinHandle<Vec<transport_api_types::ExecuteStreamFrame>>,
@@ -1993,6 +2029,7 @@ async fn ordinary_configured_spawn_start_and_two_resumes_with_posture(
     fork_startup_only: bool,
 ) {
     let narrowing = posture != OrdinaryComponentNarrowing::None;
+    let parked_component = std::env::var_os("SUBSTRATE_TEST_C07_PARKED_COMPONENT").is_some();
     use crate::execution::agent_runtime::{
         dispatch_contract::*, retained_worker_runtime::RetainedWorkerRuntime,
         state_store::AgentRuntimeStateStore,
@@ -2156,6 +2193,41 @@ async fn ordinary_configured_spawn_start_and_two_resumes_with_posture(
         exact_policy_snapshot: Some(prepared.exact_policy_snapshot.clone()),
     };
     let cwd = Path::new(selected.workspace_root());
+    if parked_component {
+        // The parent fixture already created and verified this exact producer.
+        // Let the independent service recover that same persisted World into
+        // its own cache before exercising the ordinary native owner path.
+        let home = fixture.authority.bootstrap_home();
+        let config = crate::execution::config_model::resolve_effective_config_for_bootstrap_home(
+            cwd,
+            &Default::default(),
+            &home,
+        )
+        .unwrap();
+        let policy =
+            crate::execution::policy_model::resolve_effective_policy_for_bootstrap_home(cwd, &home)
+                .unwrap();
+        let network =
+            crate::execution::policy_snapshot::resolve_world_network_policy_for_bootstrap_home(
+                cwd, &home, &config,
+            )
+            .unwrap();
+        let mut spec = crate::execution::policy_snapshot::world_spec_for_network_policy(
+            cwd.to_path_buf(),
+            policy.world_fs_mode,
+            &network,
+        );
+        spec.reuse_mode =
+            world_api::WorldReuseMode::SharedOrchestration(world_api::SharedWorldOwnerSpec {
+                orchestration_session_id: fixture.context.orchestration_session_id.clone(),
+                action: world_api::SharedWorldOwnerAction::AttachOrCreate,
+            });
+        std::fs::write(
+            root.join("component-world-spec.json"),
+            serde_json::to_vec(&spec).unwrap(),
+        )
+        .unwrap();
+    }
     assert!(
         build_ordinary_agent_client_and_member_dispatch_request_for_cwd(
             &selected, &transport, root
@@ -2411,6 +2483,54 @@ async fn ordinary_configured_spawn_start_and_two_resumes_with_posture(
                 .unwrap(),
         )
         .unwrap();
+    if parked_component {
+        let report = start_frames
+            .iter()
+            .find_map(|frame| match frame {
+                ExecuteStreamFrame::Event {
+                    frame_identity,
+                    event,
+                } => transport_api_types::RetainedBootstrapCompletionV1::from_service_event(
+                    frame_identity,
+                    event,
+                )
+                .expect("valid actual native bootstrap report"),
+                _ => None,
+            })
+            .expect("actual native bootstrap completion report required");
+        let (frame, exit_event, terminal, span, exit) = start_frames
+            .iter()
+            .find_map(|frame| match frame {
+                ExecuteStreamFrame::Exit {
+                    frame_identity,
+                    event_identity,
+                    terminal_identity,
+                    span_id,
+                    exit,
+                    ..
+                } => Some((
+                    frame_identity,
+                    event_identity,
+                    terminal_identity,
+                    span_id,
+                    *exit,
+                )),
+                _ => None,
+            })
+            .expect("actual native bootstrap Exit required");
+        report
+            .validate_for_exit(frame, exit_event, terminal, span, exit)
+            .unwrap();
+        RetainedWorkerRuntime
+            .record_native_bootstrap_completion(
+                &prepared.authority,
+                &prepared.selection,
+                frame_identity,
+                event,
+                &report,
+            )
+            .expect("ordinary bootstrap owner records actual service report");
+    }
     let selected = Arc::new(
         authority
             .authenticate(&fixture.context.orchestration_session_id)
@@ -2422,6 +2542,16 @@ async fn ordinary_configured_spawn_start_and_two_resumes_with_posture(
     );
     fixture._env.install_home(&fixture.home);
     let store = AgentRuntimeStateStore::new().unwrap();
+    let parked_observations = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    if parked_component {
+        assert!(
+            store
+                .load_session(&fixture.context.orchestration_session_id)
+                .unwrap()
+                .is_none(),
+            "C07 exercises HSA without a legacy session"
+        );
+    }
     let initial_fork_execute = initial_fork_source_admission
         .as_ref()
         .map(|source_admission| {
@@ -2730,6 +2860,26 @@ async fn ordinary_configured_spawn_start_and_two_resumes_with_posture(
                     .is_some()
             })
             .await;
+            if parked_component && index == 2 {
+                use crate::execution::orchestrator_world_dispatch::ORDINARY_PARKED_COMPONENT_FIXTURE;
+                let retry = ORDINARY_PARKED_COMPONENT_FIXTURE.scope(
+                    component_parked_probe(socket.clone(), Arc::clone(&parked_observations)),
+                    continue_ordinary_world_worker(&store, Arc::clone(&selected), carrier.clone(), request.clone()),
+                ).await.unwrap();
+                let WorldDispatchOutcomeV1::AcceptedForeground(retry) = retry else { panic!("exact retained retry required") };
+                let AcceptedForegroundReceiptV1::Retained(retry) = *retry else { panic!("retained receipt required") };
+                assert_eq!(retry.acceptance_record_id, receipt.acceptance_record_id);
+                assert_ne!(retry.state, ActiveRetainedTurnStateV1::Parked);
+                let recorded = parked_observations.lock().unwrap();
+                assert_eq!(recorded.last().unwrap()["slot_held"], true, "actual exact native slot must be held");
+                assert_eq!(recorded.last().unwrap()["parked"], false);
+            }
+            if parked_component && index == 3 {
+                std::fs::write(root.join("fail-c07-checked-release"), b"inject checked-release failure").unwrap();
+            }
+            if parked_component && index == 2 {
+                std::fs::write(root.join("pause-c07-after-exit"), b"pause").unwrap();
+            }
             std::fs::write(cwd.join(format!("release-turn-{index}")), b"release").unwrap();
             wait_until(
                 || {
@@ -2743,6 +2893,30 @@ async fn ordinary_configured_spawn_start_and_two_resumes_with_posture(
                 Duration::from_secs(15),
             )
             .await;
+            if parked_component && index == 2 {
+                use crate::execution::orchestrator_world_dispatch::ORDINARY_PARKED_COMPONENT_FIXTURE;
+                wait_until(
+                    || root.join("c07-exit-slot-held").is_file(),
+                    "published Exit before native slot release",
+                    Duration::from_secs(15),
+                )
+                .await;
+                let retry = ORDINARY_PARKED_COMPONENT_FIXTURE.scope(
+                    component_parked_probe(socket.clone(), Arc::clone(&parked_observations)),
+                    continue_ordinary_world_worker(&store, Arc::clone(&selected), carrier.clone(), request.clone()),
+                ).await.unwrap();
+                let WorldDispatchOutcomeV1::AcceptedForeground(retry) = retry else { panic!("exact retained retry required after Exit") };
+                let AcceptedForegroundReceiptV1::Retained(retry) = *retry else { panic!("retained receipt required after Exit") };
+                assert_eq!(retry.acceptance_record_id, receipt.acceptance_record_id);
+                assert_ne!(retry.state, ActiveRetainedTurnStateV1::Parked, "published Exit must not imply released slot");
+                {
+                    let recorded = parked_observations.lock().unwrap();
+                    assert_eq!(recorded.last().unwrap()["slot_held"], true);
+                    assert_eq!(recorded.last().unwrap()["parked"], false);
+                }
+                std::fs::remove_file(root.join("pause-c07-after-exit")).unwrap();
+                std::fs::write(root.join("release-c07-after-exit"), b"release").unwrap();
+            }
             assert_eq!(
                 observations(&cwd.join("native-observations.jsonl")).len(),
                 index
@@ -2795,11 +2969,63 @@ async fn ordinary_configured_spawn_start_and_two_resumes_with_posture(
             }
             std::panic::resume_unwind(panic);
         }
-        let received_before = observations(&root.join("received.jsonl")).len();
-        let retry =
+        let before_rows = observations(&root.join("received.jsonl"));
+        let exact_request_for_public = request.clone();
+        let received_before = if parked_component {
+            before_rows
+                .iter()
+                .filter(|item| item["path"] == "/v1/ordinary/member_turn/stream")
+                .count()
+        } else {
+            before_rows.len()
+        };
+        let retry = if parked_component && index == 2 {
+            use crate::execution::orchestrator_world_dispatch::ORDINARY_PARKED_COMPONENT_FIXTURE;
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                let retry = ORDINARY_PARKED_COMPONENT_FIXTURE
+                    .scope(
+                        component_parked_probe(socket.clone(), Arc::clone(&parked_observations)),
+                        continue_ordinary_world_worker(
+                            &store,
+                            Arc::clone(&selected),
+                            carrier.clone(),
+                            request.clone(),
+                        ),
+                    )
+                    .await
+                    .unwrap();
+                if matches!(&retry, WorldDispatchOutcomeV1::AcceptedForeground(value)
+                    if matches!(value.as_ref(), AcceptedForegroundReceiptV1::Retained(value)
+                        if value.state == ActiveRetainedTurnStateV1::Parked))
+                {
+                    break retry;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "exact native release did not produce Parked"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        } else if parked_component {
+            use crate::execution::orchestrator_world_dispatch::ORDINARY_PARKED_COMPONENT_FIXTURE;
+            ORDINARY_PARKED_COMPONENT_FIXTURE
+                .scope(
+                    component_parked_probe(socket.clone(), Arc::clone(&parked_observations)),
+                    continue_ordinary_world_worker(
+                        &store,
+                        Arc::clone(&selected),
+                        carrier.clone(),
+                        request,
+                    ),
+                )
+                .await
+                .unwrap()
+        } else {
             continue_ordinary_world_worker(&store, Arc::clone(&selected), carrier.clone(), request)
                 .await
-                .unwrap();
+                .unwrap()
+        };
         let WorldDispatchOutcomeV1::AcceptedForeground(retry) = retry else {
             panic!("same accepted work required")
         };
@@ -2807,11 +3033,87 @@ async fn ordinary_configured_spawn_start_and_two_resumes_with_posture(
             panic!("retained retry required")
         };
         assert_eq!(retry.acceptance_record_id, receipt.acceptance_record_id);
+        let after_rows = observations(&root.join("received.jsonl"));
+        let received_after = if parked_component {
+            after_rows
+                .iter()
+                .filter(|item| item["path"] == "/v1/ordinary/member_turn/stream")
+                .count()
+        } else {
+            after_rows.len()
+        };
         assert_eq!(
-            observations(&root.join("received.jsonl")).len(),
-            received_before,
-            "accepted retry must not redeliver HTTP input"
+            received_after, received_before,
+            "accepted retry must not redeliver member-turn input"
         );
+        if parked_component && index == 2 {
+            use crate::execution::orchestrator_world_dispatch::{
+                continue_ordinary_public_member_turn, WorldLanePublicTurnGuardDispositionV1,
+                ORDINARY_PARKED_COMPONENT_FIXTURE,
+            };
+            let public = ORDINARY_PARKED_COMPONENT_FIXTURE
+                .scope(
+                    component_parked_probe(socket.clone(), Arc::clone(&parked_observations)),
+                    continue_ordinary_public_member_turn(
+                        &store,
+                        Arc::clone(&selected),
+                        carrier.clone(),
+                        exact_request_for_public,
+                        WorldLanePublicTurnGuardDispositionV1::Joined,
+                        None,
+                    ),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                public.receipt.acceptance_record_id,
+                receipt.acceptance_record_id
+            );
+            assert_eq!(public.receipt.state, ActiveRetainedTurnStateV1::Parked);
+            let recorded = parked_observations.lock().unwrap();
+            assert_eq!(recorded.last().unwrap()["slot_held"], false);
+            assert_eq!(recorded.last().unwrap()["parked"], true);
+            assert_eq!(recorded.last().unwrap()["refused"], false);
+            let exact: transport_api_types::OrdinaryRetainedParkedRequestV1 =
+                serde_json::from_value(recorded.last().unwrap()["request"].clone()).unwrap();
+            drop(recorded);
+            let native_before = observations(&cwd.join("native-observations.jsonl"));
+            for mutation in 0..6 {
+                let mut wrong = exact.clone();
+                match mutation {
+                    0 => wrong.target_participant_id = "foreign-retained-worker".into(),
+                    1 => wrong.world_id = "foreign-world".into(),
+                    2 => wrong.world_generation += 1,
+                    3 => wrong.acceptance_record_id = "foreign-acceptance".into(),
+                    4 => wrong.message_id = "foreign-message".into(),
+                    _ => wrong.runtime_submission_id = "foreign-native-span".into(),
+                }
+                assert!(
+                    !component_parked_probe(socket.clone(), Arc::clone(&parked_observations))(
+                        wrong
+                    )
+                    .await
+                    .unwrap(),
+                    "foreign exact binding {mutation} cannot produce Parked"
+                );
+            }
+            assert_eq!(
+                observations(&cwd.join("native-observations.jsonl")),
+                native_before,
+                "read-only assertion negatives must not launch another native process"
+            );
+        }
+        if parked_component && index == 3 {
+            assert_ne!(
+                retry.state,
+                ActiveRetainedTurnStateV1::Parked,
+                "failed checked release must not yield Parked"
+            );
+            assert_eq!(
+                parked_observations.lock().unwrap().last().unwrap()["parked"],
+                false
+            );
+        }
         assert_eq!(
             observations(&cwd.join("native-observations.jsonl")).len(),
             index
@@ -3877,6 +4179,24 @@ async fn ordinary_configured_spawn_start_and_two_resumes_with_posture(
         .unwrap();
         std::fs::copy(root.join("received.jsonl"), evidence.join("received.jsonl")).unwrap();
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires exact candidate service/helper binaries; C07 native slot component only"]
+async fn test_ordinary_parked_exact_retry_waits_for_actual_native_slot_release() {
+    // This test is run as an isolated exact test process. The transport fixture
+    // substitutes only peer authentication; the service member, slot and
+    // native history are the actual component owner.
+    std::env::set_var("SUBSTRATE_TEST_C07_PARKED_COMPONENT", "1");
+    tokio::time::timeout(
+        COMPONENT_OUTER_BUDGET,
+        Box::pin(ordinary_configured_spawn_start_and_two_resumes_body(
+            true, false, false, false,
+        )),
+    )
+    .await
+    .expect("ordinary parked component deadline");
+    std::env::remove_var("SUBSTRATE_TEST_C07_PARKED_COMPONENT");
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -7444,21 +7764,73 @@ async fn test_ordinary_cancel_route_denials_and_empty_receipt_scope_are_zero_eff
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
     std::env::set_var("SUBSTRATE_WORLD_SOCKET", &socket);
-    let request = WorldDispatchRequestV1 {
-        request_id: Some("req_ordinary_cancel_empty_scope".into()),
-        idempotency_key: Some("idem_ordinary_cancel_empty_scope".into()),
-        orchestration_session_id: Some(source.selection.original_session_id().into()),
-        caller_participant_id: Some(source.selection.current_participant_id().into()),
-        action: WorldDispatchActionV1::CancelWorldWork,
-        mode: WorldDispatchModeV1::Retained,
-        target_backend_id: Some(source.descriptor.backend_id.clone()),
-        task_run_id: None,
-        target_participant_id: Some(source.e2_launch_activation.retained_participant_id.clone()),
-        world_id: Some(source.e2_launch_activation.target_world.world_id.clone()),
-        world_generation: Some(source.e2_launch_activation.target_world.world_generation),
-        dispatch_policy_narrowing: None,
-        payload: WorldDispatchPayloadV1::WorkerCancel(WorkerCancelPayloadV1::default()),
+    use crate::execution::agent_runtime::tool_invocation_contract::{
+        translate_ordinary_host_tool_invocation_request_v1, HostToolInvocationRequestEnvelopeV1,
+        HostToolRuntimeDispatchMetadataV1, HostToolRuntimeWorldBindingV1,
     };
+    let store =
+        crate::execution::agent_runtime::state_store::AgentRuntimeStateStore::new().unwrap();
+    assert!(store
+        .load_session(source.selection.original_session_id())
+        .unwrap()
+        .is_none());
+    let metadata = HostToolRuntimeDispatchMetadataV1 {
+        request_id: "req_ordinary_cancel_empty_scope".into(),
+        idempotency_key: "idem_ordinary_cancel_empty_scope".into(),
+        orchestration_session_id: source.selection.original_session_id().into(),
+        caller_participant_id: source.selection.current_participant_id().into(),
+    };
+    let world = HostToolRuntimeWorldBindingV1 {
+        world_id: source.e2_launch_activation.target_world.world_id.clone(),
+        world_generation: source.e2_launch_activation.target_world.world_generation,
+    };
+    let envelope = HostToolInvocationRequestEnvelopeV1 {
+        version: 1,
+        tool_name: "cancel_world_work".into(),
+        tool_call_id: None,
+        arguments: serde_json::json!({"participant_id":source.e2_launch_activation.retained_participant_id,"payload":{}}),
+    };
+    for fault in ["session", "caller", "world", "generation"] {
+        let mut wrong_metadata = metadata.clone();
+        let mut wrong_world = world.clone();
+        match fault {
+            "session" => wrong_metadata.orchestration_session_id = "foreign-session".into(),
+            "caller" => wrong_metadata.caller_participant_id = "foreign-caller".into(),
+            "world" => wrong_world.world_id = "foreign-world".into(),
+            "generation" => wrong_world.world_generation += 1,
+            _ => unreachable!(),
+        }
+        let before = component_physical_tree_snapshot(&fixture.home);
+        assert!(
+            translate_ordinary_host_tool_invocation_request_v1(
+                &store,
+                &wrong_metadata,
+                &wrong_world,
+                &source.selection,
+                envelope.clone()
+            )
+            .is_err(),
+            "{fault}"
+        );
+        assert_eq!(before, component_physical_tree_snapshot(&fixture.home));
+    }
+    let request = translate_ordinary_host_tool_invocation_request_v1(
+        &store,
+        &metadata,
+        &world,
+        &source.selection,
+        envelope.clone(),
+    )
+    .expect("HSA-only participant Cancel translation")
+    .dispatch_request;
+    assert_eq!(
+        request.target_backend_id.as_deref(),
+        Some(source.descriptor.backend_id.as_str())
+    );
+    assert_eq!(
+        request.target_participant_id.as_deref(),
+        Some(source.e2_launch_activation.retained_participant_id.as_str())
+    );
     let before = component_physical_tree_snapshot(&fixture.home);
     let WorldDispatchOutcomeV1::CancelWorldWork(denied) =
         cancel_ordinary_world_work_request(&source.selection, request.clone())
@@ -7524,7 +7896,7 @@ async fn test_ordinary_cancel_route_denials_and_empty_receipt_scope_are_zero_eff
             .exists(),
         "read/open cannot initialize supervisor mutation state"
     );
-    for fault in ["caller", "world", "exact-acceptance"] {
+    for fault in ["caller", "world", "participant", "exact-acceptance"] {
         let mut wrong = request.clone();
         let expected = match fault {
             "caller" => {
@@ -7534,6 +7906,10 @@ async fn test_ordinary_cancel_route_denials_and_empty_receipt_scope_are_zero_eff
             "world" => {
                 wrong.world_generation = wrong.world_generation.map(|generation| generation + 1);
                 CancelWorldWorkTerminalStateV1::WorldBindingMismatch
+            }
+            "participant" => {
+                wrong.target_participant_id = Some("foreign-participant".into());
+                CancelWorldWorkTerminalStateV1::InvalidTarget
             }
             "exact-acceptance" => {
                 let exact = WorldDispatchControlTargetV1::AcceptedRetainedTurn {
@@ -7611,20 +7987,40 @@ async fn test_ordinary_cancel_route_denials_and_empty_receipt_scope_are_zero_eff
             assert!(translated.dispatch_request.target_participant_id.is_none());
             wrong = translated.dispatch_request;
         }
-        let WorldDispatchOutcomeV1::CancelWorldWork(refused) =
-            cancel_ordinary_world_work_request(&source.selection, wrong)
-                .await
-                .unwrap()
-        else {
-            panic!("ordinary refusal changed outcome family")
-        };
-        assert_eq!(refused.state, expected, "{fault}");
+        let result = cancel_ordinary_world_work_request(&source.selection, wrong).await;
+        if fault == "participant" {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("initial control target has no authenticated bootstrap source"));
+        } else {
+            let WorldDispatchOutcomeV1::CancelWorldWork(refused) = result.unwrap() else {
+                panic!("ordinary refusal changed outcome family")
+            };
+            assert_eq!(refused.state, expected, "{fault}");
+        }
         assert_eq!(before, component_physical_tree_snapshot(&fixture.home));
         assert_eq!(
             listener.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
         );
     }
+    let mut wrong_backend = request;
+    wrong_backend.target_backend_id = Some("cli:foreign-backend".into());
+    let before = component_physical_tree_snapshot(&fixture.home);
+    let WorldDispatchOutcomeV1::CancelWorldWork(refused) =
+        crate::execution::orchestrator_world_dispatch::cancel_ordinary_world_work_request_using(
+            &source.selection,
+            wrong_backend,
+            |_| async { panic!("foreign backend reached delivery") },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("ordinary backend refusal changed outcome family")
+    };
+    assert_eq!(refused.state, CancelWorldWorkTerminalStateV1::InvalidTarget);
+    assert_eq!(before, component_physical_tree_snapshot(&fixture.home));
 }
 
 #[test]
@@ -8278,6 +8674,49 @@ async fn ordinary_retained_producer_control_case(stop_first: bool) {
     control.idempotency_key = Some("idem_exact_retained_cancel_source".into());
     control.action = WorldDispatchActionV1::CancelWorldWork;
     control.payload = WorldDispatchPayloadV1::WorkerCancel(WorkerCancelPayloadV1::default());
+    let cancel_control = if stop_first {
+        control.clone()
+    } else {
+        use super::super::tool_invocation_contract::{
+            translate_ordinary_host_tool_invocation_request_v1,
+            HostToolInvocationRequestEnvelopeV1, HostToolRuntimeDispatchMetadataV1,
+            HostToolRuntimeWorldBindingV1,
+        };
+        let store = AgentRuntimeStateStore::new().unwrap();
+        assert!(store
+            .load_session(source.selection.original_session_id())
+            .unwrap()
+            .is_none());
+        let translated = translate_ordinary_host_tool_invocation_request_v1(
+            &store,
+            &HostToolRuntimeDispatchMetadataV1 {
+                request_id: "req_participant_active_cancel".into(),
+                idempotency_key: "idem_participant_active_cancel".into(),
+                orchestration_session_id: source.selection.original_session_id().into(),
+                caller_participant_id: source.selection.current_participant_id().into(),
+            },
+            &HostToolRuntimeWorldBindingV1 {
+                world_id: source.e2_launch_activation.target_world.world_id.clone(),
+                world_generation: source.e2_launch_activation.target_world.world_generation,
+            },
+            &source.selection,
+            HostToolInvocationRequestEnvelopeV1 {
+                version: 1,
+                tool_name: "cancel_world_work".into(),
+                tool_call_id: None,
+                arguments: serde_json::json!({"participant_id":receipt.target_participant_id,"payload":{}}),
+            },
+        ).expect("HSA-only active participant Cancel translation").dispatch_request;
+        assert_eq!(
+            translated.target_participant_id.as_deref(),
+            Some(receipt.target_participant_id.as_str())
+        );
+        assert_eq!(
+            translated.target_backend_id.as_deref(),
+            Some(receipt.target_backend_id.as_str())
+        );
+        translated
+    };
     let actual_runtime_fixture =
         transport_api_types::OrdinaryGatewayRuntimeIdentityV1::WorldWorker {
             orchestration_session_id: receipt.orchestration_session_id.clone(),
@@ -8384,7 +8823,7 @@ async fn ordinary_retained_producer_control_case(stop_first: bool) {
     // delivery. This does not exercise the installed Root connector or SDK.
     let WorldDispatchOutcomeV1::CancelWorldWork(cancel) = tokio::time::timeout(Duration::from_secs(30),
         crate::execution::orchestrator_world_dispatch::cancel_ordinary_world_work_request_using(
-            &source.selection, control.clone(), |wire| async {
+            &source.selection, cancel_control.clone(), |wire| async {
                 use super::super::world_work_execution_supervisor::with_ordinary_retained_cancel_admission_v1 as admit;
                 let before = component_physical_tree_snapshot(&fixture.home);
                 for fault in ["peer", "lease", "cancel", "span", "acceptance"] {
@@ -8434,7 +8873,7 @@ async fn ordinary_retained_producer_control_case(stop_first: bool) {
     );
     assert!(cancel.terminal.is_none() && cancel.closeout.is_none());
     let WorldDispatchOutcomeV1::CancelWorldWork(retry) =
-        cancel_ordinary_world_work_request(&source.selection, control.clone())
+        cancel_ordinary_world_work_request(&source.selection, cancel_control.clone())
             .await
             .unwrap()
     else {
@@ -8464,6 +8903,25 @@ async fn ordinary_retained_producer_control_case(stop_first: bool) {
         CancelWorldWorkTerminalStateV1::AlreadyTerminal
     );
     assert!(terminal.terminal.is_some() && terminal.closeout.is_none());
+    if !stop_first {
+        let mut participant_after_terminal = cancel_control;
+        participant_after_terminal.request_id =
+            Some("req_participant_no_active_after_terminal".into());
+        participant_after_terminal.idempotency_key =
+            Some("idem_participant_no_active_after_terminal".into());
+        let WorldDispatchOutcomeV1::CancelWorldWork(no_active) =
+            cancel_ordinary_world_work_request(&source.selection, participant_after_terminal)
+                .await
+                .unwrap()
+        else {
+            panic!("participant Cancel changed family")
+        };
+        assert_eq!(
+            no_active.state,
+            CancelWorldWorkTerminalStateV1::NoActiveCancelableWork
+        );
+        assert!(no_active.terminal.is_none() && no_active.cancel_request_id.is_none());
+    }
     let before = component_physical_tree_snapshot(&fixture.home);
     let observed = reader
         .with_locked_retirement(prepared_stop.request(), *uid, |admission| {

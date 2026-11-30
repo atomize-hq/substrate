@@ -148,7 +148,8 @@ impl TraceContext {
             }
         }
 
-        let output = TraceOutput::new(trace_path)?;
+        let product_private = matches!(self.binding, TraceContextBindingV1::ExplicitProduct { .. });
+        let output = TraceOutput::new(trace_path, product_private)?;
         *self.output.write() = Some(output);
 
         debug!("Initialized trace output");
