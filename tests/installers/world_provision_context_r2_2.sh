@@ -436,5 +436,81 @@ assert_acl_tuple_rejected "ACL tuple wrong socket target" --socket /tmp/substrat
 assert_acl_tuple_rejected "ACL tuple wrong directory target" --directory-traverse /run/substrate.sock substrate
 assert_acl_tuple_rejected "ACL tuple wrong tree group" --tree-readonly /var/lib/substrate/world-deps root
 
+# Exercise the actual tree helper with real ACLs on an isolated, unprivileged tree.
+command -v setfacl >/dev/null && command -v getfacl >/dev/null \
+  || fail "setfacl and getfacl are required for the ACL bridge regression"
+ACL_TREE="${WORK_ROOT}/acl-tree"
+mkdir "${ACL_TREE}"
+printf 'metadata\n' > "${ACL_TREE}/metadata.json"
+printf '#!/bin/sh\nexit 0\n' > "${ACL_TREE}/tool"
+printf '#!/bin/sh\nexit 0\n' > "${ACL_TREE}/masked-tool"
+printf '#!/bin/sh\nexit 0\n' > "${ACL_TREE}/writable-tool"
+printf 'control\n' > "${ACL_TREE}/control"
+printf 'writable\n' > "${ACL_TREE}/writable"
+chmod 640 "${ACL_TREE}/metadata.json"
+chmod 750 "${ACL_TREE}/tool"
+chmod 740 "${ACL_TREE}/masked-tool"
+chmod 760 "${ACL_TREE}/writable-tool"
+chmod 600 "${ACL_TREE}/control"
+chmod 620 "${ACL_TREE}/writable"
+setfacl -m g::r-x,m::r-- "${ACL_TREE}/metadata.json"
+setfacl -m g::rwx,g:34567:rwx,u:23456:rwx,u:12345:---,m::r-- "${ACL_TREE}/masked-tool"
+setfacl -m g::rwx,m::rw- "${ACL_TREE}/writable-tool"
+[[ "$(stat -c %a "${ACL_TREE}/masked-tool")" == 740 ]] \
+  || fail "masked executable fixture is not mode 0740"
+[[ "$(stat -c %a "${ACL_TREE}/metadata.json")" == 640 ]] \
+  || fail "ACL regression metadata fixture is not mode 0640"
+getfacl -cpn "${ACL_TREE}/metadata.json" | grep -Fxq $'group::r-x\t#effective:r--' \
+  || fail "ACL regression did not establish masked execute"
+
+for round in 1 2; do
+  (
+    group=substrate
+    tag=acl-regression
+    # Load helper functions without its fixed-path argument dispatch.
+    source <(sed -n '/^log_warn() {/,/^case "${mode}" in/{ /^case "${mode}" in/q; p; }' "${ACL_HELPER}")
+    collect_authorized_users() { users[12345]=1; }
+    apply_tree_readonly_acl "${ACL_TREE}"
+  )
+  [[ "$(stat -c %a "${ACL_TREE}/metadata.json")" == 640 ]] \
+    || fail "ACL bridge changed metadata mode from 0640"
+  [[ -z "$(find "${ACL_TREE}/metadata.json" -perm /111 -print)" ]] \
+    || fail "ACL bridge made metadata executable"
+  getfacl -cpn "${ACL_TREE}/metadata.json" | grep -Fxq 'user:12345:r--' \
+    || fail "metadata read bridge is missing"
+  [[ "$(stat -c %a "${ACL_TREE}/tool")" == 750 ]] \
+    || fail "executable mode changed"
+  getfacl -cpn "${ACL_TREE}/tool" | grep -Fxq 'user:12345:r-x' \
+    || fail "executable bridge is missing"
+  [[ "$(stat -c %a "${ACL_TREE}/masked-tool")" == 750 ]] \
+    || fail "masked executable bridge mode is incorrect"
+  getfacl -cpn "${ACL_TREE}/masked-tool" | grep -Fxq 'user:12345:r-x' \
+    || fail "masked executable bridge is missing"
+  getfacl -cepn "${ACL_TREE}/masked-tool" | grep -Eq '^group::[rwx-]{3}[[:space:]]+#effective:r--$' \
+    || fail "masked executable changed group effective write or execute"
+  getfacl -cepn "${ACL_TREE}/masked-tool" | grep -Eq '^user:23456:[rwx-]{3}[[:space:]]+#effective:r--$' \
+    || fail "masked executable changed existing user effective write or execute"
+  getfacl -cepn "${ACL_TREE}/masked-tool" | grep -Eq '^group:34567:[rwx-]{3}[[:space:]]+#effective:r--$' \
+    || fail "masked executable changed existing named group effective write or execute"
+  [[ "$(stat -c %a "${ACL_TREE}/writable-tool")" == 770 ]] \
+    || fail "executable group-write mask was not preserved"
+  getfacl -cepn "${ACL_TREE}/writable-tool" | grep -Eq '^group::[rwx-]{3}[[:space:]]+#effective:rw-$' \
+    || fail "writable executable changed existing group effective permissions"
+  getfacl -cpn "${ACL_TREE}/writable-tool" | grep -Fxq 'user:12345:r-x' \
+    || fail "writable executable bridge is missing"
+  [[ "$(stat -c %a "${ACL_TREE}/control")" == 640 ]] \
+    || fail "ordinary nonexecutable bridge mode is incorrect"
+  getfacl -cpn "${ACL_TREE}/control" | grep -Fxq 'user:12345:r--' \
+    || fail "ordinary nonexecutable read bridge is missing"
+  [[ "$(stat -c %a "${ACL_TREE}/writable")" == 660 ]] \
+    || fail "existing group write was not preserved"
+  getfacl -cpn "${ACL_TREE}/writable" | grep -Fxq 'user:12345:r--' \
+    || fail "writable control read bridge is missing"
+  getfacl -cpn "${ACL_TREE}" "${ACL_TREE}/metadata.json" "${ACL_TREE}/tool" \
+    "${ACL_TREE}/masked-tool" "${ACL_TREE}/writable-tool" "${ACL_TREE}/control" "${ACL_TREE}/writable" > "${WORK_ROOT}/acl-round-${round}"
+done
+cmp -s "${WORK_ROOT}/acl-round-1" "${WORK_ROOT}/acl-round-2" \
+  || fail "ACL bridge is not idempotent"
+
 assert_fixture_unchanged
 printf '[%s] PASS\n' "${SCRIPT_NAME}"

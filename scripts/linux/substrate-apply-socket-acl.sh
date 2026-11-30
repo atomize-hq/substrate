@@ -202,11 +202,48 @@ apply_tree_readonly_acl() {
     log_warn "failed to apply default directory ACLs to ${tree_root}; future world-deps children may require a shell reload"
     safe_exit
   fi
-  if [[ -n "${file_acl_spec}" ]] && ! find "${tree_root}" -xdev -type f -exec setfacl -m "${file_acl_spec}" {} + >/dev/null 2>&1; then
+  # Preserve the effective group write bit and keep execute masked on files that
+  # were not executable before the bridge; setfacl's automatic mask calculation
+  # could otherwise expose latent execute permissions in existing ACL entries.
+  if [[ -n "${file_acl_spec}" ]] && ! find "${tree_root}" -xdev -type f ! -perm /111 -perm -020 -exec setfacl -m "${file_acl_spec},m::rw-" {} + >/dev/null 2>&1; then
     log_warn "failed to apply readonly file ACLs to ${tree_root}; immediate world-deps ACL bridge is degraded"
     safe_exit
   fi
-  if [[ -n "${exec_file_acl_spec}" ]] && ! find "${tree_root}" -xdev -type f -perm /111 -exec setfacl -m "${exec_file_acl_spec}" {} + >/dev/null 2>&1; then
+  if [[ -n "${file_acl_spec}" ]] && ! find "${tree_root}" -xdev -type f ! -perm /111 ! -perm -020 -exec setfacl -m "${file_acl_spec},m::r--" {} + >/dev/null 2>&1; then
+    log_warn "failed to apply readonly file ACLs to ${tree_root}; immediate world-deps ACL bridge is degraded"
+    safe_exit
+  fi
+  if ! command -v getfacl >/dev/null 2>&1; then
+    log_warn "getfacl not found; immediate world-deps executable ACL bridge is degraded"
+    safe_exit
+  fi
+  # Materialize existing effective entries before expanding the mask for the
+  # executable bridge, so masked permissions cannot become newly effective.
+  if [[ -n "${exec_file_acl_spec}" ]] && ! find "${tree_root}" -xdev -type f -perm /111 -exec bash -o pipefail -c '
+    bridge="$1"
+    shift
+    for file do
+      existing="$(getfacl -cepn -- "$file" | awk '\''
+        /^(user:[0-9]+:|group:([0-9]+)?:)/ {
+          count = split($0, parts, /[[:space:]]+#effective:/)
+          if (count == 2) {
+            split(parts[1], entry, ":")
+            effective = entry[1] ":" entry[2] ":" parts[2]
+          } else {
+            effective = $0
+          }
+          if ($0 ~ /^group::/) group_write = substr(effective, 9, 1) == "w"
+          printf "%s,", effective
+        }
+        /^mask::/ { mask_seen = 1; mask_write = substr($0, 8, 1) == "w" }
+        END {
+          if (mask_seen ? mask_write : group_write) print "m::rwx"
+          else print "m::r-x"
+        }
+      '\'')" || exit 1
+      setfacl -m "${existing},${bridge}" -- "$file" || exit 1
+    done
+  ' _ "${exec_file_acl_spec}" {} + >/dev/null 2>&1; then
     log_warn "failed to apply executable file ACLs to ${tree_root}; immediate world-deps ACL bridge is degraded"
     safe_exit
   fi
