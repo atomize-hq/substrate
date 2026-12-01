@@ -648,6 +648,15 @@ fn codex_semantic_output_index(json: &serde_json::Value) -> Result<usize, Provid
         .ok_or_else(|| codex_transport_drift("Codex semantic event missing output index"))
 }
 
+// Upstream assistant metadata is an envelope field. Keep it out of both the
+// normalized response and the complete item used for native replay.
+fn has_upstream_assistant_metadata(item: &serde_json::Value) -> bool {
+    item.get("role").and_then(|value| value.as_str()) == Some("assistant")
+        && item
+            .get("metadata")
+            .is_some_and(serde_json::Value::is_object)
+}
+
 fn codex_semantic_item_text(
     item: &serde_json::Value,
 ) -> Result<BTreeMap<usize, String>, ProviderError> {
@@ -659,6 +668,9 @@ fn codex_semantic_item_text(
     }
     if item.as_object().is_some_and(|o| {
         o.keys().any(|k| {
+            if k == "metadata" {
+                return !has_upstream_assistant_metadata(item);
+            }
             !matches!(
                 k.as_str(),
                 "type"
@@ -4131,6 +4143,7 @@ impl super::GatewayProvider for OpenAIProvider {
 }
 
 fn completed_transport_item(value: &serde_json::Value) -> Result<ResponseItem, ProviderError> {
+    let omit_assistant_metadata = has_upstream_assistant_metadata(value);
     let mut value = value.clone();
     let object = value
         .as_object_mut()
@@ -4156,6 +4169,9 @@ fn completed_transport_item(value: &serde_json::Value) -> Result<ResponseItem, P
     }
     if object.get("type").and_then(|v| v.as_str()) == Some("message") {
         object.remove("status");
+        if omit_assistant_metadata {
+            object.remove("metadata");
+        }
         if let Some(parts) = object.get_mut("content").and_then(|v| v.as_array_mut()) {
             for part in parts {
                 if part
@@ -6982,6 +6998,47 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
             "",
             false,
         );
+    }
+
+    #[test]
+    fn test_codex_upstream_assistant_metadata_is_not_forwarded() {
+        let added = serde_json::json!({
+            "type": "message", "id": "msg_fixture", "role": "assistant", "content": [],
+            "metadata": {"private_fixture": "DO_NOT_FORWARD"}
+        });
+        let mut done = added.clone();
+        done["content"] = serde_json::json!([{"type":"output_text","text":"visible"}]);
+        let events = gwa_semantic_events(vec![
+            serde_json::json!({
+                "type":"response.output_item.added","output_index":0,"item":added.clone()
+            }),
+            serde_json::json!({
+                "type":"response.output_item.done","output_index":0,"item":done.clone()
+            }),
+            serde_json::json!({
+                "type":"response.completed","response":{"status":"completed","output":[done]}
+            }),
+        ]);
+        let mut stream = CodexSemanticStreamState {
+            response_transport: true,
+            ..Default::default()
+        };
+        let mut normalized = String::new();
+        for event in &events {
+            normalized.push_str(&stream.consume_event(event, "model").unwrap());
+        }
+        assert!(stream.assembly.saw_completed);
+        assert!(normalized.contains("visible"));
+        assert!(!normalized.contains("DO_NOT_FORWARD"));
+
+        for invalid in [
+            serde_json::json!({"type":"message","role":"assistant","content":[],"metadata":[]}),
+            serde_json::json!({"type":"message","role":"assistant","content":[],"unexpected":{}}),
+            serde_json::json!({"type":"message","role":"user","content":[],"metadata":{}}),
+        ] {
+            assert!(codex_semantic_item_from_value(&invalid).is_err());
+            assert!(completed_transport_item(&invalid).is_err());
+        }
     }
 
     #[test]
