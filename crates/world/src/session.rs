@@ -1311,6 +1311,7 @@ impl SessionWorld {
         binding: &SharedWorldBindingSnapshot,
         workspace: &Path,
         stop_intent: &str,
+        repl_policy: Option<&str>,
         remove_idle_cgroup: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<()> {
         anyhow::ensure!(
@@ -1337,7 +1338,9 @@ impl SessionWorld {
                 && metadata.world_generation == Some(binding.world_generation)
                 && metadata.project_dir == workspace
                 && metadata.owner_mode == SessionWorldOwnerMode::SharedOrchestration
-                && !metadata.repl_overlay_origin
+                && metadata.repl_overlay_origin == repl_policy.is_some()
+                && repl_policy
+                    .is_none_or(|hash| metadata.policy_snapshot_hash.as_deref() == Some(hash))
                 && !metadata.isolate_network
                 && metadata.cgroup_path == cgroup
                 && metadata.repl_cgroup_origin.is_some(),
@@ -3461,6 +3464,7 @@ mod tests {
             &binding,
             &world.project_dir,
             "stop-public-host",
+            None,
             |_| panic!("no cgroup effect without birth evidence"),
         )
         .unwrap_err();

@@ -2311,7 +2311,7 @@ fn run_reattach(args: &AgentSessionControlArgs, cli: &Cli) -> Result<()> {
         &ordinary_source,
     )?;
     let store = AgentRuntimeStateStore::new()?;
-    let mut public_successor_guard = acquire_public_successor_request_guard(
+    let public_successor_guard = acquire_public_successor_request_guard(
         &substrate_paths::substrate_home()?,
         &args.session,
         HostSessionTransitionModeV1::Attach,
@@ -2321,8 +2321,13 @@ fn run_reattach(args: &AgentSessionControlArgs, cli: &Cli) -> Result<()> {
         ),
     )
     .map_err(runtime_start_error)?;
-    mark_public_successor_request_in_flight(&mut public_successor_guard)
-        .map_err(runtime_start_error)?;
+    // A competing Attach can finish while this caller waits for the lock.
+    // An acknowledged control-only join has no new input or effect to mark
+    // in flight. A failed observer must not strand the next distinct turn.
+    let ordinary_source = Arc::new(ordinary_source.refresh_original_selection()?);
+    crate::execution::agent_runtime::control::revalidate_ordinary_public_source_permission(
+        &ordinary_source,
+    )?;
     let plan = build_attach_launch_plan_with_public_coordination(
         &args.session,
         AttachLaunchIntent::Reattach,
@@ -3035,6 +3040,28 @@ fn run_hsa_stop(args: &AgentSessionControlArgs, authority: &HostSessionAuthority
     let current = authority
         .resolve_current_exact(&args.session, None)
         .map_err(|error| config_model::user_error(error.to_string()))?;
+    // A public Host Stop must not strand a retained REPL worker by
+    // terminating the only authority that can issue its checked Stop.
+    if current.authority.lifecycle_posture != HostSessionPostureV1::Terminal
+        && !current.authority.retained_worker_refs.is_empty()
+        && authority
+            .read_a12b_root()?
+            .is_retained_repl_session(&args.session)
+    {
+        let carrier = crate::execution::install_bootstrap::checked_install_bootstrap_context_from_projections()?;
+        let selection =
+            crate::execution::agent_runtime::control::recover_ordinary_public_selection(
+                &carrier,
+                &args.session,
+            )?;
+        if !crate::execution::agent_runtime::retained_worker_runtime::repl_workers_settled_for_exit(
+            &selection, &current,
+        )? {
+            anyhow::bail!(config_model::user_error(
+                "retained_workers_pending: settle retained workers through an authorized owner before stopping the Host"
+            ));
+        }
+    }
     stop_hsa_session(authority, &current)?;
     render_hsa_stop_result(
         args,
@@ -3243,7 +3270,7 @@ fn finish_hsa_stop(authority: &HostSessionAuthority, session: &str) -> Result<()
         let public_world = root
             .direct_public_world_start_transaction(session, intent_id, world)
             .is_some();
-        if public_world {
+        if public_world || root.has_settled_repl_handoff(session, world) {
             let rt = TokioRuntimeBuilder::new_current_thread()
                 .enable_all()
                 .build()?;

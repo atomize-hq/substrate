@@ -801,7 +801,7 @@ impl HostSessionAuthority {
             ));
         }
         // No HSA read or IPC occurs inside this final physical-source guard.
-        self.settle_start_turn_impl(request, None, Some(&source), || {
+        self.settle_start_turn_impl(request, None, Some(&source), None, || {
             controller
                 .verify_workspace()
                 .map_err(|_| store::BootstrapError::world_controller_source_guard())?;
@@ -810,11 +810,25 @@ impl HostSessionAuthority {
         })
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn settle_repl_handoff(
+        &self,
+        request: &SettleStartTurnRequestV1,
+        expected: &StateRootV3,
+        workspace: &super::trusted_fs::TrustedWorkspaceRoot,
+    ) -> Result<StartTurnSettlementOutcomeV1, StartContinuityProtocolError> {
+        self.settle_start_turn_impl(request, None, None, Some(expected), || {
+            workspace.revalidate().map_err(|_| {
+                store::BootstrapError::direct_host_inbox("REPL workspace changed during handoff")
+            })
+        })
+    }
+
     pub(crate) fn settle_start_turn(
         &self,
         request: &SettleStartTurnRequestV1,
     ) -> Result<StartTurnSettlementOutcomeV1, StartContinuityProtocolError> {
-        self.settle_start_turn_impl(request, None, None, || Ok(()))
+        self.settle_start_turn_impl(request, None, None, None, || Ok(()))
     }
 
     #[cfg(test)]
@@ -823,7 +837,7 @@ impl HostSessionAuthority {
         request: &SettleStartTurnRequestV1,
         crash_point: SettleStartTurnCrashPointV1,
     ) -> Result<StartTurnSettlementOutcomeV1, StartContinuityProtocolError> {
-        self.settle_start_turn_impl(request, Some(crash_point), None, || Ok(()))
+        self.settle_start_turn_impl(request, Some(crash_point), None, None, || Ok(()))
     }
 
     fn settle_start_turn_impl(
@@ -833,10 +847,21 @@ impl HostSessionAuthority {
             SettleStartTurnCrashPointV1,
         >,
         source: Option<&WorldStartSettlementSourceV1<'_>>,
+        repl_preimage: Option<&StateRootV3>,
         mut publication_guard: impl FnMut() -> Result<(), store::BootstrapError>,
     ) -> Result<StartTurnSettlementOutcomeV1, StartContinuityProtocolError> {
         validate_settlement_request(request)?;
         let current = self.read_a12b_root().map_err(start_error)?;
+        if repl_preimage.is_some_and(|root| root != &current)
+            || current
+                .attached_repl_turns
+                .contains_key(&request.orchestration_session_id)
+                != repl_preimage.is_some()
+        {
+            return Err(error(
+                "attached REPL handoff lost its exact authority preimage",
+            ));
+        }
         let (intent, authority) = exact_applied_start_for_settlement(&current, request)?;
         if let Some(joined) = find_settled_handle(self, &current, request, source)? {
             return Ok(StartTurnSettlementOutcomeV1::Joined(joined));

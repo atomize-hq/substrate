@@ -3254,6 +3254,15 @@ where
             ))
         }
     }
+    if let (Some(ledger), [(reference, registration), (_, settlement)]) = (
+        root.attached_repl_turns
+            .get(&current.orchestration_session_id),
+        handles.as_slice(),
+    ) {
+        ledger
+            .verify_parked_start(reference, registration, settlement)
+            .map_err(|error| AuthorityFacadeError(error.to_string()))?;
+    }
     Ok(handles)
 }
 

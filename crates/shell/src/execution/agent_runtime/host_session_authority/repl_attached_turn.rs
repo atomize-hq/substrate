@@ -56,6 +56,44 @@ struct CheckedReplTerminalV1 {
 }
 
 impl AttachedReplTurnLedgerV1 {
+    // A settled REPL ledger is historical. It cannot admit another input.
+    // Rejoin the actual typed objects, including the original native terminal,
+    // whenever authority history is reconstructed.
+    pub(super) fn verify_parked_start(
+        &self,
+        reference: &AuthorityObjectRefV1,
+        registration: &super::schema::StartContinuationHandleHashInputV2,
+        settlement: &super::schema::StartContinuationHandleHashInputV2,
+    ) -> Result<()> {
+        use super::schema::{StartContinuationHandleStateV2, StartTurnCompletionKindV1};
+        let StartContinuationHandleStateV2::Settled {
+            thread_id,
+            turn_id,
+            provider_event_kind,
+            evidence_sha256,
+            completion_kind: StartTurnCompletionKindV1::ResumableClean,
+            ..
+        } = &settlement.state
+        else {
+            anyhow::bail!("attached REPL handoff lacks resumable Start evidence");
+        };
+        ensure!(
+            self.source.registration_ref == *reference
+                && self.source.registration_revision == registration.authority_revision_after
+                && self.source.native_session_sha256
+                    == commitment(b"substrate.repl-attached.native-session.v1", thread_id)
+                && &registration.internal_uaa_session_id == thread_id
+                && &settlement.internal_uaa_session_id == thread_id
+                && self.inaugural_terminal.exit_code == 0
+                && self.inaugural_terminal.turn_id_sha256
+                    == commitment(b"substrate.repl-attached.turn-id.v1", turn_id)
+                && &self.inaugural_terminal.provider_event_kind == provider_event_kind
+                && &self.inaugural_terminal.raw_event_sha256 == evidence_sha256,
+            "attached REPL handoff differs from checked inaugural terminal"
+        );
+        Ok(())
+    }
+
     pub(super) fn binds_registration(&self, transaction: &StartTransactionRecordV1) -> bool {
         self.source.binds_registration(transaction)
     }
@@ -103,15 +141,7 @@ impl AttachedReplTurnLedgerV1 {
 
 impl RegisteredReplSourceV1 {
     fn binds_registration(&self, transaction: &StartTransactionRecordV1) -> bool {
-        self.transaction_id == transaction.transaction_id
-            && self.participant_id == transaction.authoritative_participant_id
-            && self.backend_id == transaction.backend_id
-            && self.backend_id == transaction.public_backend_id
-            && transaction.public_scope == "host"
-            && self.run_id == transaction.start_run_id
-            && self.application_ref == transaction.start_application_result_ref
-            && self.registration_ref.object_kind == AuthorityObjectKindV1::ResumeHandle
-            && self.registration_ref.schema_version == 2
+        self.binds_start(transaction)
             && matches!(
                 &transaction.state,
                 StartTransactionStateV1::ContinuationRegistered {
@@ -121,6 +151,18 @@ impl RegisteredReplSourceV1 {
                 } if registration_ref == &self.registration_ref
                     && *authority_revision_after == self.registration_revision
             )
+    }
+
+    fn binds_start(&self, transaction: &StartTransactionRecordV1) -> bool {
+        self.transaction_id == transaction.transaction_id
+            && self.participant_id == transaction.authoritative_participant_id
+            && self.backend_id == transaction.backend_id
+            && self.backend_id == transaction.public_backend_id
+            && transaction.public_scope == "host"
+            && self.run_id == transaction.start_run_id
+            && self.application_ref == transaction.start_application_result_ref
+            && self.registration_ref.object_kind == AuthorityObjectKindV1::ResumeHandle
+            && self.registration_ref.schema_version == 2
     }
 }
 
@@ -172,7 +214,17 @@ pub(super) fn validate_ledgers(root: &StateRootV3) -> Result<()> {
             .ok_or_else(|| anyhow::anyhow!("attached REPL has no Start intent"))?;
         ensure!(
             transaction.orchestration_session_id == *session
-                && source.binds_registration(transaction)
+                && (source.binds_registration(transaction)
+                    || (source.binds_start(transaction)
+                        && matches!(
+                            transaction.state,
+                            StartTransactionStateV1::TurnSettledAwaitingResponse { .. }
+                                | StartTransactionStateV1::PublicResponseDelivered { .. }
+                        )
+                        && ledger
+                            .inputs
+                            .values()
+                            .all(|input| matches!(input.state, ReplInputStateV1::Completed(_)))))
                 && start.mode == HostSessionTransitionModeV1::Start
                 && start.caller.kind == HostSessionTransitionCallerKindV1::Repl
                 && lower_sha256(&source.native_session_sha256),
@@ -209,9 +261,6 @@ pub(crate) use linux::*;
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use anyhow::{Context, Result};
-    use sha2::{Digest, Sha256};
-
     use super::*;
     use crate::execution::agent_runtime::host_session_authority::{
         facade::{self, HostSessionAuthority},
@@ -225,6 +274,7 @@ mod linux {
         trusted_fs::TrustedWorkspaceRoot,
     };
     use crate::execution::prompt_fulfillment::NativeTerminalObservation;
+    use anyhow::{Context, Result};
 
     /// Exact typed terminal evidence from the locally owned native stream.
     pub(crate) struct ReplAttachedNativeTerminalV1 {
@@ -307,6 +357,87 @@ mod linux {
                 },
             );
             self.publish(&root, next)
+        }
+
+        /// Park only the original, idle Host. Independently accepted World
+        /// work and its inbox receipts remain live in their own ledgers.
+        pub(crate) fn park_for_retained_workers(
+            &self,
+            current: &facade::ResolvedCurrentAuthorityV1,
+            registration: &AuthorityObjectRefV1,
+            event_id: String,
+            turn_id: &str,
+            event_kind: &str,
+            digest: &str,
+        ) -> Result<()> {
+            use super::super::{
+                schema::{HostPostTurnProtocolActorV1, TimestampV1},
+                start_continuity::{SettleStartTurnRequestV1, StartTurnCompletionKindV1},
+            };
+            let root = self.read_current()?;
+            self.require_no_stop(&root)?;
+            let ledger = self.ready_ledger(&root)?;
+            let transaction = root
+                .repl_bootstrap_worlds
+                .get(&self.session)
+                .context("retained REPL lost its original World producer")?
+                .transaction(&root, &self.session)?;
+            let world = current
+                .authority
+                .world_binding
+                .as_ref()
+                .context("missing retained World")?;
+            ensure!(
+                root.root_revision == current.observation.root_revision
+                    && current.observation.authority_store_id == root.authority_store_id
+                    && current.observation.orchestration_session_id == self.session
+                    && current.caller.participant_id == self.source.participant_id
+                    && !current.authority.retained_worker_refs.is_empty()
+                    && super::super::repl_world_replacement::pinned_producer_nonce(
+                        &root,
+                        &self.session,
+                        world
+                    )
+                    .is_some()
+                    && ledger.idle_for_registration(transaction)
+                    && registration == &self.source.registration_ref,
+                "retained REPL handoff requires the same idle Host and World"
+            );
+            let request = SettleStartTurnRequestV1 {
+                start_transaction_id: transaction.transaction_id.clone(),
+                request_key_sha256: transaction.request_key_sha256.clone(),
+                authority_store_id: root.authority_store_id.clone(),
+                orchestration_session_id: self.session.clone(),
+                intent_id: transaction.start_intent_id.clone(),
+                issuer_request_id: transaction.start_issuer_request_id.clone(),
+                payload_commitment: transaction.start_payload_commitment.clone(),
+                application_result_ref: self.source.application_ref.clone(),
+                run_id: self.source.run_id.clone(),
+                authoritative_participant_id: self.source.participant_id.clone(),
+                backend_id: self.source.backend_id.clone(),
+                protocol: transaction.protocol.clone(),
+                registered_resume_handle_ref: registration.clone(),
+                expected_authority_revision: current.observation.authority_revision,
+                protocol_actor: HostPostTurnProtocolActorV1::TargetAuthoritativeParticipant {
+                    participant_id: self.source.participant_id.clone(),
+                },
+                event_id,
+                event_sequence: 2,
+                provider_event_kind: event_kind.to_owned(),
+                thread_id: self.native_session_id.clone(),
+                turn_id: turn_id.to_owned(),
+                completion_evidence_sha256: digest.to_owned(),
+                kind: StartTurnCompletionKindV1::ResumableClean,
+                // This completes the inaugural Host turn only. No World
+                // acceptance is acknowledged or certified as terminal here.
+                obligation_ledger_read: None,
+                completed_at: TimestampV1::parse(
+                    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+                )?,
+            };
+            self.authority
+                .settle_repl_handoff(&request, &root, &self.workspace)?;
+            Ok(())
         }
 
         pub(crate) fn admit_input<'run>(
@@ -582,14 +713,15 @@ mod linux {
         workspace.revalidate()?;
         Ok((*root, source, handle.internal_uaa_session_id, workspace))
     }
+}
 
-    fn commitment(domain: &[u8], value: &str) -> String {
-        let mut hash = Sha256::new();
-        hash.update(domain);
-        hash.update([0]);
-        hash.update(value.as_bytes());
-        format!("{:x}", hash.finalize())
-    }
+fn commitment(domain: &[u8], value: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(domain);
+    hash.update([0]);
+    hash.update(value.as_bytes());
+    format!("{:x}", hash.finalize())
 }
 
 #[cfg(test)]

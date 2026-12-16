@@ -23,14 +23,17 @@ use super::{
 pub(super) async fn stop_on_exit(
     runtime: &super::AsyncReplAgentRuntime,
     context: Option<&super::RuntimeOrchestrationContext>,
-) -> Result<()> {
+    handoff_only: bool,
+) -> Result<bool> {
     use super::{RetainedRunControl, RuntimeAuthorityContext};
     use crate::execution::agent_runtime::host_session_authority::schema::HostSessionPostureV1;
 
-    if !matches!(&runtime.retained_control, RetainedRunControl::Local(control) if control.stop_owner.is_some())
-    {
-        return Ok(());
-    }
+    let RetainedRunControl::Local(control) = &runtime.retained_control else {
+        return Ok(false);
+    };
+    let Some(owner) = control.stop_owner.clone() else {
+        return Ok(false);
+    };
     let Some(RuntimeAuthorityContext::Bound(bound)) = context.map(|ctx| &ctx.authority) else {
         anyhow::bail!("attached Host is missing its bound authority");
     };
@@ -62,7 +65,7 @@ pub(super) async fn stop_on_exit(
             "current Host differs from the exiting REPL owner"
         );
         if current.authority.lifecycle_posture == HostSessionPostureV1::Terminal {
-            return Ok(());
+            return Ok(false);
         }
         ensure!(
             current.authority.lifecycle_posture == HostSessionPostureV1::ActiveAttached
@@ -74,19 +77,42 @@ pub(super) async fn stop_on_exit(
             if !crate::execution::agent_runtime::retained_worker_runtime::repl_workers_settled_for_exit(
                 &selection, &current,
             )? {
-                super::write_best_effort_stderr_line(
-                    "substrate: warning: retained workers have no confirmed Stop. Host cleanup deferred. The local control connection will close.",
-                );
-                return Ok(());
+                let (registration, terminal) = owner.inaugural.get()
+                    .context("retained REPL Host has no checked inaugural terminal")?;
+                let run = authority.observe_attached_repl_host_run_v1(
+                    session, participant, &manifest.handle.backend_id,
+                    manifest.internal.latest_run_id.as_deref().context("missing REPL Host run")?,
+                )?;
+                ensure!(run.native_session_id() == registration.internal_uaa_session_id
+                    && terminal.thread_id == registration.internal_uaa_session_id,
+                    "REPL continuation differs from the exiting owner");
+                run.park_for_retained_workers(
+                    &current, &registration.resume_handle_ref,
+                    super::start_turn_evidence_id(registration, terminal),
+                    &terminal.turn_id, &terminal.provider_event_kind, &terminal.raw_event_sha256,
+                )?;
+                super::write_best_effort_stderr_line(&format!(
+                    "substrate: retained work preserved. Resume control with substrate agent reattach --session {session}"
+                ));
+                return Ok(true);
             }
         }
-        crate::execution::stop_hsa_session(&authority, &current)
+        if !handoff_only {
+            crate::execution::stop_hsa_session(&authority, &current)?;
+        }
+        Ok(false)
     })
     .await?
 }
 
 pub(super) struct NativeStopOwner {
     state: Mutex<NativeStopState>,
+    // Keep the checked native identifiers in owner memory until the Start
+    // is settled. The durable attached ledger stores only their commitments.
+    pub(super) inaugural: std::sync::OnceLock<(
+        super::StartContinuationRegistrationV1,
+        super::AuthoritativeStartTerminalEvidenceV1,
+    )>,
 }
 
 struct NativeStopState {
@@ -97,6 +123,7 @@ struct NativeStopState {
 impl NativeStopOwner {
     pub(super) fn new(current: NativeAttemptCustody) -> Self {
         Self {
+            inaugural: std::sync::OnceLock::new(),
             state: Mutex::new(NativeStopState {
                 current,
                 accepted: None,

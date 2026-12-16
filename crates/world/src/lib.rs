@@ -722,6 +722,26 @@ impl LinuxLocalBackend {
         stop_intent: &str,
         remove_idle_cgroup: impl FnOnce(&std::path::Path) -> Result<()>,
     ) -> Result<()> {
+        self.retire_terminal_shared_world(binding, workspace, stop_intent, None, remove_idle_cgroup)
+    }
+
+    /// Retire a shared World using its verified origin and original REPL policy,
+    /// when present. Preserve the overlay and require the exact cgroup birth.
+    /// ```no_run
+    /// # #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    /// # fn close(backend: &world::LinuxLocalBackend, binding: &world_api::SharedWorldBindingSnapshot, workspace: &std::path::Path) -> anyhow::Result<()> {
+    /// backend.retire_terminal_shared_world(binding, workspace, "stop-id", None, |_path| Ok(()))
+    /// # }
+    /// ```
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    pub fn retire_terminal_shared_world(
+        &self,
+        binding: &world_api::SharedWorldBindingSnapshot,
+        workspace: &std::path::Path,
+        stop_intent: &str,
+        repl_policy: Option<&str>,
+        remove_idle_cgroup: impl FnOnce(&std::path::Path) -> Result<()>,
+    ) -> Result<()> {
         self.check_platform()?;
         let _ownership = self
             .shared_owner_mutex
@@ -736,6 +756,7 @@ impl LinuxLocalBackend {
             binding,
             workspace,
             stop_intent,
+            repl_policy,
             remove_idle_cgroup,
         )?;
         // The active cached entry retains its raw overlay when dropped.

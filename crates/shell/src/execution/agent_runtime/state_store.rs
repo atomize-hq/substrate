@@ -6552,7 +6552,7 @@ impl WorldWorkReceiptRegistry {
             );
             return Ok(result);
         }
-        let publication = super::host_session_authority::world_bound_controller::authenticate_ordinary_world_publication(selection)?;
+        let publication = super::host_session_authority::world_bound_controller::authenticate_ordinary_retained_turn_publication(selection)?;
         self.prepare_ordinary_retained_turn_acceptance_proposal_with_publication(
             Some(&publication),
             session,

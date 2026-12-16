@@ -34,7 +34,7 @@ pub(crate) fn authenticate_ordinary_world_publication(
     selection: &AuthenticatedOrdinarySelectionV1,
 ) -> Result<AuthenticatedOrdinaryWorldPublicationV1> {
     selection.require_ordinary_configured_authority()?;
-    authenticate_current_ordinary_world_publication(selection)
+    authenticate_current_ordinary_world_publication(selection, false)
 }
 
 pub(crate) fn authenticate_ordinary_service_task_receiver_publication(
@@ -45,11 +45,37 @@ pub(crate) fn authenticate_ordinary_service_task_receiver_publication(
         selection.current_world_binding().is_some(),
         "ordinary Task receiver requires an attached World"
     );
-    authenticate_current_ordinary_world_publication(selection)
+    authenticate_current_ordinary_world_publication(selection, false)
+}
+
+// The control-only successor may continue a retained member. It cannot
+// use its Attach to enroll a new World, publish a Task, Spawn or Fork.
+pub(crate) fn authenticate_ordinary_retained_turn_publication(
+    selection: &AuthenticatedOrdinarySelectionV1,
+) -> Result<AuthenticatedOrdinaryWorldPublicationV1> {
+    selection.require_ordinary_configured_authority()?;
+    authenticate_current_ordinary_world_publication(selection, true)
+}
+
+fn is_repl_worker_successor(root: &VersionedStateRoot, session: &str, intent_id: &str) -> bool {
+    use super::super::store_schema::HostSessionStartupOwnershipApplicationV1;
+    let VersionedStateRoot::V3(root) = root else {
+        return false;
+    };
+    root.successor_transition_intent_map.get(intent_id).is_some_and(|intent| {
+        intent.orchestration_session_id == session
+            && intent.mode == HostSessionTransitionModeV1::Attach
+            && intent.caller.kind == HostSessionTransitionCallerKindV1::PublicCli
+            && intent.world_binding.as_ref().is_some_and(|world|root.has_settled_repl_handoff(session,world))
+            && matches!(&intent.state,HostSessionTransitionIntentStateV3::Applied { startup_ownership,.. }
+                if matches!(startup_ownership.as_ref(), HostSessionStartupOwnershipApplicationV1::Accepted { .. }))
+            && !root.stop_transaction_map.values().any(|stop|stop.orchestration_session_id==session)
+    })
 }
 
 fn authenticate_current_ordinary_world_publication(
     selection: &AuthenticatedOrdinarySelectionV1,
+    retained_turn: bool,
 ) -> Result<AuthenticatedOrdinaryWorldPublicationV1> {
     use transport_api_types::AgentSelectionPlacementV1;
     // Both entry points just validated their required home and selection.
@@ -119,10 +145,16 @@ fn authenticate_current_ordinary_world_publication(
                 && run.run_id() == run_id
                 && run.original_start_intent_id() == selection.original_start_intent_id()
                 && run.authority_store_id() == selection.authority_store_id()
-                && matches!(
+                && (matches!(
                     run.transition_mode(),
                     HostSessionTransitionModeV1::Start | HostSessionTransitionModeV1::ResumeOneTurn
-                ),
+                ) || (retained_turn
+                    && run.transition_mode() == HostSessionTransitionModeV1::Attach
+                    && is_repl_worker_successor(
+                        &root,
+                        selection.original_session_id(),
+                        &intent_id
+                    ))),
             "World publication current issued run differs"
         );
         let fresh = authority.resolve_current_exact(selection.original_session_id(), None)?;
@@ -259,7 +291,11 @@ impl AuthenticatedOrdinaryWorldPublicationV1 {
                     }),
                 _ => false,
             },
-            _ => false,
+            HostSessionTransitionModeV1::Attach => is_repl_worker_successor(
+                root,
+                &self.observation.orchestration_session_id,
+                &self.intent_id,
+            ),
         };
         if !active {
             return Err(refusal());

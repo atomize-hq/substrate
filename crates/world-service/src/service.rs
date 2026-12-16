@@ -3231,14 +3231,25 @@ impl WorldService {
             binding_state: SharedWorldBindingState::Active,
         };
         anyhow::ensure!(
-            selection.with_terminal_public_world_retirement(
+            selection.with_terminal_successor_world_retirement(
                 &binding,
                 peer_uid,
-                |stop, workspace| {
-                    self.linux_backend.retire_terminal_public_world(
+                |stop, workspace, repl_policy| {
+                    if repl_policy.is_some() {
+                        anyhow::ensure!(
+                            !self
+                                .repl_world_producers
+                                .lock()
+                                .map_err(|_| anyhow!("REPL producer registry unavailable"))?
+                                .contains_key(&binding.world_id),
+                            "original REPL producer still owns this World"
+                        );
+                    }
+                    self.linux_backend.retire_terminal_shared_world(
                         &binding,
                         workspace,
                         stop,
+                        repl_policy,
                         |path| {
                             crate::pty::ReservedReplCgroup::open(path, &binding.world_id)?
                                 .remove_idle_for_replacement()

@@ -782,6 +782,8 @@ pub(crate) fn run_async_repl(
         )
         .await?;
 
+        #[cfg(target_os = "linux")]
+        let mut handed_off = false;
         let mut should_exit = false;
         let mut termination_cause = ReplTerminationCause::NormalExit;
         let mut fatal_runtime_error: Option<anyhow::Error> = None;
@@ -878,6 +880,29 @@ pub(crate) fn run_async_repl(
             // Keep the monitor alive through the Reedline Ctrl-D recheck window so delayed TTY
             // invalidation can still be observed before we classify the prompt result.
             prompt_active.store(false, Ordering::SeqCst);
+
+            // Only an interactive prompt can stay connected to retry a
+            // refused handoff. A closed stdin cannot supply another command.
+            #[cfg(target_os = "linux")]
+            let graceful_exit = match &prompt_response {
+                PromptWorkerResponse::Line(line) => is_exit_directive(line.trim()) && !has_embedded_newlines(line),
+                PromptWorkerResponse::CtrlD => prompt_worker.is_reedline(),
+                _ => false,
+            };
+            #[cfg(target_os = "linux")]
+            if graceful_exit {
+                if let Some(runtime) = agent_runtime.as_ref() {
+                    match authority_stop::stop_on_exit(runtime, startup_context.as_ref(), true).await {
+                        Ok(parked) => handed_off = parked,
+                        Err(error) => {
+                            write_best_effort_stderr_line(&format!(
+                                "substrate: exit deferred, Host remains connected. Retry after settlement: {error:#}"
+                            ));
+                            continue;
+                        }
+                    }
+                }
+            }
 
             match prompt_response {
                 PromptWorkerResponse::Line(command) => {
@@ -1466,6 +1491,25 @@ pub(crate) fn run_async_repl(
             }
         };
 
+        #[cfg(target_os = "linux")]
+        if startup_context.as_ref().is_some_and(|context| context.ordinary_selection.is_some()) {
+            // A retained World attempt is owned by the service. Closing this
+            // terminal must never turn local observer disposal into SIGINT.
+            for member in member_runtimes.values_mut() {
+                if matches!(&member.retained_control, RetainedRunControl::Remote(_)) {
+                    if let Err(error) = ordinary_world_closeout::finish_world_controller_member_observer(member).await {
+                        fatal_runtime_error.get_or_insert(error);
+                    }
+                    if let RetainedRunControl::Remote(control) = &mut member.retained_control {
+                        if let Some(task) = control.observe_task.take() {
+                            task.abort();
+                            let _ = task.await;
+                        }
+                    }
+                }
+            }
+            member_runtimes.retain(|_, member| !matches!(member.retained_control, RetainedRunControl::Remote(_)));
+        }
         shutdown_all_member_runtimes(&mut member_runtimes, &agent_printer, &mut telemetry).await;
         if let Some(runtime) = agent_runtime.take() {
             let shutdown_mode = if termination_cause == ReplTerminationCause::AbnormalTerminalLoss
@@ -1475,8 +1519,8 @@ pub(crate) fn run_async_repl(
                 HostRuntimeShutdownMode::Stop
             };
             #[cfg(target_os = "linux")]
-            if shutdown_mode == HostRuntimeShutdownMode::Stop {
-                if let Err(error) = authority_stop::stop_on_exit(&runtime, startup_context.as_ref()).await {
+            if !handed_off && shutdown_mode == HostRuntimeShutdownMode::Stop {
+                if let Err(error) = authority_stop::stop_on_exit(&runtime, startup_context.as_ref(), false).await {
                     let error = error.context("REPL Host Stop unresolved");
                     if fatal_runtime_error.is_some() {
                         write_best_effort_stderr_line(&format!("substrate: {error:#}"));
@@ -2970,7 +3014,7 @@ struct TurnLifecycleObservationV1 {
     raw_event_sha256: String,
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct AuthoritativeStartTerminalEvidenceV1 {
     phase: TurnLifecyclePhaseV1,
     thread_id: String,
@@ -9238,6 +9282,11 @@ async fn start_host_orchestrator_runtime_with_prepared_prompt_and_toolbox_reques
     let repl_start_cancel = cancel.clone();
     let repl_attached_idle = Arc::new(AtomicBool::new(false));
     let repl_attached_idle_for_events = Arc::clone(&repl_attached_idle);
+    #[cfg(target_os = "linux")]
+    let stop_owner = (repl_typed_start && authority_managed && !runtime_owns_private_stop)
+        .then(|| Arc::new(authority_stop::NativeStopOwner::new(native_attempt)));
+    #[cfg(target_os = "linux")]
+    let owner_for_events = stop_owner.clone();
     let detach_requested = (!runtime_owns_private_stop && !native_helper_closeout)
         .then(|| Arc::new(AtomicBool::new(false)));
     let detach_for_events = detach_requested.clone();
@@ -9445,6 +9494,9 @@ async fn start_host_orchestrator_runtime_with_prepared_prompt_and_toolbox_reques
                                             .await
                                             {
                                                 Ok(()) => {
+                                                    if let Some(owner) = &owner_for_events {
+                                                        let _ = owner.inaugural.set((registration.clone(), terminal.clone()));
+                                                    }
                                                     repl_attached_idle_for_events.store(true, Ordering::SeqCst);
                                                 }
                                                 Err(error) => start_continuity_error = Some(error.to_string()),
@@ -10661,8 +10713,7 @@ async fn start_host_orchestrator_runtime_with_prepared_prompt_and_toolbox_reques
     ));
     let mut retained_control = LocalRetainedRunControl {
         #[cfg(target_os = "linux")]
-        stop_owner: (repl_typed_start && authority_managed && !runtime_owns_private_stop)
-            .then(|| Arc::new(authority_stop::NativeStopOwner::new(native_attempt))),
+        stop_owner,
         cancel,
         detach_requested,
         terminal: retained_terminal,

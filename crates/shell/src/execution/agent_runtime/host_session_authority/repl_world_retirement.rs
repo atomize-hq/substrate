@@ -32,6 +32,29 @@ enum TerminalWorldRoute<'a> {
 }
 
 impl StateRootV3 {
+    pub(crate) fn is_retained_repl_session(&self, session: &str) -> bool {
+        self.repl_bootstrap_worlds.contains_key(session)
+    }
+
+    /// A Host selected by the REPL can carry a World binding. It is usable
+    /// by a public successor only after the checked attached ledger became
+    /// historical and the same installed producer was pinned at Start.
+    pub(crate) fn has_settled_repl_handoff(&self, session: &str, world: &WorldBindingV1) -> bool {
+        self.attached_repl_turns.contains_key(session)
+            && pinned_producer_nonce(self, session, world).is_some()
+            && self
+                .repl_bootstrap_worlds
+                .get(session)
+                .and_then(|pin| pin.transaction(self, session).ok())
+                .is_some_and(|transaction| {
+                    matches!(
+                        transaction.state,
+                        StartTransactionStateV1::TurnSettledAwaitingResponse { .. }
+                            | StartTransactionStateV1::PublicResponseDelivered { .. }
+                    )
+                })
+    }
+
     pub(crate) fn direct_public_world_start_transaction(
         &self,
         session: &str,
@@ -89,7 +112,7 @@ impl AuthenticatedOrdinarySelectionV1 {
                 policy_hash,
             },
             peer_uid,
-            |stop, _| retire(stop),
+            |stop, _, _| retire(stop),
         )
     }
 
@@ -105,6 +128,28 @@ impl AuthenticatedOrdinarySelectionV1 {
         peer_uid: u32,
         retire: impl FnOnce(&str, &std::path::Path) -> Result<()>,
     ) -> Result<bool> {
+        self.with_terminal_successor_world_retirement(binding, peer_uid, |stop, path, policy| {
+            ensure!(
+                policy.is_none(),
+                "direct public retirement cannot dispose of a REPL World"
+            );
+            retire(stop, path)
+        })
+    }
+
+    /// Authenticate a direct World or a checked REPL handoff. Only the latter
+    /// supplies the pinned policy hash for the original REPL overlay.
+    /// ```no_run
+    /// # fn close(selection: &substrate_shell::AuthenticatedOrdinarySelectionV1, binding: &world_api::SharedWorldBindingSnapshot, uid: u32) -> anyhow::Result<bool> {
+    /// selection.with_terminal_successor_world_retirement(binding, uid, |_, _, _| Ok(()))
+    /// # }
+    /// ```
+    pub fn with_terminal_successor_world_retirement(
+        &self,
+        binding: &SharedWorldBindingSnapshot,
+        peer_uid: u32,
+        retire: impl FnOnce(&str, &std::path::Path, Option<&str>) -> Result<()>,
+    ) -> Result<bool> {
         self.with_terminal_world_retirement(binding, TerminalWorldRoute::Public, peer_uid, retire)
     }
 
@@ -113,7 +158,7 @@ impl AuthenticatedOrdinarySelectionV1 {
         binding: &SharedWorldBindingSnapshot,
         route: TerminalWorldRoute<'_>,
         peer_uid: u32,
-        retire: impl FnOnce(&str, &std::path::Path) -> Result<()>,
+        retire: impl FnOnce(&str, &std::path::Path, Option<&str>) -> Result<()>,
     ) -> Result<bool> {
         self.require_ordinary_service_home()?;
         let world = WorldBindingV1 {
@@ -137,6 +182,7 @@ impl AuthenticatedOrdinarySelectionV1 {
                 let VersionedStateRoot::V3(root) = VersionedStateRoot::decode(snapshot.hsa_state_root_bytes())? else {
                     anyhow::bail!("World retirement requires the exact V3 authority");
                 };
+                let handoff = root.has_settled_repl_handoff(session, &world);
                 match route {
                     TerminalWorldRoute::Repl { producer_nonce, policy_hash } => {
                         let nonce_hash = format!("{:x}", Sha256::digest(producer_nonce.as_bytes()));
@@ -148,6 +194,12 @@ impl AuthenticatedOrdinarySelectionV1 {
                             "World retirement differs from original live REPL producer"
                         );
                     }
+                    TerminalWorldRoute::Public if handoff => ensure!(
+                        facts.original_start.caller.kind == HostSessionTransitionCallerKindV1::Repl
+                            && current.caller.participant_id != facts.original_start.target_authoritative_participant_id
+                            && self.requested_selection().placement == transport_api_types::AgentSelectionPlacementV1::World,
+                        "handoff retirement requires the exact REPL successor"
+                    ),
                     TerminalWorldRoute::Public => ensure!(
                         self.requested_selection().placement == transport_api_types::AgentSelectionPlacementV1::World
                             && root.direct_public_world_start_transaction(session, &facts.original_start.intent_id, &world)
@@ -171,7 +223,7 @@ impl AuthenticatedOrdinarySelectionV1 {
                         } if *authority_revision_after == current.observation.authority_revision
                             && authority_record_commitment_after == &current.observation.authority_record_commitment
                             && (delivery_acceptance_id.is_some()
-                                || (matches!(route, TerminalWorldRoute::Public)
+                                || (!handoff && matches!(route, TerminalWorldRoute::Public)
                                     && stop.authority_before.lifecycle_posture != HostSessionPostureV1::ActiveAttached))),
                     "World retirement has no exact native Stop closeout"
                 );
@@ -217,7 +269,7 @@ impl AuthenticatedOrdinarySelectionV1 {
                 );
                 retire(&stop.intent_id, std::path::Path::new(
                     &current.authority.workspace_binding.workspace_root.physical_path,
-                ))?;
+                ), handoff.then_some(current.current_policy.canonical_policy_snapshot_sha256.as_str()))?;
                 Ok(true)
             })?
         })

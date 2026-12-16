@@ -23,6 +23,7 @@ pub(super) use completion::{
 };
 pub use publication::OrdinaryReplWorldCustodyV1;
 pub(crate) use publication::{
+    authenticate_ordinary_retained_turn_publication,
     authenticate_ordinary_service_task_receiver_publication,
     authenticate_ordinary_world_publication, AuthenticatedOrdinaryWorldPublicationV1,
 };

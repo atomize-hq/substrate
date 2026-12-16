@@ -659,6 +659,19 @@ fn join_selected_original_start_v1<'root>(
     let transaction = transactions
         .next()
         .ok_or_else(|| anyhow!("selected original public transaction absent"))?;
+    // The REPL's typed transaction names the native Host, even when
+    // the original selection also requested a World member. Authenticate
+    // both roles from the sealed context and the exact parked producer.
+    let repl = facts.mode != HostSessionTransitionModeV1::Start
+        && original.caller.kind == HostSessionTransitionCallerKindV1::Repl
+        && original.world_binding.as_ref().is_some_and(|world| {
+            root.has_settled_repl_handoff(&original.orchestration_session_id, world)
+        });
+    let transaction_role = if repl {
+        &context.selections.native
+    } else {
+        &context.selections.requested
+    };
     ensure!(
         transactions.next().is_none()
             && transaction.authority_store_id == root.authority_store_id
@@ -684,9 +697,9 @@ fn join_selected_original_start_v1<'root>(
                     .map(|world| world.world_generation)
             && transaction.backend_id == context.descriptor.backend_id
             && transaction.protocol == context.descriptor.protocol
-            && transaction.public_backend_id == context.selections.requested.backend_id
+            && transaction.public_backend_id == transaction_role.backend_id
             && transaction.public_scope
-                == match context.selections.requested.placement {
+                == match transaction_role.placement {
                     transport_api_types::AgentSelectionPlacementV1::Host => "host",
                     transport_api_types::AgentSelectionPlacementV1::World => "world",
                 }

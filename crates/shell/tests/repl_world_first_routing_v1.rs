@@ -3307,7 +3307,7 @@ fn c3_targeted_world_turn_reuses_surviving_same_backend_fork_child_after_source_
     fs::create_dir_all(&substrate_home).expect("create SUBSTRATE_HOME");
     fs::write(substrate_home.join("trace.jsonl"), "").expect("seed trace");
     write_profile(&project);
-    let host = write_fake_claude_script(temp.path());
+    let host = write_held_repl_host(temp.path());
     let native_log = project.join("c3-live-fork-native.jsonl");
     let member = write_c3_live_fork_member(
         temp.path(),
@@ -3625,10 +3625,20 @@ fn c3_targeted_world_turn_reuses_surviving_same_backend_fork_child_after_source_
         "the acknowledged original Stop remains durable after child Continue"
     );
 
+    finish_held_repl_host(temp.path(), &substrate_home, &session, repl);
     let mut repl = repl_owner.0.take().expect("retained Fork REPL");
     repl.send_line("exit");
     let (exit, output) = repl.shutdown_graceful(Duration::from_secs(20));
     assert_eq!(exit, 0, "{output}");
+    let parked = read_repl_authority_root(&substrate_home);
+    let (parked_id, owner) = single_repl_session_authority(&parked);
+    assert_eq!(parked_id, session);
+    assert_eq!(owner["lifecycle_posture"]["kind"], "ParkedResumable");
+    assert!(parked.get("stop_transaction_map").is_none());
+    assert_eq!(
+        read_c3_terminal_retained_json(&registry_path)["ordinary_stops_v1"],
+        closed["ordinary_stops_v1"]
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -3785,6 +3795,32 @@ fn c3_targeted_world_turn_uses_typed_submit_route_without_relaunching_member() {
 }
 
 #[cfg(target_os = "linux")]
+fn write_held_repl_host(temp: &Path) -> PathBuf {
+    let host = write_fake_claude_script(temp);
+    let release = temp.join("finish-host");
+    let script = fs::read_to_string(&host).unwrap().replace(
+        "while :; do sleep 1; done",
+        &format!(r#"while [ ! -f '{}' ]; do sleep 0.05; done
+printf '%s\n' '{{"type":"result","subtype":"success","session_id":"session-test","is_error":false}}'"#, release.display()),
+    );
+    fs::write(&host, script).unwrap();
+    host
+}
+
+#[cfg(target_os = "linux")]
+fn finish_held_repl_host(temp: &Path, substrate_home: &Path, session_id: &str, repl: &PtyRepl) {
+    fs::write(temp.join("finish-host"), "complete").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while read_repl_authority_root(substrate_home)["attached_repl_turns"]
+        .get(session_id)
+        .is_none()
+    {
+        assert!(Instant::now() < deadline, "{}", repl.output_string());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn assert_installed_repl_terminal_retained_continuation(
     prefix: &str,
     exclude_internal_continue: bool,
@@ -3814,7 +3850,7 @@ fn assert_installed_repl_terminal_retained_continuation(
     fs::create_dir_all(&substrate_home).expect("create terminal retained authority home");
     fs::write(substrate_home.join("trace.jsonl"), "").expect("seed trace");
     write_profile(&project);
-    let host = write_fake_claude_script(temp.path());
+    let host = write_held_repl_host(temp.path());
     let attempts = project.join("terminal-retained-native-attempts");
     let member = write_c3_terminal_retained_native_member(
         temp.path(),
@@ -4025,6 +4061,18 @@ fn assert_installed_repl_terminal_retained_continuation(
         continuation,
     );
 
+    repl.send_line("exit");
+    repl.wait_for_output(
+        "exit deferred, Host remains connected",
+        Duration::from_secs(15),
+    )
+    .expect("an unfinished Host must keep its only owner");
+    assert_eq!(
+        single_repl_session_authority(&read_repl_authority_root(&substrate_home)).1
+            ["lifecycle_posture"]["kind"],
+        "ActiveAttached"
+    );
+    finish_held_repl_host(temp.path(), &substrate_home, &session_id, repl);
     let mut repl = scoped_repl.0.take().expect("installed terminal World REPL");
     repl.send_line("exit");
     let (code, output) = repl.shutdown_graceful(Duration::from_secs(20));
@@ -4032,7 +4080,14 @@ fn assert_installed_repl_terminal_retained_continuation(
     let after_exit = read_repl_authority_root(&substrate_home);
     let (remaining_session, remaining) = single_repl_session_authority(&after_exit);
     assert_eq!(remaining_session, session_id);
-    assert_eq!(remaining["lifecycle_posture"]["kind"], "ActiveAttached");
+    assert!(
+        matches!(
+            remaining["lifecycle_posture"]["kind"].as_str(),
+            Some("ParkedResumable" | "AwaitingAttention")
+        ),
+        "unexpected retained exit posture {:?}\n{output}",
+        remaining["lifecycle_posture"]
+    );
     assert_eq!(
         read_c3_terminal_retained_member(&substrate_home, &session_id),
         first,
@@ -4042,6 +4097,424 @@ fn assert_installed_repl_terminal_retained_continuation(
         after_exit.get("stop_transaction_map").is_none(),
         "exit must not initiate Host Stop while a worker remains retained"
     );
+    let original = fs::read(&attempts).unwrap();
+    reattach_retained_host(&project, &home, &substrate_home, &session_id, &host_id);
+    assert_eq!(
+        fs::read(&attempts).unwrap(),
+        original,
+        "control-only Attach replayed work"
+    );
+    assert_eq!(
+        read_c3_terminal_retained_member(&substrate_home, &session_id),
+        first
+    );
+    assert_c3_terminal_retained_receipt(
+        &substrate_home,
+        &host_id,
+        participant,
+        continue_id,
+        continuation,
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn repl_agent_command(project: &Path, home: &Path, substrate_home: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new(binary_path());
+    command
+        .arg("--install-prefix")
+        .arg(substrate_home)
+        .args(["--uncaged", "--shim-skip", "agent"])
+        .current_dir(project)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("SUBSTRATE_HOME", substrate_home)
+        .env(
+            "SUBSTRATE_WORLD_DEPS_GUEST_BIN_DIR",
+            substrate_home.join("world-deps-bin"),
+        )
+        .env("SUBSTRATE_MANAGER_MANIFEST", manager_manifest_path())
+        .env("SUBSTRATE_WORLD_SOCKET", "/run/substrate.sock")
+        .env("SHIM_TRACE_LOG", substrate_home.join("trace.jsonl"));
+    command
+}
+
+#[cfg(target_os = "linux")]
+fn reattach_retained_host(
+    project: &Path,
+    home: &Path,
+    substrate_home: &Path,
+    session: &str,
+    original: &str,
+) {
+    use std::process::Stdio;
+    let spawn = || {
+        repl_agent_command(project, home, substrate_home)
+            .args(["reattach", "--session", session, "--json"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let requests = [spawn(), spawn()];
+    let results = requests.map(|child| child.wait_with_output().unwrap());
+    let root = read_repl_authority_root(substrate_home);
+    let (_, current) = single_repl_session_authority(&root);
+    assert_eq!(
+        current["lifecycle_posture"]["kind"], "ActiveAttached",
+        "{results:?}"
+    );
+    let owner = &current["active_authoritative_participant_id"];
+    assert_ne!(owner, original);
+    let intents = root["successor_transition_intent_map"].as_object().unwrap();
+    assert_eq!(intents.len(), 1);
+    let applied = intents.values().next().unwrap();
+    assert_eq!(applied["target_authoritative_participant_id"], *owner);
+    assert_eq!(applied["source_authoritative_participant_id"], original);
+    assert_eq!(
+        applied["state"]["value"]["startup_ownership"]["kind"],
+        "Accepted"
+    );
+    assert_eq!(applied["input_handoff"]["kind"], "NotApplicable");
+    assert!(applied["transition_input_ref"].is_null());
+    assert!(
+        results.iter().any(|out| out.status.success()),
+        "{results:?}"
+    );
+    for out in results.iter().filter(|out| out.status.success()) {
+        let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(result["participant_id"], *owner);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn repl_exit_recovers_retained_codex_worker() {
+    assert_repl_codex_worker_handoff(true, false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn repl_exit_recovers_stop_denied_codex_worker() {
+    assert_repl_codex_worker_handoff(false, false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn repl_exit_recovers_active_codex_worker() {
+    assert_repl_codex_worker_handoff(true, true);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn repl_exit_recovers_active_stop_denied_codex_worker() {
+    assert_repl_codex_worker_handoff(false, true);
+}
+
+#[cfg(target_os = "linux")]
+fn assert_repl_codex_worker_handoff(allow_stop: bool, active: bool) {
+    use std::os::unix::fs::MetadataExt;
+    const HOST: &str = "cli:codex-host";
+    const MEMBER: &str = "cli:codex-world";
+    let temp = repl_fixture_dir("substrate-repl-worker-handoff-");
+    let home = temp.path().join("home");
+    let prefix = home.join(".substrate");
+    let project = temp.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir_all(&prefix).unwrap();
+    fs::write(prefix.join("trace.jsonl"), "").unwrap();
+    write_profile(&project);
+    let attempts = project.join("worker-attempts");
+    let release = project.join("release");
+    let member = write_c3_terminal_retained_native_member(
+        temp.path(),
+        &attempts,
+        "handoff-worker",
+        "HANDOFF_WORKER_REPLY",
+    );
+    if active {
+        let script=fs::read_to_string(&member).unwrap().replace("case \"$mode:$prompt:$matched_session\" in",
+            &format!("while [ ! -f '{}' ]; do sleep 0.05; done\ncase \"$mode:$prompt:$matched_session\" in",release.display()));
+        fs::write(&member, script).unwrap();
+    }
+    let (host, count) = write_fake_codex_script_with_prompt_memory_and_clean_park(temp.path());
+    let script = fs::read_to_string(&host).unwrap().replacen(
+        "#!/bin/sh\n",
+        r#"#!/bin/sh
+printf '%s\n' "$SUBSTRATE_AGENT_TOOLBOX_ENDPOINT" > "${0%/*}/fake-claude-toolbox-endpoint"
+"#,
+        1,
+    );
+    fs::write(&host, script).unwrap();
+    write_codex_host_and_world_member_runtime_world_config(&prefix, &host, &member, "auto_restart");
+    let mut config = fs::OpenOptions::new()
+        .append(true)
+        .open(prefix.join("config.yaml"))
+        .unwrap();
+    writeln!(
+        config,
+        "  toolbox:\n    enabled: true\n    bind:\n      transport: uds"
+    )
+    .unwrap();
+    if allow_stop {
+        update_fixture_policy(&prefix, |policy| {
+            policy["agents"]["world_dispatch"]["allowed_actions"]
+                .as_sequence_mut()
+                .unwrap()
+                .push("stop_world_worker".into())
+        });
+    }
+    admit_native_host_fixture(&prefix, &[HOST, MEMBER]);
+    let mut repl = PtyRepl::spawn(
+        &project,
+        &home,
+        &prefix,
+        Path::new("/run/substrate.sock"),
+        &[],
+        &["--world"],
+    );
+    repl.wait_for_output("Substrate v", Duration::from_secs(20))
+        .unwrap();
+    repl.wait_for_prompt(Duration::from_secs(5)).unwrap();
+    let prompt_count = repl.output_string().matches("substrate> ").count();
+    repl.send_line("printf 'HANDOFF_WORLD='; /bin/cat /proc/self/cgroup");
+    repl.wait_for_output("HANDOFF_WORLD=0::/substrate/", Duration::from_secs(15))
+        .unwrap();
+    wait_for_c3_terminal_member_prompt(&repl, prompt_count);
+    launch_host_runtime_via_targeted_turn(&mut repl, HOST);
+    let session = load_single_orchestration_session_id(&prefix);
+    let (original, world, generation) = repl_world_bound_host_caller(&prefix, &session, HOST);
+    let cgroup = Path::new("/sys/fs/cgroup/substrate").join(&world);
+    let inode = fs::metadata(&cgroup).unwrap().ino();
+    let old = toolbox_transport_path_for_home(&prefix, &session);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while read_repl_authority_root(&prefix)["attached_repl_turns"]
+        .get(&session)
+        .is_none()
+    {
+        assert!(Instant::now() < deadline, "{}", repl.output_string());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    repl.send_line(&format!("::{MEMBER} first"));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !attempts.exists() {
+        assert!(Instant::now() < deadline, "{}", repl.output_string());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if !active {
+        repl.wait_for_output(
+            "world-scoped member session is ready via retained attached control ownership",
+            Duration::from_secs(120),
+        )
+        .unwrap();
+        let refused = repl_agent_command(&project, &home, &prefix)
+            .args(["reattach", "--session", &session, "--json"])
+            .output()
+            .unwrap();
+        assert!(!refused.status.success(), "{refused:?}");
+        let root = read_repl_authority_root(&prefix);
+        assert_eq!(
+            single_repl_session_authority(&root).1["active_authoritative_participant_id"],
+            original
+        );
+        assert!(old.exists());
+    }
+    repl.send_line("exit");
+    if active {
+        // The command can be queued behind accepted native work. Its input
+        // must neither cancel that attempt nor submit the same prompt again.
+        std::thread::sleep(Duration::from_millis(350));
+        assert_eq!(fs::read_to_string(&attempts).unwrap().lines().count(), 1);
+        fs::write(&release, "ready").unwrap();
+    }
+    let (code, output) = repl.shutdown_graceful(Duration::from_secs(60));
+    assert_eq!(code, 0, "{output}");
+    let parked = read_repl_authority_root(&prefix);
+    assert_eq!(
+        single_repl_session_authority(&parked).1["lifecycle_posture"]["kind"],
+        "ParkedResumable",
+        "{output}"
+    );
+    assert!(parked.get("stop_transaction_map").is_none());
+    assert!(!old.exists());
+    let retained = read_c3_terminal_retained_member(&prefix, &session);
+    let worker = &retained["registration"]["retained_participant_id"];
+    if !active && allow_stop {
+        // Lose the client's reply after ownership is accepted. The retry
+        // must join the one existing helper without a provider submission.
+        let (reader, writer) = UnixStream::pair().unwrap();
+        drop(reader);
+        let lost = repl_agent_command(&project, &home, &prefix)
+            .args(["reattach", "--session", &session, "--json"])
+            .stdout(std::process::Stdio::from(std::os::fd::OwnedFd::from(
+                writer,
+            )))
+            .output()
+            .unwrap();
+        assert!(!lost.status.success(), "{lost:?}");
+        let root = read_repl_authority_root(&prefix);
+        let (_, owner) = single_repl_session_authority(&root);
+        assert_eq!(
+            owner["lifecycle_posture"]["kind"], "ActiveAttached",
+            "{lost:?}"
+        );
+        assert_ne!(owner["active_authoritative_participant_id"], original);
+    }
+    reattach_retained_host(&project, &home, &prefix, &session, &original);
+    assert!(!old.exists());
+    assert_eq!(read_invocation_count(&count), 1);
+    assert_eq!(
+        read_c3_terminal_retained_member(&prefix, &session),
+        retained
+    );
+    assert_eq!(fs::metadata(&cgroup).unwrap().ino(), inode);
+    let original_attempts = fs::read_to_string(&attempts).unwrap();
+    assert_eq!(original_attempts.lines().count(), 1);
+    let command = || repl_agent_command(&project, &home, &prefix);
+    let turn = command()
+        .args([
+            "turn",
+            "--session",
+            &session,
+            "--backend",
+            MEMBER,
+            "--prompt",
+            "second",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(turn.status.success(), "{turn:?}");
+    let continued = fs::read_to_string(&attempts).unwrap();
+    assert_eq!(
+        continued,
+        format!(
+            "{original_attempts}resume\tsecond\t0::/substrate/{world}\t{}\n",
+            original_attempts
+                .trim_end()
+                .split('\t')
+                .next_back()
+                .unwrap()
+        )
+    );
+    let sockets = fs::read_dir(old.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|v| v == "sock"))
+        .collect::<Vec<_>>();
+    assert_eq!(sockets.len(), 1, "{sockets:?}");
+    let worker_stop = |request_id: &str| {
+        send_internal_toolbox_world_dispatch_request(
+            &sockets[0],
+            &serde_json::json!({
+                "request_id":request_id,"action":"stop_world_worker",
+                "target_participant_id":worker,"payload":{"payload_kind":"worker_stop"}
+            }),
+        )
+    };
+    let host_stop = || {
+        command()
+            .args(["stop", "--session", &session, "--json"])
+            .output()
+            .unwrap()
+    };
+    // A current restriction must be honored even when launch granted Stop.
+    let policy_path = prefix.join("policy.yaml");
+    let original_policy = fs::read(&policy_path).unwrap();
+    if allow_stop {
+        update_fixture_policy(&prefix, |policy| {
+            policy["agents"]["world_dispatch"]["allowed_actions"]
+                .as_sequence_mut()
+                .unwrap()
+                .retain(|action| action.as_str() != Some("stop_world_worker"));
+        });
+    }
+    let before = read_repl_authority_root(&prefix);
+    let (_, owner) = single_repl_session_authority(&before);
+    let registry_path = prefix.join("authority-v1/retained-worker-admission-v1/registry-v1.json");
+    let denied = worker_stop("req_handoff_denied_worker");
+    assert_eq!(denied["ok"], false, "{denied:#?}");
+    assert!(
+        read_c3_terminal_retained_json(&registry_path)["ordinary_stops_v1"]["body"]
+            ["records_by_session"][&session]
+            .is_null(),
+        "refusal must not admit a Stop"
+    );
+    let refused = host_stop();
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("retained_workers_pending"),
+        "{refused:?}"
+    );
+    let preserved = read_repl_authority_root(&prefix);
+    let (_, current) = single_repl_session_authority(&preserved);
+    assert_eq!(current["lifecycle_posture"]["kind"], "ActiveAttached");
+    assert_eq!(
+        current["active_authoritative_participant_id"],
+        owner["active_authoritative_participant_id"]
+    );
+    assert!(preserved.get("stop_transaction_map").is_none());
+    assert_eq!(fs::metadata(&cgroup).unwrap().ino(), inode);
+
+    if allow_stop {
+        fs::write(policy_path, original_policy).unwrap();
+    } else {
+        // Only the policy author can permit this new lifecycle request.
+        // The same worker registration and execution caps must survive.
+        update_fixture_policy(&prefix, |policy| {
+            policy["agents"]["world_dispatch"]["allowed_actions"]
+                .as_sequence_mut()
+                .unwrap()
+                .push("stop_world_worker".into())
+        });
+    }
+    assert_eq!(
+        read_c3_terminal_retained_member(&prefix, &session)["registration"],
+        retained["registration"]
+    );
+    let stop = worker_stop("req_handoff_stop_worker");
+    assert_eq!(stop["ok"], true, "{stop:#?}");
+    assert_eq!(stop["outcome"]["world_id"], world);
+    assert_eq!(stop["outcome"]["world_generation"], generation);
+    let registry = read_c3_terminal_retained_json(&registry_path);
+    let records = registry["ordinary_stops_v1"]["body"]["records_by_session"][&session]
+        .as_object()
+        .unwrap();
+    assert_eq!(records.len(), 1);
+    let record = &records[worker.as_str().unwrap()];
+    let request: transport_api_types::OrdinaryRetainedWorkerStopRequestV1 =
+        serde_json::from_value(record["request"].clone()).unwrap();
+    request.validate().unwrap();
+    let original: transport_api_types::RetainedBootstrapCompletionV1 =
+        serde_json::from_value(retained["completion"]["completion"].clone()).unwrap();
+    original.validate().unwrap();
+    assert_eq!(
+        request.worker_cap_ref,
+        original.observation().activation.immutable_worker_cap_ref
+    );
+    assert_eq!(
+        request.registration_id,
+        retained["registration"]["registration_id"]
+    );
+    assert_eq!(
+        request.caller_participant_id,
+        current["active_authoritative_participant_id"]
+    );
+    assert!(!record["acknowledgment"].is_null());
+    assert!(!record["completed_at"].is_null());
+    let stopped = host_stop();
+    assert!(stopped.status.success(), "{stopped:?}");
+    let final_root = read_repl_authority_root(&prefix);
+    let (_, final_authority) = single_repl_session_authority(&final_root);
+    assert_eq!(final_authority["lifecycle_posture"]["kind"], "Terminal");
+    assert!(!cgroup.exists(), "the original World was not retired");
+    assert!(host_stop().status.success(), "retirement must be retryable");
+    assert_eq!(fs::read_to_string(&attempts).unwrap(), continued);
+    assert_eq!(read_invocation_count(&count), 1);
 }
 
 #[cfg(target_os = "linux")]

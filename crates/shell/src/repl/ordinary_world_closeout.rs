@@ -74,7 +74,7 @@ pub(super) async fn join_world_controller_observers_after_local_closeout(
     Ok(())
 }
 
-async fn finish_world_controller_member_observer(
+pub(super) async fn finish_world_controller_member_observer(
     runtime: &mut AsyncReplAgentRuntime,
 ) -> Result<()> {
     let mut failures = Vec::new();
