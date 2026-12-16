@@ -232,6 +232,16 @@ pub(crate) fn handle_agent_command(
             #[cfg(target_os = "linux")]
             install_context,
         )),
+        #[cfg(target_os = "linux")]
+        AgentAction::HostContinuation(args) => {
+            match run_host_continuations(args, cli, install_context) {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("Host continuation deferred: {error:#}");
+                    1
+                }
+            }
+        }
         AgentAction::Turn(args) => render_public_prompt_command_result(run_turn(args, cli)),
         AgentAction::Reattach(args) => match run_reattach(args, cli) {
             Ok(()) => 0,
@@ -687,54 +697,14 @@ fn run_world_completion_inbox(
         control::{
             recover_ordinary_public_selection, revalidate_ordinary_public_source_permission,
         },
-        dispatch_contract::{
-            WorkerInspectPayloadV1, WorldDispatchActionV1, WorldDispatchModeV1,
-            WorldDispatchPayloadV1, WorldDispatchRequestV1,
-        },
         obligation_ledger::completion::read_inbox,
-        state_store::AcceptedWorldWorkIdentityV1,
     };
     let selected = recover_ordinary_public_selection(install_context, &args.session)?;
     revalidate_ordinary_public_source_permission(&selected)?;
     let store = AgentRuntimeStateStore::new()?;
     let rows = read_inbox(&store, &selected, |receipt, caller| {
-        let (mode, task, worker) = match &receipt.work_identity {
-            AcceptedWorldWorkIdentityV1::EphemeralTask { task_run_id } => (
-                WorldDispatchModeV1::Ephemeral,
-                Some(task_run_id.clone()),
-                None,
-            ),
-            AcceptedWorldWorkIdentityV1::RetainedTurn {
-                target_participant_id,
-                ..
-            } => (
-                WorldDispatchModeV1::Retained,
-                None,
-                Some(target_participant_id.clone()),
-            ),
-        };
-        let request = WorldDispatchRequestV1 {
-            request_id: Some("world-completion-inbox".into()),
-            idempotency_key: Some("world-completion-inbox".into()),
-            orchestration_session_id: Some(receipt.orchestration_session_id.clone()),
-            caller_participant_id: Some(caller.into()),
-            action: WorldDispatchActionV1::InspectWorldWorker,
-            mode,
-            target_backend_id: Some(receipt.target_backend_id.clone()),
-            task_run_id: task,
-            target_participant_id: worker,
-            world_id: Some(receipt.world_id.clone()),
-            world_generation: Some(receipt.world_generation),
-            dispatch_policy_narrowing: None,
-            payload: WorldDispatchPayloadV1::WorkerInspect(WorkerInspectPayloadV1::default()),
-        }
-        .validate()?;
-        let policy = crate::execution::policy_model::resolve_effective_policy_for_bootstrap_home(
-            Path::new(selected.workspace_root()),
-            &selected.held_authority().bootstrap_home(),
-        )?;
-        crate::execution::orchestrator_world_dispatch::enforce_world_dispatch_read_or_effect_policy(
-            &request, &policy,
+        crate::execution::agent_runtime::obligation_ledger::completion::authorize_inspection(
+            &selected, receipt, caller,
         )
     })?;
     revalidate_ordinary_public_source_permission(&selected)?;
@@ -1843,7 +1813,87 @@ pub(crate) fn verify_public_world_turn_completion(
     })
 }
 
+#[cfg(target_os = "linux")]
+fn run_host_continuations(
+    args: &AgentSessionControlArgs,
+    cli: &Cli,
+    carrier: &InstallBootstrapContextCarrierV1,
+) -> Result<()> {
+    use crate::execution::agent_runtime::{
+        control::recover_ordinary_public_selection, host_continuation::Queue,
+    };
+    let session = &args.session;
+    let original = recover_ordinary_public_selection(carrier, session)?;
+    let queue = Queue::for_selection(&original)?;
+    let Some(_watch) = queue.recover_pending()? else {
+        return Ok(());
+    };
+    // A watchdog owns no provider access. Only a fresh, permitted and
+    // serialized turn can reach the existing public Resume/Attach path.
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(1800);
+    while queue.is_pending() && std::time::Instant::now() < end {
+        let (selection, current) = original.refresh_original_selection_with_current()?;
+        let root = selection.held_authority().read_a12b_root()?;
+        let world = current
+            .authority
+            .world_binding
+            .as_ref()
+            .context("continuation World absent")?;
+        let ready = match current.authority.lifecycle_posture {
+            HostSessionPostureV1::Terminal | HostSessionPostureV1::Invalid => return Ok(()),
+            HostSessionPostureV1::ActiveAttached => {
+                if root.is_retained_repl_session(session)
+                    && !root.has_settled_repl_handoff(session, world)
+                {
+                    // The interactive owner services its own queue.
+                    return Ok(());
+                }
+                root.successor_transition_intent_map.values().any(|i| {
+                    i.orchestration_session_id == *session
+                        && i.target_authoritative_participant_id == current.caller.participant_id
+                        && i.mode == HostSessionTransitionModeV1::Attach
+                })
+            }
+            _ => true,
+        };
+        if ready {
+            let selection = std::sync::Arc::new(selection);
+            if let Some(turn) = queue.prepare_turn(&selection)? {
+                let input = AgentTurnArgs {
+                    session: session.clone(),
+                    backend: selection.current_backend_id().into(),
+                    prompt_source: crate::execution::cli::PublicPromptArgs {
+                        prompt: Some(turn.prompt.clone()),
+                        prompt_file: None,
+                    },
+                    json: true,
+                };
+                run_coordinated_turn(&input, cli, Some(&turn))?;
+                turn.finish_turn()?;
+                continue;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(120));
+    }
+    Ok(())
+}
+
 fn run_turn(args: &AgentTurnArgs, cli: &Cli) -> Result<()> {
+    run_coordinated_turn(
+        args,
+        cli,
+        #[cfg(target_os = "linux")]
+        None,
+    )
+}
+
+fn run_coordinated_turn(
+    args: &AgentTurnArgs,
+    cli: &Cli,
+    #[cfg(target_os = "linux")] automatic: Option<
+        &crate::execution::agent_runtime::host_continuation::Turn,
+    >,
+) -> Result<()> {
     let prompt = load_public_prompt_source(&PublicPromptInput {
         prompt: args.prompt_source.prompt.clone(),
         prompt_file: args.prompt_source.prompt_file.clone(),
@@ -1868,6 +1918,26 @@ fn run_turn(args: &AgentTurnArgs, cli: &Cli) -> Result<()> {
         let native = ordinary_source.native_selection();
         native.placement == AgentSelectionPlacementV1::Host && native.backend_id == args.backend
     };
+    #[cfg(target_os = "linux")]
+    let manual = if explicit_ordinary_host && automatic.is_none() {
+        let q = crate::execution::agent_runtime::host_continuation::Queue::for_selection(
+            &ordinary_source,
+        )?;
+        Some((q.manual_host_turn()?, q))
+    } else {
+        None
+    };
+    #[cfg(target_os = "linux")]
+    let complete_manual = || -> Result<()> {
+        if let Some((_, q)) = &manual {
+            q.remember_manual_turn()?;
+        }
+        Ok(())
+    };
+    #[cfg(target_os = "linux")]
+    if let Some(turn) = automatic {
+        turn.permit_submission(&ordinary_source)?;
+    }
     #[cfg(target_os = "linux")]
     let mut public_successor_guard = {
         if !explicit_ordinary_host
@@ -2029,6 +2099,9 @@ fn run_turn(args: &AgentTurnArgs, cli: &Cli) -> Result<()> {
                     }
                 }
                 if resume_required {
+                    if let Some(turn) = automatic {
+                        turn.permit_submission(&ordinary_source)?;
+                    }
                     mark_public_successor_request_in_flight(&mut public_successor_guard)
                         .map_err(runtime_start_error)?;
                     let mut launch = build_ordinary_public_resumed_turn_launch_plan(
@@ -2050,6 +2123,7 @@ fn run_turn(args: &AgentTurnArgs, cli: &Cli) -> Result<()> {
                             .map_err(runtime_start_error)?;
                         acknowledge_public_successor_request(&public_successor_guard)
                             .map_err(runtime_start_error)?;
+                        complete_manual()?;
                         return Ok(());
                     }
                     let startup_listener = register_durable_start_startup_prompt_listener(
@@ -2090,6 +2164,7 @@ fn run_turn(args: &AgentTurnArgs, cli: &Cli) -> Result<()> {
                         .map_err(runtime_start_error)?;
                     acknowledge_public_successor_request(&public_successor_guard)
                         .map_err(runtime_start_error)?;
+                    complete_manual()?;
                     return Ok(());
                 }
                 match current.authority.lifecycle_posture {
@@ -2128,6 +2203,9 @@ fn run_turn(args: &AgentTurnArgs, cli: &Cli) -> Result<()> {
 
     #[cfg(target_os = "linux")]
     if let Some((_participant_id, backend_id)) = hsa_active_identity.as_ref() {
+        if let Some(turn) = automatic {
+            turn.permit_submission(&ordinary_source)?;
+        }
         run_public_prompt_command(
             PublicPromptCommandRequest {
                 action: PublicPromptAction::Turn,
@@ -2142,6 +2220,7 @@ fn run_turn(args: &AgentTurnArgs, cli: &Cli) -> Result<()> {
         .map_err(normalize_public_prompt_error)?;
         acknowledge_public_successor_request(&public_successor_guard)
             .map_err(runtime_start_error)?;
+        complete_manual()?;
         return Ok(());
     }
 

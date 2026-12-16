@@ -21,6 +21,9 @@ pub(crate) struct WorldCompletionInboxRowV1 {
 #[derive(Serialize)]
 #[serde(untagged)]
 enum InboxEventV1 {
+    Attention {
+        worker_event: RuntimeEventIdentityV1,
+    },
     Completion {
         terminal_event: RuntimeEventIdentityV1,
         exit_code: i32,
@@ -147,6 +150,14 @@ pub(crate) fn require_reviewed_fork_source(
 fn is_world_inbox_row(row: &OrchestrationObligationRecord) -> bool {
     row.ingress_source_kind.as_deref() == Some(SOURCE)
         || (row.ingress_source_kind.as_deref() == Some(WORKER_SOURCE)
+            && row.attention_required
+            && matches!(
+                row.kind,
+                OrchestrationObligationKind::FollowUpRequired
+                    | OrchestrationObligationKind::ApprovalRequired
+                    | OrchestrationObligationKind::Blocked
+            ))
+        || (row.ingress_source_kind.as_deref() == Some(WORKER_SOURCE)
             && matches!(
                 row.kind,
                 OrchestrationObligationKind::ForkRequest
@@ -211,6 +222,20 @@ fn checked_inbox_event(
         obligation.matches_c1_materialization_projection(&expected),
         "World inbox worker message differs from its checked obligation"
     );
+    if matches!(
+        obligation.kind,
+        OrchestrationObligationKind::FollowUpRequired
+            | OrchestrationObligationKind::ApprovalRequired
+            | OrchestrationObligationKind::Blocked
+    ) {
+        anyhow::ensure!(
+            expected.attention_required && obligation.attention_required,
+            "worker message is not checked attention"
+        );
+        return Ok(InboxEventV1::Attention {
+            worker_event: identity,
+        });
+    }
     let worker = event.worker_event.context("inbox worker intent absent")?;
     let fork_intent = serde_json::from_value(
         worker
@@ -418,4 +443,166 @@ pub(super) fn project(
     record.payload = Some(data);
     record.validate()?;
     Ok(Some(record))
+}
+
+pub(crate) fn authorize_inspection(
+    selected: &crate::AuthenticatedOrdinarySelectionV1,
+    receipt: &WorldWorkAcceptanceRecordV1,
+    caller: &str,
+) -> Result<()> {
+    use crate::execution::agent_runtime::dispatch_contract::{
+        WorkerInspectPayloadV1, WorldDispatchActionV1, WorldDispatchModeV1, WorldDispatchPayloadV1,
+        WorldDispatchRequestV1,
+    };
+    let (mode, task, worker) = match &receipt.work_identity {
+        AcceptedWorldWorkIdentityV1::EphemeralTask { task_run_id } => (
+            WorldDispatchModeV1::Ephemeral,
+            Some(task_run_id.clone()),
+            None,
+        ),
+        AcceptedWorldWorkIdentityV1::RetainedTurn {
+            target_participant_id,
+            ..
+        } => (
+            WorldDispatchModeV1::Retained,
+            None,
+            Some(target_participant_id.clone()),
+        ),
+    };
+    let request = WorldDispatchRequestV1 {
+        request_id: Some("world-completion-inbox".into()),
+        idempotency_key: Some("world-completion-inbox".into()),
+        orchestration_session_id: Some(receipt.orchestration_session_id.clone()),
+        caller_participant_id: Some(caller.into()),
+        action: WorldDispatchActionV1::InspectWorldWorker,
+        mode,
+        target_backend_id: Some(receipt.target_backend_id.clone()),
+        task_run_id: task,
+        target_participant_id: worker,
+        world_id: Some(receipt.world_id.clone()),
+        world_generation: Some(receipt.world_generation),
+        dispatch_policy_narrowing: None,
+        payload: WorldDispatchPayloadV1::WorkerInspect(WorkerInspectPayloadV1::default()),
+    }
+    .validate()?;
+    let policy = crate::execution::policy_model::resolve_effective_policy_for_bootstrap_home(
+        std::path::Path::new(selected.workspace_root()),
+        &selected.held_authority().bootstrap_home(),
+    )?;
+    crate::execution::orchestrator_world_dispatch::enforce_world_dispatch_read_or_effect_policy(
+        &request, &policy,
+    )
+}
+
+/// Read-only scheduling cut. No choice, message, or unaccepted proposal
+/// substitutes for a receipt and its authenticated supervisor observation.
+pub(in crate::execution::agent_runtime) fn inspect_continuation_snapshot(
+    selection: &crate::AuthenticatedOrdinarySelectionV1,
+    assignments: &std::collections::BTreeMap<String, super::super::host_continuation::Binding>,
+) -> Result<super::super::host_continuation::Snapshot> {
+    use super::super::{
+        host_continuation::{Ready, Snapshot},
+        state_store::authenticate_ordinary_world_work_session_cut_v1,
+        world_work_execution_supervisor::decode_ordinary_accepted_observation,
+    };
+    let session = selection.original_session_id();
+    let store = AgentRuntimeStateStore::new()?;
+    let obligations = store.list_obligations(session)?;
+    selection.with_ordinary_inspection_sources_v1(|context, facts| {
+        let current = &facts.current;
+        let world = current.authority.world_binding.as_ref()
+            .context("missing continuation World")?;
+        use transport_api_types::AgentSelectionPlacementV1::{Host, World};
+        anyhow::ensure!(
+            context.orchestration_session_id == session
+                && selection.original_world_binding() == Some((&world.world_id, world.world_generation))
+                && context.selections.native.placement == Host
+                && context.selections.requested.placement == World
+                && current.caller.descriptor.backend_id == context.selections.native.backend_id,
+            "continuation Host or World changed"
+        );
+        facts.with_accepted_control_sources(|snapshot, supervisor, verify| -> Result<_> {
+            let accepted = authenticate_ordinary_world_work_session_cut_v1(snapshot, session, world)?;
+            let mut result = Snapshot::default();
+            for receipt in accepted.acceptances() {
+                let id = &receipt.acceptance_record_id;
+                let Some(binding) = assignments.get(id) else {
+                    continue;
+                };
+                anyhow::ensure!(
+                    binding.request == receipt.request_id
+                        && binding.caller == receipt.caller_participant_id
+                        && current
+                            .authority
+                            .authoritative_participant_lineage
+                            .contains(&binding.caller)
+                        && receipt.caller_backend_id == current.caller.descriptor.backend_id
+                        && receipt.target_backend_id == context.selections.requested.backend_id,
+                    "continuation receipt changed"
+                );
+                let observation = decode_ordinary_accepted_observation(snapshot, supervisor, receipt)?;
+                if observation.interruption.is_some() {
+                    continue;
+                }
+                let mut terminal = false;
+                for row in &obligations {
+                    let Some(source) = row
+                        .source_journal_event
+                        .as_ref()
+                        .filter(|s| s.acceptance_record_id == *id)
+                    else {
+                        continue;
+                    };
+                    let urgent = matches!(
+                        row.kind,
+                        OrchestrationObligationKind::FollowUpRequired
+                            | OrchestrationObligationKind::ApprovalRequired
+                            | OrchestrationObligationKind::Blocked
+                    );
+                    if !urgent && row.ingress_source_kind.as_deref() != Some(SOURCE) {
+                        continue;
+                    }
+                    let detail = checked_inbox_event(row, receipt, &observation, source)?;
+                    let exit = match &detail {
+                        InboxEventV1::Completion { exit_code, .. } => {
+                            terminal = true;
+                            Some(*exit_code)
+                        }
+                        InboxEventV1::Attention { .. } => None,
+                        _ => continue,
+                    };
+                    if row.state != OrchestrationObligationState::Pending
+                        || row.review_state != OrchestrationObligationReviewState::Unread
+                        || !binding.grant.trigger.accepts(exit, urgent)
+                    {
+                        continue;
+                    }
+                    authorize_inspection(selection, receipt, &current.caller.participant_id)?;
+                    let answer = if urgent {
+                        None
+                    } else {
+                        observation.completed_answer()?
+                    };
+                    let data = serde_json::json!({
+                        "obligation_id":row.obligation_id,"acceptance_record_id":id,
+                        "work":receipt.work_identity,"world_id":receipt.world_id,"world_generation":receipt.world_generation,
+                        "kind":row.kind,"event":detail,"answer":answer,
+                        "attention":if urgent{row.payload.as_ref()}else{None}
+                    });
+                    result.ready.push(Ready {
+                        id: row.obligation_id.clone(),
+                        receipt: id.clone(),
+                        at: row.created_at.timestamp_millis(),
+                        urgent,
+                        data,
+                    });
+                }
+                if !terminal {
+                    result.pending.insert(id.clone());
+                }
+            }
+            verify().map_err(|e| anyhow::anyhow!("continuation sources changed: {e:?}"))?;
+            Ok(result)
+        })?
+    })
 }

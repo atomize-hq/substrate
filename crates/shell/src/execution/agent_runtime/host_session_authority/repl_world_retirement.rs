@@ -179,7 +179,7 @@ impl AuthenticatedOrdinarySelectionV1 {
                 "World retirement differs from the exact stopped World"
             );
             facts.with_retained_sources(|snapshot, admission, keys, supervisor| -> Result<bool> {
-                let VersionedStateRoot::V3(root) = VersionedStateRoot::decode(snapshot.hsa_state_root_bytes())? else {
+                let VersionedStateRoot::V3(root) = facts.source.captured_root() else {
                     anyhow::bail!("World retirement requires the exact V3 authority");
                 };
                 let handoff = root.has_settled_repl_handoff(session, &world);
@@ -190,7 +190,7 @@ impl AuthenticatedOrdinarySelectionV1 {
                             facts.original_start.caller.kind == HostSessionTransitionCallerKindV1::Repl
                                 && facts.original_start.target_authoritative_participant_id == current.caller.participant_id
                                 && current.current_policy.canonical_policy_snapshot_sha256 == policy_hash
-                                && pinned_producer_nonce(&root, session, &world) == Some(nonce_hash.as_str()),
+                                && pinned_producer_nonce(root, session, &world) == Some(nonce_hash.as_str()),
                             "World retirement differs from original live REPL producer"
                         );
                     }
@@ -211,6 +211,31 @@ impl AuthenticatedOrdinarySelectionV1 {
                     stop.orchestration_session_id == session
                 });
                 let stop = stops.next().context("World retirement requires an exact completed Stop")?;
+                // A completed one-turn successor has already relinquished
+                // native ownership. Only a matching settled edge can stand
+                // in for delivery to a live attached owner.
+                use super::store_schema::{HostSessionTransitionIntentStateV3,HostSessionPostTurnApplicationV2};
+                let settled_resume=handoff && root.successor_transition_intent_map.values().any(|intent|{
+                    intent.orchestration_session_id==session
+                        && intent.world_binding.as_ref()==Some(&world)
+                        && intent.target_authoritative_participant_id==stop.authoritative_participant_id
+                        && intent.mode==super::schema::HostSessionTransitionModeV1::ResumeOneTurn
+                        && matches!(&intent.state,HostSessionTransitionIntentStateV3::Applied{post_turn,..}
+                            if matches!(post_turn.as_ref(),HostSessionPostTurnApplicationV2::Applied{
+                                authority_revision_after,resulting_posture,completion_ref,..
+                            } if completion_ref.schema_version==4 && *authority_revision_after==stop.authority_before.authority_revision
+                            && *resulting_posture==stop.authority_before.lifecycle_posture))
+                });
+                // The current store can archive a completed transition and
+                // expose its signed dependency claim instead of the full row.
+                let settled_resume=settled_resume || (handoff && root.current_v31.claims.get(session).is_some_and(|claim|{
+                    claim.actor==stop.authoritative_participant_id && claim.world.as_ref()==Some(&world)
+                        && claim.endpoints.contains(stop.authority_before.as_ref())
+                        && claim.producer.post_turn_application.as_ref().is_some_and(|post|{
+                            post.completion_ref.schema_version==4 && post.authority_revision_after==stop.authority_before.authority_revision &&
+                            post.authority_record_commitment==stop.authority_record_commitment_before
+                        })
+                }));
                 ensure!(
                     stops.next().is_none()
                         && stop.authority_before.world_binding.as_ref() == Some(&world)
@@ -223,7 +248,7 @@ impl AuthenticatedOrdinarySelectionV1 {
                         } if *authority_revision_after == current.observation.authority_revision
                             && authority_record_commitment_after == &current.observation.authority_record_commitment
                             && (delivery_acceptance_id.is_some()
-                                || (!handoff && matches!(route, TerminalWorldRoute::Public)
+                                || ((!handoff || settled_resume) && matches!(route, TerminalWorldRoute::Public)
                                     && stop.authority_before.lifecycle_posture != HostSessionPostureV1::ActiveAttached))),
                     "World retirement has no exact native Stop closeout"
                 );

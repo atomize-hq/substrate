@@ -8667,6 +8667,10 @@ async fn launch_ordinary_task_supervision_and_handoff_receipt(
 ) -> Result<ActiveEphemeralTaskReceiptV1> {
     host_task_dispatch_phase("supervision_enter");
     host_task_dispatch_phase("supervision_execute_admitted");
+    let armed = crate::execution::agent_runtime::host_continuation::record_dispatch(
+        &selection,
+        &acceptance_proposal,
+    )?;
     let (receipt_tx, receipt_rx) = oneshot::channel();
     let supervisor_for_failure = execution_supervisor.clone();
     let proposal_for_failure = acceptance_proposal.clone();
@@ -8704,9 +8708,12 @@ async fn launch_ordinary_task_supervision_and_handoff_receipt(
                 );
             }
         }
+        if armed {
+            crate::execution::agent_runtime::host_continuation::wake_on_observation(&selection);
+        }
     });
     observer_owner.retain_issued_world_observer(observation);
-    receipt_rx
+    let result = receipt_rx
         .await
         .map_err(|_| {
             let detail = supervisor_for_failure
@@ -8720,7 +8727,15 @@ async fn launch_ordinary_task_supervision_and_handoff_receipt(
                 .map_or("before durable Start", |_| "after durable Start");
             anyhow::anyhow!("run_world_task supervision ended {detail} before receipt handoff")
         })?
-        .map_err(anyhow::Error::msg)
+        .map_err(anyhow::Error::msg);
+    if armed && result.is_ok() {
+        if let Err(err) =
+            crate::execution::agent_runtime::host_continuation::start_scheduler(&observer_owner)
+        {
+            tracing::warn!("accepted World work preserved, Host scheduling deferred: {err:#}");
+        }
+    }
+    result
 }
 
 #[cfg(target_os = "linux")]
@@ -12071,6 +12086,10 @@ async fn launch_ordinary_retained_turn_supervision_and_handoff_receipt(
             .observer_launched
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
+    let armed = crate::execution::agent_runtime::host_continuation::record_dispatch(
+        &selection,
+        &acceptance_proposal,
+    )?;
     let (receipt_tx, receipt_rx) = oneshot::channel();
     let supervisor_for_failure = execution_supervisor.clone();
     let proposal_for_failure = acceptance_proposal.clone();
@@ -12120,9 +12139,12 @@ async fn launch_ordinary_retained_turn_supervision_and_handoff_receipt(
                 );
             }
         }
+        if armed {
+            crate::execution::agent_runtime::host_continuation::wake_on_observation(&selection);
+        }
     });
     observer_owner.retain_issued_world_observer(observation);
-    receipt_rx.await.map_err(|_| {
+    let result = receipt_rx.await.map_err(|_| {
         let detail = supervisor_for_failure
             .inspect_observation_by_acceptance_id(
                 &proposal_for_failure
@@ -12133,7 +12155,15 @@ async fn launch_ordinary_retained_turn_supervision_and_handoff_receipt(
             .flatten()
             .map_or("before durable Start", |_| "after durable Start");
         anyhow::anyhow!("continue_world_worker supervision ended {detail} before receipt handoff")
-    })?
+    })?;
+    if armed && result.is_ok() {
+        if let Err(err) =
+            crate::execution::agent_runtime::host_continuation::start_scheduler(&observer_owner)
+        {
+            tracing::warn!("accepted World work preserved, Host scheduling deferred: {err:#}");
+        }
+    }
+    result
 }
 
 #[cfg(target_os = "linux")]

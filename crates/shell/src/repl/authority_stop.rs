@@ -48,7 +48,7 @@ pub(super) async fn stop_on_exit(
         .to_owned();
     // The public Stop client drives a blocking wait. Keep the single-threaded
     // REPL executor free to accept delivery and settle the exact native attempt.
-    tokio::task::spawn_blocking(move || {
+    let parked = tokio::task::spawn_blocking(move || {
         let authority = super::reopen_bound_host_session_authority(&bound)
             .map_err(|error| anyhow::anyhow!(error.message))?;
         let session = &manifest.handle.orchestration_session_id;
@@ -72,37 +72,63 @@ pub(super) async fn stop_on_exit(
                 && durable_start_stop_transport_path(session, participant)? == endpoint,
             "exiting REPL no longer owns the attached Host"
         );
-        if !current.authority.retained_worker_refs.is_empty() {
+        let pending = if let Some(s) = selection.as_deref() {
+            crate::execution::agent_runtime::host_continuation::Queue::for_selection(s)?
+                .armed_for_exit(s)?
+        } else {
+            false
+        };
+        if pending || !current.authority.retained_worker_refs.is_empty() {
             let selection = selection.context("retained REPL Host lost its original selection")?;
-            if !crate::execution::agent_runtime::retained_worker_runtime::repl_workers_settled_for_exit(
-                &selection, &current,
-            )? {
-                let (registration, terminal) = owner.inaugural.get()
-                    .context("retained REPL Host has no checked inaugural terminal")?;
-                let run = authority.observe_attached_repl_host_run_v1(
-                    session, participant, &manifest.handle.backend_id,
-                    manifest.internal.latest_run_id.as_deref().context("missing REPL Host run")?,
-                )?;
-                ensure!(run.native_session_id() == registration.internal_uaa_session_id
-                    && terminal.thread_id == registration.internal_uaa_session_id,
-                    "REPL continuation differs from the exiting owner");
-                run.park_for_retained_workers(
-                    &current, &registration.resume_handle_ref,
-                    super::start_turn_evidence_id(registration, terminal),
-                    &terminal.turn_id, &terminal.provider_event_kind, &terminal.raw_event_sha256,
-                )?;
-                super::write_best_effort_stderr_line(&format!(
-                    "substrate: retained work preserved. Resume control with substrate agent reattach --session {session}"
-                ));
-                return Ok(true);
-            }
+            if pending || !crate::execution::agent_runtime::retained_worker_runtime::repl_workers_settled_for_exit(
+                    &selection, &current,
+                )? {
+                    let (registration, terminal) = owner.inaugural.get()
+                        .context("retained REPL Host has no checked inaugural terminal")?;
+                    let run = authority.observe_attached_repl_host_run_v1(
+                        session, participant, &manifest.handle.backend_id,
+                        manifest.internal.latest_run_id.as_deref().context("missing REPL Host run")?,
+                    )?;
+                    ensure!(run.native_session_id() == registration.internal_uaa_session_id
+                        && terminal.thread_id == registration.internal_uaa_session_id,
+                        "REPL continuation differs from the exiting owner");
+                    run.park_for_retained_workers(
+                        &current, &selection, pending, &registration.resume_handle_ref,
+                        super::start_turn_evidence_id(registration, terminal),
+                        &terminal.turn_id, &terminal.provider_event_kind, &terminal.raw_event_sha256,
+                    )?;
+                    super::write_best_effort_stderr_line(&format!(
+                        "substrate: retained work preserved. Resume control with substrate agent reattach --session {session}"
+                    ));
+                    return Ok(true);
+                }
         }
         if !handoff_only {
             crate::execution::stop_hsa_session(&authority, &current)?;
         }
         Ok(false)
     })
-    .await?
+    .await??;
+    if parked {
+        if let Some(selection) = context.and_then(|ctx| ctx.ordinary_selection.as_ref()) {
+            let queue = crate::execution::agent_runtime::host_continuation::Queue::for_selection(
+                selection,
+            )?;
+            if queue.is_pending() {
+                // The parked owner has closed ingress. Start scheduling before
+                // draining streams, so a slow peer cannot hold an urgent message
+                // or extend a routine batching deadline. Retain local custody of
+                // every observer through its own terminal or interruption.
+                use crate::execution::agent_runtime::host_continuation::wake_on_observation;
+                wake_on_observation(selection);
+                if let Err(error) = selection.join_issued_world_observers().await {
+                    tracing::warn!("parked World observation unresolved: {error:#}");
+                }
+                wake_on_observation(selection);
+            }
+        }
+    }
+    Ok(parked)
 }
 
 pub(super) struct NativeStopOwner {

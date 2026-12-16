@@ -22,6 +22,10 @@ World are separate events.
   parking the Host. If it cannot verify the handoff, interactive exit is
   deferred. A parked session keeps the worker and receipts. Use
   [reattach](USAGE.md#ordinary-codex-controls-on-linux) to restore one owner.
+- **Automatic review is optional.** With [Host continuation](CONFIGURATION.md#automatic-host-continuation-on-linux)
+  enabled, an outstanding Task can also keep its World available on exit.
+  A retained Worker may remain idle after delivering a checked result.
+  Close the Host only after outstanding work and authorized Worker cleanup.
 - **Worker Stop still requires permission.**
   If current policy denies worker Stop, the Host and World stay available.
   Once an authorized policy change permits Stop, the Host can issue a fresh

@@ -83,6 +83,20 @@ follow-ups. Keep the exact orchestration session ID and worker receipts.
 | Resume and reattach | A prompt-bearing Host turn can resume an eligible parked session. `agent reattach` restores eligible ownership without a prompt. It cannot replace an owner still recorded as attached. |
 | Fork | `agent fork` creates a parked Host successor. Direct worker Fork is a separate policy-gated toolbox operation with its own capacity requirement. It was disabled in the tested one-worker configuration. Worker-initiated child creation is unqualified. |
 
+**For automatic review**, configure [Host continuation](CONFIGURATION.md#automatic-host-continuation-on-linux)
+before dispatch. A checked Task or retained Worker result can then start
+another model turn, including after a successful park. An attached REPL
+shows the response inline. Background reports under
+`$SUBSTRATE_HOME/host-continuations/*.report` contain private model output.
+Treat those files as sensitive. Check `agent status --json` and
+`agent inbox --session <id> --json` before taking action.
+
+If a watcher stopped or reached its 30-minute limit, run
+`substrate --world agent continue-pending --session <id> --json` from the
+same workspace. This command can spend model turns on eligible pending
+receipts. It cannot retry an uncertain Host submission. Preserve unresolved
+work for manual review. Worker Stop never generates another assignment.
+
 **To close everything**, confirm Stop for each retained worker through the
 authorized Host toolbox, then type `exit`. This is also the safe sequence for
 the [earlier installed build](../llm-last-mile/runtime-refactor/linux-first-codex-release/VERIFICATION-20261215.md).

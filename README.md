@@ -29,8 +29,9 @@ Today, Substrate delivers a cross-platform **command tracing stack**:
 ## Ordinary Codex preview on Linux
 
 **Release qualification is on hold.** The [L5.1 source change](llm-last-mile/runtime-refactor/linux-first-codex-release/L5-LOCAL.md#l51-ownership-handoff)
-lets an eligible Host park with outstanding work. Automatic continuation and
-final installed validation remain open. On the earlier build below, confirm
+lets an eligible Host park with outstanding work. The local
+[automatic review option](docs/CONFIGURATION.md#automatic-host-continuation-on-linux)
+defaults to inbox-only delivery. Installed qualification remains open. On the earlier build below, confirm
 worker Stop before exiting to avoid losing the control connection.
 
 The local source build at `5f353d279` was tested on x86-64 Manjaro with systemd,

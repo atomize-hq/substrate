@@ -407,6 +407,9 @@ pub(crate) struct OrdinarySupervisorControlReadSourceV1 {
 /// data and physical guards; operation-specific authority remains independent.
 #[cfg(target_os = "linux")]
 pub(crate) struct OrdinaryRetainedLifecycleControlReadSourceV1 {
+    // The sealed wire root can omit immutable archived predecessor rows.
+    // Compare the two expanded, authenticated roots under their original guards.
+    original_root: VersionedStateRoot,
     physical: store::HeldRetainedAdmissionAuthorityControlSourcesV1,
     pub(crate) facts: OrdinarySelectionReadFactsV1,
     pub(crate) target_graph:
@@ -434,14 +437,13 @@ impl OrdinaryRetainedLifecycleControlReadSourceV1 {
     ) -> anyhow::Result<T> {
         let storage = self.existing_admission_storage(authority)?;
         let guard_error = store::BootstrapError::ordinary_control_source_guard;
-        let original_root = VersionedStateRoot::decode(self.snapshot().hsa_state_root_bytes())?;
         storage.transaction_existing_control(
             &|| {
                 self.verify_before_publication(None)
                     .map_err(|_| guard_error())
             },
             |transaction| {
-                if transaction.authority_root() != &original_root
+                if transaction.authority_root() != &self.original_root
                     || transaction.read_registry()?.as_deref()
                         != Some(self.admission_registry_bytes())
                     || transaction
@@ -2008,7 +2010,7 @@ impl HostSessionAuthority {
                         read.retained_target_graph(&registration.registration_id, target)
                     })
                     .transpose()?;
-                Ok((read.owned_facts(), graph))
+                Ok((read.owned_facts(), graph, snapshot.captured_root().clone()))
             })
         };
         let (physical, result) = capture().map_err(|error| {
@@ -2046,8 +2048,9 @@ impl HostSessionAuthority {
                 "retained lifecycle source custody refused: {error:?}"
             ))
         })?;
-        let (facts, target_graph) = result?;
+        let (facts, target_graph, original_root) = result?;
         let source = OrdinaryRetainedLifecycleControlReadSourceV1 {
+            original_root,
             physical,
             facts,
             target_graph,

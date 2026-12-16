@@ -6846,7 +6846,7 @@ fn hmac_fresh_spawn_request(key: &[u8], request: &[u8]) -> String {
     lower_hex(&hmac_sha256(key, &preimage))
 }
 
-fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+pub(super) fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     const BLOCK_LEN: usize = 64;
     let mut normalized = [0_u8; BLOCK_LEN];
     if key.len() > BLOCK_LEN {

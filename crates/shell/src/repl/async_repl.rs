@@ -787,6 +787,8 @@ pub(crate) fn run_async_repl(
         let mut should_exit = false;
         let mut termination_cause = ReplTerminationCause::NormalExit;
         let mut fatal_runtime_error: Option<anyhow::Error> = None;
+        #[cfg(target_os="linux")]
+        let mut continuation_poll=std::time::Instant::now();
         'repl_loop: while !should_exit {
             prompt_active.store(true, Ordering::SeqCst);
             if let Err(err) = prompt_worker.request_prompt() {
@@ -850,7 +852,16 @@ pub(crate) fn run_async_repl(
                     _maybe_sigint = sigint_rx.recv() => {
                         // In Idle, Reedline handles Ctrl+C; ignore host-originated SIGINT here.
                     }
-                    _ = prompt_health_check.tick(), if prompt_worker.is_reedline() => {
+                    _ = prompt_health_check.tick() => {
+                        #[cfg(target_os="linux")]
+                        if !terminal_loss_detected.load(Ordering::SeqCst) && std::time::Instant::now()>=continuation_poll {
+                            if let (Some(context),Some(runtime))=(startup_context.as_ref(),agent_runtime.as_mut()){
+                                if let Err(error)=run_attached_continuation(context,runtime,&mut toolbox_request_rx,&mut member_runtimes,&agent_printer,&mut telemetry).await {
+                                    continuation_poll=std::time::Instant::now()+Duration::from_secs(5);
+                                    agent_printer.print(format!("automatic Host turn deferred: {error:#}"));
+                                }
+                            }
+                        }
                         if terminal_loss_detected.load(Ordering::SeqCst) {
                             let message = terminal_loss_message
                                 .lock()
@@ -11961,6 +11972,9 @@ async fn dispatch_targeted_follow_up_turn(
                     let context = startup_context.as_ref().ok_or_else(|| {
                         anyhow!("ordinary targeted Host lost its current startup authority")
                     })?;
+                    let queue=context.ordinary_selection.as_deref()
+                        .map(crate::execution::agent_runtime::host_continuation::Queue::for_selection).transpose()?;
+                    let _lease = queue.as_ref().map(|q| q.manual_host_turn()).transpose()?;
                     let result = await_startup_with_toolbox_dispatch(
                         attached_host_turn::submit(
                             runtime,
@@ -11979,6 +11993,11 @@ async fn dispatch_targeted_follow_up_turn(
                     )
                     .await
                     .map_err(|failure| anyhow!(failure.message))?;
+                    if result.is_ok() {
+                        if let Some(q) = queue {
+                            q.remember_manual_turn()?;
+                        }
+                    }
                     return Ok(match result {
                         Ok(()) => TargetedTurnDispatchStatus::Submitted,
                         Err(error) => {
@@ -12909,6 +12928,54 @@ async fn request_internal_toolbox_world_dispatch(
     }
 }
 
+#[cfg(target_os = "linux")]
+async fn run_attached_continuation(
+    context: &RuntimeOrchestrationContext,
+    runtime: &mut AsyncReplAgentRuntime,
+    requests: &mut InternalToolboxDispatchRequestReceiver,
+    members: &mut RetainedMemberRuntimeMap,
+    printer: &ReplPrinter,
+    telemetry: &mut ReplSessionTelemetry,
+) -> Result<()> {
+    use crate::execution::agent_runtime::host_continuation::Queue;
+    let Some(s) = &context.ordinary_selection else {
+        return Ok(());
+    };
+    let RetainedRunControl::Local(control) = &runtime.retained_control else {
+        return Ok(());
+    };
+    if control
+        .stop_owner
+        .as_ref()
+        .and_then(|o| o.inaugural.get())
+        .is_none()
+    {
+        return Ok(());
+    }
+    let queue = Queue::for_selection(s)?;
+    if !queue.is_pending() {
+        return Ok(());
+    }
+    let selected = Arc::new(s.refresh_original_selection()?);
+    let Some(turn) = queue.prepare_turn(&selected)? else {
+        return Ok(());
+    };
+    turn.permit_submission(&selected)?;
+    await_startup_with_toolbox_dispatch(
+        attached_host_turn::submit(runtime, context, &turn.id, &turn.prompt, printer),
+        Some(StartupToolboxDispatchState {
+            request_rx: requests,
+            member_runtimes: members,
+        }),
+        Some(context),
+        printer,
+        telemetry,
+    )
+    .await
+    .map_err(|e| anyhow!(e.message))??;
+    turn.finish_turn()
+}
+
 async fn handle_internal_toolbox_dispatch_request(
     request: InternalToolboxDispatchRequest,
     startup_context: Option<&RuntimeOrchestrationContext>,
@@ -12976,6 +13043,22 @@ async fn handle_internal_toolbox_dispatch_request(
                 Err(err) => {
                     let _ = response_tx.send(internal_toolbox_error_result_frame(err.to_string()));
                     return;
+                }
+            };
+            #[cfg(target_os = "linux")]
+            let (request, choice) = {
+                let mut request = request;
+                match crate::execution::agent_runtime::host_continuation::checked_dispatch_choice(
+                    &request.tool_name,
+                    &mut request.arguments,
+                    startup_context.ordinary_selection.as_deref(),
+                ) {
+                    Ok(choice) => (request, choice),
+                    Err(error) => {
+                        let _ = response_tx
+                            .send(internal_toolbox_error_result_frame(error.to_string()));
+                        return;
+                    }
                 }
             };
             let translation_request = request.clone();
@@ -13055,6 +13138,9 @@ async fn handle_internal_toolbox_dispatch_request(
                         translated.dispatch_request,
                         started_task_run_id_tx,
                     );
+                    let dispatch =
+                        crate::execution::agent_runtime::host_continuation::DISPATCH_CHOICE
+                            .scope(choice, dispatch);
                     pin_mut!(dispatch);
                     let mut started_task_run_id_forwarded = false;
                     let mut started_task_run_id_rx_closed = false;
@@ -13118,8 +13204,26 @@ async fn handle_internal_toolbox_dispatch_request(
                 member_runtimes,
                 agent_printer,
                 telemetry,
-            )
-            .await;
+            );
+            #[cfg(target_os = "linux")]
+            let response = crate::execution::agent_runtime::host_continuation::DISPATCH_CHOICE
+                .scope(choice, response);
+            let response = response.await;
+            #[cfg(target_os = "linux")]
+            if let (Some(selection), Ok(WorldDispatchOutcomeV1::InspectWorldWorker(inspect))) =
+                (&startup_context.ordinary_selection, &response)
+            {
+                if let Some(result) = &inspect.result {
+                    if let Err(e) =
+                        crate::execution::agent_runtime::host_continuation::Queue::for_selection(
+                            selection,
+                        )
+                        .and_then(|q| q.manual_complete(&result.acceptance_record_id))
+                    {
+                        tracing::warn!("could not mark checked Host inspection: {e:#}");
+                    }
+                }
+            }
             #[cfg(target_os = "linux")]
             let _ = refresh_internal_toolbox_episode_context(&runtime_context.episode_context);
             let payload = match response {

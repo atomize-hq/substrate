@@ -612,6 +612,10 @@ pub enum AgentAction {
     /// Read checked World completion notices for an exact Host session
     #[cfg(target_os = "linux")]
     Inbox(AgentSessionControlArgs),
+    /// Reconcile pending automatic Host work for one exact session
+    #[cfg(target_os = "linux")]
+    #[command(name = "continue-pending")]
+    HostContinuation(AgentSessionControlArgs),
     /// Validate deterministic startability of the agent control plane
     Doctor(AgentDoctorArgs),
     /// Start a new orchestration session from an exact backend id

@@ -13,6 +13,8 @@ use super::{
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct AttachedReplTurnLedgerV1 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) parked_selection_sha256: Option<String>,
     source: RegisteredReplSourceV1,
     inaugural_terminal: CheckedReplTerminalV1,
     inputs: BTreeMap<String, AcceptedReplInputV1>,
@@ -53,6 +55,16 @@ struct CheckedReplTerminalV1 {
     provider_event_kind: String,
     raw_event_sha256: String,
     exit_code: i32,
+}
+
+pub(super) fn selection_commitment(
+    native: &transport_api_types::ResolvedAgentSelectionV1,
+    requested: &transport_api_types::ResolvedAgentSelectionV1,
+) -> Result<String> {
+    Ok(commitment(
+        b"substrate.repl-attached.parked-selections.v1",
+        &serde_json::to_string(&serde_json::to_value((native, requested))?)?,
+    ))
 }
 
 impl AttachedReplTurnLedgerV1 {
@@ -351,6 +363,7 @@ mod linux {
             next.attached_repl_turns.insert(
                 self.session.clone(),
                 AttachedReplTurnLedgerV1 {
+                    parked_selection_sha256: None,
                     source: self.source.clone(),
                     inaugural_terminal: terminal,
                     inputs: BTreeMap::new(),
@@ -361,9 +374,12 @@ mod linux {
 
         /// Park only the original, idle Host. Independently accepted World
         /// work and its inbox receipts remain live in their own ledgers.
+        #[allow(clippy::too_many_arguments)]
         pub(crate) fn park_for_retained_workers(
             &self,
             current: &facade::ResolvedCurrentAuthorityV1,
+            selection: &crate::AuthenticatedOrdinarySelectionV1,
+            checked_continuation: bool,
             registration: &AuthorityObjectRefV1,
             event_id: String,
             turn_id: &str,
@@ -392,7 +408,10 @@ mod linux {
                     && current.observation.authority_store_id == root.authority_store_id
                     && current.observation.orchestration_session_id == self.session
                     && current.caller.participant_id == self.source.participant_id
-                    && !current.authority.retained_worker_refs.is_empty()
+                    // A checked Task can also need a parked successor, with
+                    // no retained worker in the roster.
+                    && (!current.authority.retained_worker_refs.is_empty()
+                        || checked_continuation)
                     && super::super::repl_world_replacement::pinned_producer_nonce(
                         &root,
                         &self.session,
@@ -402,6 +421,16 @@ mod linux {
                     && ledger.idle_for_registration(transaction)
                     && registration == &self.source.registration_ref,
                 "retained REPL handoff requires the same idle Host and World"
+            );
+            ensure!(
+                selection.original_session_id() == self.session
+                    && selection.authority_store_id() == root.authority_store_id
+                    && selection.original_start_intent_id() == transaction.start_intent_id
+                    && selection.current_participant_id() == self.source.participant_id
+                    && selection.original_world_binding()
+                        == Some((&world.world_id, world.world_generation))
+                    && selection.native_selection().backend_id == self.source.backend_id,
+                "REPL handoff differs from the authenticated selection"
             );
             let request = SettleStartTurnRequestV1 {
                 start_transaction_id: transaction.transaction_id.clone(),
@@ -435,8 +464,15 @@ mod linux {
                     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
                 )?,
             };
-            self.authority
-                .settle_repl_handoff(&request, &root, &self.workspace)?;
+            self.authority.settle_repl_handoff(
+                &request,
+                &root,
+                &self.workspace,
+                super::selection_commitment(
+                    selection.native_selection(),
+                    selection.requested_selection(),
+                )?,
+            )?;
             Ok(())
         }
 
@@ -746,6 +782,7 @@ mod tests {
             exit_code: 0,
         };
         let mut ledger = AttachedReplTurnLedgerV1 {
+            parked_selection_sha256: None,
             source: RegisteredReplSourceV1 {
                 transaction_id: "start-tx".into(),
                 participant_id: "participant".into(),

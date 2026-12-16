@@ -2,6 +2,51 @@
 
 Environment variables and advanced configuration options for Substrate.
 
+## Automatic Host continuation on Linux
+
+Ordinary Codex sessions default to `inbox_only`. To let the Host request
+automatic review for specific assignments, create
+`$SUBSTRATE_HOME/host-continuation.yaml` (normally under `~/.substrate`).
+This example permits certain dispatches to start additional model turns.
+
+```yaml
+mode: host_directed
+allowed: [attention_required, on_failure, on_completion]
+batch_ms: 350
+max_turns: 3
+```
+
+Use a regular file owned by the launching user with no other hard links
+and no group or world write access. The optional workspace file
+`.substrate/host-continuation.yaml` can narrow permission and lower the
+turn limit. To disable automation in one workspace, set `mode: inbox_only`.
+
+| Mode | Eligible event |
+| --- | --- |
+| `inbox_only` | None. Results remain available for inspection. |
+| `attention_required` | A checked request for input, approval or help with a blocker. |
+| `on_failure` | A checked nonzero exit. |
+| `on_completion` | Each checked assignment terminal, including failure. |
+| `host_directed` | Only an explicitly requested mode in `allowed`. Omitting the choice leaves delivery passive. |
+
+For `run_world_task` and `continue_world_worker`, set the optional
+`arguments.host_continuation` to a concrete mode. For example, use
+`"host_continuation": "on_failure"` alongside `payload`. A dispatch can
+always choose passive delivery. A denied choice fails before dispatch.
+Changing policy cannot retroactively authorize a receipt. An automatic
+review never grants permission for a subsequent action.
+
+Set `batch_ms` independently. Zero requests a separate turn for each result.
+The default is 350 ms and the maximum is 10,000 ms. Only compatible,
+accepted assignments in this session can delay a routine review. The oldest
+ready result sets the deadline. The last eligible assignment and urgent
+attention skip the wait. The Host still serializes its turns.
+
+`max_turns` limits consecutive automated turns per session across restarts.
+The default is three, the maximum is 32 and zero disables automation.
+A successful manual Host turn resets the count. See the
+[operator controls](USAGE.md#ordinary-codex-controls-on-linux) for recovery.
+
 ## Core Environment Variables
 
 | Variable | Purpose | Default | Example |

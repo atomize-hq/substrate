@@ -816,12 +816,21 @@ impl HostSessionAuthority {
         request: &SettleStartTurnRequestV1,
         expected: &StateRootV3,
         workspace: &super::trusted_fs::TrustedWorkspaceRoot,
+        parked_selection_sha256: String,
     ) -> Result<StartTurnSettlementOutcomeV1, StartContinuityProtocolError> {
-        self.settle_start_turn_impl(request, None, None, Some(expected), || {
-            workspace.revalidate().map_err(|_| {
-                store::BootstrapError::direct_host_inbox("REPL workspace changed during handoff")
-            })
-        })
+        self.settle_start_turn_impl(
+            request,
+            None,
+            None,
+            Some((expected, parked_selection_sha256)),
+            || {
+                workspace.revalidate().map_err(|_| {
+                    store::BootstrapError::direct_host_inbox(
+                        "REPL workspace changed during handoff",
+                    )
+                })
+            },
+        )
     }
 
     pub(crate) fn settle_start_turn(
@@ -847,12 +856,14 @@ impl HostSessionAuthority {
             SettleStartTurnCrashPointV1,
         >,
         source: Option<&WorldStartSettlementSourceV1<'_>>,
-        repl_preimage: Option<&StateRootV3>,
+        repl_preimage: Option<(&StateRootV3, String)>,
         mut publication_guard: impl FnMut() -> Result<(), store::BootstrapError>,
     ) -> Result<StartTurnSettlementOutcomeV1, StartContinuityProtocolError> {
         validate_settlement_request(request)?;
         let current = self.read_a12b_root().map_err(start_error)?;
-        if repl_preimage.is_some_and(|root| root != &current)
+        if repl_preimage
+            .as_ref()
+            .is_some_and(|(root, _)| *root != &current)
             || current
                 .attached_repl_turns
                 .contains_key(&request.orchestration_session_id)
@@ -976,6 +987,15 @@ impl HostSessionAuthority {
         }
 
         let mut proposed = current.clone();
+        if let Some((_, digest)) = repl_preimage {
+            let ledger = proposed
+                .attached_repl_turns
+                .get_mut(&request.orchestration_session_id)
+                .ok_or_else(|| error("missing REPL ledger"))?;
+            if ledger.parked_selection_sha256.replace(digest).is_some() {
+                return Err(error("REPL selections already committed"));
+            }
+        }
         proposed.root_revision = next_revision(proposed.root_revision)?;
         let proposed_authority = authority_mut(&mut proposed, &request.orchestration_session_id)?;
         proposed_authority.authority_revision = handle.authority_revision_after;

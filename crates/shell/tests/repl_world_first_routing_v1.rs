@@ -4189,6 +4189,667 @@ fn reattach_retained_host(
 #[cfg(target_os = "linux")]
 #[test]
 #[serial]
+fn test_repl_continuation_worker() {
+    exercise_automatic_host(false, false, Case::Single);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn test_repl_continuation_task() {
+    exercise_automatic_host(true, false, Case::Single);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn test_parked_continuation_watcher_recovery() {
+    exercise_automatic_host(true, true, Case::Interrupted);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn test_parked_continuation_slow_peer() {
+    exercise_automatic_host(true, true, Case::SlowPeer);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn test_parked_continuation_task() {
+    exercise_automatic_host(true, true, Case::Single);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn test_parked_continuation_worker() {
+    exercise_automatic_host(false, true, Case::Single);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn test_repl_continuation_failure() {
+    exercise_automatic_host(true, false, Case::Failure);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn test_repl_continuation_burst() {
+    exercise_automatic_host(true, false, Case::Burst);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn test_repl_continuation_unbatched() {
+    exercise_automatic_host(true, false, Case::Unbatched);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn test_repl_continuation_inbox_only() {
+    exercise_automatic_host(true, false, Case::InboxOnly);
+}
+
+#[cfg(target_os = "linux")]
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Case {
+    Single,
+    Failure,
+    Burst,
+    Unbatched,
+    SlowPeer,
+    Interrupted,
+    InboxOnly,
+}
+
+#[cfg(target_os = "linux")]
+fn exercise_automatic_host(task: bool, park: bool, case: Case) {
+    let temp = repl_fixture_dir("substrate-repl-continuation-");
+    if park && !task {
+        exercise_automatic_session(&temp, true, true, Case::Single);
+    }
+    exercise_automatic_session(&temp, task, park, case);
+}
+
+#[cfg(target_os = "linux")]
+fn exercise_automatic_session(temp: &TempDir, task: bool, park: bool, case: Case) {
+    let pair = matches!(case, Case::Burst | Case::Unbatched);
+    let unbatched = case == Case::Unbatched;
+    const WINDOW_MS: i64 = 8_000;
+    let slow = case == Case::SlowPeer;
+    let expected = if unbatched || slow { 2 } else { 1 };
+    const HOST: &str = "cli:codex-host";
+    const MEMBER: &str = "cli:codex-world";
+
+    let home = temp.path().join("home");
+    let prefix = home.join(".substrate");
+    let project = temp.path().join(if task { "task" } else { "worker" });
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir_all(&prefix).unwrap();
+    fs::write(prefix.join("trace.jsonl"), "").unwrap();
+    write_profile(&project);
+    let attempts = project.join("native-attempts");
+    let member = if task {
+        let member = write_fast_world_task_codex(temp.path(), &attempts);
+        let script=fs::read_to_string(&member).unwrap().replace(
+            "printf '{\"type\":\"turn.completed\"",r#"printf '{"type":"item.completed","thread_id":"repl-fast-world-task","turn_id":"turn-1","item_id":"msg-1","status":"completed","item_type":"agent_message","content":{"text":"RECEIPT_TASK_521"}}\n'
+printf '{"type":"turn.completed""#);
+        let script = if case == Case::Failure {
+            format!("{script}\nexit 17\n")
+        } else if pair || slow {
+            script.replace("set -C", "sleep 2").replace(" > '", " >> '")
+        } else {
+            script
+        };
+        fs::write(&member, script).unwrap();
+        member
+    } else {
+        write_c3_terminal_retained_native_member(
+            temp.path(),
+            &attempts,
+            "repl-auto-worker",
+            "RECEIPT_WORKER_522",
+        )
+    };
+    if park {
+        let script = fs::read_to_string(&member).unwrap().replace(
+            "prompt=$(cat)",
+            "prompt=$(cat)\nif [ \"$prompt\" != first ]; then sleep 4; fi",
+        );
+        fs::write(&member, script).unwrap();
+    }
+    if case == Case::Interrupted {
+        let body = fs::read_to_string(&member)
+            .unwrap()
+            .replace("sleep 4", "sleep 10");
+        fs::write(&member, body).unwrap();
+    }
+    if slow {
+        let body = fs::read_to_string(&member).unwrap().replace(
+            "sleep 4",
+            &format!(
+                "case \"$prompt\" in *slow*) sleep 24; touch '{}';; *) sleep 3;; esac",
+                project.join("slow-done").display()
+            ),
+        );
+        fs::write(&member, body).unwrap();
+    }
+    if task && park && !slow {
+        // The installed World executable is pinned across sessions. Give the
+        // same fixture both protocols when the next session uses a Worker.
+        let worker = write_c3_terminal_retained_native_member(
+            temp.path(),
+            &temp.path().join("worker/native-attempts"),
+            "repl-auto-worker",
+            "RECEIPT_WORKER_522",
+        );
+        let worker_body = fs::read_to_string(worker).unwrap().replace(
+            "prompt=$(cat)",
+            "if [ \"$prompt\" != first ]; then sleep 4; fi",
+        );
+        let task_body = fs::read_to_string(&member).unwrap();
+        fs::write(
+            &member,
+            task_body.replacen(
+                "prompt=$(cat)",
+                &format!(
+            "prompt=$(cat)\ncase \"$prompt\" in first|second)\n{worker_body}\nexit 0;; esac"
+        ),
+                1,
+            ),
+        )
+        .unwrap();
+    }
+    let (host, count) = write_fake_codex_script_with_prompt_memory_and_clean_park(temp.path());
+    if count.exists() {
+        fs::remove_file(&count).unwrap();
+    }
+    let script = fs::read_to_string(&host).unwrap().replacen(
+        "#!/bin/sh\n",
+        r#"#!/bin/sh
+printf '%s\n' "$SUBSTRATE_AGENT_TOOLBOX_ENDPOINT" > "${0%/*}/fake-claude-toolbox-endpoint"
+"#,
+        1,
+    );
+    fs::write(
+        &host,
+        if task {
+            script
+        } else {
+            script.replace("thread-test", "thread-other")
+        },
+    )
+    .unwrap();
+    write_codex_host_and_world_member_runtime_world_config(&prefix, &host, &member, "auto_restart");
+    writeln!(
+        fs::OpenOptions::new()
+            .append(true)
+            .open(prefix.join("config.yaml"))
+            .unwrap(),
+        "  toolbox:\n    enabled: true\n    bind:\n      transport: uds"
+    )
+    .unwrap();
+    update_fixture_policy(&prefix, |p| {
+        let actions = p["agents"]["world_dispatch"]["allowed_actions"]
+            .as_sequence_mut()
+            .unwrap();
+        actions.push("inspect_world_worker".into());
+        actions.push("stop_world_worker".into());
+    });
+    fs::write(
+        prefix.join("host-continuation.yaml"),
+        "mode: host_directed\nallowed: [on_completion]\nmax_turns: 2\nbatch_ms: 5000\n",
+    )
+    .unwrap();
+    if slow {
+        fs::write(
+            prefix.join("host-continuation.yaml"),
+            format!("mode: host_directed\nallowed: [on_completion]\nmax_turns: 2\nbatch_ms: {WINDOW_MS}\n"),
+        )
+        .unwrap();
+    }
+    if case == Case::InboxOnly {
+        fs::remove_file(prefix.join("host-continuation.yaml")).unwrap();
+    } else if case == Case::Failure || unbatched {
+        fs::write(prefix.join("host-continuation.yaml"),"mode: host_directed\nallowed: [on_completion, on_failure]\nmax_turns: 2\nbatch_ms: 0\n").unwrap();
+    }
+    admit_native_host_fixture(&prefix, &[HOST, MEMBER]);
+    let mut scoped = ScopedLiveTaskRepl(Some(PtyRepl::spawn(
+        &project,
+        &home,
+        &prefix,
+        Path::new("/run/substrate.sock"),
+        &[],
+        &["--world"],
+    )));
+    let repl = scoped.0.as_mut().unwrap();
+    repl.wait_for_output("Substrate v", Duration::from_secs(20))
+        .unwrap();
+    repl.wait_for_prompt(Duration::from_secs(5)).unwrap();
+    let prompts = repl.output_string().matches("substrate> ").count();
+    repl.send_line("printf 'AUTO_WORLD='; /bin/cat /proc/self/cgroup");
+    repl.wait_for_output("AUTO_WORLD=0::/substrate/", Duration::from_secs(15))
+        .unwrap();
+    wait_for_c3_terminal_member_prompt(repl, prompts);
+    launch_host_runtime_via_targeted_turn(repl, HOST);
+    let root = read_repl_authority_root(&prefix);
+    let mut current = root["session_namespace_map"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(_, entry)| entry["value"]["lifecycle_posture"]["kind"] == "ActiveAttached");
+    let (key, entry) = current.next().unwrap();
+    assert!(current.next().is_none());
+    let session = key.clone();
+    let world = entry["value"]["world_binding"]["world_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let socket = toolbox_transport_path_for_home(&prefix, &session);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while read_repl_authority_root(&prefix)["attached_repl_turns"]
+        .get(&session)
+        .is_none()
+    {
+        assert!(Instant::now() < deadline, "{}", repl.output_string());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let mut request = if task {
+        serde_json::json!({"request_id":"req_auto_task","action":"run_world_task","target_backend_id":MEMBER,
+            "payload":{"payload_kind":"task","prompt":"complete this world task immediately after registration"}})
+    } else {
+        repl.send_line("::cli:codex-world first");
+        repl.wait_for_output(
+            "world-scoped member session is ready via retained attached control ownership",
+            Duration::from_secs(80),
+        )
+        .unwrap();
+        let worker = read_c3_terminal_retained_member(&prefix, &session);
+        serde_json::json!({"request_id":"req_auto_worker","action":"continue_world_worker",
+            "target_participant_id":worker["registration"]["retained_participant_id"],
+            "payload":{"payload_kind":"worker_continue","prompt":"second"}})
+    };
+    let invoke = |request: &Value, trigger: &str| {
+        let mut envelope =
+            translate_internal_toolbox_legacy_dispatch_request_to_host_tool_envelope(request);
+        if !trigger.is_empty() {
+            envelope["arguments"]["host_continuation"] = trigger.into();
+        }
+        let mut stream = UnixStream::connect(&socket).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
+        writeln!(stream, "{envelope}").unwrap();
+        read_internal_toolbox_world_dispatch_result(&mut BufReader::new(stream))
+    };
+    let denied = invoke(&request, "attention_required");
+    assert_eq!(denied["ok"], false, "{denied:?}");
+    request["request_id"] = "req_automatic_allowed".into();
+    let mut busy = None;
+    let result = invoke(
+        &request,
+        match case {
+            Case::InboxOnly => "",
+            Case::Failure => "on_failure",
+            _ => "on_completion",
+        },
+    );
+    assert_eq!(result["ok"], true, "{result:?} {}", repl.output_string());
+    if pair || slow {
+        // Hold the same lease as a busy manual Host. Both receipts must
+        // remain eligible while inference is unavailable.
+        let path = fs::read_dir(prefix.join("host-continuations"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|s| s == "json"))
+            .unwrap()
+            .with_extension("turn");
+        use std::os::unix::fs::OpenOptionsExt;
+        let lease = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)
+            .unwrap();
+        fs2::FileExt::lock_exclusive(&lease).unwrap();
+        let wait_notices = |n| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let inbox = repl_agent_command(&project, &home, &prefix)
+                    .args(["inbox", "--session", &session, "--json"])
+                    .output()
+                    .unwrap();
+                if inbox.status.success()
+                    && serde_json::from_slice::<Value>(&inbox.stdout).unwrap()["notices"]
+                        .as_array()
+                        .unwrap()
+                        .len()
+                        == n
+                {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{inbox:?}");
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            assert_eq!(read_invocation_count(&count), 1);
+        };
+        wait_notices(1);
+        if slow {
+            request["request_id"] = "req_slow_peer".into();
+            request["payload"]["prompt"] =
+                "slow peer: complete this world task immediately after registration".into();
+            let accepted = invoke(&request, "on_completion");
+            assert_eq!(accepted["ok"], true, "{accepted:?}");
+            busy = Some(lease);
+        } else {
+            request["request_id"] = "req_automatic_pair".into();
+            request["payload"]["prompt"] =
+                "also complete this world task immediately after registration".into();
+            let second = invoke(&request, "on_completion");
+            assert_eq!(second["ok"], true, "{second:?}");
+            wait_notices(2);
+            drop(lease);
+        }
+    }
+    let repl = &mut scoped.0;
+    if case == Case::InboxOnly {
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            let inbox = repl_agent_command(&project, &home, &prefix)
+                .args(["inbox", "--session", &session, "--json"])
+                .output()
+                .unwrap();
+            if inbox.status.success()
+                && serde_json::from_slice::<Value>(&inbox.stdout).unwrap()["notices"]
+                    .as_array()
+                    .unwrap()
+                    .len()
+                    == 1
+            {
+                break;
+            }
+            assert!(Instant::now() < until, "{inbox:?}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        assert!(!prefix.join("host-continuations").exists());
+        assert_eq!(read_invocation_count(&count), 1);
+        let mut owner = repl.take().unwrap();
+        owner.send_line("exit");
+        let (code, output) = owner.shutdown_graceful(Duration::from_secs(30));
+        assert_eq!(code, 0, "{output}");
+        assert!(!Path::new("/sys/fs/cgroup/substrate").join(&world).exists());
+        return;
+    }
+    let journal =
+        || {
+            fs::read_dir(prefix.join("host-continuations"))
+                .unwrap()
+                .flatten()
+                .filter(|f| f.path().extension().is_some_and(|x| x == "json"))
+                .map(|f| read_c3_terminal_retained_json(&f.path()))
+                .find(|v| {
+                    v[0]["assignments"].as_object().unwrap().values().any(|b| {
+                        b["caller"] == entry["value"]["active_authoritative_participant_id"]
+                    })
+                })
+                .unwrap()
+        };
+    if park {
+        let mut owner = repl.take().unwrap();
+        owner.send_line("exit");
+        if case == Case::Interrupted {
+            // Wait until the parked scheduler holds the watcher lease and
+            // interrupt that precise child before any claim.
+            let until = Instant::now() + Duration::from_secs(8);
+            let suffix = format!("\0agent\0continue-pending\0--session\0{session}\0--json\0");
+            let watch = fs::read_dir(prefix.join("host-continuations"))
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| p.extension().is_some_and(|s| s == "json"))
+                .unwrap()
+                .with_extension("watch");
+            'poll: loop {
+                assert!(
+                    Instant::now() < until,
+                    "no parked watcher before completion"
+                );
+                for entry in fs::read_dir("/proc").unwrap().flatten() {
+                    let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
+                        continue;
+                    };
+                    let cmd = entry.path().join("cmdline");
+                    if !fs::read(&cmd).is_ok_and(|args| args.ends_with(suffix.as_bytes())) {
+                        continue;
+                    }
+                    // Pin the pid before rechecking both the session and the
+                    // open watcher file in this fixture's private namespace.
+                    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+                    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as i32;
+                    if fd < 0 {
+                        continue;
+                    }
+                    let child = unsafe { OwnedFd::from_raw_fd(fd) };
+                    if !fs::read(&cmd).is_ok_and(|args| args.ends_with(suffix.as_bytes()))
+                        || !fs::read_dir(entry.path().join("fd"))
+                            .into_iter()
+                            .flatten()
+                            .flatten()
+                            .any(|e| fs::read_link(e.path()).is_ok_and(|path| path == watch))
+                    {
+                        continue;
+                    }
+                    assert_eq!(read_invocation_count(&count), 1);
+                    assert_eq!(
+                        unsafe {
+                            libc::syscall(
+                                libc::SYS_pidfd_send_signal,
+                                child.as_raw_fd(),
+                                libc::SIGKILL,
+                                std::ptr::null::<libc::siginfo_t>(),
+                                0,
+                            )
+                        },
+                        0
+                    );
+                    break 'poll;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        }
+        if slow {
+            // Keep inference busy until custody has moved to the parked watcher.
+            let until = Instant::now() + Duration::from_secs(10);
+            while read_repl_authority_root(&prefix)["session_namespace_map"][&session]["value"]
+                ["lifecycle_posture"]["kind"]
+                != "ParkedResumable"
+            {
+                assert!(Instant::now() < until, "{}", owner.output_string());
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            drop(busy.take());
+            // Exercise a genuine wait on the parked path, with the Host
+            // available before the deadline and a second assignment pending.
+            let first_event = loop {
+                let state = journal();
+                assert!(state[0]["turns"].as_array().unwrap().is_empty());
+                if let Some((event, at)) =
+                    state[0]["first_ready"].as_object().unwrap().iter().next()
+                {
+                    assert!(
+                        chrono::Utc::now().timestamp_millis() < at.as_i64().unwrap() + WINDOW_MS
+                    );
+                    break event.clone();
+                }
+                assert!(
+                    Instant::now() < until,
+                    "parked batch never entered waiting state"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            };
+            // A claim's UUIDv7 records the scheduling decision before the
+            // provider launch. Allow one 120ms poll and local verification I/O.
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let claim = loop {
+                let state = journal();
+                let turn = &state[0]["turns"][0];
+                if let Some(id) = turn["id"].as_str() {
+                    assert!(turn["events"].get(&first_event).is_some());
+                    let (secs, nanos) = uuid::Uuid::parse_str(id)
+                        .unwrap()
+                        .get_timestamp()
+                        .unwrap()
+                        .to_unix();
+                    let claimed_ms = (secs * 1000 + u64::from(nanos) / 1_000_000) as i64;
+                    break claimed_ms - state[0]["first_ready"][&first_event].as_i64().unwrap();
+                }
+                assert!(Instant::now() < deadline, "no parked batch claim");
+                std::thread::sleep(Duration::from_millis(25));
+            };
+            eprintln!("parked batch claimed after {claim}ms for {WINDOW_MS}ms window");
+            assert!(
+                (WINDOW_MS..=WINDOW_MS + 500).contains(&claim),
+                "claim after {claim}ms"
+            );
+            // Check provider invocation separately from the batch timing.
+            while read_invocation_count(&count) < 2 {
+                assert!(
+                    Instant::now() < deadline && !project.join("slow-done").exists(),
+                    "fast receipt waited for the slow peer"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(!project.join("slow-done").exists());
+            assert!(
+                fs::read_to_string(temp.path().join("fake-codex-memory-2.stdin"))
+                    .unwrap()
+                    .contains("RECEIPT_TASK_521")
+            );
+        }
+        let (status, output) = owner.shutdown_graceful(Duration::from_secs(35));
+        assert_eq!(status, 0, "{output}");
+        assert!(output.contains("retained work preserved"), "{output}");
+    }
+    let deadline = Instant::now() + Duration::from_secs(75);
+    loop {
+        let state = journal();
+        if state[0]["turns"][expected - 1]["status"] == "Completed" {
+            break;
+        }
+        if park {
+            for report in fs::read_dir(prefix.join("host-continuations"))
+                .unwrap()
+                .flatten()
+                .filter(|e| e.path().extension().is_some_and(|ext| ext == "report"))
+            {
+                for line in fs::read_to_string(report.path()).unwrap().lines() {
+                    if let Ok(frame) = serde_json::from_str::<Value>(line) {
+                        assert_ne!(
+                            frame["kind"], "failed",
+                            "parked settlement failed: {}",
+                            frame["message"]
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{} native calls, claims {:?}, posture {:?}",
+            read_invocation_count(&count),
+            state[0]["turns"],
+            read_repl_authority_root(&prefix)["session_namespace_map"][&session]["value"]
+                ["lifecycle_posture"]
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let prompt =
+        fs::read_to_string(temp.path().join("fake-codex-prompt-memory.last-prompt")).unwrap();
+    if case == Case::Failure {
+        assert!(
+            prompt.contains("exit_code") && prompt.contains("task_failed"),
+            "{prompt}"
+        );
+    } else {
+        assert!(
+            prompt.contains(if task {
+                "RECEIPT_TASK_521"
+            } else {
+                "RECEIPT_WORKER_522"
+            }),
+            "{prompt}"
+        );
+    }
+    let state = journal();
+    let turns = state[0]["turns"].as_array().unwrap();
+    assert_eq!(turns.len(), expected);
+    let mut seen = std::collections::BTreeSet::new();
+    for (i, claim) in turns.iter().enumerate() {
+        assert_eq!(claim["status"], "Completed");
+        let events = claim["events"].as_object().unwrap();
+        assert_eq!(events.len(), if case == Case::Burst { 2 } else { 1 });
+        let input = fs::read_to_string(
+            temp.path()
+                .join(format!("fake-codex-memory-{}.stdin", i + 2)),
+        )
+        .unwrap();
+        for receipt in events.values() {
+            let id = receipt.as_str().unwrap();
+            assert!(seen.insert(id) && input.contains(id));
+        }
+    }
+    assert_eq!(read_invocation_count(&count), expected + 1);
+    let command = || repl_agent_command(&project, &home, &prefix);
+    if park && !task {
+        let attach = command()
+            .args(["reattach", "--session", &session, "--json"])
+            .output()
+            .unwrap();
+        assert!(attach.status.success(), "{attach:?}");
+    }
+    if !task {
+        let worker = read_c3_terminal_retained_member(&prefix, &session);
+        let sockets = fs::read_dir(socket.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|f| f.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "sock"))
+            .collect::<Vec<_>>();
+        assert_eq!(sockets.len(), 1);
+        let stop = send_internal_toolbox_world_dispatch_request(
+            &sockets[0],
+            &serde_json::json!({"request_id":"req_auto_stop","action":"stop_world_worker","target_participant_id":worker["registration"]["retained_participant_id"],"payload":{"payload_kind":"worker_stop"}}),
+        );
+        assert_eq!(stop["ok"], true, "{stop:?}");
+    }
+    if let Some(mut repl) = repl.take() {
+        std::thread::sleep(Duration::from_millis(450));
+        repl.send_line("exit");
+        let (status, output) = repl.shutdown_graceful(Duration::from_secs(30));
+        assert_eq!(status, 0, "{output}");
+    } else {
+        let stop = command()
+            .args(["stop", "--session", &session, "--json"])
+            .output()
+            .unwrap();
+        assert!(stop.status.success(), "{stop:?}");
+    }
+    assert_eq!(read_invocation_count(&count), expected + 1);
+    assert!(!Path::new("/sys/fs/cgroup/substrate").join(&world).exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
 fn repl_exit_recovers_retained_codex_worker() {
     assert_repl_codex_worker_handoff(true, false);
 }
@@ -4606,7 +5267,7 @@ fn read_c3_terminal_retained_member(substrate_home: &Path, session_id: &str) -> 
         .as_str()
         .expect("registered participant");
     assert_eq!(registration["orchestration_session_id"], session_id);
-    let (_, authority) = single_repl_session_authority(&root);
+    let authority = &root["session_namespace_map"][session_id]["value"];
     assert_eq!(
         authority["retained_worker_refs"],
         serde_json::json!([registration["retained_worker_ref"]])

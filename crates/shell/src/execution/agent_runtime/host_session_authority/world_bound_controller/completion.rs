@@ -579,6 +579,19 @@ fn verify_world_completion_binding(
                     handle.internal_uaa_session_id,
                 )
             }
+            2 => {
+                // Only the exact settled REPL Start can supply this family.
+                // The transaction, pinned producer and both roles are joined below.
+                let handle: StartContinuationHandleHashInputV2 =
+                    read_world_completion_object(reader, &b.consumed_resume_handle_ref)?;
+                (
+                    handle.orchestration_session_id,
+                    handle.participant_id,
+                    handle.backend_id,
+                    handle.protocol,
+                    handle.internal_uaa_session_id,
+                )
+            }
             3 => {
                 let handle: StartContinuationHandleHashInputV3 =
                     read_world_completion_object(reader, &b.consumed_resume_handle_ref)?;
@@ -631,20 +644,59 @@ fn verify_world_completion_binding(
         _ => anyhow::bail!("World original Start has not settled"),
     };
     ensure!(
-        start_ref.object_kind == AuthorityObjectKindV1::ResumeHandle
-            && start_ref.schema_version == 3,
-        "World completion requires its actual World Start owner artifact"
+        b.consumed_resume_handle_ref.schema_version != 2
+            || &b.consumed_resume_handle_ref == start_ref,
+        "World consumed a different REPL Start handle"
     );
-    let start: StartContinuationHandleHashInputV3 =
-        read_world_completion_object(reader, start_ref)?;
-    ensure!(
-        start.native_selection == b.native_selection
-            && start.requested_selection == b.requested_selection
-            && start.world_binding == b.world_binding
-            && start.continuation.start_run_id == b.original_start_run_id
-            && start.continuation.start_intent_id == b.original_start_intent_id,
-        "World completion original complete selection differs"
-    );
+    if start_ref.schema_version == 2 {
+        let ledger = root
+            .attached_repl_turns
+            .get(&b.orchestration_session_id)
+            .ok_or_else(|| anyhow::anyhow!("missing parked REPL ledger"))?;
+        let start: StartContinuationHandleHashInputV2 =
+            read_world_completion_object(reader, start_ref)?;
+        let roles = super::super::repl_attached_turn::selection_commitment(
+            &b.native_selection,
+            &b.requested_selection,
+        )?;
+        ensure!(
+            start_ref.object_kind == AuthorityObjectKindV1::ResumeHandle
+                && root.has_settled_repl_handoff(&b.orchestration_session_id, &b.world_binding)
+                && ledger.parked_selection_sha256.as_ref() == Some(&roles)
+                && origin.caller.kind == HostSessionTransitionCallerKindV1::Repl
+                && start.start_intent_id == b.original_start_intent_id
+                && start.start_run_id == b.original_start_run_id
+                && start.authority_store_id == root.authority_store_id
+                && start.orchestration_session_id == b.orchestration_session_id
+                && start.start_application_result_ref == transaction.start_application_result_ref
+                && start.participant_id == origin.target_authoritative_participant_id
+                && start.backend_id == b.native_selection.backend_id
+                && matches!(
+                    start.state,
+                    StartContinuationHandleStateV2::Settled {
+                        completion_kind: StartTurnCompletionKindV1::ResumableClean,
+                        ..
+                    }
+                ),
+            "World completion does not match the parked REPL Start"
+        );
+    } else {
+        ensure!(
+            start_ref.object_kind == AuthorityObjectKindV1::ResumeHandle
+                && start_ref.schema_version == 3,
+            "World completion requires its actual World Start owner artifact"
+        );
+        let start: StartContinuationHandleHashInputV3 =
+            read_world_completion_object(reader, start_ref)?;
+        ensure!(
+            start.native_selection == b.native_selection
+                && start.requested_selection == b.requested_selection
+                && start.world_binding == b.world_binding
+                && start.continuation.start_run_id == b.original_start_run_id
+                && start.continuation.start_intent_id == b.original_start_intent_id,
+            "World completion original complete selection differs"
+        );
+    }
     let descriptor: AgentDescriptorHashInputV1 =
         read_world_completion_object(reader, &b.descriptor_ref)?;
     let attach: HostAttachContractHashInputV1 =

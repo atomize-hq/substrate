@@ -113,6 +113,7 @@ pub(crate) fn compose_prompt_with_host_toolbox_contract(prompt: &str) -> String 
 - The supported public bootstrap for a fresh world-bound session is `substrate agent start --backend <placement-qualified world backend> --scope world`; once that session exists, Substrate injects `world_id` and `world_generation` automatically.
 - Call the endpoint with versioned host-tool requests that provide only tool arguments; Substrate injects request_id, idempotency_key, orchestration_session_id, caller_participant_id, world_id, and world_generation before dispatch.
 - Fresh requests: run_world_task uses target_backend_id plus task payload and returns task_run_id; spawn_world_worker uses target_backend_id plus worker payload and returns participant_id.
+- If policy permits, run_world_task and continue_world_worker accept an optional host_continuation argument (inbox_only, attention_required, on_failure, on_completion). Omit it to follow configured policy. A notice never authorizes an approval or other action.
 - Retained allocation receipts: fork_world_worker returns the child retained-worker participant_id plus explicit source_participant_id lineage.
 - Retained follow-ups: fork_world_worker, continue_world_worker, and stop_world_worker require the exact retained-worker participant_id.
 - inspect_world_worker and cancel_world_work require exactly one handle family: task_run_id for an ephemeral task, participant_id for a retained worker, or exact_target.accepted_retained_turn / exact_target.pending_retained_admission for receipt-targeted retained control.

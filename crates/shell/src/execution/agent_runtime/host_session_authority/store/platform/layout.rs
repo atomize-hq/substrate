@@ -709,7 +709,7 @@ impl<'a> StoreLayout<'a> {
                 }
                 let mut pending = PendingObjectReads::new();
                 self.check_object_inventory(&root.object_index, true, true, Some(&mut pending))?;
-                self.check_reachable_v3(root, false, Some(&mut pending), None, false)?;
+                self.check_reachable_v3(root, false, Some(&mut pending), None, None)?;
                 if !pending.is_empty() {
                     return Err(StoreError("indexed V3 object was not authenticated"));
                 }
@@ -938,6 +938,17 @@ impl<'a> StoreLayout<'a> {
     }
 
     pub(super) fn validate_root_candidate_v3(&self, root: &StateRootV3) -> Result<(), StoreError> {
+        // A scoped reader can omit another owner's archived edges. Publication
+        // verifies every session, so hydrate every signed dependency first,
+        // just as retained registration does. Keep the writer's projection intact.
+        let mut complete;
+        let root = if root.current_v31.branches.len() != root.current_v31.claims.len() {
+            complete = root.clone();
+            self.load_owner_claims(&mut complete, None)?;
+            &complete
+        } else {
+            root
+        };
         self.validate_v3_semantics_and_exact_history(root)?;
         self.validate_existing_keys_v3(root)?;
         self.validate_existing_objects_v3(root, false)?;
@@ -1687,7 +1698,7 @@ impl<'a> StoreLayout<'a> {
         root: &StateRootV3,
         validate_start_ancestry: bool,
     ) -> Result<(), StoreError> {
-        self.check_reachable_v3(root, validate_start_ancestry, None, None, false)
+        self.check_reachable_v3(root, validate_start_ancestry, None, None, None)
     }
 
     fn check_owner_files(&self, root: &StateRootV3, owner: &str) -> Result<(), StoreError> {
@@ -1728,7 +1739,7 @@ impl<'a> StoreLayout<'a> {
             needed.contains(&a.request.source_orchestration_session_id)
                 || needed.contains(&a.request.target_orchestration_session_id)
         });
-        self.check_reachable_v3(&view, false, None, None, true)
+        self.check_reachable_v3(&view, false, None, None, Some(root))
     }
 
     fn check_reachable_v3(
@@ -1737,7 +1748,7 @@ impl<'a> StoreLayout<'a> {
         validate_start_ancestry: bool,
         mut inventory: Option<&mut PendingObjectReads>,
         partition: Option<&mut std::collections::BTreeSet<String>>,
-        selected: bool,
+        selected_history: Option<&StateRootV3>,
     ) -> Result<(), StoreError> {
         let mut reachable = super::reachability::collect_reachable_objects_v3(root)?;
         let mut pending = reachable.keys().cloned().collect::<Vec<_>>();
@@ -1971,7 +1982,9 @@ impl<'a> StoreLayout<'a> {
                                     ));
                                 };
                                 let completion = crate::execution::agent_runtime::host_session_authority::world_bound_controller::verify_world_controller_completed_join(
-                                    root, parent, &object.reference,
+                                    // The file projection omits worker refs. Reconstruct the
+                                    // authority revision against the unprojected signed lineage.
+                                    selected_history.unwrap_or(root), parent, &object.reference,
                                     &mut |reference| {
                                         let bytes = self.read_object_bytes(reference).map_err(|_| BootstrapError::world_controller_source_guard())?;
                                         verify_object_bytes(self, root, reference, &bytes, None, true)?;
@@ -2023,7 +2036,7 @@ impl<'a> StoreLayout<'a> {
         }
         // The signer and complete publication check own global coverage.
         // Each selected edge above still requires its exact physical index.
-        if !selected && reachable.len() != root.object_index.len() {
+        if selected_history.is_none() && reachable.len() != root.object_index.len() {
             return Err(StoreError("V3 object index and parent reachability differ"));
         }
         self.validate_decoded_object_graphs_v3(
@@ -3971,7 +3984,15 @@ impl StoreLayout<'_> {
             let SessionNamespaceRecordV1::Authority(a) = record else {
                 continue;
             };
-            if active.current_v31.owners.contains_key(session) {
+            // A live parked REPL may need another automatic turn on the
+            // very next receipt. Its work cut pins the active history through
+            // publication. Archiving that producer now would require replacing
+            // the pinned owner record during the next settlement. As for a
+            // Start above, keep these edges inline until the Host is closed.
+            if active.current_v31.owners.contains_key(session)
+                || (active.attached_repl_turns.contains_key(session)
+                    && a.lifecycle_posture != HostSessionPostureV1::Terminal)
+            {
                 continue;
             }
             let mut complete = Vec::new();
@@ -4161,7 +4182,7 @@ impl StoreLayout<'_> {
         archive.retained_worker_registration_request_index.clear();
         archive.retained_worker_registration_journal.clear();
         let mut ids = std::collections::BTreeSet::new();
-        self.check_reachable_v3(active, false, None, Some(&mut ids), false)?;
+        self.check_reachable_v3(active, false, None, Some(&mut ids), None)?;
         divide!(object_index, |k, _| !ids.contains(k));
         Ok(Some(archive))
     }
