@@ -59,6 +59,35 @@ The shell includes cross-platform built-ins handled without spawning a child pro
 through the builtin handler when running non-interactively (`substrate -c`,
 scripts, etc.).
 
+### Ordinary Codex controls on Linux
+
+Use the [source installation](INSTALLATION.md#ordinary-codex-preview-on-linux)
+and [configured workspace](CONFIGURATION.md#ordinary-codex-workspace).
+Run `substrate --world` in that workspace. At the Substrate prompt, the
+following example makes a **real subscription request**.
+
+```text
+::cli:codex-host Reply only with the number of seconds in two minutes. No tools.
+```
+
+Wait for the answer and completion before sending another prompt. For the
+example above the observed answer was `120`. Use the same Host selector for
+follow-ups. Keep the exact orchestration session ID and worker receipts.
+
+| Operation | Ordinary Linux behavior and limits |
+| --- | --- |
+| Start and follow up | The REPL targets the configured Host. Outside the REPL use `agent start` and `agent turn` with the exact backend and session as shown [below](#public-session-control). |
+| Inspect and deliver results | `agent status` and `agent inbox` expose session state and checked notices. Reading an inbox does not start another model turn. |
+| Spawn and continue | The authorized Host toolbox starts a retained World worker and addresses subsequent work by receipt. A completed turn leaves the worker available. |
+| Inspect, cancel and stop | Toolbox inspection reads a worker result. Cancel targets active work. Stop closes the worker. Host `agent stop` is a separate operation. Policy and exact identity apply to each. |
+| Resume and reattach | A prompt-bearing Host turn can resume an eligible parked session. `agent reattach` restores eligible ownership without a prompt. It cannot replace an owner still recorded as attached. |
+| Fork | `agent fork` creates a parked Host successor. Direct worker Fork is a separate policy-gated toolbox operation with its own capacity requirement. It was disabled in the tested one-worker configuration. Worker-initiated child creation is unqualified. |
+
+**Before typing `exit`**, have the Host confirm Stop for each retained worker.
+If policy forbids Stop, keep the owner connected while resolving that constraint.
+An exit warning means cleanup was deferred. A zero REPL exit alone does not
+establish worker settlement or recovery. See [World lifetime](WORLD.md#ordinary-codex-session-lifetime).
+
 ### Agent Commands
 
 The successor agent control-plane surface lives under the singular
@@ -90,19 +119,16 @@ Operator-visible identity rules on these surfaces:
 - `substrate agent toolbox status` is a pre-runtime introspection surface: it projects the effective toolbox posture, the selected orchestrator identity, and either the active per-session UDS endpoint or the deterministic endpoint template when no orchestrator session is active yet. On Unix hosts, the endpoint path falls back to a short deterministic `/tmp/substrate-agent-toolbox/...` location when the normal `SUBSTRATE_HOME/run/agent-toolbox/...` UDS path would exceed platform socket-length limits.
 - `substrate agent toolbox env` emits `SUBSTRATE_AGENT_TOOLBOX_ENDPOINT` and `SUBSTRATE_AGENT_TOOLBOX_VERSION` only when a current live host-scoped orchestrator session is present; otherwise it fails closed with exit `3`.
 - The first live toolbox-backed world-dispatch bootstrap remains internal-only in this slice. There is still no public human CLI for `run_world_task` or `spawn_world_worker`; those verbs stay limited to same-session, same-world-binding orchestrator control-plane calls.
-- Fresh toolbox world-dispatch calls become actionable only when that live host orchestrator session already carries `active_world_binding`. The supported public bootstrap for that posture is `substrate agent start --backend <placement-qualified world backend> --scope world`; a plain host-only start still exposes the toolbox contract for discovery, but fresh `run_world_task` / `spawn_world_worker` calls fail closed with `missing_world_binding`.
+- Fresh toolbox dispatch needs an active World binding. The ordinary Linux example above uses the World-enabled REPL. A host-only Start without a binding rejects fresh World work with `missing_world_binding`.
 - For the current direct `cli:codex-world` member runtime, the host-side effective policy must also allow `cli:codex-world` under `agents.host_credentials.read.allowed_backends`; when that exact backend is allowlisted, the launch path materializes an isolated per-member `CODEX_HOME` compatibility bridge from the host `~/.codex`.
 - That compatibility bridge is intentionally transitional and narrow for the current file-backed direct-member path: it seeds auth artifacts plus only the bounded non-secret startup config needed for truthful launch, and it is not the final gateway-front-door architecture or a generic future-capability projection base.
 - In full-isolation worlds, internal world-dispatch writes follow the ordinary pending-diff contract: relative workspace writes land in the world view first and become host-visible only after `substrate workspace sync --direction from_world` (or equivalent auto-sync); absolute host workspace paths are not valid writable targets from inside the member runtime.
-- Of the two internal verbs, `spawn_world_worker` validates a streamed `registered` event, returns an authoritative receipt, and persists retained-worker identity into live runtime/session state that `substrate agent status` can read, while `run_world_task` remains a terminal one-shot bootstrap and does not currently expose a first-class dedicated toolbox trace stream.
+- `spawn_world_worker` returns a retained receipt. `run_world_task` starts one-shot work. Check the corresponding terminal result before treating either task as complete.
 
-When the async REPL owns a shell-scoped orchestrator session, live session discovery is backed by the store-owned session root:
-- `~/.substrate/run/agent-hub/sessions/<orchestration_session_id>/session.json`
-- `~/.substrate/run/agent-hub/sessions/<orchestration_session_id>/participants/<participant_id>.json`
-
-`substrate agent status` and `substrate agent toolbox ...` resolve live state from those session records first. Those canonical session-root parent plus participant records are the live-state authority boundary for live-runtime pure-agent rows.
-
-`~/.substrate/run/agent-hub/sessions/<orchestration_session_id>.json` and `~/.substrate/run/agent-hub/participants/*.json` remain flat compatibility bridge input/output only during the cutover. Legacy `~/.substrate/run/agent-hub/handles/*.json` remains compatibility input only and is last-resort compatibility input only. None of those files outrank the canonical session-root records.
+For ordinary Linux sessions, use the orchestration session ID with the public
+commands below. The runtime checks durable authority, including ownership and
+World binding. A saved participant file, socket path or legacy session handle
+alone cannot establish that a Host is reachable.
 
 Trace is historical fallback only for `substrate agent status` gaps after live-state filtering. It can still contribute `source_kind=trace_fallback` pure-agent rows and trace-correlated `nested_llm_records`, but it never authorizes live posture truth for the three durable-session fields and never authorizes current-session toolbox state or `substrate agent toolbox env`.
 
@@ -141,21 +167,20 @@ This recovery checks current policy and the original admission. It closes only a
 - `substrate agent turn` is the canonical public follow-up surface and requires the exact pair `(--session <orchestration_session_id>, --backend <backend_id>)`.
 - In a World-backed Codex session, `substrate agent turn --session <id> --backend cli:codex-host --prompt <prompt>` targets the authenticated native Host, including when a retained World worker remains available. The World member backend still targets the retained worker through its existing ownership checks.
 - On Linux, `substrate agent inbox` reads checked World task and retained worker turn completion notices for the exact session. A notice includes the accepted receipt, terminal event, review state, and an answer event when the result inspector can return the answer. An attached Host retrieves answer content with `inspect_world_worker` and the receipt's exact target. The inbox read leaves review state intact. Routine completion notices are passive, and new model turns require a separate prompt-bearing action.
-- A retained Codex worker can use the installed `substrate_worker` tools to request or recommend a child when its messaging policy allows that verb. The exact Host's inbox includes the recorded proposal and its obligation ID. To accept a proposal, the Host invokes `fork_world_worker` with the original worker's `participant_id`, the inbox `fork_obligation_id`, and a child prompt. The current Fork policy, capacity, and native authorization apply to that separate action. A successful Fork closes the accepted review. A recommendation stays passive until the Host acts.
+- When messaging policy permits, a worker can request or recommend a Fork. A proposal in the Host inbox does not establish child creation. Recommendations remain passive. End-to-end execution of a worker-requested Fork remains unqualified.
 - `substrate agent reattach` is attached-owner recovery only for the same durable session; it does not submit a prompt and fails closed when durable continuity is absent or stale.
 - `substrate agent fork` allocates a successor durable host session without reinterpreting it as a prompt-taking action; the returned successor starts as `parked_resumable` with no attached owner loop.
 - `substrate agent stop` is the canonical closeout path for attached and parked durable host sessions.
 - `substrate agent status --json` is the authoritative live-runtime read surface for `posture`, `attached_participant_id`, and `pending_inbox_count`; `born_unattached` remains specialized/legacy posture truth rather than the default public world-backed start posture.
 - Public follow-up never falls back to `participant_id`, legacy `session_handle_id`, `active_session_handle_id`, or `internal.uaa_session_id`; those selector shapes fail closed.
-- Public selector rule: only `orchestration_session_id` and exact `backend_id` are supported public
-  control inputs on this surface.
-- There is still no default-agent routing and there is still no standalone member-root public world-root start/continuity model.
+- Session control uses the orchestration session ID. Prompt-bearing turns also require the exact backend ID. The pending-Stop recovery form above additionally requires its exact worker and request IDs.
+- Explicit backend selectors identify the target. Configured selection defaults supply launch settings. A World member does not become an independent public session root.
 - Prompt-bearing host execution and Linux world-member execution now fulfill through the gateway-mediated adapter seam while preserving the same visible `start` / `turn` / `reattach` / `stop` lifecycle contract.
 - On Linux, exact world-member follow-up reuses the retained member slot and submits through the typed `/v1/member_turn/stream` path.
 - Detached host recovery stays on `substrate agent reattach --session <orchestration_session_id>`.
 - Non-Linux `substrate agent start --scope world ...` fails closed with `unsupported_platform_or_posture`.
 - Detached world follow-up fails closed until `reattach` restores an active host owner.
-- Durable inbox behavior is intentionally narrow: persistence exists, pending work can normalize posture into `awaiting_attention`, internal ack/dismiss plus dev-support/test ingress exist, and no public inbox command surface or automatic resume-from-inbox workflow is shipped.
+- Pending work can move a session to `awaiting_attention`. The public inbox is read-only. There is no automatic resume from an ordinary success notice.
 - `substrate -c`, `--command`, and piped stdin remain shell execution surfaces rather than agent-prompt aliases.
 
 ### Workspace History

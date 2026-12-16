@@ -6,6 +6,29 @@ Status: Linux host-native and macOS Lima-backed worlds are the supported provisi
 
 ---
 
+## Ordinary Codex session lifetime
+
+On the [tested Linux setup](INSTALLATION.md#ordinary-codex-preview-on-linux),
+the Host controls work in a bound World. A completed turn can leave the worker
+available for another prompt. A worker Stop, a Host Stop and retirement of the
+World are separate events.
+
+- **Before exit**, obtain a confirmed Stop for each retained worker through the
+  authorized Host toolbox. A reply or a cancellation alone does not close the worker.
+- **After settlement**, normal REPL exit asks the attached owner to stop the
+  Host. The service checks that work has settled and the exact cgroup is idle
+  before retiring the World. The four live sessions followed this path.
+- **With an outstanding worker**, the REPL warns, defers Host cleanup and closes
+  its local connection. It does not grant itself permission to stop the worker.
+  A session can still be recorded as attached. That state cannot accept a new
+  owner through ordinary reattachment. Preserve its identity and inspect its
+  [status and inbox](USAGE.md#ordinary-codex-controls-on-linux). Do not resend
+  an uncertain prompt or delete authority records to force recovery.
+
+The preview does not guarantee automatic handoff after such an exit.
+[Generic idle cgroups](BACKLOG.md#linux-world--check-reclamation-of-idle-generic-cgroups)
+from installation or diagnostics have a separate lifecycle.
+
 ## 1) Overview
 
 A “world” is a reusable Linux execution context providing:

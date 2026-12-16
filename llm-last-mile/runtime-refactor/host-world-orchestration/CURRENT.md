@@ -16,8 +16,8 @@ cover shim targets, generic cgroups and later performance work.
 
 On graceful exit the attached Host completes a checked Stop when its retained
 workers have settled. An outstanding worker defers Host cleanup and produces a
-warning. The local connection still closes. Recovery and reattachment in that
-case remain unverified. Preserve the unresolved sessions recorded below.
+warning. The local connection still closes. The blocking [L5 ownership check](../linux-first-codex-release/L5-LOCAL.md#exit-and-ownership)
+found the preserved attached posture is ineligible for a new owner. Preserve the unresolved sessions recorded below.
 
 ## Managed Codex defaults · 2026-12-15
 

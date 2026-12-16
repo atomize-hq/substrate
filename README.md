@@ -26,6 +26,24 @@ Today, Substrate delivers a cross-platform **command tracing stack**:
 - **Session Correlation**: Track command chains across nested executions
 - **Advanced Security**: Credential redaction and binary integrity verification
 
+## Ordinary Codex preview on Linux
+
+**Release qualification is on hold.** If you exit with an outstanding worker,
+the Host can remain marked as attached after its connection closes. Reattachment
+and cleanup are then unproved. See the [open release finding](llm-last-mile/runtime-refactor/linux-first-codex-release/L5-LOCAL.md#required-repair).
+
+The local source build at `5f353d279` was tested on x86-64 Manjaro with systemd,
+Rust 1.89.0 and Codex CLI 0.156.1. It ran a Host and a retained World worker
+through the Substrate Gateway with a configured Codex subscription. Start with
+the [source installer](docs/INSTALLATION.md#ordinary-codex-preview-on-linux),
+then [configure the workspace](docs/CONFIGURATION.md#ordinary-codex-workspace)
+and check the [supported controls](docs/USAGE.md#ordinary-codex-controls-on-linux).
+
+This preview covers the ordinary route. Protected execution (E3-F) remains
+unsupported. Stop retained workers before leaving the REPL. See the
+[exit and recovery limits](docs/WORLD.md#ordinary-codex-session-lifetime).
+The release installer below follows published releases and may contain different code.
+
 ## Quick Start
 
 Substrate now builds its PATH + manager environment on the fly, so the host

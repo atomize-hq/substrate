@@ -352,6 +352,15 @@ symlink them into `~/.substrate/bin`, and deploy shim wrappers that point back t
 the bin and shim directories to `PATH` while preserving `SHIM_ORIGINAL_PATH`, so
 interactive sessions and the world backend see the same clean view of your
 tooling.
+
+### Ordinary Codex preview on Linux
+
+The verified source revision is `5f353d279c3a335a8da9857aacf346dfbfe5972b`.
+Use a clean checkout and a fresh Substrate home. Preserve any older experimental
+state separately. The preview has no migration procedure for that state.
+The installer builds from the checkout, updates system services with sudo and
+links the user commands back to that checkout. Keep its release artifacts available.
+
 For the validated x86-64 Manjaro/systemd source install, use a clean Git checkout
 with the repository's Rust 1.89.0 toolchain and its `x86_64-unknown-linux-musl`
 target. The host uses a native C toolchain with OpenSSL development headers
@@ -363,6 +372,26 @@ Run the release profile with World enabled:
 scripts/substrate/dev-install-substrate.sh --profile release --provision-agent-runtime codex
 source ~/.substrate/dev-shim-env.sh
 ```
+
+From that shell, check the installation before configuring a model request.
+
+```bash
+substrate --shim-status
+substrate host doctor --json
+substrate world doctor --json
+substrate world deps current list applied --json
+substrate --world -c 'codex --version'
+```
+
+Check for the enabled, present `codex-runtime` and `codex-cli 0.156.1`.
+Check that the shim links resolve to this checkout's `target/release/substrate-shim`,
+especially after switching checkouts at the same version. See the
+[shim upgrade issue](BACKLOG.md#linux-developer-installs--validate-shim-targets-across-checkouts).
+Passive `substrate health --json` can report unavailable World evidence even
+when active checks succeed. See [passive diagnostics](contracts/diagnostics-json.md#linux-passive-world-diagnostics).
+An installer skip of the optional Gateway smoke leaves that check unverified.
+Account access and [workspace configuration](CONFIGURATION.md#ordinary-codex-workspace)
+are separate prerequisites for live use.
 
 When you pass `--provision-agent-runtime codex`, the dev installer enables the
 global `codex-runtime` world-deps item and then immediately runs

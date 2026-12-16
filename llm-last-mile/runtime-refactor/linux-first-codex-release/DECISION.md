@@ -2,7 +2,7 @@
 
 **Kind:** decision
 **Stable ID:** `linux-first-codex-release-decision`
-**Status:** human-selected direction, 2026-11-05. See the [current roadmap](ROADMAP.md#current-status-and-sequence) for L1–L4 evidence and the open L5 release review.
+**Status:** human-selected direction, 2026-11-05. See the [current roadmap](ROADMAP.md#current-status-and-sequence) for L1–L4 evidence and the L5-R1 release blocker.
 **Canonical for:** this preview's goal, scope, preserved decisions, acceptance and effect boundaries. [ROADMAP](ROADMAP.md) derives execution order and gates; existing architecture, seam and contract owners retain product semantics.
 
 ## Decision and reason
@@ -46,7 +46,7 @@ Manjaro/systemd host. See the [consolidation record](../host-world-orchestration
 
 M1 records real CLI/service/World paths with controlled native/gateway harnesses and **zero provider requests**: historical `public-world-work43-prepared` at source `ab280ec700888377dcb71c1da3ff79929c9eb47bd0086052298b9cfc6350138c`, current `public-world-work49-current-effects` at the tested map above, five private-source Workspace populations, 23 current custody/source tests, four focused controls, four toolbox publisher regressions and 19 historical SDK custody tests. Historical source correspondence is not a fresh run. Full service passed at source `753005f4…`; the later sole Linux cfg guard has independent correspondence, not a fresh full-service run. Reuse this accepted evidence within the manifest's exact windows; no blanket M1 rerun is required.
 
-The original unseparated R15 full-workspace aggregate remains **FAIL**. Scoped formatting, strict component lint, release build and full-service success do not establish whole-workspace green. HSA's 333 pass / 1 fail / 4 ignored retains its protected-positive gap. The historical `eee66706…` installer failure and the later functioning-installation milestone apply to their own source and host states. The later [installed product and live account evidence](VERIFICATION-20261215.md) applies to its named builds. L5 remains open. The [roadmap status](ROADMAP.md#current-status-and-sequence) records the evidence for each result. Source, committed/pushed, installed/readiness, catalog/P1/controls, account authorization and provider response remain separate axes.
+The original unseparated R15 full-workspace aggregate remains **FAIL**. Scoped formatting, strict component lint, release build and full-service success do not establish whole-workspace green. HSA's 333 pass / 1 fail / 4 ignored retains its protected-positive gap. The historical `eee66706…` installer failure and the later functioning-installation milestone apply to their own source and host states. The later [installed product and live account evidence](VERIFICATION-20261215.md) applies to its named builds. The [L5 record](L5-LOCAL.md) records the outstanding-worker release blocker. The [roadmap status](ROADMAP.md#current-status-and-sequence) records the evidence for each result. Source, committed/pushed, installed/readiness, catalog/P1/controls, account authorization and provider response remain separate axes.
 
 ## Acceptance and stop
 

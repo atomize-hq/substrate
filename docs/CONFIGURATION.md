@@ -38,9 +38,9 @@ Agent Hub successor routing is configured through the normal Substrate config an
 
 Config keys:
 - `agents.hub.orchestrator_agent_id` selects the canonical host-scoped orchestrator agent for `substrate agent status` and `substrate agent doctor`.
-- Placement-aware `version: 2` agent inventory entries define one logical agent plus one or more realized placement rows; each exact `backend_id` is derived from the realized placement identity, for example `cli:codex-host` or `cli:codex-world`.
+- Placement-aware `version: 3` agent inventory entries define one logical agent plus one or more realized placement rows; each exact `backend_id` is derived from the realized placement identity, for example `cli:codex-host` or `cli:codex-world`.
 - The shell-owned v1 runtime only realizes selected orchestrators with `config.kind=cli`, `protocol=substrate.agent.session`, and `cli.mode=persistent`.
-- `config.placements.<placement>.cli.runtime_family` is the inventory-only runtime-realization truth for shell-owned UAA candidates in placement-aware `version: 2` agent manifests. Supported values are `codex` and `claude_code`.
+- `config.placements.<placement>.cli.runtime_family` is the inventory-only runtime-realization truth for shell-owned UAA candidates in placement-aware `version: 3` agent manifests. Supported values are `codex` and `claude_code`.
 - Runtime realization still keys policy and exact backend routing off that placement-local exact `backend_id`. For example, `cli:codex-world` may realize the canonical `codex` runtime family while remaining a distinct exact backend id from `cli:codex-host`.
 - `config.placements.<placement>.cli.binary` is also placement-local truth. The shipped `codex-world` placement declares the pinned release entrypoint `/var/lib/substrate/world-deps/codex-runtime/bin/codex`. The existing guest entrypoint `/var/lib/substrate/world-deps/bin/codex` also remains supported. Validation probes and preserves the declared entrypoint; it never substitutes the host shorthand `codex` or another installed path.
 
@@ -55,61 +55,72 @@ Policy keys:
 - Slice `51` adds no new policy keys, but it does land the first bounded `SUBSTRATE_HOME/host_inbox/` layer above the canonical local obligation ledger. Host-inbox records persist exact host-targeting, ingress, and causation truth plus durable `pending` / `materialized` / `failed_closed` materialization state, and a bounded host-side materialization pre-pass converts exact local records into canonical local obligations before router-owned auto-attach discovery runs.
 - Slice `51` preserves the same hard boundaries: local obligations remain the canonical session-local deferred-work truth, router-owned auto-attach still consumes obligations only, wrong-host or otherwise invalid host-inbox records fail closed without creating local obligations, and this slice does not widen into new public CLI or daemon UX, new policy keys, remote sync, lease coordination, or broader cross-host delivery/federation mechanics.
 
-Minimal example:
+## Ordinary Codex workspace
+
+The tested Linux setup used a Codex subscription already authenticated on the
+Host, a published workspace owner and a version 3 workspace inventory. In a
+new trusted project, run `substrate workspace init` first. Merge the following
+settings into `.substrate/workspace.yaml` without replacing unrelated settings.
 
 ```yaml
 agents:
+  enabled: true
+  defaults:
+    selection:
+      harness: codex
+      provider: openai
+      connection_profile: built_in:codex-subscription
+      model: gpt-6.1-terra
   hub:
-    orchestrator_agent_id: claude_code-host
+    orchestrator_agent_id: codex-host
+  toolbox:
+    enabled: true
+    bind:
+      transport: uds
 ```
 
-```yaml
-version: 2
-id: claude_code
-config:
-  kind: cli
-  protocol: substrate.agent.session
-  placements:
-    host:
-      enabled: true
-      cli:
-        runtime_family: claude_code
-        binary: claude
-        mode: persistent
-      capabilities:
-        session_start: true
-        session_resume: true
-        session_fork: true
-        session_stop: true
-        status_snapshot: true
-        event_stream: true
-        llm: true
-        mcp_client: true
-    world:
-      enabled: true
-      cli:
-        runtime_family: claude_code
-        binary: claude
-        mode: persistent
-      capabilities:
-        session_start: true
-        session_resume: true
-        session_fork: true
-        session_stop: true
-        status_snapshot: true
-        event_stream: true
-        llm: true
-        mcp_client: false
+For the matching `.substrate/agents/codex.yaml`, start from the
+[version 3 inventory](../config/agents/codex.yaml). The tested workspace
+differed from that example in three ways.
+
+1. Both `config.placements.host.selection` and `config.placements.world.selection`
+   matched the complete selection above. The repository example names a different model.
+2. Both placements used `cli.binary: /var/lib/substrate/world-deps/codex-runtime/bin/codex`.
+3. The ordinary World placement omitted `runtime_projection`. Protected E3-F
+   launches are unsupported in this preview.
+
+Review `.substrate/policy.yaml` before enabling any access. The qualification
+workspace allowed `cli:codex-host` and `cli:codex-world` under
+`agents.allowed_backends`, `llm.allowed_backends` and
+`agents.host_credentials.read.allowed_backends`. Its `llm.constraints` limited
+routing to `substrate_gateway`, provider `openai`, protocol `openai.responses`
+and authentication `codex_subscription`. The authorized credential policy
+allowed the names `SUBSTRATE_LLM_BACKEND_AUTH_CLI_CODEX_ACCESS_TOKEN` and
+`SUBSTRATE_LLM_BACKEND_AUTH_CLI_CODEX_ACCOUNT_ID` in `llm.secrets.env_allowed`. Keep credential
+values out of workspace files. A model name alone confers no account access.
+
+For the worker exercise, `agents.world_dispatch` allowed only
+`cli:codex-world` in the same session and World. It enabled ephemeral and
+retained modes with one slot each and allowed `run_world_task`,
+`spawn_world_worker`, `continue_world_worker`, `inspect_world_worker`,
+`cancel_world_work` and `stop_world_worker`. Fork was disabled.
+These permissions are specific to the exercise. Only enable actions you intend
+to authorize.
+
+After reviewing the files, [publish the workspace owner](#native-workspace-owner-publication-linux)
+and verify the effective settings.
+
+```bash
+substrate workspace init --publish-owner
+substrate config current show --json
+substrate policy current show --json
+substrate agent doctor --json
 ```
 
-```yaml
-agents:
-  allowed_backends:
-    - cli:claude_code-host
-    - cli:claude_code-world
-    - cli:codex-host
-    - cli:codex-world
-```
+Confirm the intended Host, selection, allowed route and toolbox before
+[starting a session](USAGE.md#ordinary-codex-controls-on-linux). Start binds
+the selected configuration. Resume keeps the original selection and checks
+current permissions. Catalog refresh cannot switch an active session.
 
 ## Managed Codex launches (Linux)
 
