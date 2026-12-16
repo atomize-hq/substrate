@@ -62,7 +62,7 @@ in order for ordinary Linux. External publication remains separate.
 | Step | Required outcome | Status |
 | --- | --- | --- |
 | L5.1 | Clear [L5-R1](L5-LOCAL.md#required-repair). Preserve outstanding work, restore one owner without a prompt and prove eventual authorized cleanup. | [Passed local tests and independent review](L5-LOCAL.md#l51-ownership-handoff) |
-| L5.2 | Implement [automatic Host continuation](#automatic-host-continuation) and verify the policy, safeguards and batching on the installed path. | [Implemented locally, qualification open](L5-LOCAL.md#l52-automatic-host-continuation) |
+| L5.2 | Implement [automatic Host continuation](#automatic-host-continuation) and verify the policy, safeguards and batching on the installed path. | [Fresh live Worker settlement and cleanup passed](L5-LOCAL.md#fresh-worker-verification). Local qualification remains open. |
 | L5.3 | Revalidate changed behavior on the delivered build, reconcile documentation and obtain final review. | Pending L5.2. Include installed and real-provider rechecks of L5.1 |
 
 #### Automatic Host continuation

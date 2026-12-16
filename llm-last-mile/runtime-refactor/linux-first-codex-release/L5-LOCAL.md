@@ -12,7 +12,49 @@ default to passive delivery. Only checked assignments can trigger a turn.
 A separate scheduler uses the authenticated result and current permissions.
 An inbox read or a control-only reattach cannot trigger a prompt.
 
+### Fresh Worker verification
+
+**Passed locally on December 16, 2026.** In a separate private Linux installation
+using the reviewed binaries from `30ecdcabf`, the retained Worker recalled
+the exact random code from its bootstrap turn. The Host parked, resumed
+automatically, reported just that code and parked again. The checked notice,
+Worker identity and single completed claim matched receipt
+`wwa_01a28056-c533-77b3-bb4a-4877228fe0ba`. The Worker exited its turn with
+code zero. The Host report ended in `success`.
+
+| Observed from receipt capture | Elapsed |
+| --- | ---: |
+| Host reported the exact answer | 21.27 s |
+| Continuation journal recorded `Completed` | 22.12 s |
+
+These are first observations sampled about every 70 ms. They include the
+requested nine-second wait. This is one correctness check, not a benchmark.
+Some Codex events lacked a `turn_id` and produced wrapper warnings. The
+checked result, final report and durable settlement were all present.
+
+Control-only reattach restored the Host. Worker Stop acknowledged the exact
+participant. Host Stop returned `terminal` without warnings. The World binding
+was `retired`, its cgroup and toolbox socket disappeared, and only historical
+trace records remained in session status. The journal and report hashes did
+not change during reattach or either Stop. The temporary service was then
+stopped and its private runtime directory removed.
+
+This check used five authorized `gpt-6.1-terra` turns in total. The first Host
+encountered the original installation's one-Worker limit because the earlier
+uncertain registration remained. No new Worker started there. That Host
+exited cleanly and its cgroup disappeared. The separate installation kept
+the same limit and used two Host and two Worker turns. All three original
+continuation journals remained byte-identical. The live run establishes
+fresh-session settlement. The shared-history regression below uses a fixture.
+
+Private evidence in `W/.codex/l52/live2/` includes `verified.json`,
+`worker.observed`, `worker.inbox`, `worker.attach`, `worker.worker-stop`,
+`worker.stop`, `worker.retirement` and `pre-stop.sha`. The refused attempt
+is recorded separately under `W/.codex/l52/live/worker2*`.
+
 ### Live observations
+
+The following observations predate the repair.
 
 Private Linux installation with the configured Codex subscription and
 `gpt-6.1-terra`. Each scenario used a fresh workspace. The same isolated
@@ -50,7 +92,7 @@ Private artifacts are under `W/.codex/l52/` in the canonical checkout.
 The installed Linux tests use a PTY, World service, gateway and cgroups with
 a deterministic Codex stand-in. The CLI SHA-256 is
 `427003e1d7f31fc50dbafca68f6f6af9aaf7137db1a0662b77300ea66fe7fb06`.
-The real-provider runs above used an earlier build.
+The fresh Worker check used the same CLI.
 
 | Evidence | Coverage |
 | --- | --- |
@@ -90,14 +132,11 @@ The private `cycle.json` validated for the reviewed product tree
 `90b5c9a59e31b580d305c358e2f367e5da2396b0`. The nine-case rerun finished
 after review. All nine passed.
 
-The earlier account checks used ten confirmed model turns. One failed
-launch is conservatively reserved against the twelve-turn allowance. A fresh
-four-turn Worker session needs further authorization. Use a new session,
-verify the exact receipt and a completed Host turn, then confirm Worker
-Stop, Host Stop and cgroup retirement. Keep the uncertain session separate.
-
-The [remaining L5.2 gates](ROADMAP.md#automatic-host-continuation) stay open.
-Do not begin L5.3.
+The original account checks used ten confirmed model turns and reserved
+one failed launch. The [fresh Worker check](#fresh-worker-verification) used
+a separate authorization. The [L5.2 acceptance criteria](ROADMAP.md#automatic-host-continuation)
+distinguish the remaining coverage limits above from this live result.
+L5.3 has not started.
 
 ## L5.1 ownership handoff
 
