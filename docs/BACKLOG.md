@@ -3,6 +3,20 @@
 Status: living document capturing near-term and upcoming work.
 Keep concise, actionable, and security-focused.
 
+## Deferred — selective native Codex plugins
+
+Revisit when a managed workflow needs a specific plugin. Keep [native plugins off by
+default](CONFIGURATION.md#managed-codex-launches-linux) and keep metrics export independent.
+
+- Allow a Host or worker to opt into specific reviewed plugin IDs and versions from
+  approved sources. Start with a local catalog. Installing a package must not silently
+  enable it for other sessions or pass Host capabilities to workers.
+- Bind the selection at Start and revalidate it on Resume. Report missing, changed or
+  disallowed plugins before launch. Check permissions for contributed tools and hooks.
+- Verify the model sees exactly the selected set across Start and Resume, and none on
+  the next default launch. Check for unexpected catalog fetches, toolbox regressions
+  and lingering processes after exit. See the [runtime findings](../llm-last-mile/runtime-refactor/host-world-orchestration/evidence/CODEX-DEFAULTS-20261215.md).
+
 ## Deferred — native Codex image eligibility through the gateway
 
 - **Gap (2026-10-24):** managed gateway image generation and editing are implemented

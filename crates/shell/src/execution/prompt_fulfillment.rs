@@ -835,6 +835,8 @@ fn configure_selected_codex_builder(
         .config_override("model_provider", quote("substrate-managed-gateway"))
         .config_override("model_providers", provider)
         .config_override("check_for_update_on_startup", "false")
+        .config_override("otel.metrics_exporter", quote("none"))
+        .config_override("features.plugins", "false")
         .config_override("cli_auth_credentials_store", quote("ephemeral")))
 }
 
@@ -2117,6 +2119,13 @@ mod tests {
         );
         assert!(!args.contains("access_token"));
         assert!(!args.contains("synthetic-held-route-capability"));
+        for setting in [r#"otel.metrics_exporter="none""#, "features.plugins=false"] {
+            assert_eq!(
+                args.lines().filter(|line| *line == setting).count(),
+                3,
+                "Start and both Resumes must pass {setting}"
+            );
+        }
         let providers: Vec<_> = args
             .lines()
             .filter(|line| line.starts_with("model_providers="))

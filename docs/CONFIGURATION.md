@@ -111,6 +111,20 @@ agents:
     - cli:codex-world
 ```
 
+## Managed Codex launches (Linux)
+
+For ordinary gateway-managed Codex sessions, Substrate passes these defaults on
+Host Start and Resume and writes them into each World worker's generated config.
+
+| Native Codex setting | Effect |
+| --- | --- |
+| `otel.metrics_exporter = "none"` | Disables Codex metrics export and its shutdown flush. Substrate tracing and completion checks still run. |
+| `features.plugins = false` | Disables native plugin loading and the associated startup catalog sync. The Substrate toolbox and built-in shell tools remain available under existing policy. |
+
+These settings apply only to the managed process. They leave personal Codex files
+and standalone CLI sessions unchanged. Substrate has no per-session plugin switch.
+[Selective plugin support is deferred](BACKLOG.md#deferred--selective-native-codex-plugins).
+
 ## Descriptive model catalog (Linux)
 
 Catalog refresh is explicit:

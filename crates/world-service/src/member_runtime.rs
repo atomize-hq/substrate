@@ -937,7 +937,7 @@ fn ordinary_native_config(
         transport_api_types::AgentHarnessFamilyV1::Codex => {
             let quote = |value: &str| toml::Value::String(value.to_string()).to_string();
             ("config.toml", format!(
-            "model = {model}\nmodel_provider = \"substrate-managed-gateway\"\ncheck_for_update_on_startup = false\ncli_auth_credentials_store = \"ephemeral\"\n[model_providers.substrate-managed-gateway]\nname = \"Substrate managed gateway\"\nbase_url = {url}\nwire_api = \"responses\"\nrequires_openai_auth = false\nsupports_websockets = false\n[projects.{workspace}]\ntrust_level = \"untrusted\"\n",
+            "model = {model}\nmodel_provider = \"substrate-managed-gateway\"\ncheck_for_update_on_startup = false\notel.metrics_exporter = \"none\"\nfeatures.plugins = false\ncli_auth_credentials_store = \"ephemeral\"\n[model_providers.substrate-managed-gateway]\nname = \"Substrate managed gateway\"\nbase_url = {url}\nwire_api = \"responses\"\nrequires_openai_auth = false\nsupports_websockets = false\n[projects.{workspace}]\ntrust_level = \"untrusted\"\n",
             model = quote(&selected.routed_model_id), url = quote(&format!("{openai}/v1")),
             workspace = quote(&workspace_dir.to_string_lossy()),
         ))
@@ -12595,6 +12595,8 @@ fi
                 config["model"].as_str(),
                 Some(selected.routed_model_id.as_str())
             );
+            assert_eq!(config["otel"]["metrics_exporter"].as_str(), Some("none"));
+            assert_eq!(config["features"]["plugins"].as_bool(), Some(false));
             assert_eq!(
                 config["model_providers"]["substrate-managed-gateway"]["base_url"].as_str(),
                 Some("http://127.0.0.1:32123/v1")
