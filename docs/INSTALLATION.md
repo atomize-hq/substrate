@@ -234,8 +234,14 @@ substrate host doctor --json | jq '{ok, world_enabled, host_ok: .host.ok}'
 substrate world doctor --json | jq '{ok, world_enabled, host_ok: .host.ok, world: {status: .world.status, ok: .world.ok}}'
 ```
 
-(The installer already ran the doctor without the shim directory in PATH, so
-your output should match unless the host environment changed.)
+On Linux, use `world doctor --json` to verify the live backend and
+`world deps current list applied --json` to check which enabled packages are
+present. For a World-enabled install with Codex provisioning, also run
+`substrate --world -c 'codex --version'`.
+`shim doctor` and `health` collect World evidence passively on Linux. Their
+JSON can report unavailable evidence even when the live checks pass. See the
+[diagnostics JSON contract](contracts/diagnostics-json.md#linux-passive-world-diagnostics)
+for the status fields.
 
 Snapshot-specific behavior (including `policy_resolution_mode` and snapshot-related trace fields) is specified in `docs/project_management/_archived/world-service-policy-snapshot/policy-snapshot-spec.md`.
 
@@ -346,6 +352,18 @@ symlink them into `~/.substrate/bin`, and deploy shim wrappers that point back t
 the bin and shim directories to `PATH` while preserving `SHIM_ORIGINAL_PATH`, so
 interactive sessions and the world backend see the same clean view of your
 tooling.
+For the validated x86-64 Manjaro/systemd source install, use a clean Git checkout
+with the repository's Rust 1.89.0 toolchain and its `x86_64-unknown-linux-musl`
+target. The host uses a native C toolchain with OpenSSL development headers
+and pkg-config, Bash, Python 3, Git, curl, tar, sudo, the systemd tools and
+`getfacl`/`setfacl`. Codex provisioning uses HTTPS to fetch the pinned archives.
+Run the release profile with World enabled:
+
+```bash
+scripts/substrate/dev-install-substrate.sh --profile release --provision-agent-runtime codex
+source ~/.substrate/dev-shim-env.sh
+```
+
 When you pass `--provision-agent-runtime codex`, the dev installer enables the
 global `codex-runtime` world-deps item and then immediately runs
 `substrate world deps current sync` before it finishes.
@@ -368,10 +386,10 @@ It also reports whether `loginctl enable-linger <user>` still needs to be run.
   `substrate -c 'which git'` vs `which git`. If only the host shell is missing a
   manager snippet, run `substrate shim repair --manager <name> --yes` to update
   `~/.substrate_bashenv`.
-- **World deps not present (Linux/macOS)**: run `substrate health` to see which
-  enabled deps are `missing` or `blocked/manual`. Use `substrate world deps current sync`
-  and `substrate world deps current list applied` to provision/verify, and
-  `substrate world deps current show <name> --explain` for manual blockers.
+- **World deps not present (Linux/macOS)**: run
+  `substrate world deps current list applied` to check enabled dependencies.
+  Use `substrate world deps current sync` to provision them and
+  `substrate world deps current show <name> --explain` to investigate blockers.
 - **Doctor failures**: capture `substrate shim doctor --json` and
   `substrate world doctor --json`; attach both to bug reports so we can spot
   PATH vs kernel/virtualization gaps quickly.

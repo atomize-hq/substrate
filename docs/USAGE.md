@@ -266,7 +266,7 @@ real dotfiles. Repair writes `~/.substrate_bashenv` (creating
 
 ### Health Snapshots
 
-Capture full host/guest readiness with the aggregated health command:
+Read the aggregate shim and World diagnostic summary with the health command:
 
 ```bash
 substrate health             # text summary (shim doctor + world backend + world deps)
@@ -278,23 +278,16 @@ substrate shim doctor --json # detailed shim-centric payload
 - `summary.missing_managers` – managers not detected on the host.
 - `summary.world_ok` / `summary.world_error` – world backend health when the world is enabled.
 - `summary.world_deps_missing` / `summary.world_deps_blocked` – enabled deps missing or blocked in the world.
-- `summary.world_deps_error` – world deps snapshot unavailable (world backend down, etc).
+- `summary.world_deps_error` – reason the dependency snapshot or its applied results are unavailable.
 - Disabled mode sets `summary.world_ok = null`, omits `summary.world_error` and `summary.world_deps_error`, and keeps `summary.world_deps_missing` / `summary.world_deps_blocked` empty.
 
-Example (Linux, bash):
-
-```bash
-$ substrate health
-== substrate health ==
-Managers detected: 4/5
-  Not detected on host (info): bun
-World backend: healthy
-World deps: missing (1): asdf
-  Next: run `substrate world deps current sync` then `substrate world deps current list applied`
-Hints recorded: 0
-Overall status: attention required
-  - world deps missing (enabled): asdf
-```
+On Linux, `shim doctor` and `health` inspect shim configuration and collect
+World evidence passively. With World enabled, the aggregate can report
+`summary.ok=false` and unavailable World and dependency evidence even while the
+live checks pass. For live verification, run `substrate world doctor --json`
+and `substrate world deps current list applied --json`. A zero exit from
+`health --json` means the command produced a report. Read `summary.ok` and its
+error fields to interpret the result.
 
 Machine-readable summary:
 
@@ -307,10 +300,10 @@ When `.shim.world.status` is `disabled` and `.shim.world_deps.status` is `skippe
 Machine-readable JSON details and omission rules live in:
 - `docs/contracts/diagnostics-json.md`
 
-Both commands honor the same overrides (`HOME`, `SUBSTRATE_MANAGER_MANIFEST`,
-`SHIM_TRACE_LOG`). Drop fixture files into `~/.substrate/health/world_doctor.json`
-and `~/.substrate/health/world_deps.json` when you need deterministic outputs in
-tests or support bundles.
+Both commands use the same shim report collector. The authenticated Linux
+World diagnostics take their scope from the selected install and workspace.
+Test fixtures are for controlled test contexts. Use the live commands above
+for a support bundle that needs runtime observations.
 
 ### Manager Hints & Telemetry
 

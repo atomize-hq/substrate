@@ -64,7 +64,7 @@ Once you type `graph`, `host`, `world`, `config`, `policy`, `workspace`, `shim`,
 
 | Invocation | Required Positionals | Subcommand Flags | Notes |
 | --- | --- | --- | --- |
-| `substrate health` | — | `--json` | Aggregated host/guest readiness (`cli.rs:272`, `docs/USAGE.md:140`). |
+| `substrate health` | — | `--json` | Summarizes the shim report, including passive World diagnostics on Linux. See [Health Snapshots](USAGE.md#health-snapshots). |
 
 ### `graph` Subcommand
 

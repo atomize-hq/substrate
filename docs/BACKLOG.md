@@ -53,6 +53,20 @@ default](CONFIGURATION.md#managed-codex-launches-linux) and keep metrics export 
 ## Top-priority deferred R3 publisher lifecycle/product-policy work
 
 - Outside the bounded R3 evidence-retirement and one preserved-orphan lane: design publisher upgrade/replacement across changing code identities; general authorized orphan recovery after partial or externally interrupted teardown; decide whether full-product uninstall may retire the final publisher/anchor; and define multi-install ownership and last-claim retirement rules. Do not fold these into the external evidence finalizer, the prospective V2 protocol, or the exact precommit-less recovery lane.
+- **Linux dev uninstall/reset follow-up (2026-11-08):** document and qualify a complete,
+  explicitly destructive reset for an ordinary uninstall → dev-install → Codex-provisioning
+  smoke. The current dev uninstaller deliberately selects one version and removes only
+  owned links; `--remove-world-service` deletes `/var/lib/substrate` but leaves lifecycle
+  publisher units/executor, the socket ACL drop-in/helper, gateway/E3 binaries and other
+  version directories. The October 26 ownership fix and October 27 registry cleanup do
+  not establish a deliberate policy for every Linux leftover. Reconcile this with the
+  deferred publisher/anchor retirement and multi-install ownership decisions before
+  adding a supported full-reset mode; preserve existing bounded defaults.
+  Acceptance: list exact retained/removed assets and data loss, stop activation before
+  state removal, preserve unrelated installs/worktrees/evidence and user Codex credentials,
+  support backup/recovery, and prove a clean reinstall plus configured dependency checks.
+  A manual move-aside smoke is not qualification of the shipped uninstaller or proof of
+  a pristine OS, provider readiness, or protected E3 completion.
 
 ## Required Research — Multi-World State and Environment
 

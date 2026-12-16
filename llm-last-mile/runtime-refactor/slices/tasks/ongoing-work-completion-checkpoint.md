@@ -5,9 +5,13 @@
 
 The current narrower Linux ordinary-Codex source-installable preview is owned by [preview decision](../../linux-first-codex-release/DECISION.md) and derived [successor roadmap](../../linux-first-codex-release/ROADMAP.md). This **all-nine checkpoint remains incomplete**. Obligation 6 and protected parts of 8 (R11–R13/R18/F1–F14) are DEFERRED for the preview only; obligation 7's current B3.2/B4 shipping behavior still requires complete clause/proof/gap coverage, with original terminal-paperwork uncertainty preserved. Reuse completed E2-RM work and [B2.2 present historical acceptance](../b2-2-foreground-receipt-return.md#terminal-closure--2026-10-27), without reopening them.
 
-The preview's ordinary Linux developer gate passed on `540938d9f` on November 27. Current-candidate installer, installed product, live-account and preview publication gates remain open. [L1 closeout evidence](../../evidence/l1-540938d9f/README.md)
+The [reconciled preview status and sequence](../../linux-first-codex-release/ROADMAP.md#current-status-and-sequence) records the completed ordinary-installation milestone ahead of L1, the open release gates and the two-pass Linux audit reconciliation. The preview's product and security semantics remain with their existing contract owners.
+
+On November 27, the preview's ordinary Linux developer gate passed on `540938d9f` and the source installer and Codex provisioning gate passed on `67fb4b351`. Installed product, live-account and preview publication gates remain open. [L1 closeout evidence](../../evidence/l1-540938d9f/README.md) · [L2 closeout evidence](../../evidence/l2-67fb4b351/README.md)
 
 [accepted M1 source record](../../milestones/milestone-1-source-completion-2026-11-05.md) is accepted/published at `91cd0f53`; formerly protected incoming tests are committed at `a0a8decb7` and provenance at `23771505` ([committed retained-support review](../../milestones/retained-test-support-review-2026-11-05.md)). The clean preparation baseline is `23771505e781fe8e2702863267a23719562df9cf`. Below, October HOLD, dirty-three and reuse-owner 09/10/11/13/17/18/20 instructions are historical, superseded for this preview; older detailed product/security decisions remain. Future fresh MetaV2 dispatches separate fresh top-level TaskV2 owners after actual admission; this document prep activates none. Source acceptance does not close current developer/install/provider gates.
+
+On November 28, 2026, the user selected `gpt-6.1-terra` for the preview’s [L4 live-account qualification](../../linux-first-codex-release/ROADMAP.md#l4--separately-released-real-account-qualification). This supersedes the October model selection below for the preview.
 
 <!-- linux-preview-overlay:A03:end -->
 
@@ -15,11 +19,18 @@ The preview's ordinary Linux developer gate passed on `540938d9f` on November 27
 
 ## Authority and continuity
 
-Bind all checkpoint assignments/recovery to `W=/home/spenser/__Active_code/.worktrees/substrate-runtime-refactor-product-authority-integration`. The saved project defaults to older `/home/spenser/__Active_code/substrate`; this pointer does not automatically apply there or prove per-turn instruction injection.
+**Canonical checkout from December 15, 2026.** Use `W=/home/spenser/__Active_code/substrate`
+on `feat/internal-host-orchestrator-world-dispatch-bootstrap` for product work,
+control documents and recovery. See the [consolidation record](../../host-world-orchestration/evidence/CONSOLIDATION-20261215.md).
+The older integration checkout at
+`/home/spenser/__Active_code/.worktrees/substrate-runtime-refactor-product-authority-integration`
+retains the private evidence. In historical records, resolve references to
+`W/.codex` against that archive. Earlier holds and release gates keep their
+original scope.
 
 [Reading/update rules](../../foundations/reading-and-update-rules.md), [selective loading](../../foundations/per-slice-context-assembly-protocol.md), [dated E3 direction](../e3-agent-config-projection-and-gateway-adoption.md#configuration-direction-and-planning-hold--2026-10-28) and [P1 owner](b01-b03-authenticated-preflight.md) retain detailed contracts/gates. Live source plus applicable proof governs artifact truth; applicable skills govern execution. Read this charter at start/recovery and before consequential dispatch/acceptance when relevant state changed; otherwise load affected deltas.
 
-The [handoff](../../../../.codex/handoffs/2026-10-28-182420-runtime-refactor-meta-task20-review.md) retains owner IDs, source/proof/resource pointers. Ignored `S=W/.codex/orchestration/e3f-retained-next-20261022` holds the frozen [TASK20 v2 serial roadmap](../../../../.codex/orchestration/e3f-retained-next-20261022/evidence/task20/v2/serial-completion-roadmap.md) and [final planning acceptance](../../../../.codex/orchestration/e3f-retained-next-20261022/evidence/task20/v2/meta-final-planning-acceptance.md): subordinate historical reviewed proposal, not an already revised executable plan. Preserve its bytes. Decisions below supersede pending proposals only on their subjects; prepare bounded successor revisions of affected rows/source/proof fences before dependent implementation; never rewrite frozen artifacts. No blanket re-review or repeated human decisions follows.
+The handoff (`archive/.codex/handoffs/2026-10-28-182420-runtime-refactor-meta-task20-review.md`) retains owner IDs, source/proof/resource pointers. The archived directory `S=archive/.codex/orchestration/e3f-retained-next-20261022` holds the frozen TASK20 v2 serial roadmap (`archive/.codex/orchestration/e3f-retained-next-20261022/evidence/task20/v2/serial-completion-roadmap.md`) and final planning acceptance (`archive/.codex/orchestration/e3f-retained-next-20261022/evidence/task20/v2/meta-final-planning-acceptance.md`): subordinate historical reviewed proposal, not an already revised executable plan. Preserve its bytes. Decisions below supersede pending proposals only on their subjects; prepare bounded successor revisions of affected rows/source/proof fences before dependent implementation; never rewrite frozen artifacts. No blanket re-review or repeated human decisions follows.
 
 ## Latest human planning decisions — 2026-10-28
 

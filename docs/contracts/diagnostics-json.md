@@ -33,8 +33,8 @@ Semantics:
 
 - `disabled`: effective config resolved `world.enabled=false`; backend probing was skipped
 - `healthy`: effective config resolved `world.enabled=true` and the backend probe succeeded
-- `needs_attention`: effective config resolved `world.enabled=true` and the backend probe failed in
-  an actionable way
+- `needs_attention`: effective config resolved `world.enabled=true` and the backend check failed
+  or its evidence was unavailable. Read `.world.error` for the reason.
 - `unknown`: reporting could not determine the state
 
 Legacy field rule:
@@ -55,7 +55,7 @@ Semantics:
 
 - `skipped_disabled`: effective config resolved `world.enabled=false`; applied probing was skipped
 - `ok`: snapshot collection and applied probing succeeded
-- `error`: snapshot collection or applied probing failed
+- `error`: snapshot collection or applied probing failed, or applied evidence was unavailable
 - `unknown`: reporting could not determine the state
 
 Legacy field rule:
@@ -103,3 +103,19 @@ When effective config resolves `world.enabled=true`:
 - `.world_deps.status` must be `error` when either:
   - `.world_deps.error` is present
   - `.world_deps.report.applied_error` is present
+
+## Linux Passive World Diagnostics
+
+With World enabled, the Linux shim and health reports collect authenticated
+install and workspace scope without connecting to the World service or running
+World and dependency probes. When passive runtime evidence is unavailable, the
+shim report uses `.world.status=needs_attention` with
+`passive world doctor unavailable` and `.world_deps.status=error` with
+`passive runtime health evidence unavailable` in `.world_deps.report.applied_error`.
+The health summary reports `ok=false` and copies the reasons into
+`world_error` and `world_deps_error`. A process exit of zero means the command
+generated its report.
+
+Use `substrate world doctor --json` and
+`substrate world deps current list applied --json` to verify live runtime
+behavior.
