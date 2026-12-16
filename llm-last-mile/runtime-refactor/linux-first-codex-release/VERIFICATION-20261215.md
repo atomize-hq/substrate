@@ -30,8 +30,9 @@ That exception grants no future traffic.
 
 On December 1, after the Gateway response fix at `c128952e9`, the installed
 `cli:codex-host` returned the expected answer on the configured OpenAI
-`built_in:codex-subscription` route with `gpt-6.1-terra`. The public reply
-matched the native assistant record. The CLI exited 0 and the runtime recorded
+`built_in:codex-subscription` route with `gpt-6.1-terra`. The native assistant record matched
+the exact requested marker. The CLI verifier found the marker in an event.
+The complete public event text was not retained. The CLI exited 0 and the runtime recorded
 `PublicResponseDelivered` and `ResumableClean`. The monitor connected the
 installed native process to the verified local Gateway listener. The upstream
 endpoint was configured but was not independently observed. Upstream attempt
@@ -40,11 +41,19 @@ counts, retries and charges are unknown.
 See `R/tasks/l4-hybrid-20261130.md` for the assignment and early failures.
 The later successful check is in `R/private/l4-response-20261201/product-delivery/`
 under `verify-installed-live.py`, `installed-live.jsonl` and
-`installed-live-monitor.jsonl`. This establishes the live result. No separate
-final L4 sign-off was found alongside those records. The assignment called
-for a reviewed evidence manifest and owner report. Check the available records
-against those requirements before closing the gate. A missing report alone
-does not justify another model call.
+`installed-live-monitor.jsonl`.
+
+### Direct delivery check on the canonical installation
+
+On December 16, a read-only comparison matched the first five short prompts in
+each fresh-default session to their native user messages, assistant replies and
+complete lines in the captured terminal output. Each comparison used the same
+session and the time window between successive submitted prompts. For two
+through six minutes, both runs returned `120`, `180`, `240`, `300` and `360`
+seconds in order. All ten native turn contexts recorded `gpt-6.1-terra`.
+Both terminals exited 0. The installed verification below records their cleanup.
+This is independent proof of delivery on `5f353d279`. It cannot reconstruct
+the missing December 1 event.
 
 ## Installation and cleanup
 

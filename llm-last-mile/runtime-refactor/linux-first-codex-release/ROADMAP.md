@@ -2,7 +2,7 @@
 
 **Kind:** packet-plan
 **Stable ID:** `linux-first-codex-release-roadmap`
-**Status:** derived successor plan, 2026-11-05. Reconciled 2026-12-16. L1–L3 passed at their recorded revisions. L4 live success is documented. L5 remains open.
+**Status:** derived successor plan, 2026-11-05. Reconciled 2026-12-16. L1–L3 passed at their recorded revisions. L4 was accepted locally on December 16. L5 remains open.
 **Canonical for:** phase order, bounded task fences, proof ledger and handoff derived from [DECISION](DECISION.md). Product/security semantics remain with existing owners. This plan creates no effects or completed gate.
 
 ## Current status and sequence
@@ -11,8 +11,8 @@
 - **L1 passed on November 27.** The verified Linux developer gate closed at `540938d9f`. [L1 closeout evidence](../evidence/l1-540938d9f/README.md)
 - **L2 passed on November 27.** The fresh release-profile install at `67fb4b351` provisioned the pinned Codex main/helper pair, matched the installed artifacts to source, and ran Codex inside World. The passive diagnostic reports were captured with their unavailable results. [L2 closeout evidence](../evidence/l2-67fb4b351/README.md)
 - **L3 accepted on November 30.** All six installed-product tasks closed at `1083a998b` for the [ordinary scope](VERIFICATION-20261215.md#l3-installed-product).
-- **L4 live result verified.** The [installed subscription route](VERIFICATION-20261215.md#l4-live-account) succeeded on December 1 at `c128952e9`. The [full canonical install](VERIFICATION-20261215.md#installation-and-cleanup) at `5f353d279` ran another 40 real turns across four sessions on December 15.
-- **Next is [L5](#l5--preview-documentation-landing-and-publication).** First reconcile the missing L4 acceptance record against the successful runs. Check which earlier proofs apply to the delivered product and align the public claims. The consolidated changes are local. Protected E3 positives remain deferred. Ordinary safety and unsupported-path refusal remain required.
+- **[L4 accepted locally on December 16](L4-CLOSEOUT.md).** The [installed subscription route](VERIFICATION-20261215.md#l4-live-account) succeeded on December 1 at `c128952e9`. The [full canonical install](VERIFICATION-20261215.md#installation-and-cleanup) at `5f353d279` ran another 40 real turns across four sessions on December 15.
+- **Next is [L5](#l5--preview-documentation-landing-and-publication).** Check which earlier proofs apply to the delivered product and align the public claims. The consolidated changes are local. Protected E3 positives remain deferred. Ordinary safety and unsupported-path refusal remain required.
 
 ### Earlier planning and observations
 
@@ -50,7 +50,7 @@ Build a complete clause matrix for B3.2/B4 advertised messaging/lifecycle/park/r
 
 ### L4 — separately released real-account qualification
 
-**Live success at `c128952e9` (2026-12-01).** The [exercise-specific assignment and result](VERIFICATION-20261215.md#l4-live-account) document the exception to the original attempt budget below. The owner’s final acceptance record was not located. Review the existing proof against the assignment before treating L4 as formally closed. Preserve earlier failures and unknowns. No further requests follow from this result.
+**Live success at `c128952e9` (2026-12-01).** The [exercise-specific assignment and result](VERIFICATION-20261215.md#l4-live-account) document the exception to the original attempt budget below. The [local closeout](L4-CLOSEOUT.md) reconciles the later evidence and records the original limits. Preserve earlier failures and unknowns. No further requests follow from this result.
 
 `LF-L4` covers the ordinary configured route only. Before effects, freeze exact installed source/artifacts/tuple/profile/auth/endpoint/billing/model, **one-request attempt budget**, allowed state/writes, cleanup/restoration and specific authorization. The planned subscription-backed model is `gpt-6.1-terra`. Execute only under actual release; preserve sanitized request/response/exit/model correspondence and cleanup. A local POST gate is not an upstream HTTP/charge cap; observe or explicitly leave unknown native/provider retry counts. Failure stays failed, with no retry series or fallback. Without actual release, provider qualification remains pending. Fixture/no-traffic proof cannot close it.
 
@@ -88,7 +88,7 @@ Every row records: stable clause ID; controlling existing requirement/owner and 
 | `LFG-PF` | [P1](../slices/tasks/b01-b03-authenticated-preflight.md); M1 five private populations | L3 accepted combined source and installed native preflight evidence. Approved init writes remain separate. Later send and Collider adoption are outside that proof. |
 | `LFG-CONTROLS` | [B3.2](../slices/b3-2-retained-receipt-messaging-and-lifecycle.md), [B4](../slices/b4-receipt-targeted-cancel-inspect-stop.md); M1 current effects/focused tests | L3 accepted the ordinary lifecycle and control ledger. L5 must account for subsequent changes. Historical terminal paperwork remains separate. |
 | `LFG-E3-REFUSAL` | [E3](../slices/e3-agent-config-projection-and-gateway-adoption.md), [projection](../contracts/agent-config-projection-v1.md), [gateway](../contracts/managed-gateway-adoption-v1.md) | L1/L3 unsupported-protected refusal and ordinary security still required; exact positive R11–R13/R18/F1–F14 DEFERRED, never accepted/deleted |
-| `LFG-LIVE` | [Installed subscription-backed `gpt-6.1-terra`](VERIFICATION-20261215.md#l4-live-account) | L4 response and exit verified. Upstream retry counts unknown. Carry the canonical install and cleanup results into L5. |
+| `LFG-LIVE` | [Installed subscription-backed `gpt-6.1-terra`](VERIFICATION-20261215.md#l4-live-account) | [L4 accepted](L4-CLOSEOUT.md) for the recorded ordinary route. Upstream retry counts unknown. Carry the canonical install and cleanup results into L5. |
 | `LFG-PUBLISH` | [M1 record/manifest](../milestones/milestone-1-source-completion-2026-11-05.md), [support](../milestones/retained-test-support-review-2026-11-05.md) | L5 exact reviewed/delivered/install/provider axes and authorized publication endpoint |
 
 ## Nine-obligation and frozen-v3 crosswalk
