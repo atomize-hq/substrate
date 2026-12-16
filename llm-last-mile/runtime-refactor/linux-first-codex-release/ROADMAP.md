@@ -2,7 +2,7 @@
 
 **Kind:** packet-plan
 **Stable ID:** `linux-first-codex-release-roadmap`
-**Status:** derived successor plan, 2026-11-05. Reconciled 2026-12-16. L1–L3 passed at their recorded revisions. L4 was accepted locally on December 16. L5 requires the L5-R1 repair (P2) and working automatic Host continuation before sign-off.
+**Status:** derived successor plan, 2026-11-05. Reconciled 2026-12-16. L1–L3 passed at their recorded revisions. L4 was accepted locally on December 16. L5.1 passed local source review. Automatic Host continuation and final qualification remain open.
 **Canonical for:** phase order, bounded task fences, proof ledger and handoff derived from [DECISION](DECISION.md). Product/security semantics remain with existing owners. This plan creates no effects or completed gate.
 
 ## Current status and sequence
@@ -12,7 +12,7 @@
 - **L2 passed on November 27.** The fresh release-profile install at `67fb4b351` provisioned the pinned Codex main/helper pair, matched the installed artifacts to source, and ran Codex inside World. The passive diagnostic reports were captured with their unavailable results. [L2 closeout evidence](../evidence/l2-67fb4b351/README.md)
 - **L3 accepted on November 30.** All six installed-product tasks closed at `1083a998b` for the [ordinary scope](VERIFICATION-20261215.md#l3-installed-product).
 - **[L4 accepted locally on December 16](L4-CLOSEOUT.md).** The [installed subscription route](VERIFICATION-20261215.md#l4-live-account) succeeded on December 1 at `c128952e9`. The [full canonical install](VERIFICATION-20261215.md#installation-and-cleanup) at `5f353d279` ran another 40 real turns across four sessions on December 15.
-- **[L5 blocked by L5-R1](L5-LOCAL.md#required-repair).** The tested source, installation, public controls and provider evidence are reconciled for ordinary Linux. Exit after worker Stop is covered. After handoff is repaired, [automatic Host continuation](#automatic-host-continuation) must work before sign-off. Worker-requested child creation remains unqualified. Protected E3 positives remain deferred. External publication and hosted CI remain outstanding.
+- **[L5.1 verified locally](L5-LOCAL.md#l51-ownership-handoff).** The repaired source passed focused handoff and recovery checks. [Automatic Host continuation](#automatic-host-continuation) and delivered-build revalidation remain required before sign-off. Worker-requested child creation remains unqualified. Protected E3 positives remain deferred. External publication and hosted CI remain outstanding.
 
 ### Earlier planning and observations
 
@@ -61,9 +61,9 @@ in order for ordinary Linux. External publication remains separate.
 
 | Step | Required outcome | Status |
 | --- | --- | --- |
-| L5.1 | Clear [L5-R1](L5-LOCAL.md#required-repair). Preserve outstanding work, restore one owner without a prompt and prove eventual authorized cleanup. | Blocked by the retained exit defect |
+| L5.1 | Clear [L5-R1](L5-LOCAL.md#required-repair). Preserve outstanding work, restore one owner without a prompt and prove eventual authorized cleanup. | [Passed local tests and independent review](L5-LOCAL.md#l51-ownership-handoff) |
 | L5.2 | Implement [automatic Host continuation](#automatic-host-continuation) and verify the policy, safeguards and batching on the installed path. | Required, unimplemented |
-| L5.3 | Revalidate changed behavior on the delivered build, reconcile documentation and obtain final review. | Pending both preceding steps |
+| L5.3 | Revalidate changed behavior on the delivered build, reconcile documentation and obtain final review. | Pending L5.2. Include installed and real-provider rechecks of L5.1 |
 
 #### Automatic Host continuation
 
@@ -127,11 +127,11 @@ Every row records: stable clause ID; controlling existing requirement/owner and 
 | `LFG-PRODUCT` | [Baseline smoke S1–S5](../evidence/baseline-behaviors-and-smoke-scenarios.md), [ledger](../evidence/canonical-issue-ledger.md), policy/auth/security owners; M1 ordinary source | [L3 accepted](VERIFICATION-20261215.md#l3-installed-product) for applicable ordinary behavior. Broader RG-UAA/CONFIG/OBS and D2/D3 remain separate. |
 | `LFG-CATALOG` | Implemented bounded importer/cache; selection remains configured | L3 accepted installed refresh, publication and offline use with component checks for invalid input, last-valid retention, freshness and unchanged selection. |
 | `LFG-PF` | [P1](../slices/tasks/b01-b03-authenticated-preflight.md); M1 five private populations | L3 accepted combined source and installed native preflight evidence. Approved init writes remain separate. Later send and Collider adoption are outside that proof. |
-| `LFG-CONTROLS` | [B3.2](../slices/b3-2-retained-receipt-messaging-and-lifecycle.md), [B4](../slices/b4-receipt-targeted-cancel-inspect-stop.md); M1 current effects/focused tests | L3 accepted the ordinary lifecycle and control ledger. See the [later control review](L5-LOCAL.md#exit-and-ownership). Historical terminal paperwork remains separate. |
+| `LFG-CONTROLS` | [B3.2](../slices/b3-2-retained-receipt-messaging-and-lifecycle.md), [B4](../slices/b4-receipt-targeted-cancel-inspect-stop.md); M1 current effects/focused tests | L3 accepted the ordinary lifecycle and control ledger. See the [original exit finding](L5-LOCAL.md#exit-and-ownership) and [L5.1 verification](L5-LOCAL.md#l51-ownership-handoff). Historical terminal paperwork remains separate. |
 | `LFG-E3-REFUSAL` | [E3](../slices/e3-agent-config-projection-and-gateway-adoption.md), [projection](../contracts/agent-config-projection-v1.md), [gateway](../contracts/managed-gateway-adoption-v1.md) | L1/L3 unsupported-protected refusal and ordinary security still required; exact positive R11–R13/R18/F1–F14 DEFERRED, never accepted/deleted |
 | `LFG-LIVE` | [Installed subscription-backed `gpt-6.1-terra`](VERIFICATION-20261215.md#l4-live-account) | [L4 accepted](L4-CLOSEOUT.md) for the recorded ordinary route. Upstream retry counts unknown. Carry the canonical install and cleanup results into L5. |
-| `LFG-CONTINUE` | [L5.2 acceptance tests](#automatic-host-continuation) and [policy](../host-world-orchestration/DECISIONS.md#automatic-host-continuation-for-ordinary-linux) | Required after L5-R1. Passive inbox and manual resume evidence alone cannot close this gate. |
-| `LFG-PUBLISH` | [M1 record/manifest](../milestones/milestone-1-source-completion-2026-11-05.md), [support](../milestones/retained-test-support-review-2026-11-05.md) | [Local L5 review](L5-LOCAL.md). Requires L5-R1 closure and L5.2 proof. No external publication, hosted CI or merge. |
+| `LFG-CONTINUE` | [L5.2 acceptance tests](#automatic-host-continuation) and [policy](../host-world-orchestration/DECISIONS.md#automatic-host-continuation-for-ordinary-linux) | Required next. Passive inbox and manual resume evidence alone cannot close this gate. |
+| `LFG-PUBLISH` | [M1 record/manifest](../milestones/milestone-1-source-completion-2026-11-05.md), [support](../milestones/retained-test-support-review-2026-11-05.md) | [Local L5 review](L5-LOCAL.md). Requires L5.2 proof and final L5.3 review. No external publication, hosted CI or merge. |
 
 ## Nine-obligation and frozen-v3 crosswalk
 
@@ -146,7 +146,7 @@ Original [checkpoint clauses](../slices/tasks/ongoing-work-completion-checkpoint
 | 5 — genuine Workspace/PF | R09/R10/R17 | M1 source five-population proof accepted; installed preflight accepted within L3 limits |
 | 6 — protected E3 composition | R11/R12/R13/R18 | DEFERRED for preview only; exact assertions/security/refusals preserved, larger obligation owed |
 | 7 — B3.2/B4/E2-RM closure | R14 | Reuse completed E2-RM work and B2.2 historical acceptance with their recorded proof/closure limits; do not reopen them. L3 accepted the ordinary B3.2/B4 clause map and proof at its endpoint. The original terminal paperwork remains unresolved and separate. |
-| 8 — source/install/P1/protected/provider | R15/R16/R17/R18/R19 | M1 source published/support resolved; L1 ordinary developer gate verified at `540938d9f`. L2 passed at `67fb4b351`. L3 accepted at `1083a998b`. L4 live response verified at `c128952e9`. L5 blocked on L5-R1. Protected part R18 DEFERRED |
+| 8 — source/install/P1/protected/provider | R15/R16/R17/R18/R19 | M1 source published/support resolved; L1 ordinary developer gate verified at `540938d9f`. L2 passed at `67fb4b351`. L3 accepted at `1083a998b`. L4 live response verified at `c128952e9`. L5.1 passed locally. L5.2 and L5.3 open. Protected part R18 DEFERRED |
 | 9 — ledger/report/STOP | R20 | L5 scoped preview report/STOP; never original all-nine completion |
 | Admission / continuation | R01 | Fresh L0 binding replaces old owner/HOLD/dirty-three instructions only for this preview |
 

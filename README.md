@@ -28,9 +28,10 @@ Today, Substrate delivers a cross-platform **command tracing stack**:
 
 ## Ordinary Codex preview on Linux
 
-**Release qualification is on hold.** If you exit with an outstanding worker,
-the Host can remain marked as attached after its connection closes. Reattachment
-and cleanup are then unproved. See the [open release finding](llm-last-mile/runtime-refactor/linux-first-codex-release/L5-LOCAL.md#required-repair).
+**Release qualification is on hold.** The [L5.1 source change](llm-last-mile/runtime-refactor/linux-first-codex-release/L5-LOCAL.md#l51-ownership-handoff)
+lets an eligible Host park with outstanding work. Automatic continuation and
+final installed validation remain open. On the earlier build below, confirm
+worker Stop before exiting to avoid losing the control connection.
 
 The local source build at `5f353d279` was tested on x86-64 Manjaro with systemd,
 Rust 1.89.0 and Codex CLI 0.156.1. It ran a Host and a retained World worker
@@ -40,7 +41,7 @@ then [configure the workspace](docs/CONFIGURATION.md#ordinary-codex-workspace)
 and check the [supported controls](docs/USAGE.md#ordinary-codex-controls-on-linux).
 
 This preview covers the ordinary route. Protected execution (E3-F) remains
-unsupported. Stop retained workers before leaving the REPL. See the
+unsupported. See the
 [exit and recovery limits](docs/WORLD.md#ordinary-codex-session-lifetime).
 The release installer below follows published releases and may contain different code.
 

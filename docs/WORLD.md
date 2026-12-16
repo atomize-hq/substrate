@@ -13,19 +13,27 @@ the Host controls work in a bound World. A completed turn can leave the worker
 available for another prompt. A worker Stop, a Host Stop and retirement of the
 World are separate events.
 
-- **Before exit**, obtain a confirmed Stop for each retained worker through the
-  authorized Host toolbox. A reply or a cancellation alone does not close the worker.
-- **After settlement**, normal REPL exit asks the attached owner to stop the
-  Host. The service checks that work has settled and the exact cgroup is idle
-  before retiring the World. The four live sessions followed this path.
-- **With an outstanding worker**, the REPL warns, defers Host cleanup and closes
-  its local connection. It does not grant itself permission to stop the worker.
-  A session can still be recorded as attached. That state cannot accept a new
-  owner through ordinary reattachment. Preserve its identity and inspect its
-  [status and inbox](USAGE.md#ordinary-codex-controls-on-linux). Do not resend
-  an uncertain prompt or delete authority records to force recovery.
+- **To retire the World**, obtain a checked Stop for each retained worker
+  through the authorized Host toolbox. A reply or cancellation alone leaves the
+  worker registered. After settlement, normal REPL exit asks the attached owner
+  to stop the Host. The four earlier live sessions followed this path.
+- **To leave work available**, the [L5.1 source repair](../llm-last-mile/runtime-refactor/linux-first-codex-release/L5-LOCAL.md#l51-ownership-handoff)
+  checks the current owner, native Host completion and original World before
+  parking the Host. If it cannot verify the handoff, interactive exit is
+  deferred. A parked session keeps the worker and receipts. Use
+  [reattach](USAGE.md#ordinary-codex-controls-on-linux) to restore one owner.
+- **Worker Stop still requires permission.**
+  If current policy denies worker Stop, the Host and World stay available.
+  Once an authorized policy change permits Stop, the Host can issue a fresh
+  request for that worker. Its execution capabilities stay fixed. After
+  confirmed worker settlement, use
+  `substrate agent stop --session <id> --json`. The service verifies the
+  bound World and idle cgroup before retirement.
 
-The preview does not guarantee automatic handoff after such an exit.
+The repair covers graceful handoff. It does not recover older sessions left
+marked attached with no reachable owner. Preserve their records and inspect
+status and inbox. Never resend an uncertain prompt to recover ownership.
+
 [Generic idle cgroups](BACKLOG.md#linux-world--check-reclamation-of-idle-generic-cgroups)
 from installation or diagnostics have a separate lifecycle.
 

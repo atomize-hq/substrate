@@ -2,7 +2,7 @@
 
 **Kind:** decision
 **Stable ID:** `linux-first-codex-release-decision`
-**Status:** human-selected direction, 2026-11-05. See the [current roadmap](ROADMAP.md#current-status-and-sequence) for L1–L4 evidence, the L5-R1 blocker and the required Host continuation work.
+**Status:** human-selected direction, 2026-11-05. See the [current roadmap](ROADMAP.md#current-status-and-sequence) for L1–L4 evidence, the L5.1 ownership repair and the required Host continuation work.
 **Canonical for:** this preview's goal, scope, preserved decisions, acceptance and effect boundaries. [ROADMAP](ROADMAP.md) derives execution order and gates; existing architecture, seam and contract owners retain product semantics.
 
 ## Decision and reason

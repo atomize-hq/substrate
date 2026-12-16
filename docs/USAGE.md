@@ -83,10 +83,25 @@ follow-ups. Keep the exact orchestration session ID and worker receipts.
 | Resume and reattach | A prompt-bearing Host turn can resume an eligible parked session. `agent reattach` restores eligible ownership without a prompt. It cannot replace an owner still recorded as attached. |
 | Fork | `agent fork` creates a parked Host successor. Direct worker Fork is a separate policy-gated toolbox operation with its own capacity requirement. It was disabled in the tested one-worker configuration. Worker-initiated child creation is unqualified. |
 
-**Before typing `exit`**, have the Host confirm Stop for each retained worker.
-If policy forbids Stop, keep the owner connected while resolving that constraint.
-An exit warning means cleanup was deferred. A zero REPL exit alone does not
-establish worker settlement or recovery. See [World lifetime](WORLD.md#ordinary-codex-session-lifetime).
+**To close everything**, confirm Stop for each retained worker through the
+authorized Host toolbox, then type `exit`. This is also the safe sequence for
+the [earlier installed build](../llm-last-mile/runtime-refactor/linux-first-codex-release/VERIFICATION-20261215.md).
+
+**To keep a worker for later** on a build with the [L5.1 repair](../llm-last-mile/runtime-refactor/linux-first-codex-release/L5-LOCAL.md#l51-ownership-handoff),
+type `exit` and check the message. If exit is deferred, the Host stays
+connected. Let the current Host turn settle and retry. If the REPL reports
+that it preserved work, use the session ID it printed in the same workspace.
+
+```bash
+substrate agent reattach --session <id> --json
+substrate agent inbox --session <id> --json
+```
+
+Reattachment restores control without submitting a prompt. If the reply is
+lost, retry reattachment and check status before requesting new work. Send a
+new `agent turn` only when you intend another turn. If Host Stop reports
+`retained_workers_pending`, settle the workers first. See
+[World lifetime and policy limits](WORLD.md#ordinary-codex-session-lifetime).
 
 ### Agent Commands
 

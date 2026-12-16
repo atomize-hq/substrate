@@ -1,4 +1,4 @@
-# Current state · Host–World v3.1 · 2026-12-15
+# Current state · Host–World v3.1 · 2026-12-16
 
 ## Canonical checkout
 
@@ -14,10 +14,12 @@ All four workers stopped before exit. The [timing baseline](../linux-first-codex
 and [three follow-ups](../../../docs/BACKLOG.md#linux-developer-installs--validate-shim-targets-across-checkouts)
 cover shim targets, generic cgroups and later performance work.
 
-On graceful exit the attached Host completes a checked Stop when its retained
-workers have settled. An outstanding worker defers Host cleanup and produces a
-warning. The local connection still closes. The blocking [L5 ownership check](../linux-first-codex-release/L5-LOCAL.md#exit-and-ownership)
-found the preserved attached posture is ineligible for a new owner. Preserve the unresolved sessions recorded below.
+The [L5.1 source repair](../linux-first-codex-release/L5-LOCAL.md#l51-ownership-handoff)
+parks an eligible Host on graceful exit with outstanding work. An unverified
+handoff defers interactive exit. Reattach restores one owner without a prompt.
+Worker Stop remains policy-gated. After settlement, Host Stop can retire the
+original World. Preserve the unresolved historical sessions below. L5.2 and
+the installed recheck remain open.
 
 ## Managed Codex defaults · 2026-12-15
 
