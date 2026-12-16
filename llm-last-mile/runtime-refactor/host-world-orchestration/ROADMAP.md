@@ -38,6 +38,7 @@ The correlated worker-requested Fork failed when 60-second SDK initialize killed
 
 | Capability | Best current evidence | Next proof |
 |---|---|---|
+| Graceful REPL exit · December 15 | The [canonical Linux tests](evidence/CONSOLIDATION-20261215.md#workspace-test-results) verified checked Host Stop after a completed follow-up and idle observation before World retirement. | Verify durable owner handoff and reattachment when a worker is still outstanding at exit. |
 | Ordinary Host and ephemeral World task | [Start197](evidence/ASYNC-197.md) returned a receipt to the Host before World terminal. | Current [live qualification](evidence/RESULT-DELIVERY-20261204.md) accepted a fresh task, parked before its World answer, and reached checked exit 0. |
 | Useful response to Host | Resumed ordinary Codex Hosts reported both the ephemeral answer and the retained turn answer from their original receipts. Public Start, Resume and Stop passed on the fresh retained scope. | The retained proof logged no reconnects. A later mixed run still reconnected during short status checks before completion. Preserve the interrupted cases separately. [Result delivery evidence](evidence/RESULT-DELIVERY-20261204.md) |
 | World supervision after Host parking | [Start198](evidence/PUBLIC-198.md) parked with one pending task. The live inbox task completed after parking. | The early task-start refusal crossed the physical authority park cut. Current task qualification passed with the guarded one-time refresh. |

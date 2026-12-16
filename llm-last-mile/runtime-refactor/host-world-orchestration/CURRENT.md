@@ -4,7 +4,8 @@
 
 Use `/home/spenser/__Active_code/substrate` on `feat/internal-host-orchestrator-world-dispatch-bootstrap`.
 [Consolidation and validation](evidence/CONSOLIDATION-20261215.md) cover the product
-through `e075e59a6`. The decisions and timings below refer to their original builds.
+through `a3259b73c`, including the Linux ARM64 link-count repair.
+The decisions and timings below refer to their original builds.
 The [location map](README.md#locations) identifies the private archive.
 
 On graceful exit the attached Host completes a checked Stop when its retained
@@ -252,9 +253,13 @@ The six registration publication checkpoints fell from a 48 ms median to 28 ms. 
 
 The v3 review advised the following. For each removed check name the fact previously established, what can invalidate it and how it stays protected through the write. Distinguish reuse of identical evidence from changing what a decision requires. Keep final source checks fresh and time unchanged Continue. The independent inventory and recovery barriers remain. A component result cannot certify the live path or damage tolerance.
 
-## Starting point
+## Historical starting point · 2026-12-07
 
-[Locations](README.md#locations) defines W, A, D and R7. W is the documentation worktree at fe1f698967877c16ce9889844001a51b9b82b2cb with local changes. A is the optimized comparator at c128952e9580474f27ffa1cd52b0b12cf6a35cfb plus 63 paths verified on December 7 against the manifest (`archive/.codex/orchestration/host-world-v2-research-20261205/evidence/B-A-source-manifest.txt`). Verify path set, content and base before copying. Preserve A, W and D. Ensure the code index corresponds to the actual candidate before symbol edits. Use a private source and build location, check free space and avoid unrelated cleanup.
+In the December 7 notes, W meant the [archive](README.md#locations) at
+`fe1f698967877c16ce9889844001a51b9b82b2cb` with local changes. A was the optimized
+comparator at `c128952e9580474f27ffa1cd52b0b12cf6a35cfb` plus 63 paths verified
+against the manifest (`archive/.codex/orchestration/host-world-v2-research-20261205/evidence/B-A-source-manifest.txt`).
+Preserve those snapshots for historical comparisons.
 
 ## First source leads
 
