@@ -7533,6 +7533,74 @@ fn decode_held_retained_admission_source(
     ))
 }
 
+/// A normal REPL exit is not an instruction to cancel independently retained
+/// work. Include prior World generations: replacement alone does not settle a
+/// worker's logical lifetime. Inspect the same authority that Stop will use.
+#[cfg(target_os = "linux")]
+pub(crate) fn repl_workers_settled_for_exit(
+    selection: &super::native_launch_context::AuthenticatedOrdinarySelectionV1,
+    current: &super::host_session_authority::ResolvedCurrentAuthorityV1,
+) -> anyhow::Result<bool> {
+    let session = &current.observation.orchestration_session_id;
+    let world = current
+        .authority
+        .world_binding
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("retained REPL Host has no World binding"))?;
+    selection.with_ordinary_inspection_sources_v1(|_, facts| {
+        anyhow::ensure!(
+            facts.current.observation == current.observation,
+            "REPL Host changed before retained worker inspection"
+        );
+        facts.with_retained_sources(|snapshot, admission, keys, _| -> anyhow::Result<bool> {
+            let (sources, registry) =
+                decode_held_retained_admission_source(snapshot, admission, keys, session, world)?;
+            let Some(registry) = registry else {
+                return Ok(false);
+            };
+            if !sources.unresolved_admission_participant_ids.is_empty()
+                || !sources.unclassified_hsa_retained_participant_ids.is_empty()
+            {
+                return Ok(false);
+            }
+            let VersionedStateRoot::V3(root) =
+                VersionedStateRoot::decode(snapshot.hsa_state_root_bytes())?
+            else {
+                anyhow::bail!("REPL exit requires current worker registrations");
+            };
+            let mut settled = 0;
+            for registration in root
+                .retained_worker_registration_journal
+                .values()
+                .filter(|r| &r.orchestration_session_id == session)
+            {
+                let target = &registration.retained_participant_id;
+                let binding = &registration.world_binding;
+                let closed = registry
+                    .ordinary_bootstrap_receivers_v1
+                    .as_ref()
+                    .is_some_and(|receivers| {
+                        receivers.retirement_for(session, target).is_some()
+                            || receivers
+                                .closed_before_receiver_activations()
+                                .any(|activation| {
+                                    &activation.orchestration_session_id == session
+                                        && &activation.retained_participant_id == target
+                                        && &activation_world(activation) == binding
+                                })
+                    });
+                if !closed
+                    && !has_exact_completed_retained_stop(&registry, session, target, binding)
+                {
+                    return Ok(false);
+                }
+                settled += 1;
+            }
+            Ok(settled == current.authority.retained_worker_refs.len())
+        })?
+    })
+}
+
 /// Authenticate the exact retained roster before its World owner retires custody.
 #[cfg(target_os = "linux")]
 pub(crate) fn authenticate_world_retirement_worker_sources(

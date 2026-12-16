@@ -1671,11 +1671,12 @@ async fn handle_persistent_session(
         }
     } else if retire_terminal {
         let result = if pty_reader_stopped && tracee_reaped {
-            world
-                .repl_reservation
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("terminal REPL World lost its original producer"))
-                .and_then(|reservation| reservation.retire_terminal_close(&service))
+            match world.repl_reservation.as_ref() {
+                Some(reservation) => reservation.retire_terminal_close(&service).await,
+                None => Err(anyhow::anyhow!(
+                    "terminal REPL World lost its original producer"
+                )),
+            }
         } else {
             Err(anyhow::anyhow!(
                 "terminal REPL World PTY drain was not confirmed"
@@ -2230,7 +2231,7 @@ impl ReservedReplCgroup {
         Ok(())
     }
 
-    pub(crate) fn require_idle_for_replacement(&self) -> anyhow::Result<()> {
+    pub(crate) fn read_populated(&self) -> anyhow::Result<bool> {
         use anyhow::Context;
 
         self.revalidate()?;
@@ -2242,8 +2243,16 @@ impl ReservedReplCgroup {
         let mut populated = events
             .lines()
             .filter_map(|line| line.strip_prefix("populated "));
+        match (populated.next(), populated.next()) {
+            (Some("0"), None) => Ok(false),
+            (Some("1"), None) => Ok(true),
+            _ => anyhow::bail!("REPL World cgroup writer drain could not be verified"),
+        }
+    }
+
+    pub(crate) fn require_idle_for_replacement(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
-            populated.next() == Some("0") && populated.next().is_none(),
+            !self.read_populated()?,
             "old REPL World cgroup is populated or its writer drain could not be verified"
         );
         Ok(())
@@ -2395,9 +2404,53 @@ fn reap_repl_tracee(pid: libc::pid_t) -> std::io::Result<()> {
     }
 }
 
+// Reaping the PTY tracee does not imply all descendants have left its cgroup.
+// Only a definite populated=1 warrants a wait. Identity and read errors are final.
+#[cfg(target_os = "linux")]
+pub(crate) async fn wait_for_terminal_drain(
+    mut populated: impl FnMut() -> anyhow::Result<bool>,
+    budget: std::time::Duration,
+) -> anyhow::Result<()> {
+    let deadline = tokio::time::Instant::now() + budget;
+    while populated()? {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        anyhow::ensure!(
+            !remaining.is_zero(),
+            "terminal REPL World cgroup is still populated"
+        );
+        tokio::time::sleep(remaining.min(std::time::Duration::from_millis(20))).await;
+    }
+    Ok(())
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod reserved_repl_cgroup_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn terminal_drain_requires_observed_idle_and_never_retries_an_error() {
+        use std::time::Duration;
+
+        let mut samples = [true, false].into_iter();
+        wait_for_terminal_drain(|| Ok(samples.next().unwrap()), Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(samples.len(), 0);
+        assert!(wait_for_terminal_drain(|| Ok(true), Duration::ZERO)
+            .await
+            .is_err());
+        let mut attempts = 0;
+        let result = wait_for_terminal_drain(
+            || {
+                attempts += 1;
+                anyhow::bail!("identity changed")
+            },
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(result.unwrap_err().to_string(), "identity changed");
+        assert_eq!(attempts, 1);
+    }
 
     #[test]
     fn refuses_non_kernel_cgroup_surrogate() {

@@ -6,7 +6,7 @@ pub(crate) mod agent_runtime;
 pub(crate) mod agent_selection;
 mod agents_cmd;
 #[cfg(target_os = "linux")]
-pub(crate) use agents_cmd::verify_public_world_turn_completion;
+pub(crate) use agents_cmd::{stop_hsa_session, verify_public_world_turn_completion};
 mod auto_sync;
 mod cli;
 mod config_cmd;

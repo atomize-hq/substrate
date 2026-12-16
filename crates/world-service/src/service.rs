@@ -438,7 +438,7 @@ impl ReservedReplWorld {
         self.require_bootstrap_netns_absent()
     }
 
-    pub(crate) fn retire_terminal_close(&self, service: &WorldService) -> Result<()> {
+    pub(crate) async fn retire_terminal_close(&self, service: &WorldService) -> Result<()> {
         // A committed replacement already retired this producer. Its PTY
         // still has to drain, but it no longer owns the active World.
         if self.producer.retired_by_replacement.load(Ordering::Acquire) {
@@ -459,16 +459,37 @@ impl ReservedReplWorld {
         let Some(binding) = binding else {
             return Ok(());
         };
-        let selection = service
-            .ordinary_selection_authority
-            .as_ref()
-            .context("terminal REPL World lost ordinary service authority")?
-            .authenticate(&binding.orchestration_session_id)?;
         let cgroup = self
             .producer
             .cgroup
             .as_ref()
             .context("terminal REPL World lost its original cgroup")?;
+        let selection = service
+            .ordinary_selection_authority
+            .as_ref()
+            .context("terminal REPL World lost ordinary service authority")?
+            .authenticate(&binding.orchestration_session_id)?;
+        if cgroup.read_populated()? {
+            // Never wait for workers of a nonterminal session. Check eligibility
+            // without mutating the World, then release all authority locks while
+            // descendants drain. The real retirement repeats every check below.
+            if !selection.with_terminal_repl_world_retirement(
+                &binding,
+                &self.producer.identity.session_nonce,
+                &self.producer.identity.policy_hash,
+                self.producer.identity.peer_uid,
+                |_| Ok(()),
+            )? {
+                return Ok(());
+            }
+            // Leave room in the client's 30 s close deadline for the two 2 s
+            // PTY joins and authenticated retirement. Never kill descendants.
+            crate::pty::wait_for_terminal_drain(
+                || cgroup.read_populated(),
+                std::time::Duration::from_secs(24),
+            )
+            .await?;
+        }
         selection.with_terminal_repl_world_retirement(
             &binding,
             &self.producer.identity.session_nonce,

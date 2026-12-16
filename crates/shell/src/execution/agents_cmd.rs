@@ -3035,14 +3035,28 @@ fn run_hsa_stop(args: &AgentSessionControlArgs, authority: &HostSessionAuthority
     let current = authority
         .resolve_current_exact(&args.session, None)
         .map_err(|error| config_model::user_error(error.to_string()))?;
-    let backend_id = current.caller.descriptor.backend_id.clone();
-    let participant_id = current.caller.participant_id.clone();
+    stop_hsa_session(authority, &current)?;
+    render_hsa_stop_result(
+        args,
+        &current.caller.descriptor.backend_id,
+        &current.caller.participant_id,
+    )
+}
 
+/// Drive the same checked Stop protocol from the CLI and graceful REPL exit.
+/// The REPL must keep its native owner and transport running until this returns.
+#[cfg(target_os = "linux")]
+pub(crate) fn stop_hsa_session(
+    authority: &HostSessionAuthority,
+    current: &crate::execution::agent_runtime::host_session_authority::ResolvedCurrentAuthorityV1,
+) -> Result<()> {
+    let session = &current.observation.orchestration_session_id;
+    let participant_id = current.caller.participant_id.clone();
     if current.authority.lifecycle_posture == HostSessionPostureV1::Terminal {
-        return finish_hsa_stop(args, authority, &backend_id, &participant_id);
+        return finish_hsa_stop(authority, session);
     }
     let intent = match authority
-        .stop_transaction_for_session(&args.session)
+        .stop_transaction_for_session(session)
         .map_err(|error| config_model::user_error(error.to_string()))?
     {
         Some(intent) => intent,
@@ -3052,7 +3066,7 @@ fn run_hsa_stop(args: &AgentSessionControlArgs, authority: &HostSessionAuthority
                 "substrate.hsa-public-stop-request.v1",
                 &[
                     current.observation.authority_store_id.as_bytes(),
-                    args.session.as_bytes(),
+                    session.as_bytes(),
                     participant_id.as_bytes(),
                     authority_revision.as_bytes(),
                 ],
@@ -3060,7 +3074,7 @@ fn run_hsa_stop(args: &AgentSessionControlArgs, authority: &HostSessionAuthority
             let request = IssueHostSessionStopRequestV1 {
                 intent_id: format!("stop-intent-{request_digest}"),
                 request_id: format!("stop-request-{request_digest}"),
-                orchestration_session_id: args.session.clone(),
+                orchestration_session_id: session.clone(),
                 caller: HostSessionTransitionCallerV1 {
                     kind: HostSessionTransitionCallerKindV1::PublicCli,
                     caller_participant_id: None,
@@ -3073,13 +3087,13 @@ fn run_hsa_stop(args: &AgentSessionControlArgs, authority: &HostSessionAuthority
                 issued_at: current_timestamp_v1()?,
             };
             match authority
-                .issue_stop(&current, &request)
+                .issue_stop(current, &request)
                 .map_err(|error| config_model::user_error(error.to_string()))?
             {
                 HostSessionStopIssueOutcomeV1::Issued(intent)
                 | HostSessionStopIssueOutcomeV1::Joined(intent) => intent,
                 HostSessionStopIssueOutcomeV1::AlreadyTerminal(_) => {
-                    return finish_hsa_stop(args, authority, &backend_id, &participant_id)
+                    return finish_hsa_stop(authority, session)
                 }
             }
         }
@@ -3087,7 +3101,7 @@ fn run_hsa_stop(args: &AgentSessionControlArgs, authority: &HostSessionAuthority
 
     match &intent.state {
         HostSessionStopIntentStateV1::Completed { .. } => {
-            return finish_hsa_stop(args, authority, &backend_id, &participant_id);
+            return finish_hsa_stop(authority, session);
         }
         HostSessionStopIntentStateV1::Issued
             if intent.authority_before.lifecycle_posture
@@ -3115,7 +3129,7 @@ fn run_hsa_stop(args: &AgentSessionControlArgs, authority: &HostSessionAuthority
             {
                 HostSessionStopCompletionOutcomeV1::Completed(_)
                 | HostSessionStopCompletionOutcomeV1::Joined(_) => {
-                    return finish_hsa_stop(args, authority, &backend_id, &participant_id)
+                    return finish_hsa_stop(authority, session)
                 }
             }
         }
@@ -3130,7 +3144,7 @@ fn run_hsa_stop(args: &AgentSessionControlArgs, authority: &HostSessionAuthority
     }
     let delivery = stop_delivery(&intent);
     let sent = (|| {
-        let transport_path = durable_start_stop_transport_path(&args.session, &participant_id)
+        let transport_path = durable_start_stop_transport_path(session, &participant_id)
             .map_err(|error| config_model::user_error(error.to_string()))?;
         let runtime = TokioRuntimeBuilder::new_current_thread()
             .enable_all()
@@ -3149,7 +3163,7 @@ fn run_hsa_stop(args: &AgentSessionControlArgs, authority: &HostSessionAuthority
             // Completion can replace the revision-bound transport while this
             // retry connects. Rejoin only the exact already-completed delivery.
             let completed = authority
-                .stop_transaction_for_session(&args.session)
+                .stop_transaction_for_session(session)
                 .map_err(|error| config_model::user_error(error.to_string()))?
                 .is_some_and(|transaction| {
                     matches!(
@@ -3169,13 +3183,13 @@ fn run_hsa_stop(args: &AgentSessionControlArgs, authority: &HostSessionAuthority
         crate::execution::agent_runtime::control::PrivateStopOutcome::OwnerUnreachable => {
             anyhow::bail!(config_model::user_error(format!(
                 "owner_unreachable: orchestration session {} no longer has a reachable bound HSA owner",
-                args.session
+                session
             )))
         }
         crate::execution::agent_runtime::control::PrivateStopOutcome::ProtocolError => {
             anyhow::bail!(config_model::user_error(format!(
                 "protocol_error: bound HSA owner rejected Stop identity for orchestration session {}",
-                args.session
+                session
             )))
         }
     }
@@ -3183,7 +3197,7 @@ fn run_hsa_stop(args: &AgentSessionControlArgs, authority: &HostSessionAuthority
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let transaction = authority
-            .stop_transaction_for_session(&args.session)
+            .stop_transaction_for_session(session)
             .map_err(|error| config_model::user_error(error.to_string()))?
             .ok_or_else(|| {
                 config_model::user_error(
@@ -3195,19 +3209,19 @@ fn run_hsa_stop(args: &AgentSessionControlArgs, authority: &HostSessionAuthority
             HostSessionStopIntentStateV1::Completed { .. }
         ) {
             let resolved = authority
-                .resolve_current_exact(&args.session, None)
+                .resolve_current_exact(session, None)
                 .map_err(|error| config_model::user_error(error.to_string()))?;
             if resolved.authority.lifecycle_posture != HostSessionPostureV1::Terminal {
                 anyhow::bail!(config_model::user_error(
                     "authority_conflict: HSA Stop result does not resolve durable Terminal authority"
                 ));
             }
-            return finish_hsa_stop(args, authority, &backend_id, &participant_id);
+            return finish_hsa_stop(authority, session);
         }
         if Instant::now() >= deadline {
             anyhow::bail!(config_model::user_error(format!(
                 "owner_unreachable: timed out waiting for authenticated HSA Stop closeout for orchestration session {}",
-                args.session
+                session
             )));
         }
         thread::sleep(Duration::from_millis(50));
@@ -3215,14 +3229,9 @@ fn run_hsa_stop(args: &AgentSessionControlArgs, authority: &HostSessionAuthority
 }
 
 #[cfg(target_os = "linux")]
-fn finish_hsa_stop(
-    args: &AgentSessionControlArgs,
-    authority: &HostSessionAuthority,
-    backend_id: &str,
-    participant_id: &str,
-) -> Result<()> {
+fn finish_hsa_stop(authority: &HostSessionAuthority, session: &str) -> Result<()> {
     let current = authority
-        .resolve_current_exact(&args.session, None)
+        .resolve_current_exact(session, None)
         .map_err(|error| config_model::user_error(error.to_string()))?;
     if let Some(world) = current.authority.world_binding.as_ref() {
         use crate::execution::agent_runtime::host_session_authority::schema::DurableSessionAuthorityOriginV1;
@@ -3232,7 +3241,7 @@ fn finish_hsa_stop(
             .read_a12b_root()
             .map_err(|error| config_model::user_error(error.to_string()))?;
         let public_world = root
-            .direct_public_world_start_transaction(&args.session, intent_id, world)
+            .direct_public_world_start_transaction(session, intent_id, world)
             .is_some();
         if public_world {
             let rt = TokioRuntimeBuilder::new_current_thread()
@@ -3241,7 +3250,7 @@ fn finish_hsa_stop(
             let client = transport_api_client::AgentClient::unix_socket("/run/substrate.sock")?;
             rt.block_on(client.retire_ordinary_public_world(
                 &transport_api_types::OrdinaryPublicWorldRetirementV1 {
-                    orchestration_session_id: args.session.clone(),
+                    orchestration_session_id: session.to_owned(),
                     world_id: world.world_id.clone(),
                     world_generation: world.world_generation,
                 },
@@ -3253,7 +3262,7 @@ fn finish_hsa_stop(
             })?;
         }
     }
-    render_hsa_stop_result(args, backend_id, participant_id)
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]

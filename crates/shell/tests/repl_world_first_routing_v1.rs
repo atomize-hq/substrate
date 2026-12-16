@@ -4029,6 +4029,19 @@ fn assert_installed_repl_terminal_retained_continuation(
     repl.send_line("exit");
     let (code, output) = repl.shutdown_graceful(Duration::from_secs(20));
     assert_eq!(code, 0, "{output}");
+    let after_exit = read_repl_authority_root(&substrate_home);
+    let (remaining_session, remaining) = single_repl_session_authority(&after_exit);
+    assert_eq!(remaining_session, session_id);
+    assert_eq!(remaining["lifecycle_posture"]["kind"], "ActiveAttached");
+    assert_eq!(
+        read_c3_terminal_retained_member(&substrate_home, &session_id),
+        first,
+        "exit must preserve the worker registration and native history"
+    );
+    assert!(
+        after_exit.get("stop_transaction_map").is_none(),
+        "exit must not initiate Host Stop while a worker remains retained"
+    );
 }
 
 #[cfg(target_os = "linux")]

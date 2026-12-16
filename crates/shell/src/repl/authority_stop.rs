@@ -18,6 +18,73 @@ use super::{
     OrchestrationSessionState, ResolvedCurrentAuthorityV1, LOCAL_RETAINED_STOP_COMPLETION_TIMEOUT,
 };
 
+/// Only the attached native owner can settle this session. Re-resolve after
+/// passive registrations, which advance authority without replacing the owner.
+pub(super) async fn stop_on_exit(
+    runtime: &super::AsyncReplAgentRuntime,
+    context: Option<&super::RuntimeOrchestrationContext>,
+) -> Result<()> {
+    use super::{RetainedRunControl, RuntimeAuthorityContext};
+    use crate::execution::agent_runtime::host_session_authority::schema::HostSessionPostureV1;
+
+    if !matches!(&runtime.retained_control, RetainedRunControl::Local(control) if control.stop_owner.is_some())
+    {
+        return Ok(());
+    }
+    let Some(RuntimeAuthorityContext::Bound(bound)) = context.map(|ctx| &ctx.authority) else {
+        anyhow::bail!("attached Host is missing its bound authority");
+    };
+    let selection = context.and_then(|ctx| ctx.ordinary_selection.clone());
+    let bound = Arc::clone(bound);
+    let manifest = super::runtime_manifest_snapshot(runtime);
+    let endpoint = runtime
+        .stop_transport
+        .as_ref()
+        .context("missing REPL Stop transport")?
+        .path()
+        .to_owned();
+    // The public Stop client drives a blocking wait. Keep the single-threaded
+    // REPL executor free to accept delivery and settle the exact native attempt.
+    tokio::task::spawn_blocking(move || {
+        let authority = super::reopen_bound_host_session_authority(&bound)
+            .map_err(|error| anyhow::anyhow!(error.message))?;
+        let session = &manifest.handle.orchestration_session_id;
+        let participant = &manifest.handle.participant_id;
+        let current = authority
+            .resolve_current_exact(session, None)
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        ensure!(
+            current.observation.authority_store_id == bound.observation.authority_store_id
+                && current.observation.bootstrap_home == bound.observation.bootstrap_home
+                && *session == bound.observation.orchestration_session_id
+                && *participant == bound.caller.participant_id
+                && *participant == current.caller.participant_id,
+            "current Host differs from the exiting REPL owner"
+        );
+        if current.authority.lifecycle_posture == HostSessionPostureV1::Terminal {
+            return Ok(());
+        }
+        ensure!(
+            current.authority.lifecycle_posture == HostSessionPostureV1::ActiveAttached
+                && durable_start_stop_transport_path(session, participant)? == endpoint,
+            "exiting REPL no longer owns the attached Host"
+        );
+        if !current.authority.retained_worker_refs.is_empty() {
+            let selection = selection.context("retained REPL Host lost its original selection")?;
+            if !crate::execution::agent_runtime::retained_worker_runtime::repl_workers_settled_for_exit(
+                &selection, &current,
+            )? {
+                super::write_best_effort_stderr_line(
+                    "substrate: warning: retained workers have no confirmed Stop. Host cleanup deferred. The local control connection will close.",
+                );
+                return Ok(());
+            }
+        }
+        crate::execution::stop_hsa_session(&authority, &current)
+    })
+    .await?
+}
+
 pub(super) struct NativeStopOwner {
     state: Mutex<NativeStopState>,
 }

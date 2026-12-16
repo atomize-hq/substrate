@@ -1474,6 +1474,17 @@ pub(crate) fn run_async_repl(
             } else {
                 HostRuntimeShutdownMode::Stop
             };
+            #[cfg(target_os = "linux")]
+            if shutdown_mode == HostRuntimeShutdownMode::Stop {
+                if let Err(error) = authority_stop::stop_on_exit(&runtime, startup_context.as_ref()).await {
+                    let error = error.context("REPL Host Stop unresolved");
+                    if fatal_runtime_error.is_some() {
+                        write_best_effort_stderr_line(&format!("substrate: {error:#}"));
+                    } else {
+                        fatal_runtime_error = Some(error);
+                    }
+                }
+            }
             shutdown_host_orchestrator_runtime_with_mode(
                 runtime,
                 shutdown_mode,

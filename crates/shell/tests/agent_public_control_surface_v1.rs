@@ -13545,6 +13545,59 @@ fn public_stop_cleans_up_the_live_repl_follow_up() {
 }
 
 #[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn repl_exit_commits_stop_after_a_completed_host_follow_up() {
+    let fixture =
+        AgentControlFixture::new_with_fake_codex(write_fake_codex_script_with_finite_start);
+    fixture.init_workspace();
+    fixture.write_runtime_inventory_with_member_backend(Some("codex-world"));
+    admit_controlled_gateway_fixture(&fixture, true);
+    let mut repl = PtyRepl::spawn(&fixture);
+    repl.wait_for_output("substrate>", Duration::from_secs(10))
+        .expect("initial prompt");
+    repl.send_line("::cli:codex-host start retained host runtime");
+    let root_path = fixture
+        .substrate_home
+        .join("authority-v1/state-root-v1.json");
+    let deadline = Instant::now() + Duration::from_secs(25);
+    let session = loop {
+        if root_path.exists() {
+            let root = read_json_file(&root_path);
+            if let Some((id, _)) = root["attached_repl_turns"].as_object().and_then(|turns| {
+                turns
+                    .iter()
+                    .find(|(_, turn)| turn["inaugural_terminal"]["exit_code"] == 0)
+            }) {
+                break id.clone();
+            }
+        }
+        assert!(Instant::now() < deadline, "inaugural turn did not settle");
+        thread::sleep(Duration::from_millis(25));
+    };
+    repl.send_line("::cli:codex-host complete one follow-up");
+    repl.wait_for_output("targeted follow-up turn completed", Duration::from_secs(25))
+        .expect("follow-up completion");
+    let before = fixture.load_hsa_authority(&session);
+    assert_eq!(before["lifecycle_posture"]["kind"], "ActiveAttached");
+    repl.send_line("exit");
+    let (code, output) = repl.shutdown_graceful(Duration::from_secs(20));
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&output));
+    let after = fixture.load_hsa_authority(&session);
+    assert_eq!(after["lifecycle_posture"]["kind"], "Terminal");
+    let root = read_json_file(&root_path);
+    let stops = root["stop_transaction_map"].as_object().unwrap();
+    assert_eq!(stops.len(), 1);
+    let stop = stops.values().next().unwrap();
+    assert_eq!(stop["orchestration_session_id"], session);
+    assert_eq!(stop["state"]["kind"], "Completed");
+    assert_eq!(
+        stop["state"]["value"]["delivery_accepted_by_participant_id"],
+        before["active_authoritative_participant_id"]
+    );
+}
+
+#[cfg(target_os = "linux")]
 fn write_repl_stop_codex(dir: &Path, follow_up: bool) -> PathBuf {
     let path = if follow_up {
         write_fake_codex_script_with_finite_start(dir)
