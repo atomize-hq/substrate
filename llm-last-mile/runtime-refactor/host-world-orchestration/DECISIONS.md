@@ -82,8 +82,8 @@ The existing defaults call for an inbox entry without a Host wake for routine su
 ## Automatic Host continuation for ordinary Linux
 
 **Required in [L5.2](../linux-first-codex-release/ROADMAP.md#automatic-host-continuation),
-after L5-R1.** This is planned behavior. The current runtime still delivers
-routine results passively.
+after L5-R1.** The [local implementation](../linux-first-codex-release/L5-LOCAL.md#l52-automatic-host-continuation)
+defaults to passive delivery. Installed qualification is still open.
 
 ### When to start a turn
 
@@ -100,7 +100,8 @@ inference. If authority is absent or revoked, retain the notice for review.
 | Every completion | Explicit opt-in for each checked assignment terminal, including failures. Never the default. |
 | Host directed | The Host chooses an allowed behavior for this assignment within policy. |
 
-The exact setting names and the default among the other choices remain open.
+The [configuration reference](../../../docs/CONFIGURATION.md#automatic-host-continuation-on-linux)
+defines the five mode names, limits and `host_continuation` dispatch field.
 An inbox read, a worker message or a successful reattach cannot itself submit
 a prompt. A separate authorized Host action uses the exact receipt and
 inspector to review the result. The router only restores ownership. Keep the

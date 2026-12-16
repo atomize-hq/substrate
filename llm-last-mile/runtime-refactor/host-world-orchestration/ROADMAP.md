@@ -10,7 +10,8 @@ passed local ownership and cleanup checks. Preserve the original failed sessions
 [Selective plugin management](../../../docs/BACKLOG.md#deferred--selective-native-codex-plugins)
 waits for a specific workflow.
 
-The next step is [policy-driven Host continuation](DECISIONS.md#automatic-host-continuation-for-ordinary-linux).
+[Policy-driven Host continuation](DECISIONS.md#automatic-host-continuation-for-ordinary-linux)
+is [under local verification](../linux-first-codex-release/L5-LOCAL.md#l52-automatic-host-continuation).
 The [installed L5.2 checks](../linux-first-codex-release/ROADMAP.md#automatic-host-continuation)
 must pass before ordinary Linux qualification. Worker-requested Fork remains
 a separate unqualified path.

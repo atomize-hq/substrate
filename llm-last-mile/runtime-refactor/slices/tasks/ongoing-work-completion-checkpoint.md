@@ -3,6 +3,10 @@
 <!-- linux-preview-overlay:A03:start -->
 ## Linux preview applicability (2026-11-05)
 
+[L5.2 local progress](../../linux-first-codex-release/L5-LOCAL.md#l52-automatic-host-continuation)
+records partial live evidence, an unresolved Worker session and the shared
+installation regression. L5.3 remains on hold.
+
 The current narrower Linux ordinary-Codex source-installable preview is owned by [preview decision](../../linux-first-codex-release/DECISION.md) and derived [successor roadmap](../../linux-first-codex-release/ROADMAP.md). This **all-nine checkpoint remains incomplete**. Obligation 6 and protected parts of 8 (R11–R13/R18/F1–F14) are DEFERRED for the preview only; L3 accepted the ordinary B3.2/B4 controls at its endpoint. L5 accounts for later changes and preserves the original terminal-paperwork uncertainty. Reuse completed E2-RM work and [B2.2 present historical acceptance](../b2-2-foreground-receipt-return.md#terminal-closure--2026-10-27), without reopening them.
 
 The [reconciled preview status and sequence](../../linux-first-codex-release/ROADMAP.md#current-status-and-sequence) records the completed ordinary-installation milestone ahead of L1, the open release gates and the two-pass Linux audit reconciliation. The preview's product and security semantics remain with their existing contract owners.

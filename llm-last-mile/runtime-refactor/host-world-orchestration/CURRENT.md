@@ -18,8 +18,8 @@ The [L5.1 source repair](../linux-first-codex-release/L5-LOCAL.md#l51-ownership-
 parks an eligible Host on graceful exit with outstanding work. An unverified
 handoff defers interactive exit. Reattach restores one owner without a prompt.
 Worker Stop remains policy-gated. After settlement, Host Stop can retire the
-original World. Preserve the unresolved historical sessions below. L5.2 and
-the installed recheck remain open.
+original World. Preserve the unresolved historical sessions below. [L5.2](../linux-first-codex-release/L5-LOCAL.md#l52-automatic-host-continuation)
+has local source and partial live evidence. Qualification remains open.
 
 ## Managed Codex defaults · 2026-12-15
 

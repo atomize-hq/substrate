@@ -7,6 +7,10 @@
 <!-- linux-preview-overlay:A16:start -->
 ## Linux preview applicability (2026-11-05)
 
+[L5.2 local progress](../linux-first-codex-release/L5-LOCAL.md#l52-automatic-host-continuation)
+records partial live evidence, an unresolved Worker session and the shared
+installation regression. L5.3 remains on hold.
+
 **Refresh 2026-12-16.** Use the [canonical checkout](../host-world-orchestration/README.md#locations) and [ordinary Linux roadmap](../linux-first-codex-release/ROADMAP.md#current-status-and-sequence). Older refreshes below retain their historical scope.
 
 | Current axis | Status / canonical pointer |

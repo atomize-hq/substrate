@@ -5,6 +5,100 @@ The [ownership repair](#l51-ownership-handoff) addresses L5-R1 for graceful exit
 The [ordinary Linux preview](ROADMAP.md#l5--preview-documentation-landing-and-publication)
 remains on hold for automatic Host continuation and final qualification.
 
+## L5.2 automatic Host continuation
+
+**Local candidate `30ecdcabf`, December 16, 2026. Qualification open.** [Operator settings](../../../docs/CONFIGURATION.md#automatic-host-continuation-on-linux)
+default to passive delivery. Only checked assignments can trigger a turn.
+A separate scheduler uses the authenticated result and current permissions.
+An inbox read or a control-only reattach cannot trigger a prompt.
+
+### Live observations
+
+Private Linux installation with the configured Codex subscription and
+`gpt-6.1-terra`. Each scenario used a fresh workspace. The same isolated
+installation held the sessions. A test assignment included a deliberate
+nine-second sleep. The times below run from receipt capture to the first
+Host report containing the exact answer. They include World execution and
+model latency. The parked reports came from the background process.
+
+| Case | Acceptance receipt | Provider turns | Observation |
+| --- | --- | ---: | --- |
+| Attached Task | `wwa_01a28011-b948-7cc1-9ecb-3ce55c1b7389` | 3 | Early exit deferred, exact automatic reply inline, subsequent exit terminal |
+| Parked Task | `wwa_01a28012-4c6b-7350-8200-aca0d882f929` | 3 | Exact automatic reply in 19.65 s, successful settlement and Host Stop, World removed |
+| Parked retained Worker | `wwa_01a28013-22af-7b50-84f0-335fa1d06f09` | 4 | Exact recall in 26.04 s, Host publication failed after output |
+
+The Worker result was checked and its exit code was zero. The automatic Host
+turn remains uncertain in `aos_cca900e120faad3788795a30c6ab773f`. Control-only
+reattach refused a conflicting request and Host Stop refused the outstanding
+Worker registration. The World cgroup had no processes. Preserve the journal
+and pending request. Do not replay the turn. An earlier environment check
+failed before provider startup. The isolated World service
+`substrate-l52-2018220.service` remains available for control and inspection.
+The normal system service was left unchanged.
+
+The subsequent regression uses two sessions sharing one installation.
+Publication had tried to validate an earlier terminal session with only part
+of its signed history. The writer now loads all required signed owner records
+before validating the candidate. The installed fixture exercised a parked
+Task followed by a parked Worker, automatic delivery, reattach, Worker Stop,
+Host Stop and cgroup removal. The model stand-in does not qualify the repaired
+real-provider path.
+
+### Local verification
+
+Private artifacts are under `W/.codex/l52/` in the canonical checkout.
+The installed Linux tests use a PTY, World service, gateway and cgroups with
+a deterministic Codex stand-in. The CLI SHA-256 is
+`427003e1d7f31fc50dbafca68f6f6af9aaf7137db1a0662b77300ea66fe7fb06`.
+The real-provider runs above used an earlier build.
+
+| Evidence | Coverage |
+| --- | --- |
+| `reg29`, `t29` | 10 installed fixture cases passed. Attached and parked Task and Worker delivery, default passive mode, denied dispatch, checked failure, burst, separate turns, an interrupted watcher and a slow peer |
+| `repl-c27`, `public-c27` | 8 REPL recovery cases and 6 public controls passed on the same CLI |
+| `unit27`, `doc-29` | 384 selected unit tests passed, 4 ignored and 2 focused doctests passed. The protected E3 inventory test was excluded. |
+| `fmt-29`, `clippy-29` | Workspace formatting and strict all-targets Clippy passed. |
+| `doctor27` | Active World doctor passed. Shim doctor and health exited zero but lacked passive World evidence. Health also reported missing managers. |
+
+The ready burst used the busy Host lease while assignments settled in
+sequence. Earlier overlapping launches failed during child-home handoff.
+Investigate concurrent admission separately under `RR-RF-0011` in the
+[review inventory](../06-review-finding-inventory.md). Urgent attention,
+peer Stop during a wait, policy revocation, budget exhaustion and uncertain
+claims have focused logic coverage. This is not live proof of those cases.
+
+Discovery flagged a scheduler that waited for all observers (L52-D1) and
+a lost wake after watcher interruption (L52-D2). Parking now starts the
+watcher before joining observers. Completion and the final join can wake
+pending work again. The interruption test kills the watcher while a result
+is still outstanding. If it dies after the last wake but before claiming
+work, an operator may need the [explicit recovery command](../../../docs/USAGE.md#ordinary-codex-controls-on-linux)
+(L52-C2, `RR-RF-0012`). Never retry an uncertain submission.
+
+Closure requested a direct deadline measurement (L52-C1). The revised
+fixture observed the parked scheduler waiting with an available Host.
+It claimed the first receipt after 8,073 ms for an 8,000 ms window while a
+24-second peer was outstanding. The test allows 500 ms for polling and
+verification. It measures the UUIDv7 claim time from the signed first-ready
+timestamp and checks Host invocation separately.
+
+The independent supplemental review found no blocking issue in the revised
+timing proof. Its scope was local source verification under the
+[review contract](../contracts/development-review-and-remediation-contract.md).
+It did not certify a future orchestration handoff or its role requirements.
+The private `cycle.json` validated for the reviewed product tree
+`90b5c9a59e31b580d305c358e2f367e5da2396b0`. The nine-case rerun finished
+after review. All nine passed.
+
+The earlier account checks used ten confirmed model turns. One failed
+launch is conservatively reserved against the twelve-turn allowance. A fresh
+four-turn Worker session needs further authorization. Use a new session,
+verify the exact receipt and a completed Host turn, then confirm Worker
+Stop, Host Stop and cgroup retirement. Keep the uncertain session separate.
+
+The [remaining L5.2 gates](ROADMAP.md#automatic-host-continuation) stay open.
+Do not begin L5.3.
+
 ## L5.1 ownership handoff
 
 **Verified locally on December 16.** The [exit handler](../../../crates/shell/src/repl/authority_stop.rs)
