@@ -2,7 +2,7 @@
 
 **Kind:** decision
 **Stable ID:** `linux-first-codex-release-decision`
-**Status:** human-selected direction, 2026-11-05. Scheduling and evidence reconciled 2026-11-12. Release qualification remains open.
+**Status:** human-selected direction, 2026-11-05. See the [current roadmap](ROADMAP.md#current-status-and-sequence) for L1–L4 evidence and the open L5 release review.
 **Canonical for:** this preview's goal, scope, preserved decisions, acceptance and effect boundaries. [ROADMAP](ROADMAP.md) derives execution order and gates; existing architecture, seam and contract owners retain product semantics.
 
 ## Decision and reason
@@ -11,7 +11,7 @@ Deliver a **Linux ordinary-Codex source-installable preview** on the selected x8
 
 The human selected this narrower path on November 5 to make the implemented ordinary runtime usable without waiting for protected E3 acceptance. This decision supersedes older preview scheduling, implementation HOLD, dirty-three-file protection and reuse-old-owner instructions only within this selected outcome. It preserves the [larger nine-obligation checkpoint](../slices/tasks/ongoing-work-completion-checkpoint.md) as **incomplete** and the [August Linux-first decision](../linux-first-runtime-resumption/DECISION.md) as historical platform/closed-selection authority. It does not reopen macOS or Windows lanes or rewrite frozen v2/v3 plans and acceptance records.
 
-The later November 5 installation-priority instruction moved the normal source/dev installation and an ordinary runtime demonstration ahead of exhaustive L1 closure. It ended expansion of custom sandbox, listing, accounting and equivalence infrastructure for that milestone. Full ordinary developer validation still gates preview acceptance. The current developer work starts with reconciling the landed test fixes against the product contracts, then does the same for the remaining audit groups before selecting further repairs. Installation priority record (`archive/.codex/orchestration/linux-first-codex-release-20261105/evidence/installation-priority-entry.md`) · [Roadmap status and sequence](ROADMAP.md#current-status-and-sequence)
+The later November 5 installation-priority instruction moved the normal source/dev installation and an ordinary runtime demonstration ahead of exhaustive L1 closure. It ended expansion of custom sandbox, listing, accounting and equivalence infrastructure for that milestone. Full ordinary developer validation still gates preview acceptance. The November audit preceded the [verified L1 result](../evidence/l1-540938d9f/README.md). Installation priority record (`archive/.codex/orchestration/linux-first-codex-release-20261105/evidence/installation-priority-entry.md`) · [Roadmap status and sequence](ROADMAP.md#current-status-and-sequence)
 
 ## Preserved product and security scope
 
@@ -46,7 +46,7 @@ Manjaro/systemd host. See the [consolidation record](../host-world-orchestration
 
 M1 records real CLI/service/World paths with controlled native/gateway harnesses and **zero provider requests**: historical `public-world-work43-prepared` at source `ab280ec700888377dcb71c1da3ff79929c9eb47bd0086052298b9cfc6350138c`, current `public-world-work49-current-effects` at the tested map above, five private-source Workspace populations, 23 current custody/source tests, four focused controls, four toolbox publisher regressions and 19 historical SDK custody tests. Historical source correspondence is not a fresh run. Full service passed at source `753005f4…`; the later sole Linux cfg guard has independent correspondence, not a fresh full-service run. Reuse this accepted evidence within the manifest's exact windows; no blanket M1 rerun is required.
 
-R15 full-workspace aggregate remains **FAIL/open**. Scoped formatting, strict component lint, release build and full-service success do not establish whole-workspace green. HSA's 333 pass / 1 fail / 4 ignored retains its protected-positive gap. The historical `eee66706…` installer failure and the later functioning-installation milestone apply to their own source and host states. Current release-candidate qualification remains open. The [roadmap status](ROADMAP.md#current-status-and-sequence) records the evidence for each result. Source, committed/pushed, installed/readiness, catalog/P1/controls, account authorization and provider response remain separate axes.
+The original unseparated R15 full-workspace aggregate remains **FAIL**. Scoped formatting, strict component lint, release build and full-service success do not establish whole-workspace green. HSA's 333 pass / 1 fail / 4 ignored retains its protected-positive gap. The historical `eee66706…` installer failure and the later functioning-installation milestone apply to their own source and host states. The later [installed product and live account evidence](VERIFICATION-20261215.md) applies to its named builds. L5 remains open. The [roadmap status](ROADMAP.md#current-status-and-sequence) records the evidence for each result. Source, committed/pushed, installed/readiness, catalog/P1/controls, account authorization and provider response remain separate axes.
 
 ## Acceptance and stop
 

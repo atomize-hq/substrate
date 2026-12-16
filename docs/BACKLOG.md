@@ -3,6 +3,41 @@
 Status: living document capturing near-term and upcoming work.
 Keep concise, actionable, and security-focused.
 
+## Linux developer installs — validate shim targets across checkouts
+
+On an in-place install from another checkout at the same version, all 25 shims
+still pointed to the old build. The [fresh install](../llm-last-mile/runtime-refactor/linux-first-codex-release/VERIFICATION-20261215.md#installation-and-cleanup)
+created correct links. The supported workaround was `substrate --shim-remove`
+followed by `substrate --shim-deploy`. Manager repair handles a different problem.
+
+- Check the actual targets before automatic or explicit deployment reports
+  success. Repair stale managed links or give actionable guidance if ownership
+  is unclear. Preserve unmanaged files.
+- Test a same-version switch between two builds, missing and broken links,
+  and a second deployment that leaves correct links untouched.
+
+## Linux World — check reclamation of idle generic cgroups
+
+Provisioning and diagnostics left [12 empty generic cgroups](../llm-last-mile/runtime-refactor/linux-first-codex-release/VERIFICATION-20261215.md#installation-and-cleanup)
+without network namespaces. All four Host–worker Worlds retired automatically.
+
+- Reproduce with repeated install and diagnostic commands. Track registry
+  ownership, reuse and expiry through a cleanup cycle, including groups whose
+  namespace is already gone. Determine whether eligible groups accumulate.
+- If they do, reclaim only expired, owned, empty groups. Verify repeated cleanup
+  is safe and active, reusable, shared and unrelated Worlds survive.
+
+## Deferred — profile longer Host and worker sessions
+
+Revisit after core orchestration and recovery work lands, or sooner for a
+reproducible regression. Keep the [installed timing baseline](../llm-last-mile/runtime-refactor/linux-first-codex-release/VERIFICATION-20261215.md#installed-timings).
+
+- Repeat the same recall and review workloads, then add long histories,
+  concurrent workers and reattachment. Separate native model time from
+  dispatch, post-completion delivery and shutdown. Compare medians and tails.
+- Target measured bottlenecks while preserving exact receipts, completion
+  checks, no replay and cleanup.
+
 ## Deferred — selective native Codex plugins
 
 Revisit when a managed workflow needs a specific plugin. Keep [native plugins off by

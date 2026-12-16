@@ -8,6 +8,12 @@ through `a3259b73c`, including the Linux ARM64 link-count repair.
 The decisions and timings below refer to their original builds.
 The [location map](README.md#locations) identifies the private archive.
 
+The [canonical developer install](../linux-first-codex-release/VERIFICATION-20261215.md#installation-and-cleanup)
+at `5f353d279` completed four real Codex sessions and 12 retained continuations.
+All four workers stopped before exit. The [timing baseline](../linux-first-codex-release/VERIFICATION-20261215.md#installed-timings)
+and [three follow-ups](../../../docs/BACKLOG.md#linux-developer-installs--validate-shim-targets-across-checkouts)
+cover shim targets, generic cgroups and later performance work.
+
 On graceful exit the attached Host completes a checked Stop when its retained
 workers have settled. An outstanding worker defers Host cleanup and produces a
 warning. The local connection still closes. Recovery and reattachment in that

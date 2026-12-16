@@ -2,19 +2,23 @@
 
 **Kind:** packet-plan
 **Stable ID:** `linux-first-codex-release-roadmap`
-**Status:** derived successor plan, 2026-11-05. Status and sequence reconciled 2026-11-12. L1 and L2 verified 2026-11-27. Preview acceptance remains open.
+**Status:** derived successor plan, 2026-11-05. Reconciled 2026-12-16. L1–L3 passed at their recorded revisions. L4 live success is documented. L5 remains open.
 **Canonical for:** phase order, bounded task fences, proof ledger and handoff derived from [DECISION](DECISION.md). Product/security semantics remain with existing owners. This plan creates no effects or completed gate.
 
 ## Current status and sequence
 
-- **L1 passed on November 27.** The verified Linux developer gate closed at `540938d9f`. [L1 closeout evidence](../evidence/l1-540938d9f/README.md)
-
 - **L0 target selected.** The preview targets the x86-64 Manjaro/systemd host. [Canonical source and control documents](../host-world-orchestration/evidence/CONSOLIDATION-20261215.md) now share `/home/spenser/__Active_code/substrate` on `feat/internal-host-orchestrator-world-dispatch-bootstrap`.
+- **L1 passed on November 27.** The verified Linux developer gate closed at `540938d9f`. [L1 closeout evidence](../evidence/l1-540938d9f/README.md)
 - **L2 passed on November 27.** The fresh release-profile install at `67fb4b351` provisioned the pinned Codex main/helper pair, matched the installed artifacts to source, and ran Codex inside World. The passive diagnostic reports were captured with their unavailable results. [L2 closeout evidence](../evidence/l2-67fb4b351/README.md)
+- **L3 accepted on November 30.** All six installed-product tasks closed at `1083a998b` for the [ordinary scope](VERIFICATION-20261215.md#l3-installed-product).
+- **L4 live result verified.** The [installed subscription route](VERIFICATION-20261215.md#l4-live-account) succeeded on December 1 at `c128952e9`. The [full canonical install](VERIFICATION-20261215.md#installation-and-cleanup) at `5f353d279` ran another 40 real turns across four sessions on December 15.
+- **Next is [L5](#l5--preview-documentation-landing-and-publication).** First reconcile the missing L4 acceptance record against the successful runs. Check which earlier proofs apply to the delivered product and align the public claims. The consolidated changes are local. Protected E3 positives remain deferred. Ordinary safety and unsupported-path refusal remain required.
+
+### Earlier planning and observations
+
 - **Historical L2 installation milestone ahead of L1.** The normal release-profile source/dev install at `3dda500a6` succeeded and ran an ordinary command through World. World doctor was healthy. Shim doctor and health reported unavailable passive evidence and failed closed. That proof used `--skip-gateway-smoke`. Subsequent manual work reported a provisioned Codex responding to `codex -V` inside the Substrate REPL and uncovered a separate World non-PTY tracing and exit path. The corresponding repairs are local commits `427a5139c` and `790a61878`. Accepted installation milestone (`archive/.codex/orchestration/linux-first-codex-release-20261105/evidence/functioning-installation-final-entry.md`)
 - **Historical November 11 L1 audit.** The November 11 audit baseline is `790a618781ab67afc6e903e36ed72e6903415eb1`. Its corrected shell integration, independent non-shell and bounded shell-unit runs are separate observations. Some audit results were affected by isolation, and some cases never completed. Seven individual test fixes and Batches 1–5 landed locally through `609f7d508`. The Batch 4 dry-run pair and Batch 5 overlay pair were open at that point. Batch 6 was a reviewed, uncommitted gateway fixture partial with 11 passing and 33 stopped at install identity. That audit did not establish a full green result. Dry-run follow-up (`archive/.codex/orchestration/linux-world-deps-inventory-planning-batch-4-20261111/tasks/wdp3-follow-up.md`) · Overlay follow-up (`archive/.codex/orchestration/linux-agents-validation-batch-5-20261111/tasks/global-overlay-follow-up.md`) · Batch 6 disposition (`archive/.codex/orchestration/linux-world-gateway-batch-6-20261112/evidence/meta-final-partial-disposition.md`)
-- **November 12 audit plan.** First compare the landed tests, production paths and actual evidence with the preview scope and the governing product contract for each affected behavior. Include obligations that are deferred from the preview with their eventual contract and status. Record fixture drift, verified product mismatches, weak or missing proof, and contract conflicts separately. After reviewing that result, send the untouched audit groups and open cases to the same task owner for the second pass. Choose repair work from the combined findings. Reuse the existing evidence and keep applicable failures, refusals and unrun obligations visible.
-- **L3–L5 remain open.** Installed ordinary workflows, catalog and Workspace behavior, advertised controls and cleanup, separately authorized actual-account qualification, and reviewed publication each still require their own proof. Protected E3 positives stay deferred for this preview. Unsupported-E3 refusal and shared ordinary security remain required.
+- **Historical November 12 audit plan.** First compare the landed tests, production paths and actual evidence with the preview scope and the governing product contract for each affected behavior. Include obligations that are deferred from the preview with their eventual contract and status. Record fixture drift, verified product mismatches, weak or missing proof, and contract conflicts separately. After reviewing that result, send the untouched audit groups and open cases to the same task owner for the second pass. Choose repair work from the combined findings. Reuse the existing evidence and keep applicable failures, refusals and unrun obligations visible.
 
 ## Phases and exits
 
@@ -38,15 +42,21 @@ Order is practical scheduling. A hard dependency must name the obligation and ob
 
 ### L3 — installed ordinary product and advertised controls
 
+**Accepted at `1083a998b` (2026-11-30).** [Combined L3 decision and limits](VERIFICATION-20261215.md#l3-installed-product)
+
 `LF-L3` reuses valid M1 source evidence and fills actual installed gaps. Exit requires the [scoped gate ledger](#scoped-gate-ledger) to cover all ordinary shell/shim/PTY/non-PTY/World/policy/tracing/config/Workspace behavior, immutable caps/current-policy narrowing, exact identity/generation/history/retry/refusals, redaction and permissions. Qualify actual catalog explicit refresh/coherent publication/invalid input/last-valid/offline/freshness with unchanged selection. Prove genuine installed native open/approved absent-only init and PF-OPEN/INIT/AUTH/EXACT/REV/ZERO/LATER across the actual supported populations; distinguish declared init writes from zero-effect reads and refusals.
 
 Build a complete clause matrix for B3.2/B4 advertised messaging/lifecycle/park/retry/admission/restart/exit/control outcomes, through the actual native owner route. Include Start/Resume, Spawn/Fork, inspection, cancellation/Stop, all promised distinct unsupported/invalid/ambiguous/terminal/admission outcomes, owner/receipt/native/service/cgroup joins and cleanup. Reuse exact M1 populations with source/artifact/run correspondence and independently review actual gaps/proof. Old terminal paperwork uncertainty remains historical; it cannot defer current shipping behavior or become an endless predecessor. No whole-slice/C2 promotion from a subset. Label controlled native/gateway fixtures; zero provider traffic is not live Codex success. R18 protected success is no predecessor.
 
 ### L4 — separately released real-account qualification
 
+**Live success at `c128952e9` (2026-12-01).** The [exercise-specific assignment and result](VERIFICATION-20261215.md#l4-live-account) document the exception to the original attempt budget below. The owner’s final acceptance record was not located. Review the existing proof against the assignment before treating L4 as formally closed. Preserve earlier failures and unknowns. No further requests follow from this result.
+
 `LF-L4` covers the ordinary configured route only. Before effects, freeze exact installed source/artifacts/tuple/profile/auth/endpoint/billing/model, **one-request attempt budget**, allowed state/writes, cleanup/restoration and specific authorization. The planned subscription-backed model is `gpt-6.1-terra`. Execute only under actual release; preserve sanitized request/response/exit/model correspondence and cleanup. A local POST gate is not an upstream HTTP/charge cap; observe or explicitly leave unknown native/provider retry counts. Failure stays failed, with no retry series or fallback. Without actual release, provider qualification remains pending. Fixture/no-traffic proof cannot close it.
 
 ### L5 — preview documentation, landing and publication
+
+**Open.** Start with the [canonical validation](../host-world-orchestration/evidence/CONSOLIDATION-20261215.md) and [installed evidence](VERIFICATION-20261215.md). Compare changes since L3 against the ordinary control matrix. In particular, the [exit change](../host-world-orchestration/ROADMAP.md#current-priority) was exercised after worker Stop. Check what happens when the connection closes with work outstanding, including when policy denies Stop. Verify owner handoff, exact reattachment, no duplicate input and eventual cleanup before promising that recovery path. Preserve the distinction between supported direct Fork and the [unresolved worker-initiated Fork](../host-world-orchestration/evidence/TYPED-FORK-20261204.md).
 
 `LF-L5` joins applicable reviewed→committed→installed→provider axes once. After exact proof exists, update conditional public README/INSTALLATION/CONFIGURATION/USAGE/WORLD claims: exact source revision/dev-installer command, Rust/system prerequisites, one qualified target, supported ordinary command/control matrix and protected-E3 unsupported/deferred limits. Exit: required gates apply to delivered bytes, no unresolved applicable P1/P2, scoped Git/install/provider manifests and actual branch/push/merge/release state; external release/main merge only within later actual authority. Report the selected preview and STOP. Original nine-obligation/full-refactor completion remains incomplete.
 
@@ -69,16 +79,16 @@ Where literal `cargo clean` or another step conflicts with released custody/reso
 
 Every row records: stable clause ID; controlling existing requirement/owner and canonical recipe/stage; complete current package/target/case inventory/coverage reference; individual exclusion/DEFERRED reason; full equivalent-command coverage if used; ordinary/protected/platform scope; retained exact source/artifact/run proof; actual remaining gap; command and discovered/passed/failed/filtered/ignored/unreached counts; canonical aggregate exit separately from ordinary qualification; PASS/FAIL/DEFERRED/UNRUN/UNAVAILABLE; original finding versus assessed disposition/independent confirmation; owner/effects/resources and source/publication/install/provider axis. No row is promoted by planning.
 
-| Stable clause group | Existing requirement / retained proof | Current required gap / exit owner |
+| Stable clause group | Existing requirement / retained proof | Result or remaining work |
 | --- | --- | --- |
 | `LFG-DEV` | [Complete developer-gate evidence](../evidence/l1-540938d9f/README.md) for `540938d9f` | L1 PASS for the verified Linux configuration. The earlier unseparated aggregate remains FAIL. |
 | `LFG-INSTALL` | [Verified release-profile install and Codex provisioning at `67fb4b351`](../evidence/l2-67fb4b351/README.md) | L2 PASS on the selected Manjaro/systemd host. |
-| `LFG-PRODUCT` | [Baseline smoke S1–S5](../evidence/baseline-behaviors-and-smoke-scenarios.md), [ledger](../evidence/canonical-issue-ledger.md), policy/auth/security owners; M1 ordinary source | L3 complete applicable ordinary shell/shim/World/policy/config/trace clauses with installed proof; no full RG-UAA/CONFIG/OBS or D2/D3 promotion |
-| `LFG-CATALOG` | Implemented bounded importer/cache; selection remains configured | L3 actual installed bounded refresh/coherent publication/invalid/last-valid/offline/freshness/unchanged selection |
-| `LFG-PF` | [P1](../slices/tasks/b01-b03-authenticated-preflight.md); M1 five private populations | L3 installed genuine PF-OPEN/INIT/AUTH/EXACT/REV/ZERO/LATER; approved init effects separate, no later send/Collider adoption |
-| `LFG-CONTROLS` | [B3.2](../slices/b3-2-retained-receipt-messaging-and-lifecycle.md), [B4](../slices/b4-receipt-targeted-cancel-inspect-stop.md); M1 current effects/focused tests | L3 every applicable promised ordinary lifecycle/control clause mapped to valid proof or bounded gap; original closure uncertainty stays distinct |
+| `LFG-PRODUCT` | [Baseline smoke S1–S5](../evidence/baseline-behaviors-and-smoke-scenarios.md), [ledger](../evidence/canonical-issue-ledger.md), policy/auth/security owners; M1 ordinary source | [L3 accepted](VERIFICATION-20261215.md#l3-installed-product) for applicable ordinary behavior. Broader RG-UAA/CONFIG/OBS and D2/D3 remain separate. |
+| `LFG-CATALOG` | Implemented bounded importer/cache; selection remains configured | L3 accepted installed refresh, publication and offline use with component checks for invalid input, last-valid retention, freshness and unchanged selection. |
+| `LFG-PF` | [P1](../slices/tasks/b01-b03-authenticated-preflight.md); M1 five private populations | L3 accepted combined source and installed native preflight evidence. Approved init writes remain separate. Later send and Collider adoption are outside that proof. |
+| `LFG-CONTROLS` | [B3.2](../slices/b3-2-retained-receipt-messaging-and-lifecycle.md), [B4](../slices/b4-receipt-targeted-cancel-inspect-stop.md); M1 current effects/focused tests | L3 accepted the ordinary lifecycle and control ledger. L5 must account for subsequent changes. Historical terminal paperwork remains separate. |
 | `LFG-E3-REFUSAL` | [E3](../slices/e3-agent-config-projection-and-gateway-adoption.md), [projection](../contracts/agent-config-projection-v1.md), [gateway](../contracts/managed-gateway-adoption-v1.md) | L1/L3 unsupported-protected refusal and ordinary security still required; exact positive R11–R13/R18/F1–F14 DEFERRED, never accepted/deleted |
-| `LFG-LIVE` | Planned subscription-backed `gpt-6.1-terra`; no M1 provider requests | L4 actual specific release, one bounded attempt, honest request/retry/response/cleanup correspondence |
+| `LFG-LIVE` | [Installed subscription-backed `gpt-6.1-terra`](VERIFICATION-20261215.md#l4-live-account) | L4 response and exit verified. Upstream retry counts unknown. Carry the canonical install and cleanup results into L5. |
 | `LFG-PUBLISH` | [M1 record/manifest](../milestones/milestone-1-source-completion-2026-11-05.md), [support](../milestones/retained-test-support-review-2026-11-05.md) | L5 exact reviewed/delivered/install/provider axes and authorized publication endpoint |
 
 ## Nine-obligation and frozen-v3 crosswalk
@@ -87,14 +97,14 @@ Original [checkpoint clauses](../slices/tasks/ongoing-work-completion-checkpoint
 
 | Original obligation | v3 rows | Preview treatment |
 | --- | --- | --- |
-| 1 — readers/production P1 adoption | R02/R08 | Accepted M1 integrated source; reuse exact adoption/correspondence, installed gap L3 |
+| 1 — readers/production P1 adoption | R02/R08 | Accepted M1 integrated source; reuse exact adoption/correspondence, installed evidence accepted in L3 |
 | 2 — HOST settlement/configured helpers | R03/R04/R05 | M1 ordinary source accepted; preserve carried attention/unknowns/no replay and original selected tuple; L1/L3 current qualification |
 | 3 — bounded importer/cache | R06/R16 | Source implemented; installed actual refresh and full advertised behavior L3 |
 | 4 — installer repair/normal readiness | R07/R16 | Source work retained. [L2 PASS on `67fb4b351`](../evidence/l2-67fb4b351/README.md) |
-| 5 — genuine Workspace/PF | R09/R10/R17 | M1 source five-population proof accepted; installed PF L3 still required |
+| 5 — genuine Workspace/PF | R09/R10/R17 | M1 source five-population proof accepted; installed preflight accepted within L3 limits |
 | 6 — protected E3 composition | R11/R12/R13/R18 | DEFERRED for preview only; exact assertions/security/refusals preserved, larger obligation owed |
-| 7 — B3.2/B4/E2-RM closure | R14 | Reuse completed E2-RM work and B2.2 historical acceptance with their recorded proof/closure limits; do not reopen them. Mandatory current B3.2/B4 complete clause map/proof L3; original B3.2/B4 terminal paperwork unresolved, no endless recovery predecessor or false closure |
-| 8 — source/install/P1/protected/provider | R15/R16/R17/R18/R19 | M1 source published/support resolved; L1 ordinary developer gate verified at `540938d9f`. L2 passed at `67fb4b351`. L3–L5 remain open. Protected part R18 DEFERRED |
+| 7 — B3.2/B4/E2-RM closure | R14 | Reuse completed E2-RM work and B2.2 historical acceptance with their recorded proof/closure limits; do not reopen them. L3 accepted the ordinary B3.2/B4 clause map and proof at its endpoint. The original terminal paperwork remains unresolved and separate. |
+| 8 — source/install/P1/protected/provider | R15/R16/R17/R18/R19 | M1 source published/support resolved; L1 ordinary developer gate verified at `540938d9f`. L2 passed at `67fb4b351`. L3 accepted at `1083a998b`. L4 live response verified at `c128952e9`. L5 open. Protected part R18 DEFERRED |
 | 9 — ledger/report/STOP | R20 | L5 scoped preview report/STOP; never original all-nine completion |
 | Admission / continuation | R01 | Fresh L0 binding replaces old owner/HOLD/dirty-three instructions only for this preview |
 
