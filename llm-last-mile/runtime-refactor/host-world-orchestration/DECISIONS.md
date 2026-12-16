@@ -63,13 +63,15 @@ Paths below are relative to A/crates/shell/src/execution unless otherwise stated
 - [Track C](../slices/track-c-obligations-inbox-auto-attach-and-router-attach.md) separates C2 projections and C3 restoration. Both were deferred in the [Linux preview](../linux-first-codex-release/DECISION.md). Earlier auto-attach code remains. Inspect agent_runtime/auto_attach.rs, host_inbox_materialization.rs and spawn_ordinary_router_auto_attach_discovery_trigger. C2/C3 alone do not establish a completion producer.
 - A/docs/CONFIGURATION.md around 423–445 distinguishes request, recommendation and Host command. A/crates/world-service/src/member_runtime.rs normalizes typed events. A worker may ask for its own Fork. Only an authorized Host initiates a retained child from an exact source. Test fork.requests_allowed, fork.recommendations_allowed and fork.commands_allowed according to the actual operation. Router enablement and eligible obligations are separate checks. Record effective policy without disclosing private configuration.
 
-## Open product decision
+## Original delivery requirements
 
 The user selected exact Host result retrieval for ephemeral and retained work before any wake policy change. The experimental inspector returns the last bounded SDK completed assistant message from a checked successful B2 journal. The existing receipt and policy commitment authenticate the operation. An authorized current successor must belong to the same caller lineage and may inspect a predecessor's receipt only at checked termination. The answer carries its durable receipt and event reference. The canonical controller still uses the existing obligation cut for park and resume. The inbox remains a projection and is not an authority for answer bytes.
 
 The [inbox design](../../DESIGN-durable-orchestration-notification-inbox-contract.md) permits review without attention. [Auto-attach defaults](../../DESIGN-auto-attach-trigger-and-work-queue-contract.md#eligibility-rule) exclude ordinary completion and result availability. A Fork request can qualify when permitted. A recommendation cannot itself authorize a child. [Invariant 7](../architecture/invariants/07-auto-attach-restores-ownership-only.md) restricts the router to restoring ownership. It cannot submit prompts or operate workers.
 
-The user wants a parked Host to be able to receive an answer, wake when needed, and continue or report. Decide which successes should trigger that behavior, how the Host expresses intent and which component may begin a new turn. Per-dispatch opt-in is a proposal only. Preserve policy, exact session binding, deduplication, current authority and normal settlement. Never synthesize a replay of the original request.
+The following L5 decision supersedes the earlier proposal to defer wake policy
+until after Fork qualification. The design goal is for a parked Host to
+receive a result and, when authorized, continue the work or report back.
 
 ## Completion delivery and wake behavior
 
@@ -77,7 +79,62 @@ Use the checked B1 acceptance, E2 commitment and B2 supervisor terminal as the c
 
 The existing defaults call for an inbox entry without a Host wake for routine success or an available answer. The existing attention policy may request ownership restoration for an unresolved eligible obligation only when the parent is resumable, the exact authority checks succeed and an attached owner is absent. Explicit manual reattachment shares that authority and claim. An inbox read and an ownership restoration grant zero authority to start a model turn.
 
-The consequential choices are whether the caller may opt in to ownership restoration for a particular successful result, which checked failures warrant restoration, and whether a future feature may initiate a new model turn under separately granted authority. Keep the current defaults pending a wake decision. Record each opt-in decision separately before exposing any new behavior.
+## Automatic Host continuation for ordinary Linux
+
+**Required in [L5.2](../linux-first-codex-release/ROADMAP.md#automatic-host-continuation),
+after L5-R1.** This is planned behavior. The current runtime still delivers
+routine results passively.
+
+### When to start a turn
+
+Support global defaults, workspace controls and a Host choice per dispatch
+when permitted. A workspace or dispatch cannot exceed its authority. Bind
+the choice to the accepted assignment and recheck current permissions before
+inference. If authority is absent or revoked, retain the notice for review.
+
+| Policy choice | Effect |
+| --- | --- |
+| Inbox only | Record the result without starting inference. |
+| Attention required | Act on an eligible request for input, approval or help with a blocker. Starting a turn does not approve the request. |
+| Failure | Act on checked failures. Uncertain outcomes remain unresolved. |
+| Every completion | Explicit opt-in for each checked assignment terminal, including failures. Never the default. |
+| Host directed | The Host chooses an allowed behavior for this assignment within policy. |
+
+The exact setting names and the default among the other choices remain open.
+An inbox read, a worker message or a successful reattach cannot itself submit
+a prompt. A separate authorized Host action uses the exact receipt and
+inspector to review the result. The router only restores ownership. Keep the
+existing checks on any subsequent action, including approval, Fork and Stop.
+
+### How to group results
+
+Configure batching independently of the trigger. With batching off, queue
+one turn per eligible completion. With batching on, Substrate decides from
+the session's durable record of accepted work. No worker message or model
+call is needed to decide whether to wait.
+
+- If no other compatible assignment is outstanding, schedule immediately.
+  A single worker finishing its only turn qualifies even if it stays alive.
+  Idle workers, unrelated sessions and work with incompatible policy do not
+  count. Stop alone does not trigger inference.
+- If another compatible assignment is outstanding, allow a bounded wait from
+  the first ready result. Flush when the last possible peer settles or stops,
+  or when the deadline expires, whichever comes first. New results cannot
+  keep extending the deadline. Urgent attention bypasses the routine wait.
+- Keep each receipt independently reviewable. One combined turn covers the
+  selected receipts. Later results remain eligible for the next turn.
+  Immediate scheduling removes the batching delay. A busy Host still
+  serializes its turns.
+
+### Safeguards for every mode
+
+Bind each trigger to the exact session, World, assignment and checked event.
+Persist which receipts a turn covers. Deduplicate redelivery and recovery,
+including a race with manual handling. Use one authoritative Host owner and
+one inference turn at a time per session. Never replay an accepted prompt
+or automatically resubmit an uncertain attempt. Bound consecutive automated
+turns across restarts and leave work visible for human review when the limit
+is reached. Policy and budgeting apply equally to every-completion mode.
 
 ## Native Fork qualification boundary
 

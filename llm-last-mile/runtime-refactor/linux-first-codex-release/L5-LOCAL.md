@@ -6,6 +6,11 @@ reachable Host owner. Eventual cleanup is unproved. The release review found
 no other P1 or P2. [Repair and verification](#required-repair) must precede
 acceptance.
 
+**Scope update after the review.** L5-R1 remains the first repair. The
+[revised L5 sequence](ROADMAP.md#l5--preview-documentation-landing-and-publication)
+also requires working automatic Host continuation before acceptance. This
+review covers the earlier candidate and supplies no L5.2 proof.
+
 **Candidate.** Source installation on x86-64 Manjaro
 with systemd, Rust 1.89.0 and provisioned Codex CLI 0.156.1. The installed
 revision is `5f353d279c3a335a8da9857aacf346dfbfe5972b` on
@@ -86,7 +91,7 @@ separate review of the ownership transition under the
    worker settlement, terminal Host Stop and retirement of only the bound World.
    Retain the settled-exit regression and checked refusals under denied policy.
 4. Revalidate affected developer, installed and provider claims against the new
-   product. Complete independent focused review before changing L5 to accepted.
+   product. Complete independent focused review of L5-R1 before proceeding to L5.2.
 
 ## Fork boundaries
 

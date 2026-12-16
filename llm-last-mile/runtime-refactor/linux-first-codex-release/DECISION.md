@@ -2,7 +2,7 @@
 
 **Kind:** decision
 **Stable ID:** `linux-first-codex-release-decision`
-**Status:** human-selected direction, 2026-11-05. See the [current roadmap](ROADMAP.md#current-status-and-sequence) for L1–L4 evidence and the L5-R1 release blocker.
+**Status:** human-selected direction, 2026-11-05. See the [current roadmap](ROADMAP.md#current-status-and-sequence) for L1–L4 evidence, the L5-R1 blocker and the required Host continuation work.
 **Canonical for:** this preview's goal, scope, preserved decisions, acceptance and effect boundaries. [ROADMAP](ROADMAP.md) derives execution order and gates; existing architecture, seam and contract owners retain product semantics.
 
 ## Decision and reason
@@ -21,11 +21,26 @@ Keep ordinary shell/shim/PTY/non-PTY/World execution, policy, tracing/redaction 
 
 Underlying isolation, deny-by-default policy, immutable launch caps/current-policy narrowing, authenticated authority, exact identity/generation, original source/selection/auth history, accepted-input no-replay, uncertainty retention and native/process/stdio/gateway/cgroup cleanup remain mandatory. World placement and side-effect mediation are separate claims. Credentials retain authorized gateway/compatibility custody; no secret exposure or unsupported channel silently executing. An advertised ordinary safety property that fails is a preview blocker; it cannot be relabeled protected E3/D2 debt. [Architecture](../architecture/README.md), [authority map](../architecture/authority-map.md), [E3 owner](../slices/e3-agent-config-projection-and-gateway-adoption.md), [projection](../contracts/agent-config-projection-v1.md) and [gateway](../contracts/managed-gateway-adoption-v1.md) contracts keep their security semantics. Do not advertise absent envelope/per-operation brokerage or whole-seam acceptance.
 
+## Ordinary Linux release requirement · December 16, 2026
+
+L1–L4 remain accepted at their recorded revisions. Within L5, first repair
+[ownership handoff and cleanup](L5-LOCAL.md#required-repair), then implement and
+verify [automatic Host continuation](ROADMAP.md#automatic-host-continuation)
+before final qualification. An authorized result must be able to start a new
+Host turn without a user prompt, including after the Host parks. Notification
+and ownership restoration alone do not meet this requirement.
+
+This adds only the ordinary local work needed for that behavior. The broader
+C2/C3 work remains deferred. The [ownership-only router invariant](../architecture/invariants/07-auto-attach-restores-ownership-only.md)
+still applies. Triggering on every completion must be an explicit choice.
+Batching is a separate runtime decision. No model call, install or publication
+is authorized by this planning change.
+
 ## Deferred and excluded work
 
 **DEFERRED, unaccepted and unclosed:** protected E3-F/R11–R13/R18/F1–F14 production positives, shared protected selection/I1/I2, paired injection, original `take_for_v2` transfer, retained ownership, Active/Registered composition and full E3 acceptance. Preserve valid E3-A–E closure/primitive evidence and every exact deferred positive assertion. Independently required unsupported-E3 refusal tests must pass; removing rejection cannot create support. Deferral changes no underlying ordinary security obligation.
 
-Exclude new features/adapters/Claude expansion, macOS/WSL parity, C2/C3, D1–D3/E4, later Collider full-send/reservations/history/reconciliation, Handbook/B05 mutation, UI/profile editor/background refresh and unbounded historical recovery. Existing shared Claude descriptor/capability regressions remain applicable when shared ordinary changes affect them. The established Collider target remains; native source acceptance does not claim frontend adoption or later full-send APIs.
+Exclude other new features, adapter or Claude expansion, macOS/WSL parity, the remainder of C2/C3, D1–D3/E4, later Collider full-send/reservations/history/reconciliation, Handbook/B05 mutation, UI/profile editor/background refresh and unbounded historical recovery. Existing shared Claude descriptor/capability regressions remain applicable when shared ordinary changes affect them. The established Collider target remains; native source acceptance does not claim frontend adoption or later full-send APIs.
 
 ## Baseline and evidence ceiling
 
@@ -50,7 +65,7 @@ The original unseparated R15 full-workspace aggregate remains **FAIL**. Scoped f
 
 ## Acceptance and stop
 
-The [ROADMAP L0–L5](ROADMAP.md#phases-and-exits) and its [complete developer coverage map](ROADMAP.md#complete-developer-coverage-map) make this decision measurable. Completion requires every ordinary Linux developer obligation and a green documented standard Linux preflight/release configuration after legitimate explicit protected-positive suite separation; complete installed source/dev-installer/Codex provisioning correspondence; installed ordinary product, catalog, Workspace/PF and advertised-control qualification; the separately released bounded actual-account proof; and reviewed documentation plus the actually authorized publication endpoint. Every claim binds exact delivered source/artifacts and applicable proof. Retain failed canonical aggregates, deferred positives and unsupported-refusal results separately. No selected passing subset closes L1, and an unreached/unexamined ordinary case remains open.
+The [ROADMAP L0–L5](ROADMAP.md#phases-and-exits) and its [complete developer coverage map](ROADMAP.md#complete-developer-coverage-map) make this decision measurable. Completion requires every ordinary Linux developer obligation and a green documented standard Linux preflight/release configuration after legitimate explicit protected-positive suite separation; complete installed source/dev-installer/Codex provisioning correspondence; installed ordinary product, catalog, Workspace/PF and advertised-control qualification; the separately released bounded actual-account proof, verified L5 handoff and automatic continuation, reviewed documentation and the actually authorized publication endpoint. Every claim binds exact delivered source/artifacts and applicable proof. Retain failed canonical aggregates, deferred positives and unsupported-refusal results separately. No selected passing subset closes L1, and an unreached/unexamined ordinary case remains open.
 
 No unresolved applicable P1/P2 or missing required proof can become success. Apply the existing [development review and remediation contract](../contracts/development-review-and-remediation-contract.md); raw observations stay separate from assessment, with bounded causal repair and different-fresh focused confirmation where required. No global review-policy or skill edits, self-approval or automatic extra final discovery.
 

@@ -2,7 +2,7 @@
 
 **Kind:** packet-plan
 **Stable ID:** `linux-first-codex-release-roadmap`
-**Status:** derived successor plan, 2026-11-05. Reconciled 2026-12-16. L1–L3 passed at their recorded revisions. L4 was accepted locally on December 16. L5 is blocked by L5-R1 (P2).
+**Status:** derived successor plan, 2026-11-05. Reconciled 2026-12-16. L1–L3 passed at their recorded revisions. L4 was accepted locally on December 16. L5 requires the L5-R1 repair (P2) and working automatic Host continuation before sign-off.
 **Canonical for:** phase order, bounded task fences, proof ledger and handoff derived from [DECISION](DECISION.md). Product/security semantics remain with existing owners. This plan creates no effects or completed gate.
 
 ## Current status and sequence
@@ -12,7 +12,7 @@
 - **L2 passed on November 27.** The fresh release-profile install at `67fb4b351` provisioned the pinned Codex main/helper pair, matched the installed artifacts to source, and ran Codex inside World. The passive diagnostic reports were captured with their unavailable results. [L2 closeout evidence](../evidence/l2-67fb4b351/README.md)
 - **L3 accepted on November 30.** All six installed-product tasks closed at `1083a998b` for the [ordinary scope](VERIFICATION-20261215.md#l3-installed-product).
 - **[L4 accepted locally on December 16](L4-CLOSEOUT.md).** The [installed subscription route](VERIFICATION-20261215.md#l4-live-account) succeeded on December 1 at `c128952e9`. The [full canonical install](VERIFICATION-20261215.md#installation-and-cleanup) at `5f353d279` ran another 40 real turns across four sessions on December 15.
-- **[L5 blocked by L5-R1](L5-LOCAL.md#required-repair).** The tested source, installation, public controls and provider evidence are reconciled for ordinary Linux. Exit after worker Stop is covered. Outstanding-worker handoff blocks release. Worker-requested child creation remains unqualified. Protected E3 positives remain deferred. External publication and hosted CI remain outstanding.
+- **[L5 blocked by L5-R1](L5-LOCAL.md#required-repair).** The tested source, installation, public controls and provider evidence are reconciled for ordinary Linux. Exit after worker Stop is covered. After handoff is repaired, [automatic Host continuation](#automatic-host-continuation) must work before sign-off. Worker-requested child creation remains unqualified. Protected E3 positives remain deferred. External publication and hosted CI remain outstanding.
 
 ### Earlier planning and observations
 
@@ -56,7 +56,48 @@ Build a complete clause matrix for B3.2/B4 advertised messaging/lifecycle/park/r
 
 ### L5 — preview documentation, landing and publication
 
-**HOLD.** Repair [L5-R1](L5-LOCAL.md#required-repair) and revalidate affected evidence. The ordinary release requires a reachable owner and eventual cleanup after exit with retained work. No publication is authorized.
+**HOLD.** L1–L4 stay closed at their recorded revisions. Complete these steps
+in order for ordinary Linux. External publication remains separate.
+
+| Step | Required outcome | Status |
+| --- | --- | --- |
+| L5.1 | Clear [L5-R1](L5-LOCAL.md#required-repair). Preserve outstanding work, restore one owner without a prompt and prove eventual authorized cleanup. | Blocked by the retained exit defect |
+| L5.2 | Implement [automatic Host continuation](#automatic-host-continuation) and verify the policy, safeguards and batching on the installed path. | Required, unimplemented |
+| L5.3 | Revalidate changed behavior on the delivered build, reconcile documentation and obtain final review. | Pending both preceding steps |
+
+#### Automatic Host continuation
+
+For a one-shot World Task or an accepted retained World Worker turn, support
+global policy, workspace policy and an allowed per-dispatch choice. Apply the
+[Host continuation rules](../host-world-orchestration/DECISIONS.md#automatic-host-continuation-for-ordinary-linux).
+A worker can finish an assignment and remain idle. Its later Stop must not
+generate a second completion.
+
+**Acceptance tests for L5.2**
+
+- Demonstrate the ordinary installed route with a real Host and separately
+  authorized model calls. Dispatch, park, receive a checked result, restore
+  one owner, and have the Host inspect the exact answer and report or continue
+  without another user prompt. Verify both work types. Record receipts, model
+  turns, delivery and cleanup. L4's explicit prompts prove a different path.
+- Verify inbox-only delivery, attention and failure triggers, per-dispatch
+  selection and policy denial. Show the default does not invoke on every
+  success. With every-completion selected and batching off, observe one Host
+  turn per eligible completion, including checked failures.
+- With batching on, prove immediate scheduling for the only or last eligible
+  assignment, even with idle workers. Exercise a worker stopping while a batch
+  is pending, a burst that produces one turn covering all selected receipts,
+  and a slow peer that cannot delay the batch past its bound. Verify urgent
+  attention can proceed without waiting for routine results.
+- Exercise duplicate events, interrupted scheduling, concurrent manual resume,
+  a busy Host, revoked permission, exhausted automation budget and unknown
+  submission outcomes. Check for no duplicate submissions, concurrent Host
+  turns, unauthorized actions or unbounded chains. Preserve unresolved work.
+
+#### Final qualification
+
+Recheck affected developer, install, control and provider evidence against the
+final revision. Keep L5 open if either required step lacks proof.
 
 `LF-L5` joins applicable reviewed→committed→installed→provider axes once. After exact proof exists, update conditional public README/INSTALLATION/CONFIGURATION/USAGE/WORLD claims: exact source revision/dev-installer command, Rust/system prerequisites, one qualified target, supported ordinary command/control matrix and protected-E3 unsupported/deferred limits. Exit: required gates apply to delivered bytes, no unresolved applicable P1/P2, scoped Git/install/provider manifests and actual branch/push/merge/release state; external release/main merge only within later actual authority. Report the selected preview and STOP. Original nine-obligation/full-refactor completion remains incomplete.
 
@@ -89,7 +130,8 @@ Every row records: stable clause ID; controlling existing requirement/owner and 
 | `LFG-CONTROLS` | [B3.2](../slices/b3-2-retained-receipt-messaging-and-lifecycle.md), [B4](../slices/b4-receipt-targeted-cancel-inspect-stop.md); M1 current effects/focused tests | L3 accepted the ordinary lifecycle and control ledger. See the [later control review](L5-LOCAL.md#exit-and-ownership). Historical terminal paperwork remains separate. |
 | `LFG-E3-REFUSAL` | [E3](../slices/e3-agent-config-projection-and-gateway-adoption.md), [projection](../contracts/agent-config-projection-v1.md), [gateway](../contracts/managed-gateway-adoption-v1.md) | L1/L3 unsupported-protected refusal and ordinary security still required; exact positive R11–R13/R18/F1–F14 DEFERRED, never accepted/deleted |
 | `LFG-LIVE` | [Installed subscription-backed `gpt-6.1-terra`](VERIFICATION-20261215.md#l4-live-account) | [L4 accepted](L4-CLOSEOUT.md) for the recorded ordinary route. Upstream retry counts unknown. Carry the canonical install and cleanup results into L5. |
-| `LFG-PUBLISH` | [M1 record/manifest](../milestones/milestone-1-source-completion-2026-11-05.md), [support](../milestones/retained-test-support-review-2026-11-05.md) | [Local L5 review](L5-LOCAL.md). Blocked on L5-R1. No external publication, hosted CI or merge. |
+| `LFG-CONTINUE` | [L5.2 acceptance tests](#automatic-host-continuation) and [policy](../host-world-orchestration/DECISIONS.md#automatic-host-continuation-for-ordinary-linux) | Required after L5-R1. Passive inbox and manual resume evidence alone cannot close this gate. |
+| `LFG-PUBLISH` | [M1 record/manifest](../milestones/milestone-1-source-completion-2026-11-05.md), [support](../milestones/retained-test-support-review-2026-11-05.md) | [Local L5 review](L5-LOCAL.md). Requires L5-R1 closure and L5.2 proof. No external publication, hosted CI or merge. |
 
 ## Nine-obligation and frozen-v3 crosswalk
 
