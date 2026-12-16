@@ -1,5 +1,7 @@
 //! Opt-in descriptive metadata. This module never resolves or changes an agent selection.
 
+mod native;
+
 use anyhow::{bail, ensure, Context, Result};
 use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
@@ -1139,8 +1141,10 @@ pub(crate) fn try_handle_catalog_command(
             uid,
             refresh,
         )?;
-        if let AgentCatalogAction::List(args) = &command.action {
-            return catalog_listing(cache.as_ref(), args);
+        match &command.action {
+            AgentCatalogAction::List(args) => return catalog_listing(cache.as_ref(), args),
+            AgentCatalogAction::Inspect(args) => return native::inspect(cache.as_ref(), args),
+            _ => {}
         }
         match (cache, refresh) {
             (Some(cache), true) => {
@@ -1159,6 +1163,7 @@ pub(crate) fn try_handle_catalog_command(
     let json = match &command.action {
         AgentCatalogAction::Refresh(args) | AgentCatalogAction::Status(args) => args.json,
         AgentCatalogAction::List(args) => args.json,
+        AgentCatalogAction::Inspect(args) => args.json,
     };
     Some(match result {
         Ok(status) => {
@@ -1169,8 +1174,10 @@ pub(crate) fn try_handle_catalog_command(
                     "Catalog: available={} stale={} offline={}",
                     status["available"], status["stale"], status["offline"]
                 );
-                if matches!(command.action, AgentCatalogAction::List(_)) {
-                    render_listing(&status);
+                match command.action {
+                    AgentCatalogAction::List(_) => render_listing(&status),
+                    AgentCatalogAction::Inspect(_) => native::render(&status),
+                    _ => {}
                 }
             }
             0

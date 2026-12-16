@@ -272,6 +272,51 @@ remains available offline with visible freshness. An error cannot change a
 configured or running selection. `offline` records the latest failed refresh; it
 does not actively test connectivity.
 
+### Inspect the provisioned Codex model catalog
+
+Use `inspect` to investigate a missing model metadata warning without starting
+a session or refreshing the public cache.
+
+```bash
+substrate agents catalog inspect --model gpt-6.1-terra
+substrate agents catalog inspect --json
+substrate agents catalog inspect --provider openrouter --model openai/gpt-6.1-terra --json
+```
+
+The default provider is `openai-codex`. Omitting `--model` compares the union of
+its cached offering IDs and the exact model slugs bundled with the provisioned
+Linux CLI. The `models` array keeps public membership and native metadata separate.
+For other provider IDs, including `openai`, the command only checks that provider's
+public entries and reports `runtime.status` as `not_applicable`. It never infers
+third-party compatibility from a matching subscription model.
+
+| Result | Meaning |
+| --- | --- |
+| `public_listed` | Membership in the saved snapshot. Check `origin`, `stale` and `offline`. Without a cache this is null. |
+| `bundled: true` | An exact slug exists. `native` includes its declared visibility, context settings, tool mode and Responses Lite setting when present. Hidden entries count. |
+| `bundled: false` | The verified bundle lacks this exact slug. Codex may use fallback defaults. This does not establish that the model is unavailable. |
+| `bundled: null` | No applicable or verified result. Check `runtime.status` for `unavailable`, `unverified`, `probe_failed` or `not_applicable`. |
+
+For example, the 0.156.1 bundle lacks `gpt-6.1-terra` even when the public cache
+lists it. Refreshing models.dev cannot supply native settings. The check makes
+no prediction about aliases or dynamic metadata, the live model picker, account
+access, actual context limits or successful tool execution. It leaves manual
+selections, session pins and native warnings unchanged.
+
+The only executable inspected is
+`/var/lib/substrate/world-deps/codex-runtime/bin/codex`. Compare this path with
+the configured placement before applying the result to a session. The command
+checks file ownership, permissions, length and SHA-256 against the compiled
+release selection. It derives `verified_version` from that match and runs
+`debug models --bundled` on the same open file in a disposable private home
+with a cleared environment. The subprocess has a five-second deadline and
+a 4 MiB output limit. There is no PATH fallback, account query or automatic
+startup probe. A completed diagnostic exits successfully even when evidence
+is missing. Automation should check the reported status and nullable fields.
+An unsafe or malformed public cache still fails the command.
+
+### Model catalog transport tests
+
 Source transport tests use a build-time-only loopback injection surface:
 
 ```bash

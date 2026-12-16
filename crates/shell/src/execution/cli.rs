@@ -669,6 +669,20 @@ pub enum AgentCatalogAction {
     Status(AgentCatalogOutputArgs),
     /// List cached providers, or offerings for one exact provider, without network access
     List(AgentCatalogListArgs),
+    /// Compare cached offerings with the provisioned Linux Codex bundle offline
+    Inspect(AgentCatalogInspectArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct AgentCatalogInspectArgs {
+    /// Exact public provider ID. Only openai-codex has a native subscription comparison
+    #[arg(long, default_value = "openai-codex")]
+    pub provider: String,
+    /// Exact offering ID. Omit to inspect the union of public and bundled IDs
+    #[arg(long)]
+    pub model: Option<String>,
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Args, Debug)]

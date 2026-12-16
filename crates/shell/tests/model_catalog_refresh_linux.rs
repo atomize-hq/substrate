@@ -46,6 +46,32 @@ fn test_cli_status_is_nonmutating_before_shell_initialization() {
     );
 }
 
+#[test]
+fn test_cli_native_inspection_is_explicit() {
+    use clap::Parser;
+    let home = private_home();
+    let args = [
+        "substrate",
+        "--install-prefix",
+        home.path().to_str().unwrap(),
+        "agents",
+        "catalog",
+        "inspect",
+        "--provider",
+        "third-party",
+        "--model",
+        "private/name",
+        "--json",
+    ];
+    let cli = substrate_shell::Cli::try_parse_from(args).unwrap();
+    assert_eq!(substrate_shell::run_shell_with_cli(cli).unwrap(), 0);
+    assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
+    assert!(substrate_shell::Cli::try_parse_from(
+        args.into_iter().chain(["--binary", "/tmp/codex"])
+    )
+    .is_err());
+}
+
 #[cfg(substrate_catalog_test_support)]
 mod http {
     use super::*;
@@ -525,6 +551,47 @@ mod http {
                 .unwrap()
                 .encode()
                 .unwrap()
+        }
+
+        #[test]
+        fn test_full_cli_native_diagnostics() {
+            let home = fixture();
+            let inspect = |provider: &str| {
+                output(
+                    command(home.path(), "inspect", "invalid-unused-origin").args([
+                        "--provider",
+                        provider,
+                        "--model",
+                        "offered",
+                    ]),
+                    0,
+                )
+            };
+            let before = tree(home.path());
+            let missing = inspect("public");
+            assert_eq!(missing["available"], false);
+            assert_eq!(missing["models"][0]["public_listed"], Value::Null);
+            assert_eq!(tree(home.path()), before);
+            let server = Server::ok(body());
+            output(&mut command(home.path(), "refresh", &server.origin), 0);
+            server.finish();
+            let published = tree(home.path());
+            let found = inspect("public");
+            assert_eq!(found["runtime"]["status"], "not_applicable");
+            assert_eq!(found["models"][0]["public_listed"], true);
+            assert_eq!(found["models"][0]["bundled"], Value::Null);
+            assert_eq!(found["account_access"], "unknown");
+            assert_eq!(found["runtime_compatibility"], "unknown");
+            assert_eq!(inspect("openai")["models"][0]["public_listed"], false);
+            assert_eq!(tree(home.path()), published);
+            let server = Server::ok(b"{bad".to_vec());
+            output(&mut command(home.path(), "refresh", &server.origin), 1);
+            server.finish();
+            let stale = inspect("public");
+            assert_eq!(stale["offline"], true);
+            assert_eq!(stale["stale"], true);
+            assert_eq!(stale["models"], found["models"]);
+            assert_eq!(outside_catalog(tree(home.path())), before);
         }
 
         #[test]

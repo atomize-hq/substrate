@@ -27,9 +27,50 @@ and left the last result readable with stale and offline flags. Source tests
 cover Host and World selection and refusal of mismatched providers.
 
 This check made no inference requests. Public metadata supplies no native Codex
-capabilities or account entitlement. Version-aware diagnostics, runtime
-qualification and startup warning handling remain separate work before L5.3.
-The installed evidence below applies to the earlier candidate.
+capabilities or account entitlement.
+
+### L5.2b native Codex catalog inspection
+
+**Local source check on December 16, 2026.** With networking disabled, a
+source-built CLI used [catalog inspect](../../../docs/CONFIGURATION.md#inspect-the-provisioned-codex-model-catalog)
+to verify the provisioned 0.156.1 executable against the embedded release
+record and read its bundled catalog. The L5.2a snapshot listed nine Codex
+offerings. Four matched bundled slugs exactly. OpenAI API and OpenRouter
+lookups made no subscription comparison. The public snapshot hash was
+unchanged. Inspection without a cache still reported native metadata.
+
+| CLI evidence | Bundled slugs | Exact `gpt-6.1-terra` metadata |
+| --- | ---: | --- |
+| Provisioned 0.156.1 | 11 | Absent. Codex may use fallback defaults. |
+| Previously captured 0.167.1 bundle | 12 | Present. The record declares a 500,000 context window, `code_mode_only` and Responses Lite. |
+
+In private mount namespaces, a missing binary and a substitute executable
+both left native membership unknown. The command did not execute the substitute
+or fall back to PATH. Source tests also covered hidden entries, malformed data,
+timeouts, output limits and failed public refreshes.
+
+**Connected-host check for 0.156.1.** In the ordinary host network namespace,
+`strace -f -e trace=%file,%network,%process,io_uring_setup` followed the
+source-built CLI and its children for both the Terra lookup and the full
+comparison. Each run used an empty caller home and the same public snapshot.
+Both produced the same results as the disconnected checks apart from snapshot
+age. The verified child ran `codex debug models --bundled`. Its only socket
+operation was a local Unix socket pair. Neither trace showed a network connection
+attempt, account-file lookup or keyring access. Codex looked for `.env` in its
+empty temporary directory and found no file. The parent reaped the child and
+removed that directory in each run. The public snapshot digest stayed unchanged.
+
+These observations apply to the pinned executable with SHA-256
+`0b2e9301d6100dddda3b9d5c80ebaeaa3a2f1962388f2f36f6b96a9f08b1f33f`.
+The production probe uses a private home and a cleared environment. It does
+not create a network namespace. Repeat the connected and disconnected checks
+when qualifying a new binary.
+
+The diagnostic does not silence the fallback warning or qualify the newer
+runtime. The next step is to qualify 0.167.1 including tool behavior, followed
+by independent startup diagnostic handling. L5.3 remains pending. There were
+no account or inference calls. The installed Worker evidence below applies
+to the earlier candidate.
 
 ### Fresh Worker verification
 

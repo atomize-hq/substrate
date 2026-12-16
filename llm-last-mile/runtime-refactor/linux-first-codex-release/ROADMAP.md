@@ -63,7 +63,8 @@ in order for ordinary Linux. External publication remains separate.
 | --- | --- | --- |
 | L5.1 | Clear [L5-R1](L5-LOCAL.md#required-repair). Preserve outstanding work, restore one owner without a prompt and prove eventual authorized cleanup. | [Passed local tests and independent review](L5-LOCAL.md#l51-ownership-handoff) |
 | L5.2 | Implement [automatic Host continuation](#automatic-host-continuation) and verify the policy, safeguards and batching on the installed path. | [Fresh live Worker settlement and cleanup passed](L5-LOCAL.md#fresh-worker-verification). Local qualification remains open. |
-| L5.2a | Discover Codex subscription and third-party offerings by exact provider and model while preserving manual selections. | [Local catalog checks](L5-LOCAL.md#l52a-provider-aware-discovery). Native compatibility and startup diagnostics remain open. |
+| L5.2a | Discover Codex subscription and third-party offerings by exact provider and model while preserving manual selections. | [Local catalog checks](L5-LOCAL.md#l52a-provider-aware-discovery). Public catalog discovery only. |
+| L5.2b | Inspect the versioned native Codex bundle offline and distinguish public membership, missing metadata and unknown compatibility. | [Local diagnostics](L5-LOCAL.md#l52b-native-codex-catalog-inspection). Runtime upgrade qualification and startup warning handling remain separate. |
 | L5.3 | Revalidate changed behavior on the delivered build, reconcile documentation and obtain final review. | Pending L5.2. Include installed and real-provider rechecks of L5.1 |
 
 #### Automatic Host continuation
