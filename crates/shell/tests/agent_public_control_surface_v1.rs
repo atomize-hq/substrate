@@ -968,31 +968,46 @@ envelope = {
     },
 }
 
-with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-    client.settimeout(180)
-    client.connect(socket_path)
-    client.sendall((json.dumps(envelope, separators=(",", ":")) + "\n").encode())
-    with client.makefile("r", encoding="utf-8") as stream:
-        for line in stream:
-            response = json.loads(line)
-            if response.get("frame_kind") == "event":
-                continue
-            if response.get("ok") is not True or not isinstance(response.get("outcome"), dict):
-                raise RuntimeError(f"toolbox request failed: {response!r}")
-            break
-        else:
-            raise RuntimeError("toolbox closed before the retained Spawn result")
+def call(envelope):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(180)
+        client.connect(socket_path)
+        client.sendall((json.dumps(envelope, separators=(",", ":")) + "\n").encode())
+        with client.makefile("r", encoding="utf-8") as stream:
+            for line in stream:
+                response = json.loads(line)
+                if response.get("frame_kind") == "event":
+                    continue
+                if response.get("ok") is not True or not isinstance(response.get("outcome"), dict):
+                    raise RuntimeError(f"toolbox request failed: {response!r}")
+                return response["outcome"]
+            else:
+                raise RuntimeError("toolbox closed before the retained tool result")
 
+spawned = call(envelope)
 with open(f"{script_dir}/a13p1-retained-worker.json", "w", encoding="utf-8") as handle:
-    json.dump(response["outcome"], handle)
+    json.dump(spawned, handle)
+
+import time
+from pathlib import Path
+for _ in range(2400):
+    if (Path(script_dir) / "retained-start.release").exists():
+        break
+    time.sleep(0.1)
+else:
+    raise RuntimeError("timed out waiting for the retained Turn")
+
+participant = spawned.get("target_participant_id") or spawned["participant_id"]
+stopped = call({
+    "version": 1,
+    "tool_name": "stop_world_worker",
+    "tool_call_id": "a13p1-retained-stop",
+    "arguments": {"participant_id": participant, "payload": {}},
+})
+if stopped["action"] != "stop_world_worker" or stopped["participant_id"] != participant:
+    raise RuntimeError("retained Stop acknowledgement does not match the worker")
 PYTHON
 
-tries=0
-while [ ! -f "$SCRIPT_DIR/retained-start.release" ]; do
-  tries=$((tries + 1))
-  [ "$tries" -le 2400 ] || exit 42
-  sleep 0.1
-done
 printf '{"type":"item.completed","thread_id":"thread-test","turn_id":"turn-1","item_id":"msg-1","status":"completed","item_type":"agent_message","content":{"text":"startup retained target ready"}}\r\n'
 printf '{"type":"turn.completed","thread_id":"thread-test","turn_id":"turn-1"}\r\n'
 "#
@@ -3473,7 +3488,18 @@ fi
     fs::set_permissions(&member, fs::Permissions::from_mode(0o755)).unwrap();
 
     fixture.init_workspace();
-    fixture.write_runtime_inventory_with_member_backend(Some("codex-world"));
+    fixture.write_runtime_inventory_with_member_backend_and_world_dispatch(
+        Some("codex-world"),
+        true,
+        &[
+            "run_world_task",
+            "spawn_world_worker",
+            "continue_world_worker",
+            "stop_world_worker",
+        ],
+        &["ephemeral", "retained"],
+        &[],
+    );
     admit_controlled_gateway_fixture(&fixture, true);
     let config = fixture.substrate_home.join("config.yaml");
     let mut text = fs::read_to_string(&config).expect("read retained fixture config");
@@ -3566,11 +3592,12 @@ fi
         .as_str()
         .filter(|participant| !participant.is_empty())
         .expect("active Host participant");
-    let registrations = root["retained_worker_registration_journal"]
+    assert_eq!(root["retained_worker_registration_journal"], json!({}));
+    let registrations = root["current_v31"]["population"]
         .as_object()
         .expect("authenticated retained registration");
     assert_eq!(registrations.len(), 1);
-    let registration = registrations.values().next().unwrap();
+    let (participant, registration) = registrations.iter().next().unwrap();
     let target = registration["retained_participant_id"]
         .as_str()
         .expect("retained participant");
@@ -3584,6 +3611,7 @@ fi
         .or_else(|| spawn_receipt.get("participant_id"))
         .and_then(Value::as_str)
         .expect("retained Spawn participant");
+    assert_eq!(participant, target);
     assert_eq!(spawned, target);
     assert_ne!(host, target);
     let world = &active["world_binding"];
@@ -3596,7 +3624,7 @@ fi
             "--session",
             session,
             "--backend",
-            "cli:codex-host",
+            "cli:claude_code-world",
             "--prompt",
             TURN_PROMPT,
             "--json",
@@ -4378,7 +4406,8 @@ const SELECTED_CLAUDE_TOOLBOX_CONTRACT: &str = r#"Substrate host toolbox contrac
 - Fresh requests: run_world_task uses target_backend_id plus task payload and returns task_run_id; spawn_world_worker uses target_backend_id plus worker payload and returns participant_id.
 - Retained allocation receipts: fork_world_worker returns the child retained-worker participant_id plus explicit source_participant_id lineage.
 - Retained follow-ups: fork_world_worker, continue_world_worker, and stop_world_worker require the exact retained-worker participant_id.
-- Mixed follow-ups: inspect_world_worker and cancel_world_work require exactly one exact handle family: task_run_id for an active task, participant_id for a retained worker, or exact_target.accepted_retained_turn / exact_target.pending_retained_admission for receipt-targeted retained control.
+- inspect_world_worker and cancel_world_work require exactly one handle family: task_run_id for an ephemeral task, participant_id for a retained worker, or exact_target.accepted_retained_turn / exact_target.pending_retained_admission for receipt-targeted retained control.
+- To retrieve a completed answer, call inspect_world_worker with the original task_run_id or accepted_retained_turn exact_target. When a checked answer is available, result.text carries the answer and result.acceptance_record_id and result.answer_event identify its source.
 - Do not provide runtime-owned fields. Substrate injects request_id, idempotency_key, orchestration_session_id, caller_participant_id, world_id, and world_generation.
 - Never provide more than one follow-up handle family in the same call; reuse the exact receipt handle returned by Substrate."#;
 
@@ -4793,7 +4822,26 @@ fn public_selected_claude_code_host_start_and_turn_preserve_authoritative_toolbo
                 .substrate_home
                 .join("authority-v1/state-root-v1.json"),
         );
-        let intents = root["successor_transition_intent_map"]
+        // A completed Resume moves its intent and session to the archive.
+        // Check the signed head and digest before following that history.
+        use sha2::{Digest as _, Sha256};
+        let owner = &root["current_v31"]["owners"][&orchestration_session_id];
+        assert_eq!(owner["participant"], live_turn_participant);
+        assert_eq!(owner["consumed"], settled_start_ref);
+        let tag = root["current_v31"]["archive"].as_str().unwrap();
+        assert_eq!(tag.len(), 64);
+        assert!(tag.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        let bytes = fs::read(
+            fixture
+                .substrate_home
+                .join("authority-history-v31")
+                .join(tag),
+        )
+        .unwrap();
+        assert_eq!(format!("{:x}", Sha256::digest(&bytes)), tag);
+        let history: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(history["authority_store_id"], root["authority_store_id"]);
+        let intents = history["successor_transition_intent_map"]
             .as_object()
             .expect("successor intents");
         let resumes: Vec<_> = intents
@@ -4829,7 +4877,10 @@ fn public_selected_claude_code_host_start_and_turn_preserve_authoritative_toolbo
                 .and_then(Value::as_str),
             Some("Applied")
         );
-        let authority = fixture.load_hsa_authority(&orchestration_session_id);
+        let entry = &history["session_namespace_map"][&orchestration_session_id];
+        assert_eq!(entry["kind"], "Authority");
+        let authority = &entry["value"];
+        assert_eq!(owner["revision"], authority["authority_revision"]);
         assert_eq!(
             authority["active_authoritative_participant_id"].as_str(),
             Some(live_turn_participant.as_str())
@@ -12775,8 +12826,8 @@ fn public_root_start_world_scope_starts_attached_host_session_with_world_binding
             json!([observed["accepted"]["participant_id"]])
         );
         assert_eq!(settled["retained_worker_refs"], json!([]));
-        // Current public identity is the requested World slot. Its native Host
-        // implementation cannot be supplied as a substitute public selector.
+        // The native Host and requested World slots are both valid. An
+        // unrelated backend must fail before either provider gets input.
         let before_refusal = fs::read(
             fixture
                 .substrate_home
@@ -12793,9 +12844,9 @@ fn public_root_start_world_scope_starts_attached_host_session_with_world_binding
                 "--session",
                 session,
                 "--backend",
-                "cli:codex-host",
+                "cli:claude_code-world",
                 "--prompt",
-                "reject native-role substitution",
+                "reject unrelated backend",
                 "--json",
             ])
             .output()
@@ -12859,6 +12910,67 @@ fn public_root_start_world_scope_starts_attached_host_session_with_world_binding
             json!({"authority":settled,
             "settled_handle":world,"resume_handle_ref":reference,"provider_input_count":1,"active_observation":observed})
         );
+
+        let follow_up = fixture
+            .command()
+            .current_dir(&fixture.workspace_root)
+            .env("SUBSTRATE_WORLD_SOCKET", &socket_path)
+            .args([
+                "agent",
+                "turn",
+                "--session",
+                session,
+                "--backend",
+                "cli:codex-host",
+                "--prompt",
+                "resume the native Host",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            follow_up.status.success(),
+            "native Host Turn: {follow_up:?}"
+        );
+        let frames = parse_ndjson_output(&follow_up);
+        let after = read_json_file(
+            &fixture
+                .substrate_home
+                .join("authority-v1/state-root-v1.json"),
+        );
+        let successors = after["successor_transition_intent_map"]
+            .as_object()
+            .unwrap();
+        let [resume] = &successors
+            .values()
+            .filter(|intent| {
+                intent["orchestration_session_id"] == session
+                    && intent["mode"]["kind"] == "ResumeOneTurn"
+            })
+            .collect::<Vec<_>>()[..]
+        else {
+            panic!("expected one World-bound native Host Resume");
+        };
+        assert_eq!(&resume["resume_handle_ref"], reference);
+        assert_eq!(
+            resume["source_authoritative_participant_id"],
+            observed["accepted"]["participant_id"]
+        );
+        assert_eq!(resume["state"]["value"]["post_turn"]["kind"], "Applied");
+        for kind in ["accepted", "completed"] {
+            let frame = find_ndjson_record(&frames, kind);
+            assert_eq!(frame["orchestration_session_id"], session);
+            assert_eq!(frame["backend_id"], "cli:codex-host");
+            assert_eq!(
+                frame["participant_id"],
+                resume["target_authoritative_participant_id"]
+            );
+        }
+        assert!(fixture.fake_codex_args_path(2).exists());
+        assert!(!fixture.fake_codex_args_path(3).exists());
+        let guard = service_records.lock().unwrap();
+        assert!(guard.member_dispatch_requests.is_empty());
+        assert!(guard.member_turn_submit_requests.is_empty());
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -13508,10 +13620,23 @@ fn assert_public_stop_reaches_repl(fixture: &AgentControlFixture, _follow_up: bo
         let participant = authority["active_authoritative_participant_id"]
             .as_str()
             .expect("exact REPL owner");
+        // The live REPL binds its socket at Start. Its passive registrations
+        // can advance the delivery revision before the prompt becomes ready.
+        let intent = authority["origin"]["value"]["intent_id"]
+            .as_str()
+            .expect("Start identity");
+        let start = &root["transition_intent_map"][intent];
+        assert_eq!(start["orchestration_session_id"], *session);
+        assert_eq!(start["target_authoritative_participant_id"], participant);
+        assert_eq!(start["state"]["kind"], "Applied");
+        let applied = &start["state"]["value"];
+        assert_eq!(applied["active_authoritative_participant_id"], participant);
+        let mut address = authority.clone();
+        address["authority_revision"] = applied["authority_revision_after"].clone();
         (
             session.clone(),
             participant.to_owned(),
-            current_hsa_stop_endpoint(fixture, authority),
+            current_hsa_stop_endpoint(fixture, &address),
         )
     };
     #[cfg(not(target_os = "linux"))]

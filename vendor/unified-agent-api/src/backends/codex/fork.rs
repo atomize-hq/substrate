@@ -1,17 +1,14 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     ffi::OsString,
     path::PathBuf,
     process::ExitStatus,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+    sync::Arc,
     time::Duration,
 };
 
 use serde_json::Value;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify};
 
 use crate::{
     backend_harness::{BackendSpawn, DynBackendCompletionFuture, DynBackendEventStream},
@@ -62,13 +59,12 @@ pub(super) fn extract_fork_selector_v1(
 
 #[derive(Clone)]
 pub(super) struct AppServerTurnCancelHandle {
-    server: Arc<codex::mcp::CodexAppServer>,
-    request_id: codex::mcp::RequestId,
+    requested: Arc<Notify>,
 }
 
 impl TerminationHandle for AppServerTurnCancelHandle {
     fn request_termination(&self) {
-        let _ = self.server.cancel(self.request_id);
+        self.requested.notify_one();
     }
 }
 
@@ -219,6 +215,18 @@ pub(super) fn map_app_server_notification(
                 data: Some(tools_facet_data(
                     item_id, thread_id, turn_id, kind, "start", "running",
                 )),
+            })
+        }
+        "item/completed"
+            if params.pointer("/item/type").and_then(Value::as_str) == Some("agentMessage") =>
+        {
+            Some(AgentWrapperEvent {
+                agent_kind: AgentWrapperKind("codex".to_string()),
+                kind: AgentWrapperEventKind::TextOutput,
+                channel: Some("assistant".to_string()),
+                text: Some(params.pointer("/item/text")?.as_str()?.to_owned()),
+                message: None,
+                data: None,
             })
         }
         "item/completed" => {
@@ -449,166 +457,36 @@ async fn spawn_fork_v1_flow_inner(
         .await
         .map_err(CodexBackendError::AppServer)?;
 
+    let cancel = Arc::new(Notify::new());
     if let Some(state) = termination.as_ref() {
         state.set_handle(CodexTerminationHandle::AppServerTurn(
             AppServerTurnCancelHandle {
-                server: Arc::clone(&server),
-                request_id: turn.request_id,
+                requested: Arc::clone(&cancel),
             },
         ));
     }
 
-    let approval_required = Arc::new(AtomicBool::new(false));
-    let stop_forwarding = Arc::new(AtomicBool::new(false));
-    let (approval_signal_tx, mut approval_signal_rx) = oneshot::channel::<()>();
-
     let (event_tx, event_rx) = mpsc::unbounded_channel::<CodexBackendEvent>();
     let (completion_tx, completion_rx) =
         oneshot::channel::<Result<CodexBackendCompletion, CodexBackendError>>();
-
-    let codex::mcp::AppCallHandle {
-        request_id: turn_request_id,
-        events: mut turn_events,
-        response: turn_response,
-    } = turn;
-
-    let event_tx_for_notifications = event_tx.clone();
-    let approval_required_for_notifications = Arc::clone(&approval_required);
-    let stop_forwarding_for_notifications = Arc::clone(&stop_forwarding);
-
     tokio::spawn(async move {
-        let mut approval_signal_tx = Some(approval_signal_tx);
-        while let Some(notification) = turn_events.recv().await {
-            if let codex::mcp::AppNotification::Raw { method, params } = &notification {
-                if is_approval_request_notification(method, params)
-                    && !approval_required_for_notifications.swap(true, Ordering::SeqCst)
-                {
-                    if let Some(tx) = approval_signal_tx.take() {
-                        let _ = tx.send(());
-                    }
-                    // Stop forwarding so the `"approval required"` tail event is terminal.
-                    return;
-                }
-            }
-
-            if stop_forwarding_for_notifications.load(Ordering::SeqCst) {
-                return;
-            }
-
-            let _ = event_tx_for_notifications
-                .send(CodexBackendEvent::AppServerNotification(notification));
-        }
-    });
-
-    tokio::spawn({
-        let server = Arc::clone(&server);
-        let approval_required = Arc::clone(&approval_required);
-        let stop_forwarding = Arc::clone(&stop_forwarding);
-        async move {
-            let mut cancel_sent = false;
-            tokio::pin!(turn_response);
-
-            match timeout_for_turn {
-                None => loop {
-                    tokio::select! {
-                        biased;
-                        _ = &mut approval_signal_rx, if !cancel_sent => {
-                            cancel_sent = true;
-                            if approval_required.load(Ordering::SeqCst) {
-                                let _ = server.cancel(turn_request_id);
-                            }
-                        }
-                        response_outcome = &mut turn_response => {
-                            let response_outcome = match response_outcome {
-                                Ok(outcome) => outcome,
-                                Err(_) => Err(codex::mcp::McpError::ChannelClosed),
-                            };
-
-                            let mut selection_failure_message = None;
-                            if approval_required.load(Ordering::SeqCst) {
-                                stop_forwarding.store(true, Ordering::SeqCst);
-                                selection_failure_message = Some(PINNED_APPROVAL_REQUIRED.to_string());
-                                let _ = event_tx.send(CodexBackendEvent::TerminalError {
-                                    message: PINNED_APPROVAL_REQUIRED.to_string(),
-                                });
-                            } else if let Err(err) = response_outcome {
-                                let cleanup = server.shutdown().await;
-                                let _ = completion_tx.send(Err(with_cleanup_error(CodexBackendError::AppServer(err), cleanup)));
-                                return;
-                            }
-
-                            if let Err(error) = server.shutdown().await {
-                                let _ = completion_tx.send(Err(CodexBackendError::AppServer(error)));
-                                return;
-                            }
-                            let _ = completion_tx.send(Ok(CodexBackendCompletion {
-                                status: synthetic_success_exit_status(),
-                                final_text: None,
-                                backend_error_message: None,
-                                selection_failure_message,
-                            }));
-                            return;
-                        }
-                    }
-                },
-                Some(timeout) => {
-                    let deadline = tokio::time::sleep(timeout);
-                    tokio::pin!(deadline);
-
-                    loop {
-                        tokio::select! {
-                            biased;
-                            _ = &mut approval_signal_rx, if !cancel_sent => {
-                                cancel_sent = true;
-                                if approval_required.load(Ordering::SeqCst) {
-                                    let _ = server.cancel(turn_request_id);
-                                }
-                            }
-                            _ = &mut deadline => {
-                                stop_forwarding.store(true, Ordering::SeqCst);
-                                let _ = event_tx.send(CodexBackendEvent::TerminalError {
-                                    message: PINNED_TIMEOUT.to_string(),
-                                });
-                                let _ = server.cancel(turn_request_id);
-                                let cleanup = server.shutdown().await;
-                                let _ = completion_tx.send(Err(with_cleanup_error(CodexBackendError::Timeout { timeout }, cleanup)));
-                                return;
-                            }
-                            response_outcome = &mut turn_response => {
-                                let response_outcome = match response_outcome {
-                                    Ok(outcome) => outcome,
-                                    Err(_) => Err(codex::mcp::McpError::ChannelClosed),
-                                };
-
-                                let mut selection_failure_message = None;
-                                if approval_required.load(Ordering::SeqCst) {
-                                    selection_failure_message = Some(PINNED_APPROVAL_REQUIRED.to_string());
-                                    let _ = event_tx.send(CodexBackendEvent::TerminalError {
-                                        message: PINNED_APPROVAL_REQUIRED.to_string(),
-                                    });
-                                } else if let Err(err) = response_outcome {
-                                    let cleanup = server.shutdown().await;
-                                    let _ = completion_tx.send(Err(with_cleanup_error(CodexBackendError::AppServer(err), cleanup)));
-                                    return;
-                                }
-
-                                if let Err(error) = server.shutdown().await {
-                                    let _ = completion_tx.send(Err(CodexBackendError::AppServer(error)));
-                                    return;
-                                }
-                                let _ = completion_tx.send(Ok(CodexBackendCompletion {
-                                    status: synthetic_success_exit_status(),
-                                    final_text: None,
-                                    backend_error_message: None,
-                                    selection_failure_message,
-                                }));
-                                return;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let result = wait_for_fork_turn(
+            &server,
+            turn,
+            &forked.thread.id,
+            &cancel,
+            timeout_for_turn,
+            &event_tx,
+        )
+        .await;
+        let cleanup = server.shutdown().await;
+        let result = match result {
+            Ok(completion) => cleanup
+                .map(|_| completion)
+                .map_err(CodexBackendError::AppServer),
+            Err(error) => Err(with_cleanup_error(error, cleanup)),
+        };
+        let _ = completion_tx.send(result);
     });
 
     let events: DynBackendEventStream<CodexBackendEvent, CodexBackendError> = Box::pin(
@@ -631,6 +509,181 @@ async fn spawn_fork_v1_flow_inner(
     })
 }
 
+async fn wait_for_fork_turn(
+    server: &codex::mcp::CodexAppServer,
+    turn: codex::mcp::AppCallHandle,
+    thread_id: &str,
+    cancel: &Notify,
+    timeout: Option<Duration>,
+    event_tx: &mpsc::UnboundedSender<CodexBackendEvent>,
+) -> Result<CodexBackendCompletion, CodexBackendError> {
+    use codex::mcp::{AppNotification, McpError, TurnInterruptParams};
+
+    let codex::mcp::AppCallHandle {
+        request_id,
+        mut events,
+        mut response,
+    } = turn;
+    let deadline = async {
+        match timeout {
+            Some(timeout) => tokio::time::sleep(timeout).await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::pin!(deadline);
+    let mut buffered = VecDeque::new();
+    let approved = |notification: &AppNotification| {
+        matches!(notification, AppNotification::Raw { method, params }
+            if is_approval_request_notification(method, params))
+    };
+    let approval_failure = || {
+        let _ = event_tx.send(CodexBackendEvent::TerminalError {
+            message: PINNED_APPROVAL_REQUIRED.to_string(),
+        });
+        fork_completion(None, Some(PINNED_APPROVAL_REQUIRED.to_string()))
+    };
+    let timeout_error = || {
+        let _ = event_tx.send(CodexBackendEvent::TerminalError {
+            message: PINNED_TIMEOUT.to_string(),
+        });
+        CodexBackendError::Timeout {
+            timeout: timeout.unwrap_or_default(),
+        }
+    };
+
+    // The RPC response supplies the turn ID. It is only the start acknowledgement.
+    let started = loop {
+        tokio::select! {
+            biased;
+            response = &mut response => {
+                break response
+                    .map_err(|_| CodexBackendError::AppServer(McpError::ChannelClosed))?
+                    .map_err(CodexBackendError::AppServer)?;
+            }
+            _ = cancel.notified() => {
+                let _ = server.cancel(request_id);
+                return Err(CodexBackendError::AppServer(McpError::Cancelled));
+            }
+            _ = &mut deadline => {
+                let _ = server.cancel(request_id);
+                return Err(timeout_error());
+            }
+            event = events.recv() => {
+                let event = event.ok_or(CodexBackendError::AppServer(McpError::ChannelClosed))?;
+                if approved(&event) {
+                    let _ = server.cancel(request_id);
+                    return Ok(approval_failure());
+                }
+                buffered.push_back(event);
+            }
+        }
+    };
+    let turn_id = started
+        .pointer("/turn/id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty() && id.len() <= super::SESSION_HANDLE_ID_BOUND_BYTES)
+        .ok_or_else(|| fork_turn_error("turn/start omitted the exact native turn ID"))?;
+
+    let interrupt = || {
+        server.turn_interrupt(TurnInterruptParams {
+            thread_id: Some(thread_id.to_owned()),
+            turn_id: turn_id.to_owned(),
+        })
+    };
+    let mut interrupt_sent = false;
+    let mut approval_required = false;
+    let mut final_text = None;
+    loop {
+        let notification = match buffered.pop_front() {
+            Some(notification) => notification,
+            None => tokio::select! {
+                biased;
+                _ = cancel.notified(), if !interrupt_sent => {
+                    interrupt().await.map_err(CodexBackendError::AppServer)?;
+                    interrupt_sent = true;
+                    continue;
+                }
+                _ = &mut deadline => {
+                    if !interrupt_sent {
+                        let _ = interrupt().await;
+                    }
+                    return Err(timeout_error());
+                }
+                notification = events.recv() => notification
+                    .ok_or(CodexBackendError::AppServer(McpError::ChannelClosed))?,
+            },
+        };
+        if approved(&notification) {
+            approval_required = true;
+            if !interrupt_sent {
+                interrupt().await.map_err(CodexBackendError::AppServer)?;
+                interrupt_sent = true;
+            }
+            continue;
+        }
+        if let AppNotification::Raw { method, params } = &notification {
+            if method == "turn/completed" {
+                if params.get("threadId").and_then(Value::as_str) != Some(thread_id)
+                    || params.pointer("/turn/id").and_then(Value::as_str) != Some(turn_id)
+                {
+                    continue;
+                }
+                let status = params.pointer("/turn/status").and_then(Value::as_str);
+                return match status {
+                    Some("completed" | "failed" | "interrupted") if approval_required => {
+                        Ok(approval_failure())
+                    }
+                    Some("completed") => Ok(fork_completion(final_text, None)),
+                    Some("interrupted") => Err(CodexBackendError::AppServer(McpError::Cancelled)),
+                    Some("failed") => Err(fork_turn_error("the exact native Fork turn failed")),
+                    _ => Err(fork_turn_error(
+                        "invalid status in exact native Fork turn completion",
+                    )),
+                };
+            }
+            if let Some(event_thread_id) = params.get("threadId").and_then(Value::as_str) {
+                if event_thread_id != thread_id {
+                    continue;
+                }
+            }
+            if let Some(event_turn_id) = params.get("turnId").and_then(Value::as_str) {
+                if event_turn_id != turn_id {
+                    continue;
+                }
+            }
+            if method == "item/completed"
+                && params.get("threadId").and_then(Value::as_str) == Some(thread_id)
+                && params.get("turnId").and_then(Value::as_str) == Some(turn_id)
+                && params.pointer("/item/type").and_then(Value::as_str) == Some("agentMessage")
+            {
+                final_text = params
+                    .pointer("/item/text")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+            }
+        }
+        if !approval_required {
+            let _ = event_tx.send(CodexBackendEvent::AppServerNotification(notification));
+        }
+    }
+}
+
+fn fork_turn_error(reason: &str) -> CodexBackendError {
+    CodexBackendError::AppServer(codex::mcp::McpError::Server(reason.into()))
+}
+
+fn fork_completion(
+    final_text: Option<String>,
+    selection_failure_message: Option<String>,
+) -> CodexBackendCompletion {
+    CodexBackendCompletion {
+        status: synthetic_success_exit_status(),
+        final_text,
+        backend_error_message: None,
+        selection_failure_message,
+    }
+}
+
 #[cfg(all(test, unix))]
 mod custody_tests {
     use crate::backends::codex::{CodexBackend, CodexBackendConfig};
@@ -649,12 +702,19 @@ mod custody_tests {
 import json,os,sys
 assert sys.argv[1:] == ['app-server']
 for line in sys.stdin:
- m=json.loads(line); method=m.get('method')
+ m=json.loads(line); method=m.get('method'); params=m.get('params',{})
  if method=='initialize': result={'ready':True}
  elif method=='thread/fork': result={'thread':{'id':'component-child'}}
  elif method=='turn/start':
+  print(json.dumps({'jsonrpc':'2.0','id':m['id'],
+    'result':{'turn':{'id':'component-turn','status':'inProgress'}}}),flush=True)
   open(os.environ['MCP_TURN_MARKER'],'w').close()
   continue
+ elif method=='turn/interrupt':
+  assert params=={'threadId':'component-child','turnId':'component-turn'}
+  print(json.dumps({'jsonrpc':'2.0','method':'turn/completed','params':
+    {'threadId':'component-child','turn':{'id':'component-turn','status':'interrupted'}}}),flush=True)
+  result={}
  elif method=='shutdown': result={}
  else: continue
  print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':result}),flush=True)
@@ -867,6 +927,7 @@ mod initial_fork_identity_tests {
             let entered = dir.path().join("turn-entered");
             let shutdown = dir.path().join("shutdown-entered");
             let release = dir.path().join("release-shutdown");
+            let release_turn = dir.path().join("release-turn");
             fs::write(
                 &binary,
                 r#"#!/usr/bin/env python3
@@ -886,10 +947,22 @@ for line in sys.stdin:
   assert params['threadId']=='component-child'
   assert 'model' not in params and 'addDirs' not in params
   assert params['cwd']==os.environ['FORK_CWD']
+  print(json.dumps({'jsonrpc':'2.0','id':m['id'],
+    'result':{'turn':{'id':'component-turn','status':'inProgress'}}}),flush=True)
+  for thread,turn in [('component-source','component-turn'),('component-child','old-turn')]:
+   print(json.dumps({'jsonrpc':'2.0','method':'turn/completed','params':
+    {'threadId':thread,'turn':{'id':turn,'status':'completed'}}}),flush=True)
   open(os.environ['FORK_TURN_MARKER'],'w').close()
+  deadline=time.monotonic()+2
+  while not os.path.exists(os.environ['FORK_RELEASE_TURN']):
+   assert time.monotonic()<deadline, 'test owner did not release exact terminal'
+   time.sleep(0.005)
+  print(json.dumps({'jsonrpc':'2.0','method':'item/completed','params':
+   {'threadId':'component-child','turnId':'component-turn',
+    'item':{'id':'answer','type':'agentMessage','text':'inherited fixture context'}}}),flush=True)
   print(json.dumps({'jsonrpc':'2.0','method':'turn/completed',
    'params':{'threadId':'component-child','turn':{'id':'component-turn','status':'completed'}}}),flush=True)
-  result={'turn':{'id':'component-turn','status':'completed'}}
+  continue
  elif method=='shutdown':
   open(os.environ['FORK_SHUTDOWN_MARKER'],'w').close()
   deadline=time.monotonic()+2
@@ -915,6 +988,10 @@ for line in sys.stdin:
                         ("FORK_CHILD".into(), child.into()),
                         ("FORK_CWD".into(), dir.path().display().to_string()),
                         ("FORK_TURN_MARKER".into(), entered.display().to_string()),
+                        (
+                            "FORK_RELEASE_TURN".into(),
+                            release_turn.display().to_string(),
+                        ),
                         (
                             "FORK_SHUTDOWN_MARKER".into(),
                             shutdown.display().to_string(),
@@ -949,6 +1026,20 @@ for line in sys.stdin:
             let completion = control.handle.completion;
             tokio::pin!(completion);
             if child == "component-child" {
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    while !entered.is_file() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(40), &mut completion)
+                        .await
+                        .is_err()
+                );
+                assert!(!shutdown.exists());
+                fs::write(&release_turn, "").unwrap();
                 tokio::time::timeout(Duration::from_secs(3), async {
                     while !shutdown.is_file() {
                         tokio::task::yield_now().await;

@@ -4,12 +4,13 @@
 //! observation and supplies no transport, provider or process-effect permission.
 
 use super::host_session_authority::schema::{
-    AgentDescriptorHashInputV1, AgentDescriptorV1, AgentExecutionScopeV1,
-    DurableSessionAuthorityOriginV1, HostAttachContractHashInputV1, HostAttachContractV1,
-    HostSessionTransitionModeV1, PolicyObjectHashInputV1, RuntimeBackendKindV1, WorkspaceBindingV1,
-    WorldBindingV1,
+    AgentDescriptorHashInputV1, AgentDescriptorV1, AgentExecutionScopeV1, AuthorityObjectRefV1,
+    DurableSessionAuthorityOriginV1, HostAttachContractHashInputV1, HostSessionTransitionModeV1,
+    PolicyObjectHashInputV1, RuntimeBackendKindV1, WorkspaceBindingV1, WorldBindingV1,
 };
-use super::host_session_authority::store_schema::HostSessionTransitionIntentStateV2;
+use super::host_session_authority::store_schema::{
+    HostSessionTransitionIntentStateV2, StateRootV2,
+};
 use super::host_session_authority::trusted_fs::{
     TrustedAuthorityRoot, TrustedDirectory, TrustedWorkspaceRoot,
 };
@@ -282,7 +283,14 @@ pub(crate) struct NativeLaunchContextV1 {
     accounts: OrdinaryRoleAccountsV1,
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static CONTEXT_ENCODINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
+    #[cfg(test)]
+    CONTEXT_ENCODINGS.with(|count| count.set(count.get() + 1));
     Ok(canonical_json::to_vec(&serde_json::to_value(value)?)?)
 }
 fn decode<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<T> {
@@ -572,9 +580,30 @@ impl OriginalStartContextComparisonGuardV1<'_> {
 }
 
 impl NativeLaunchContextV1 {
-    pub(crate) fn issuer_request_id(&self) -> Result<String> {
-        Ok(format!("req_{}", digest(&encode(self)?)))
+    // The issuer uses a length-prefixed domain. The transport context digest
+    // is plain SHA-256 of the same bytes. Neither digest grants permission.
+    fn issuer_from_bytes(bytes: &[u8]) -> String {
+        format!("req_{}", digest(bytes))
     }
+
+    pub(crate) fn issuer_request_id(&self) -> Result<String> {
+        Ok(Self::issuer_from_bytes(&encode(self)?))
+    }
+
+    fn start_carrier(&self) -> Result<transport_api_types::OrdinaryStartSelectionCarrierV1> {
+        let bytes = encode(self)?;
+        Ok(transport_api_types::OrdinaryStartSelectionCarrierV1 {
+            schema_version: 1,
+            authority_store_id: self.workspace_binding.authority_store_id.clone(),
+            original_start_intent_id: self.intent_id.clone(),
+            original_start_issuer_request_id: Self::issuer_from_bytes(&bytes),
+            original_session_id: self.orchestration_session_id.clone(),
+            context_sha256: format!("{:x}", Sha256::digest(&bytes)),
+            native_selection_sha256: self.selections.native.selection_digest.clone(),
+            requested_selection_sha256: self.selections.requested.selection_digest.clone(),
+        })
+    }
+
     fn context_sha256(&self) -> Result<String> {
         Ok(format!("{:x}", Sha256::digest(encode(self)?)))
     }
@@ -1154,8 +1183,10 @@ impl OrdinarySelectionAuthorityV1 {
         configured.revalidate()?;
         root.revalidate()?;
         Ok(Self {
-            root: Arc::new(root),
-            authority: Arc::new(HostSessionAuthority::from_trusted_root(authority_root)?),
+            root: Arc::new(root.ordinary_current()),
+            authority: Arc::new(HostSessionAuthority::from_trusted_root(
+                authority_root.ordinary_current(),
+            )?),
             configured: Some(OrdinaryConfiguredHomeCustodyV1::Service(configured)),
             owner_uid: uid,
         })
@@ -1201,7 +1232,9 @@ impl OrdinarySelectionAuthorityV1 {
             "ordinary configured physical root changed"
         );
         let mut verifier = Self::from_held_authority(
-            Arc::new(HostSessionAuthority::from_trusted_root(authority_root)?),
+            Arc::new(HostSessionAuthority::from_trusted_root(
+                authority_root.ordinary_current(),
+            )?),
             &principal,
         )?;
         configured.revalidate()?;
@@ -1226,9 +1259,15 @@ impl OrdinarySelectionAuthorityV1 {
         );
         held.revalidate()?;
         root.revalidate()?;
+        let scoped =
+            TrustedAuthorityRoot::open_for_owner(Path::new(&identity.physical_path), *uid)?;
+        ensure!(scoped.identity() == &identity, "ordinary custody changed");
+        let authority = Arc::new(HostSessionAuthority::from_trusted_root(
+            scoped.ordinary_current(),
+        )?);
         let owner_uid = *uid;
         Ok(Self {
-            root: Arc::new(root),
+            root: Arc::new(root.ordinary_current()),
             authority,
             configured: None,
             owner_uid,
@@ -1241,13 +1280,44 @@ impl OrdinarySelectionAuthorityV1 {
         &self,
         original_session_id: &str,
     ) -> Result<AuthenticatedOrdinarySelectionV1> {
+        self.authenticate_with_current(original_session_id)
+            .map(|(selection, _)| selection)
+    }
+
+    fn authenticate_with_current(
+        &self,
+        original_session_id: &str,
+    ) -> Result<(AuthenticatedOrdinarySelectionV1, ResolvedCurrentAuthorityV1)> {
         if let Some(configured) = &self.configured {
             configured.revalidate()?;
         }
         self.root.revalidate()?;
-        let current = self
-            .authority
-            .resolve_current_exact(original_session_id, None)?;
+        // Carry only the requested identity across effect boundaries.
+        // Every transaction reopens and authenticates the current generation.
+        let scoped = TrustedAuthorityRoot::open_for_owner(
+            Path::new(&self.root.identity().physical_path),
+            self.owner_uid,
+        )?;
+        ensure!(
+            scoped.identity() == self.root.identity()
+                && self.authority.bootstrap_home().identity()? == self.root.identity(),
+            "ordinary owner custody changed"
+        );
+        self.authority.bootstrap_home().revalidate()?;
+        let authority = Arc::new(HostSessionAuthority::from_trusted_root(
+            scoped.ordinary_owner(original_session_id),
+        )?);
+        let current = authority
+            .resolve_current_exact(original_session_id, None)
+            .inspect_err(|error| {
+                tracing::warn!(
+                    stage = "resolve_current_authority",
+                    "Original selection refused"
+                );
+                let reason = substrate_common::redact_sensitive(&error.to_string());
+                tracing::debug!(stage = "resolve_current_authority", %reason,
+                    "Original selection custody diagnosis");
+            })?;
         let DurableSessionAuthorityOriginV1::StartIntent {
             intent_id,
             issuer_request_id,
@@ -1260,14 +1330,15 @@ impl OrdinarySelectionAuthorityV1 {
         let context: NativeLaunchContextV1 = decode(&bytes)?;
         context.validate()?;
         ensure!(
+            // decode checked exact equality against the typed canonical encoding.
             context.intent_id == *intent_id
-                && context.issuer_request_id()? == *issuer_request_id
+                && NativeLaunchContextV1::issuer_from_bytes(&bytes) == *issuer_request_id
                 && context.orchestration_session_id == original_session_id,
             "original selected issuer binding missing or substituted"
         );
         let result = AuthenticatedOrdinarySelectionV1 {
             root: Arc::clone(&self.root),
-            authority: Arc::clone(&self.authority),
+            authority,
             current,
             context: Arc::new(context),
             configured: self.configured.clone(),
@@ -1276,8 +1347,20 @@ impl OrdinarySelectionAuthorityV1 {
                 super::ordinary_world_observers::OrdinaryWorldObserverTasksV1::default(),
             ),
         };
-        result.revalidate()?;
-        Ok(result)
+        let current = result.revalidate_current().inspect_err(|failure| {
+            let text = failure.to_string();
+            let stage = if text.contains("ordinary current authority/caller changed") {
+                "current_authority_changed"
+            } else if text.contains("ordinary original/current lineage conflict") {
+                "original_lineage"
+            } else if text.contains("NamespaceChanged") || text.contains("SnapshotEntryChanged") {
+                "guarded_physical_sources"
+            } else {
+                "revalidate_original_selection"
+            };
+            tracing::warn!(stage, "Original selection refused");
+        })?;
+        Ok((result, current))
     }
 }
 
@@ -1314,17 +1397,24 @@ impl OrdinarySelectionAuthorityV1 {
         &self,
         claim: &transport_api_types::OrdinaryGatewaySelectionContextV1,
     ) -> Result<OrdinaryHostGatewayAdmissionV1> {
+        use super::host_session_authority::current_host_run::{
+            with_fresh_host_gateway_cut, MANAGED_HOST_GATEWAY_REFRESHES,
+        };
         let configured = self
             .configured
             .as_ref()
             .context("ordinary Host gateway requires configured authority custody")?;
-        let (context, observation) = authenticate_host_gateway_observation(
-            &self.authority,
-            &self.root,
-            configured,
-            self.owner_uid,
-            claim,
-        )?;
+        let (context, observation) =
+            with_fresh_host_gateway_cut(MANAGED_HOST_GATEWAY_REFRESHES, || {
+                authenticate_host_gateway_observation(
+                    &self.authority,
+                    &self.root,
+                    configured,
+                    self.owner_uid,
+                    claim,
+                    |_, _| Ok(()),
+                )
+            })?;
         let run = observation.current_run();
         let admission = OrdinaryHostGatewayAdmissionV1 {
             configured: configured.clone(),
@@ -1416,29 +1506,40 @@ impl OrdinaryHostGatewayAdmissionV1 {
     /// Revalidate. Periodic supervision leaves observational/in-flight windows;
     /// this does not establish per-provider-request or atomic revocation.
     pub fn revalidate_before_effect(&self) -> Result<()> {
+        use super::host_session_authority::current_host_run::{
+            with_fresh_host_gateway_cut, MANAGED_HOST_GATEWAY_REFRESHES,
+        };
+        with_fresh_host_gateway_cut(MANAGED_HOST_GATEWAY_REFRESHES, || {
+            self.revalidate_current_cut()
+        })
+    }
+
+    fn revalidate_current_cut(&self) -> Result<()> {
         self.workspace.revalidate()?;
-        let (context, observation) = authenticate_host_gateway_observation(
+        authenticate_host_gateway_observation(
             &self.authority,
             &self.root,
             &self.configured,
             self.owner_uid,
             &self.claim,
+            |context, observation| {
+                ensure!(
+                    encode(context)? == encode(self.context.as_ref())?
+                        && observation
+                            .current_run()
+                            .original_start_payload_commitment()
+                            == &self.original_payload
+                        && observation
+                            .current_run()
+                            .original_start_application_result_ref()
+                            == &self.original_application
+                        && observation.current_run().application_result_ref()
+                            == &self.current_application,
+                    "ordinary Host gateway original or current application changed"
+                );
+                self.workspace.revalidate().map_err(anyhow::Error::from)
+            },
         )?;
-        ensure!(
-            encode(&context)? == encode(self.context.as_ref())?
-                && observation
-                    .current_run()
-                    .original_start_payload_commitment()
-                    == &self.original_payload
-                && observation
-                    .current_run()
-                    .original_start_application_result_ref()
-                    == &self.original_application
-                && observation.current_run().application_result_ref() == &self.current_application,
-            "ordinary Host gateway original or current application changed"
-        );
-        self.workspace.revalidate()?;
-        observation.revalidate()?;
         self.root.revalidate()?;
         self.configured.revalidate()?;
         Ok(())
@@ -1451,6 +1552,12 @@ fn authenticate_host_gateway_observation<'authority>(
     configured: &OrdinaryConfiguredHomeCustodyV1,
     owner_uid: u32,
     claim: &transport_api_types::OrdinaryGatewaySelectionContextV1,
+    check_pinned: impl FnOnce(
+        &NativeLaunchContextV1,
+        &super::host_session_authority::current_host_run::CurrentHostGatewayRunObservationV1<
+            'authority,
+        >,
+    ) -> Result<()>,
 ) -> Result<(
     NativeLaunchContextV1,
     super::host_session_authority::current_host_run::CurrentHostGatewayRunObservationV1<'authority>,
@@ -1513,7 +1620,11 @@ fn authenticate_host_gateway_observation<'authority>(
     home.revalidate()?;
     root.revalidate()?;
     configured.revalidate()?;
+    let pinned = check_pinned(&context, &observation);
+    // Finalize the exact observed run after both the live reads and the
+    // caller's pinned comparisons, including when those comparisons refuse.
     observation.revalidate()?;
+    pinned?;
     Ok((context, observation))
 }
 
@@ -1533,11 +1644,12 @@ fn validate_host_gateway_original_join(
     else {
         anyhow::bail!("ordinary Host gateway original Start is not Applied");
     };
+    let expected = context.start_carrier()?;
     ensure!(
         original.mode == HostSessionTransitionModeV1::Start
             && original.intent_id == context.intent_id
             && original.intent_id == current.original_start_intent_id()
-            && original.issuer_request_id == context.issuer_request_id()?
+            && original.issuer_request_id == expected.original_start_issuer_request_id
             && original.issuer_request_id == current.original_start_issuer_request_id()
             && &original.payload_commitment == current.original_start_payload_commitment()
             && application_result_ref == current.original_start_application_result_ref()
@@ -1554,16 +1666,6 @@ fn validate_host_gateway_original_join(
             && context.workspace_binding.authority_store_id == current.authority_store_id(),
         "ordinary Host gateway original/current selected birth does not join"
     );
-    let expected = transport_api_types::OrdinaryStartSelectionCarrierV1 {
-        schema_version: 1,
-        authority_store_id: context.workspace_binding.authority_store_id.clone(),
-        original_start_intent_id: context.intent_id.clone(),
-        original_start_issuer_request_id: context.issuer_request_id()?,
-        original_session_id: context.orchestration_session_id.clone(),
-        context_sha256: context.context_sha256()?,
-        native_selection_sha256: context.selections.native.selection_digest.clone(),
-        requested_selection_sha256: context.selections.requested.selection_digest.clone(),
-    };
     expected.validate().map_err(anyhow::Error::msg)?;
     ensure!(
         claim.start == expected,
@@ -1730,6 +1832,22 @@ pub struct AuthenticatedOrdinarySelectionV1 {
     configured: Option<OrdinaryConfiguredHomeCustodyV1>,
     owner_uid: u32,
     world_observers: Arc<super::ordinary_world_observers::OrdinaryWorldObserverTasksV1>,
+}
+
+#[derive(Debug)]
+pub(crate) struct OrdinaryCurrentCutParkedV1;
+
+impl std::fmt::Display for OrdinaryCurrentCutParkedV1 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ordinary Host parked during current authority validation")
+    }
+}
+
+impl std::error::Error for OrdinaryCurrentCutParkedV1 {}
+
+enum SelectionObservation {
+    RequireExact,
+    RefreshFromOriginalStart,
 }
 
 impl AuthenticatedOrdinarySelectionV1 {
@@ -1984,9 +2102,12 @@ impl AuthenticatedOrdinarySelectionV1 {
             &dyn Fn(&[u8]) -> Result<()>,
         ) -> Result<T>,
     ) -> Result<T> {
+        let stage = std::cell::Cell::new("original_context");
         self.with_original_start_context_guarded_source_v1(|context, verify_context| {
+            stage.set("retained_authority_sources");
             let source = self.authority.capture_ordinary_retained_lifecycle_control_source_v1(&context.orchestration_session_id, target)
                 .map_err(|error| anyhow::anyhow!("{error}"))?;
+            stage.set("exact_current_selection");
             let facts = &source.facts;
             let current = &facts.current;
             let original = &facts.original_start;
@@ -2007,6 +2128,7 @@ impl AuthenticatedOrdinarySelectionV1 {
                 ensure!(matches!(principal, PlatformPrincipalV1::Unix { uid, .. } if *uid == self.owner_uid), "ordinary lifecycle role principal differs");
                 crate::execution::install_bootstrap::unix_account_home_for_principal(principal)?;
             }
+            stage.set("native_history_and_workspace");
             let history = self.open_native_history()?;
             let workspace = TrustedWorkspaceRoot::open_exact(&context.workspace_binding.workspace_root)?;
             let verify_native = || -> Result<()> {
@@ -2029,33 +2151,54 @@ impl AuthenticatedOrdinarySelectionV1 {
                 source.verify_after_publication(bytes).map_err(|error| anyhow::anyhow!("{error}"))?;
                 verify_native()
             };
+            stage.set("original_source_revalidation");
             verify(None)?;
+            stage.set("operation");
             let outcome = operation(context, &source, &verify, &record_publication);
             let final_sources = match published.borrow().as_ref() {
                 Some(bytes) => source.verify_after_publication(bytes),
                 None => source.verify_before_publication(None),
             };
             // Finalize independent original captures on success and refusal.
+            stage.set("final_original_sources");
             let final_native = verify_native();
             final_sources.map_err(|error| anyhow::anyhow!("{error}"))?;
             final_native?;
             outcome
-        })?
+        }).inspect_err(|_| {
+            tracing::warn!(stage = stage.get(), "Retained lifecycle context refused");
+        })?.inspect_err(|_| {
+            if stage.get() != "final_original_sources" {
+                tracing::warn!(stage = stage.get(), "Retained lifecycle admission refused");
+            }
+        })
     }
 
     /// Refresh original selection after genuine registration while retaining
     /// the same held authority and configured seal. This does not verify a
     /// current applied Host run or current policy/account permission.
     pub(crate) fn refresh_original_selection(&self) -> Result<Self> {
-        let mut refreshed = OrdinarySelectionAuthorityV1 {
+        self.refresh_original_selection_with_current()
+            .map(|(selection, _)| selection)
+    }
+
+    pub(crate) fn refresh_original_selection_with_current(
+        &self,
+    ) -> Result<(Self, ResolvedCurrentAuthorityV1)> {
+        // The original context was authenticated at Start. The guarded read
+        // compares its exact bytes and origin again while resolving today's caller.
+        let current =
+            self.read_current_selection(SelectionObservation::RefreshFromOriginalStart)?;
+        let refreshed = Self {
             root: Arc::clone(&self.root),
             authority: Arc::clone(&self.authority),
+            current: current.clone(),
+            context: Arc::clone(&self.context),
             configured: self.configured.clone(),
             owner_uid: self.owner_uid,
-        }
-        .authenticate(self.original_session_id())?;
-        refreshed.world_observers = Arc::clone(&self.world_observers);
-        Ok(refreshed)
+            world_observers: Arc::clone(&self.world_observers),
+        };
+        Ok((refreshed, current))
     }
 
     pub(crate) fn retain_issued_world_observer(&self, task: tokio::task::JoinHandle<()>) {
@@ -2066,11 +2209,22 @@ impl AuthenticatedOrdinarySelectionV1 {
         self.world_observers.join_issued_world_observers().await
     }
 
-    /// Separate transactions are not atomic. Root-only movement is permitted
-    /// while the authenticated authority/caller remains identical. Registration
-    /// advances authority and requires refresh from the same genuine held Arc;
-    /// consumers must revalidate again immediately before their actual effect.
+    /// Validate the selected authority under one held store snapshot. A prior
+    /// root revision is allowed if the selected authority and caller still match.
+    /// Consumers must revalidate again immediately before their actual effect.
     pub fn revalidate(&self) -> Result<()> {
+        self.revalidate_current().map(drop)
+    }
+
+    /// Return the final exact authority observation from this revalidation.
+    pub(crate) fn revalidate_current(&self) -> Result<ResolvedCurrentAuthorityV1> {
+        self.read_current_selection(SelectionObservation::RequireExact)
+    }
+
+    fn read_current_selection(
+        &self,
+        observation: SelectionObservation,
+    ) -> Result<ResolvedCurrentAuthorityV1> {
         if let Some(configured) = &self.configured {
             configured.revalidate()?;
         }
@@ -2082,64 +2236,7 @@ impl AuthenticatedOrdinarySelectionV1 {
                 && self.root.identity() == held.identity()?,
             "ordinary configured home custody changed"
         );
-        let current = self
-            .authority
-            .resolve_current_exact(&context.orchestration_session_id, None)?;
-        ensure!(
-            current.observation.authority_record_commitment
-                == self.current.observation.authority_record_commitment
-                && current.caller == self.current.caller,
-            "ordinary current authority/caller changed; refresh required"
-        );
-
-        let (original_descriptor, original_contract, _) = self.original_start_material()?;
-        let preserved = self.authority.read_preserved_start_root_v2()?;
-        let DurableSessionAuthorityOriginV1::StartIntent {
-            intent_id,
-            issuer_request_id,
-            payload_commitment,
-        } = &current.authority.origin;
-        let original = preserved
-            .transition_intent_map
-            .get(intent_id)
-            .context("genuine original Start missing")?;
-        ensure!(
-            preserved.authority_store_id == context.workspace_binding.authority_store_id
-                && preserved.bootstrap_home == context.workspace_binding.authority_store_root
-                && original.mode == HostSessionTransitionModeV1::Start
-                && matches!(
-                    &original.state,
-                    HostSessionTransitionIntentStateV2::Applied { .. }
-                )
-                && original.intent_id == context.intent_id
-                && original.issuer_request_id == *issuer_request_id
-                && original.payload_commitment == *payload_commitment
-                && original.orchestration_session_id == context.orchestration_session_id
-                && original.shell_trace_session_id == context.shell_trace_session_id
-                && original.target_authoritative_participant_id == context.original_participant_id
-                && original.run_id == context.original_run_id
-                && original.workspace_binding == context.workspace_binding
-                && original.world_binding == context.original_world_binding,
-            "original applied Start does not join immutable selected birth"
-        );
-        ensure!(
-            original_descriptor == context.descriptor
-                && original_contract.backend_id == context.descriptor.backend_id
-                && current.authority.workspace_binding == context.workspace_binding
-                && current
-                    .authority
-                    .authoritative_participant_lineage
-                    .contains(&context.original_participant_id),
-            "ordinary original/current lineage conflict"
-        );
-        ensure!(
-            context.issuer_request_id()? == *issuer_request_id
-                && read_context(
-                    &context_directory(&self.root, false)?,
-                    &format!("{}.json", context.intent_id)
-                )? == encode(context.as_ref())?,
-            "immutable original selected context changed"
-        );
+        // Resolve pinned OS principals before taking the store lock. NSS may block.
         for principal in [
             &context.accounts.native.principal,
             &context.accounts.requested.principal,
@@ -2150,27 +2247,91 @@ impl AuthenticatedOrdinarySelectionV1 {
             );
             crate::execution::install_bootstrap::unix_account_home_for_principal(principal)?;
         }
-        self.open_native_history()?;
-        // No live config/inventory reads here. Registration does not rewrite the
-        // original World binding into the actual current World binding.
-        TrustedWorkspaceRoot::open_exact(&context.workspace_binding.workspace_root)?
-            .revalidate()?;
-        let end = self
-            .authority
-            .resolve_current_exact(&context.orchestration_session_id, None)?;
-        ensure!(
-            end.observation.authority_record_commitment
-                == current.observation.authority_record_commitment
-                && end.caller == current.caller
-                && end.authority.origin == current.authority.origin,
-            "ordinary observations changed across executing verification"
-        );
+        let current = self.authority.with_guarded_current_sources(
+            &context.orchestration_session_id,
+            None,
+            |current, root, read, verify_files| -> Result<_> {
+                match observation {
+                    SelectionObservation::RequireExact => {
+                        use super::host_session_authority::schema::HostSessionPostureV1;
+                        let previous = &self.current;
+                        if current.observation.authority_record_commitment
+                            != previous.observation.authority_record_commitment
+                            || current.caller != previous.caller
+                        {
+                            if previous.authority.lifecycle_posture
+                                == HostSessionPostureV1::ActiveAttached
+                                && matches!(
+                                    current.authority.lifecycle_posture,
+                                    HostSessionPostureV1::AwaitingAttention
+                                        | HostSessionPostureV1::ParkedResumable
+                                )
+                                && current.observation.authority_revision
+                                    > previous.observation.authority_revision
+                                && current.caller == previous.caller
+                                && current.authority.origin == previous.authority.origin
+                                && current.authority.workspace_binding
+                                    == previous.authority.workspace_binding
+                                && current.authority.world_binding
+                                    == previous.authority.world_binding
+                                && current.authority.authoritative_participant_lineage
+                                    == previous.authority.authoritative_participant_lineage
+                                && current.current_policy == previous.current_policy
+                                && current.authority.current_policy_ref
+                                    == previous.authority.current_policy_ref
+                            {
+                                verify_files()?;
+                                return Err(OrdinaryCurrentCutParkedV1.into());
+                            }
+                            anyhow::bail!(
+                                "ordinary current authority/caller changed; refresh required"
+                            );
+                        }
+                    }
+
+                    SelectionObservation::RefreshFromOriginalStart => ensure!(
+                        current.authority.origin == self.current.authority.origin,
+                        "ordinary refresh changed original Start"
+                    ),
+                }
+                let canonical = self.original_start_material(
+                    &current.authority.origin,
+                    root,
+                    read,
+                    Some(&current),
+                )?;
+                ensure!(
+                    current.authority.workspace_binding == context.workspace_binding
+                        && current
+                            .authority
+                            .authoritative_participant_lineage
+                            .contains(&context.original_participant_id),
+                    "ordinary original/current lineage conflict"
+                );
+                // The applied Start and current origin already joined this
+                // encoding's issuer. Still reopen the named file on every cut.
+                ensure!(
+                    read_context(
+                        &context_directory(&self.root, false)?,
+                        &format!("{}.json", context.intent_id)
+                    )? == canonical,
+                    "immutable original selected context changed"
+                );
+                self.open_native_history()?;
+                // No live config/inventory reads here. Registration does not rewrite the
+                // original World binding into the actual current World binding.
+                TrustedWorkspaceRoot::open_exact(&context.workspace_binding.workspace_root)?
+                    .revalidate()?;
+                verify_files()?;
+                Ok(current)
+            },
+        )??;
         held.revalidate()?;
         self.root.revalidate()?;
         if let Some(configured) = &self.configured {
             configured.revalidate()?;
         }
-        Ok(())
+        Ok(current)
     }
     pub(crate) fn require_ordinary_configured_authority(
         &self,
@@ -2394,6 +2555,24 @@ impl AuthenticatedOrdinarySelectionV1 {
     pub fn original_start_intent_id(&self) -> &str {
         &self.context.intent_id
     }
+    /// Build the immutable Start carrier from a single canonical encoding.
+    /// This supplies no current authorization or permission to execute.
+    ///
+    /// ```
+    /// # #[cfg(target_os = "linux")]
+    /// # fn check(selection: &substrate_shell::AuthenticatedOrdinarySelectionV1) -> anyhow::Result<()> {
+    /// let carrier = selection.original_start_carrier()?;
+    /// assert_eq!(carrier.context_sha256, selection.context_sha256()?);
+    /// assert_eq!(carrier.original_start_issuer_request_id, selection.original_start_issuer_request_id()?);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn original_start_carrier(
+        &self,
+    ) -> Result<transport_api_types::OrdinaryStartSelectionCarrierV1> {
+        self.context.start_carrier()
+    }
+
     pub fn original_start_issuer_request_id(&self) -> Result<String> {
         self.context.issuer_request_id()
     }
@@ -2455,6 +2634,16 @@ impl AuthenticatedOrdinarySelectionV1 {
         self.resolve_requested_gateway_handoff(current_policy)
             .map(drop)
     }
+    /// Check the account before subject reads. Dispatch must revalidate
+    /// the exact selection before returning permission.
+    pub(crate) fn check_requested_account_after_refresh(
+        &self,
+        policy: &substrate_broker::Policy,
+    ) -> Result<()> {
+        self.capture_requested_gateway_handoff(policy, |_| {})
+            .map(drop)
+    }
+
     /// Existing supported Codex/Claude handoff, held transiently for gateway secret-FD
     /// custody only. Never serialize/log/Debug this return into native state,
     /// selection artifacts or a carrier. No identity/entitlement permission is
@@ -2464,11 +2653,50 @@ impl AuthenticatedOrdinarySelectionV1 {
         current_policy: &substrate_broker::Policy,
     ) -> Result<transport_api_types::GatewayIntegratedAuthPayloadV1> {
         self.revalidate()?;
+        let payload = self.capture_requested_gateway_handoff(current_policy, |_| {})?;
+        self.revalidate()?;
+        Ok(payload)
+    }
+
+    /// Use the same guarded authority that the receiver will publish against.
+    /// This scope already holds the exact Start, roles, workspace and history.
+    /// Reopening the reconciling owner path would take a separate source cut.
+    pub(crate) fn revalidate_requested_account_for_retained_receiver(
+        &self,
+        current_policy: &substrate_broker::Policy,
+        source: &super::host_session_authority::facade::OrdinaryRetainedLifecycleControlReadSourceV1,
+        verify_sources: &dyn Fn(Option<&str>) -> Result<()>,
+        mut stage: impl FnMut(&'static str),
+    ) -> Result<()> {
+        let current = &source.facts.current;
+        stage("exact_retained_receiver_authority");
+        ensure!(
+            current.observation.authority_record_commitment
+                == self.current.observation.authority_record_commitment
+                && current.caller == self.current.caller,
+            "ordinary current authority/caller changed; refresh required"
+        );
+        stage("receiver_sources_before_account");
+        verify_sources(None)?;
+        self.capture_requested_gateway_handoff(current_policy, &mut stage)?;
+        stage("receiver_sources_after_account");
+        verify_sources(None)
+    }
+
+    /// Read exact current account material. The callers own both authority cuts.
+    /// The stage observer receives only a fixed label, never credential data.
+    fn capture_requested_gateway_handoff(
+        &self,
+        current_policy: &substrate_broker::Policy,
+        mut stage: impl FnMut(&'static str),
+    ) -> Result<transport_api_types::GatewayIntegratedAuthPayloadV1> {
+        stage("account_capture");
         let (current, handoff) = capture_role_account(
             self.requested_selection(),
             self.requested_principal(),
             current_policy,
         )?;
+        stage("account_binding_or_handoff");
         ensure!(
             current.principal == self.context.accounts.requested.principal
                 && current.profile_id == self.context.accounts.requested.profile_id
@@ -2492,24 +2720,25 @@ impl AuthenticatedOrdinarySelectionV1 {
                 .context("supported selected Claude API-key handoff unavailable")?
             }
         };
-        self.revalidate()?;
         Ok(payload)
     }
     /// Existing source-owned preserved Start intent and immutable public refs.
     /// Registration may advance authority revision; this authenticates original
     /// birth only and neither synthesizes history nor verifies a current run.
-    pub(crate) fn original_start_material(
+    /// Return only the canonical bytes whose issuer joined both origins.
+    /// The caller consumes them before leaving this guarded read.
+    fn original_start_material(
         &self,
-    ) -> Result<(
-        AgentDescriptorV1,
-        HostAttachContractV1,
-        PolicyObjectHashInputV1,
-    )> {
-        let root = self.authority.read_preserved_start_root_v2()?;
+        current_origin: &DurableSessionAuthorityOriginV1,
+        root: &StateRootV2,
+        read: &dyn Fn(&AuthorityObjectRefV1) -> Result<Vec<u8>>,
+        same_transaction: Option<&ResolvedCurrentAuthorityV1>,
+    ) -> Result<Vec<u8>> {
         let original = root
             .transition_intent_map
             .get(self.original_start_intent_id())
             .context("original Start intent missing")?;
+        let canonical = encode(self.context.as_ref())?;
         ensure!(
             root.authority_store_id == self.context.workspace_binding.authority_store_id
                 && root.bootstrap_home == self.context.workspace_binding.authority_store_root
@@ -2518,27 +2747,58 @@ impl AuthenticatedOrdinarySelectionV1 {
                     &original.state,
                     HostSessionTransitionIntentStateV2::Applied { .. }
                 )
-                && original.issuer_request_id == self.context.issuer_request_id()?
+                && original.issuer_request_id
+                    == NativeLaunchContextV1::issuer_from_bytes(&canonical)
                 && original.orchestration_session_id == self.context.orchestration_session_id
                 && original.workspace_binding == self.context.workspace_binding
                 && original.world_binding == self.context.original_world_binding,
             "original applied Start public material does not join selected birth"
         );
+        // Bind the authenticated current origin and the original typed
+        // objects to this same preserved Start snapshot.
+        let DurableSessionAuthorityOriginV1::StartIntent {
+            intent_id,
+            issuer_request_id,
+            payload_commitment,
+        } = current_origin;
+        ensure!(
+            original.intent_id == *intent_id
+                && original.intent_id == self.context.intent_id
+                && original.issuer_request_id == *issuer_request_id
+                && original.payload_commitment == *payload_commitment
+                && original.shell_trace_session_id == self.context.shell_trace_session_id
+                && original.target_authoritative_participant_id
+                    == self.context.original_participant_id
+                && original.run_id == self.context.original_run_id,
+            "original applied Start does not join immutable selected birth"
+        );
+        // The current resolver holds physical guards for all three objects.
+        // A changed reference (including a changed commitment) must take the
+        // original typed read below even when the caller's strings match.
+        if let Some(current) = same_transaction.filter(|c| {
+            c.authority.host_attach_contract_ref.as_ref()
+                == Some(&original.host_attach_contract_ref)
+                && c.caller.descriptor_ref == original.descriptor_ref
+                && c.host_attach_contract.descriptor_ref == original.descriptor_ref
+                && c.authority.current_policy_ref.as_ref()
+                    == Some(&c.host_attach_contract.policy_ref)
+        }) {
+            ensure!(
+                current.caller.descriptor == self.context.descriptor,
+                "original typed Start material conflicts"
+            );
+            ensure!(
+                current.host_attach_contract.backend_id == self.context.descriptor.backend_id,
+                "ordinary original/current lineage conflict"
+            );
+            return Ok(canonical);
+        }
         let attach: HostAttachContractHashInputV1 =
-            canonical_json::from_slice(&self.authority.read_authority_object_v2_at(
-                root.root_revision,
-                &original.host_attach_contract_ref,
-            )?)?;
-        let descriptor: AgentDescriptorHashInputV1 = canonical_json::from_slice(
-            &self
-                .authority
-                .read_authority_object_v2_at(root.root_revision, &original.descriptor_ref)?,
-        )?;
-        let policy: PolicyObjectHashInputV1 = canonical_json::from_slice(
-            &self
-                .authority
-                .read_authority_object_v2_at(root.root_revision, &attach.contract.policy_ref)?,
-        )?;
+            canonical_json::from_slice(&read(&original.host_attach_contract_ref)?)?;
+        let descriptor: AgentDescriptorHashInputV1 =
+            canonical_json::from_slice(&read(&original.descriptor_ref)?)?;
+        let policy: PolicyObjectHashInputV1 =
+            canonical_json::from_slice(&read(&attach.contract.policy_ref)?)?;
         ensure!(
             attach.schema_version == 1
                 && attach.contract.schema_version == 1
@@ -2551,7 +2811,7 @@ impl AuthenticatedOrdinarySelectionV1 {
                 && policy.schema_version == 1,
             "original typed Start material conflicts"
         );
-        Ok((descriptor.descriptor, attach.contract, policy))
+        Ok(canonical)
     }
     pub(crate) fn captured_effective_config(&self) -> SubstrateConfig {
         self.context.sources.effective_config()
@@ -3657,6 +3917,64 @@ mod tests {
     }
 
     #[test]
+    fn test_launch_encoding_single_cut_and_carrier_equivalence() {
+        let fixture = fixture(true);
+        let selected = authenticate_ordinary_selection_from_authority(
+            Arc::clone(&fixture.authority),
+            &fixture.context.orchestration_session_id,
+        )
+        .unwrap();
+        let path = fixture
+            .home
+            .join("run/agent-hub/ordinary-start-contexts")
+            .join(format!("{}.json", fixture.context.intent_id));
+        let original = std::fs::read(&path).unwrap();
+        let expected = transport_api_types::OrdinaryStartSelectionCarrierV1 {
+            schema_version: 1,
+            authority_store_id: selected.authority_store_id().to_string(),
+            original_start_intent_id: selected.original_start_intent_id().to_string(),
+            original_start_issuer_request_id: selected.original_start_issuer_request_id().unwrap(),
+            original_session_id: selected.original_session_id().to_string(),
+            context_sha256: selected.context_sha256().unwrap(),
+            native_selection_sha256: selected.native_selection().selection_digest.clone(),
+            requested_selection_sha256: selected.requested_selection().selection_digest.clone(),
+        };
+        assert_eq!(
+            expected.original_start_issuer_request_id,
+            format!("req_{}", digest(&original))
+        );
+        assert_eq!(
+            expected.context_sha256,
+            format!("{:x}", Sha256::digest(&original))
+        );
+        CONTEXT_ENCODINGS.set(0);
+        let actual =
+            crate::execution::orchestrator_world_dispatch::ordinary_start_selection_carrier(
+                &selected,
+            )
+            .unwrap();
+        assert_eq!(CONTEXT_ENCODINGS.get(), 1);
+        assert_eq!(actual, expected);
+        for _ in 0..2 {
+            CONTEXT_ENCODINGS.set(0);
+            selected.revalidate().unwrap();
+            assert_eq!(CONTEXT_ENCODINGS.get(), 1);
+        }
+        let mut changed = fixture.context.clone();
+        changed.accounts.native.account_id = Some("changed-account".into());
+        let changed_carrier = changed.start_carrier().unwrap();
+        assert_ne!(
+            actual.original_start_issuer_request_id,
+            changed_carrier.original_start_issuer_request_id
+        );
+        assert_ne!(actual.context_sha256, changed_carrier.context_sha256);
+        std::fs::write(&path, encode(&changed).unwrap()).unwrap();
+        assert!(selected.revalidate().is_err());
+        std::fs::write(&path, original).unwrap();
+        selected.revalidate().unwrap();
+    }
+
+    #[test]
     fn test_issuer_context_excludes_credentials_and_rejects_duplicate_fields() {
         let fixture = fixture(true);
         let bytes = encode(&fixture.context).unwrap();
@@ -3708,6 +4026,41 @@ mod tests {
         assert!(selected.revalidate().is_err());
         std::fs::write(&path, original).unwrap();
         selected.revalidate().unwrap();
+    }
+
+    #[test]
+    fn test_guarded_start_material_requires_the_current_origin() {
+        let fixture = fixture(true);
+        let selected = authenticate_ordinary_selection_from_authority(
+            Arc::clone(&fixture.authority),
+            &fixture.context.orchestration_session_id,
+        )
+        .unwrap();
+        let refusal = selected
+            .authority
+            .with_current_exact_and_preserved_start(
+                selected.original_session_id(),
+                None,
+                |current, root, read| {
+                    selected.original_start_material(
+                        &current.authority.origin,
+                        root,
+                        read,
+                        Some(&current),
+                    )?;
+                    let mut substituted = current.authority.origin;
+                    let DurableSessionAuthorityOriginV1::StartIntent { intent_id, .. } =
+                        &mut substituted;
+                    *intent_id = "different-start-intent".to_string();
+                    selected.original_start_material(&substituted, root, read, None)
+                },
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            refusal.to_string(),
+            "original applied Start does not join immutable selected birth"
+        );
     }
 
     #[test]
@@ -3893,7 +4246,10 @@ mod tests {
         assert!(after.observation.root_revision > before.observation.root_revision);
         // Old observation needs refresh; registration is not a Host-run successor.
         assert!(selected.revalidate().is_err());
-        let refreshed = selected.refresh_original_selection().unwrap();
+        let (refreshed, verified) = selected.refresh_original_selection_with_current().unwrap();
+        assert_eq!(verified.observation, after.observation);
+        assert_eq!(verified.current_policy, after.current_policy);
+        assert_eq!(verified.caller, after.caller);
         assert!(Arc::ptr_eq(
             refreshed.held_authority(),
             selected.held_authority()
@@ -3928,7 +4284,12 @@ mod tests {
             .home
             .join("run/agent-hub/ordinary-start-contexts")
             .join(format!("{}.json", fixture.context.intent_id));
-        assert_eq!(std::fs::read(path).unwrap(), original_context_bytes);
+        assert_eq!(std::fs::read(&path).unwrap(), original_context_bytes);
+        let mut substituted = original_context_bytes.clone();
+        substituted.push(b' ');
+        std::fs::write(&path, substituted).unwrap();
+        assert!(refreshed.refresh_original_selection().is_err());
+        std::fs::write(&path, &original_context_bytes).unwrap();
         std::fs::set_permissions(&fixture.home, std::fs::Permissions::from_mode(0o750)).unwrap();
         assert!(refreshed.refresh_original_selection().is_err());
         std::fs::set_permissions(&fixture.home, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -4777,6 +5138,36 @@ mod tests {
         let registered_state = std::fs::read(&state_path).unwrap();
         admission.revalidate_before_effect().unwrap();
         assert_eq!(std::fs::read(state_path).unwrap(), registered_state);
+    }
+
+    #[test]
+    fn test_host_gateway_finalizes_pinned_comparison_on_refusal() {
+        for replace in [false, true] {
+            let (fixture, verifier) = host_gateway_component_fixture();
+            let claim = host_gateway_claim(&fixture.context);
+            let checked = std::cell::Cell::new(false);
+            let error = authenticate_host_gateway_observation(
+                &verifier.authority,
+                &verifier.root,
+                verifier.configured.as_ref().unwrap(),
+                verifier.owner_uid,
+                &claim,
+                |context, _| {
+                    checked.set(true);
+                    if replace {
+                        let path =
+                            Path::new(&context.workspace_binding.workspace_root.physical_path);
+                        std::fs::rename(path, path.with_file_name("retired-workspace")).unwrap();
+                        std::fs::create_dir(path).unwrap();
+                    }
+                    anyhow::bail!("pinned comparison refused")
+                },
+            )
+            .err()
+            .expect("pinned or custody refusal");
+            assert!(checked.get());
+            assert_eq!(error.to_string() == "pinned comparison refused", !replace);
+        }
     }
 
     #[test]

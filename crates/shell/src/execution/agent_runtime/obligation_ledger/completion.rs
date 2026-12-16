@@ -1,0 +1,421 @@
+use super::*;
+use crate::execution::agent_runtime::world_work_execution_supervisor::WorldWorkJournalEntryV1;
+use substrate_common::agent_events::RuntimeEventIdentityV1;
+
+pub(super) const SOURCE: &str = "world_work_terminal";
+const WORKER_SOURCE: &str = "world_work_execution_supervisor";
+pub(crate) const REVIEWED_FORK_REQUEST_PREFIX: &str = "fork-from-obligation-";
+
+#[derive(Serialize)]
+pub(crate) struct WorldCompletionInboxRowV1 {
+    pub(crate) obligation_id: String,
+    kind: OrchestrationObligationKind,
+    review_state: OrchestrationObligationReviewState,
+    pub(crate) summary: String,
+    pub(crate) acceptance_record_id: String,
+    accepted_work_identity: AcceptedWorldWorkIdentityV1,
+    #[serde(flatten)]
+    detail: InboxEventV1,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum InboxEventV1 {
+    Completion {
+        terminal_event: RuntimeEventIdentityV1,
+        exit_code: i32,
+        answer_event: Option<RuntimeEventIdentityV1>,
+    },
+    ForkIntent {
+        worker_event: RuntimeEventIdentityV1,
+        fork_intent: WorkerForkIntentV1,
+    },
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerForkIntentV1 {
+    reason: String,
+    goal: String,
+    context_handoff_summary: String,
+}
+
+pub(crate) fn read_inbox(
+    store: &AgentRuntimeStateStore,
+    selection: &crate::execution::agent_runtime::native_launch_context::AuthenticatedOrdinarySelectionV1,
+    authorize: impl Fn(&WorldWorkAcceptanceRecordV1, &str) -> Result<()>,
+) -> Result<Vec<WorldCompletionInboxRowV1>> {
+    read_selected_inbox(store, selection, None, authorize)
+}
+
+fn read_selected_inbox(
+    store: &AgentRuntimeStateStore,
+    selection: &crate::execution::agent_runtime::native_launch_context::AuthenticatedOrdinarySelectionV1,
+    obligation_id: Option<&str>,
+    authorize: impl Fn(&WorldWorkAcceptanceRecordV1, &str) -> Result<()>,
+) -> Result<Vec<WorldCompletionInboxRowV1>> {
+    use crate::execution::agent_runtime::{
+        state_store::authenticate_ordinary_world_work_session_cut_v1,
+        world_work_execution_supervisor::decode_ordinary_accepted_observation,
+    };
+    let session = selection.original_session_id();
+    let obligations = store.list_obligations(session)?;
+    selection.with_ordinary_inspection_sources_v1(|context, facts| {
+        let current = &facts.current;
+        let world = current
+            .authority
+            .world_binding
+            .as_ref()
+            .context("inbox World binding absent")?;
+        anyhow::ensure!(
+            context.orchestration_session_id == session
+                && context.selections.requested.placement
+                    == transport_api_types::AgentSelectionPlacementV1::World
+                && context.selections.native.placement
+                    == transport_api_types::AgentSelectionPlacementV1::Host
+                && current.caller.descriptor.backend_id == context.selections.native.backend_id,
+            "World completion inbox requires an exact Host and World session"
+        );
+        facts.with_accepted_control_sources(|snapshot, supervisor, verify| -> Result<_> {
+            let accepted =
+                authenticate_ordinary_world_work_session_cut_v1(snapshot, session, world)?;
+            let mut rows = Vec::new();
+            for obligation in obligations.into_iter().filter(|obligation| {
+                obligation_id.is_none_or(|id| obligation.obligation_id == id)
+                    && is_world_inbox_row(obligation)
+            }) {
+                let source = obligation
+                    .source_journal_event
+                    .as_ref()
+                    .context("inbox receipt absent")?;
+                let receipt = accepted
+                    .acceptances()
+                    .iter()
+                    .find(|record| record.acceptance_record_id == source.acceptance_record_id)
+                    .context("inbox receipt is outside this exact session")?;
+                anyhow::ensure!(
+                    current
+                        .authority
+                        .authoritative_participant_lineage
+                        .contains(&receipt.caller_participant_id)
+                        && receipt.caller_backend_id == current.caller.descriptor.backend_id
+                        && receipt.target_backend_id == context.selections.requested.backend_id,
+                    "inbox receipt is outside this Host lineage or selected backend"
+                );
+                authorize(receipt, &current.caller.participant_id)?;
+                let observation =
+                    decode_ordinary_accepted_observation(snapshot, supervisor, receipt)?;
+                let detail = checked_inbox_event(&obligation, receipt, &observation, source)?;
+                rows.push(WorldCompletionInboxRowV1 {
+                    obligation_id: obligation.obligation_id,
+                    kind: obligation.kind,
+                    review_state: obligation.review_state,
+                    summary: obligation.summary,
+                    acceptance_record_id: source.acceptance_record_id.clone(),
+                    accepted_work_identity: source.accepted_work_identity.clone(),
+                    detail,
+                });
+            }
+            verify().map_err(|e| anyhow::anyhow!("World inbox source changed: {e:?}"))?;
+            Ok(rows)
+        })?
+    })
+}
+
+pub(crate) fn require_reviewed_fork_source(
+    store: &AgentRuntimeStateStore,
+    selection: &crate::execution::agent_runtime::native_launch_context::AuthenticatedOrdinarySelectionV1,
+    obligation_id: &str,
+    target_participant_id: &str,
+) -> Result<()> {
+    let mut rows = read_selected_inbox(store, selection, Some(obligation_id), |_, _| Ok(()))?;
+    let row = rows.pop().context("exact worker Fork obligation absent")?;
+    anyhow::ensure!(
+        rows.is_empty()
+            && matches!(row.detail, InboxEventV1::ForkIntent { .. })
+            && row.review_state != OrchestrationObligationReviewState::Dismissed
+            && matches!(
+                &row.accepted_work_identity,
+                AcceptedWorldWorkIdentityV1::RetainedTurn { target_participant_id: target, .. }
+                    if target == target_participant_id
+            ),
+        "worker Fork obligation belongs to a different source or review"
+    );
+    Ok(())
+}
+
+fn is_world_inbox_row(row: &OrchestrationObligationRecord) -> bool {
+    row.ingress_source_kind.as_deref() == Some(SOURCE)
+        || (row.ingress_source_kind.as_deref() == Some(WORKER_SOURCE)
+            && matches!(
+                row.kind,
+                OrchestrationObligationKind::ForkRequest
+                    | OrchestrationObligationKind::ForkRecommendation
+            )
+            && row
+                .payload
+                .as_ref()
+                .and_then(|value| value.pointer("/payload/fork_intent"))
+                .is_some())
+}
+
+fn checked_inbox_event(
+    obligation: &OrchestrationObligationRecord,
+    receipt: &WorldWorkAcceptanceRecordV1,
+    observation: &WorldWorkExecutionObservationV1,
+    source: &SupervisorJournalEventRefV1,
+) -> Result<InboxEventV1> {
+    let identity = RuntimeEventIdentityV1 {
+        event_id: source.event_id.clone(),
+        event_sequence: source.event_sequence,
+    };
+    if obligation.ingress_source_kind.as_deref() == Some(SOURCE) {
+        let entry = observation
+            .journal
+            .last()
+            .context("inbox terminal journal absent")?;
+        let expected =
+            project(receipt, observation, entry)?.context("inbox terminal source unresolved")?;
+        anyhow::ensure!(
+            obligation.matches_c1_materialization_projection(&expected),
+            "World inbox completion differs from its checked source"
+        );
+        let payload = CompletionPayloadV1::decode(obligation)?;
+        return Ok(InboxEventV1::Completion {
+            terminal_event: identity,
+            exit_code: payload.exit_code,
+            answer_event: payload.answer_event,
+        });
+    }
+    let entry = observation
+        .journal
+        .iter()
+        .find(|entry| {
+            entry.frame_identity.frame_sequence == source.frame_sequence
+                && entry.event_identity.as_ref() == Some(&identity)
+        })
+        .context("inbox worker message absent from its exact receipt")?;
+    let ExecuteStreamFrame::Event { event, .. } = entry.decode_for_c1(&observation.claim)? else {
+        anyhow::bail!("World inbox worker message differs from its checked source");
+    };
+    let expected = materialize_retained_worker_event(
+        receipt,
+        &observation.claim,
+        &entry.frame_identity,
+        &identity,
+        &event,
+    )?
+    .projected_obligation
+    .context("inbox worker message has no obligation")?;
+    anyhow::ensure!(
+        obligation.matches_c1_materialization_projection(&expected),
+        "World inbox worker message differs from its checked obligation"
+    );
+    let worker = event.worker_event.context("inbox worker intent absent")?;
+    let fork_intent = serde_json::from_value(
+        worker
+            .payload
+            .get("fork_intent")
+            .cloned()
+            .context("typed worker Fork intent absent")?,
+    )?;
+    Ok(InboxEventV1::ForkIntent {
+        worker_event: identity,
+        fork_intent,
+    })
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CompletionPayloadV1 {
+    schema_version: u32,
+    pub(super) exit_code: i32,
+    pub(super) answer_event: Option<RuntimeEventIdentityV1>,
+}
+
+impl CompletionPayloadV1 {
+    fn kind(&self) -> OrchestrationObligationKind {
+        match (self.exit_code, self.answer_event.is_some()) {
+            (0, true) => OrchestrationObligationKind::ResultAvailable,
+            (0, false) => OrchestrationObligationKind::TaskCompleted,
+            _ => OrchestrationObligationKind::TaskFailed,
+        }
+    }
+
+    pub(super) fn decode(notice: &OrchestrationObligationRecord) -> Result<Self> {
+        let source = notice
+            .source_journal_event
+            .as_ref()
+            .context("completion source absent")?;
+        let data: Self = serde_json::from_value(
+            notice
+                .payload
+                .as_ref()
+                .context("completion payload absent")?
+                .clone(),
+        )?;
+        anyhow::ensure!(
+            notice.ingress_source_kind.as_deref() == Some(SOURCE)
+                && data.schema_version == 1
+                && !notice.attention_required
+                && notice.attach_state == OrchestrationObligationAttachState::NotEligible
+                && notice.kind == data.kind(),
+            "invalid passive World completion projection"
+        );
+        if let Some(answer) = data.answer_event.as_ref() {
+            answer.validate().map_err(anyhow::Error::msg)?;
+            anyhow::ensure!(
+                data.exit_code == 0 && answer.event_sequence < source.event_sequence,
+                "completion answer must precede its successful terminal"
+            );
+        }
+        Ok(data)
+    }
+}
+
+pub(super) fn record_commitment(
+    store: &str,
+    session: &str,
+    caller: &str,
+    source: &SupervisorJournalEventRefV1,
+    obligation_id: &str,
+    revision: u64,
+) -> Result<AuthorityObjectCommitmentV1> {
+    Ok(AuthorityObjectCommitmentV1::CanonicalSha256 {
+        digest_hex: canonical_sha256(&serde_json::json!({
+            "schema_version": 1,
+            "kind": SOURCE,
+            "authority_store_id": store,
+            "orchestration_session_id": session,
+            "authoritative_participant_id": caller,
+            "source_journal_event": source,
+            "obligation_id": obligation_id,
+            "obligation_revision": revision,
+        }))?,
+    })
+}
+
+pub(super) fn project(
+    acceptance: &WorldWorkAcceptanceRecordV1,
+    observation: &WorldWorkExecutionObservationV1,
+    terminal_entry: &WorldWorkJournalEntryV1,
+) -> Result<Option<OrchestrationObligationRecord>> {
+    let Some(terminal) = observation
+        .terminal
+        .as_ref()
+        .filter(|_| observation.interruption.is_none())
+    else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        observation.claim.matches_acceptance(acceptance)
+            && terminal_entry.frame_identity == terminal.frame_identity
+            && terminal_entry.event_identity.as_ref() == Some(&terminal.event_identity)
+            && terminal_entry.terminal_identity.as_ref() == Some(&terminal.terminal_identity)
+            && terminal.span_id == observation.claim.runtime_submission_id,
+        "completion terminal must join the exact accepted World receipt"
+    );
+    let ExecuteStreamFrame::Exit { exit, span_id, .. } =
+        terminal_entry.decode_for_c1(&observation.claim)?
+    else {
+        anyhow::bail!("World completion requires a checked terminal frame");
+    };
+    anyhow::ensure!(
+        exit == terminal.exit_code && span_id == terminal.span_id,
+        "World completion terminal outcome changed"
+    );
+    let hash = format!(
+        "{:x}",
+        Sha256::digest(&terminal_entry.canonical_ndjson_bytes)
+    );
+    let source = SupervisorJournalEventRefV1 {
+        schema_version: 1,
+        journal_entry_id: format!(
+            "wwje_{}",
+            canonical_sha256(&(
+                &acceptance.acceptance_record_id,
+                &terminal.frame_identity,
+                &terminal.event_identity
+            ))?
+        ),
+        acceptance_record_id: acceptance.acceptance_record_id.clone(),
+        acceptance_record_revision: acceptance.record_revision,
+        accepted_work_identity: acceptance.work_identity.clone(),
+        stream_id: terminal.frame_identity.stream_id.clone(),
+        frame_sequence: terminal.frame_identity.frame_sequence,
+        event_id: terminal.event_identity.event_id.clone(),
+        event_sequence: terminal.event_identity.event_sequence,
+        transport_event_commitment: AuthorityObjectCommitmentV1::CanonicalSha256 {
+            digest_hex: hash,
+        },
+    };
+    let payload = CompletionPayloadV1 {
+        schema_version: 1,
+        exit_code: terminal.exit_code,
+        answer_event: observation
+            .completed_answer()?
+            .map(|answer| answer.answer_event),
+    };
+    let family = match &acceptance.work_identity {
+        AcceptedWorldWorkIdentityV1::EphemeralTask { .. } => "World task",
+        AcceptedWorldWorkIdentityV1::RetainedTurn { .. } => "World worker turn",
+    };
+    let description = match payload.kind() {
+        OrchestrationObligationKind::ResultAvailable => format!("{family} completed with a result"),
+        OrchestrationObligationKind::TaskCompleted => format!("{family} completed"),
+        _ => format!("{family} ended with status {}", payload.exit_code),
+    };
+    let id = format!("obl_completion_{}", canonical_sha256(&source)?);
+    let mut record = OrchestrationObligationRecord::new(
+        &acceptance.orchestration_session_id,
+        &id,
+        payload.kind(),
+        description,
+    );
+    let recorded = source
+        .event_id
+        .strip_prefix("evt_")
+        .and_then(|value| uuid::Uuid::parse_str(value).ok())
+        .and_then(|value| value.get_timestamp())
+        .and_then(|value| {
+            let (seconds, nanos) = value.to_unix();
+            DateTime::from_timestamp(i64::try_from(seconds).ok()?, nanos)
+        })
+        .unwrap_or(acceptance.runtime_acceptance.observed_at);
+    record.created_at = recorded;
+    record.updated_at = recorded;
+    record.authority_store_id = Some(acceptance.authority_store_id.clone());
+    record.authoritative_participant_id = Some(acceptance.caller_participant_id.clone());
+    record.obligation_revision = Some(1);
+    record.canonical_record_commitment = Some(record_commitment(
+        &acceptance.authority_store_id,
+        &acceptance.orchestration_session_id,
+        &acceptance.caller_participant_id,
+        &source,
+        &id,
+        1,
+    )?);
+    record.causation_event_id = Some(source.event_id.clone());
+    record.causation_request_id = Some(acceptance.request_id.clone());
+    if let AcceptedWorldWorkIdentityV1::RetainedTurn {
+        target_participant_id,
+        message_id,
+        ..
+    } = &acceptance.work_identity
+    {
+        record.source_participant_id = Some(target_participant_id.clone());
+        record.causation_message_id = Some(message_id.clone());
+    }
+    record.ingress_source_kind = Some(SOURCE.into());
+    record.ingress_source_id = Some(source.journal_entry_id.clone());
+    record.ingress_received_at = Some(recorded);
+    record.target_backend_id = Some(acceptance.caller_backend_id.clone());
+    record.world_id = Some(acceptance.world_id.clone());
+    record.world_generation = Some(acceptance.world_generation);
+    record.source_journal_event = Some(source);
+    let data = serde_json::to_value(payload)?;
+    record.payload_commitment = Some(obligation_payload_commitment(&data)?);
+    record.payload = Some(data);
+    record.validate()?;
+    Ok(Some(record))
+}

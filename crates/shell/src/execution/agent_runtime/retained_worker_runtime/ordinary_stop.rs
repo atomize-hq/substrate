@@ -614,7 +614,7 @@ impl RetainedWorkerRuntime {
                 .map_err(|error| anyhow::anyhow!("{error}"))?;
             let mut nonce = [0u8; 16]; rand::rngs::OsRng.fill_bytes(&mut nonce);
             let temp_name = format!("admission-registry--{}.tmp", lower_hex(&nonce));
-            let storage = super::super::host_session_authority::store::retained_worker_admission_storage_existing_for_authority(selection.held_authority())
+            let storage = source.existing_admission_storage(selection.held_authority())
                 .map_err(|error| anyhow::anyhow!("{error:?}"))?;
             let mut semantic_failure = None;
             let result = storage.transaction_existing_control(&|| verify(None)
@@ -628,7 +628,7 @@ impl RetainedWorkerRuntime {
                     idempotency_key.clone(), accepted_ids, admitted_at, &key), &mut semantic_failure)?;
                 candidate.ordinary_stops_v1 = Some(stops);
                 if !changed { return Ok(record); }
-                let bytes = retain_semantic_error(encode_canonical(&candidate, "encode ordinary Stop intent"), &mut semantic_failure)?;
+                let bytes = retain_semantic_error(encode_control_candidate(&candidate, &key, "encode ordinary Stop intent"), &mut semantic_failure)?;
                 retain_semantic_error(decode_held_retained_admission_source(source.snapshot(), Some(&bytes), &keys,
                     &request.orchestration_session_id, world), &mut semantic_failure)?;
                 transaction.replace_registry_with_source_guard(&temp_name, &bytes, &|| verify(Some(&temp_name))
@@ -809,8 +809,10 @@ impl OrdinaryRetainedStopControlReaderV1 {
             peer_uid != 0,
             "ordinary Stop requires the actual native UDS principal"
         );
+        let stage = std::cell::Cell::new("capture_lifecycle_sources");
         self.selection.with_ordinary_lifecycle_control_sources_v1(&request.target_participant_id,
             |context, source, verify_native, _record_publication| {
+                stage.set("exact_principal_and_intent");
                 for principal in [self.selection.native_principal(), self.selection.requested_principal()] {
                     anyhow::ensure!(matches!(principal, transport_api_types::PlatformPrincipalV1::Unix { uid, .. } if *uid == peer_uid),
                         "ordinary Stop UDS peer differs from original native principal");
@@ -853,27 +855,30 @@ impl OrdinaryRetainedStopControlReaderV1 {
                         std::path::Path::new(&context.workspace_binding.workspace_root.physical_path), &self.selection.held_authority().bootstrap_home())?;
                     crate::execution::orchestrator_world_dispatch::enforce_world_dispatch_read_or_effect_policy(&policy_request, &policy)
                 };
+                stage.set("current_stop_policy");
                 verify()?;
+                stage.set("exact_accepted_work_cut");
                 let cut = checked_ordinary_stop_accepted_cut(source, request, &context.selections.native.backend_id)?;
                 anyhow::ensure!(cut.accepted_work_ids == intent.accepted_work_ids_at_admission,
                     "ordinary Stop original accepted-work cut changed");
                 let active = !cut.nonterminal_acceptances.is_empty();
-                let original_root = VersionedStateRoot::decode(source.snapshot().hsa_state_root_bytes())?.to_canonical_bytes()?;
-                // This locked read serializes against legitimate admission/B1
-                // publishers. Equal bytes are only a join: the original held
-                // capture, never this second read, remains the physical guard.
-                super::super::host_session_authority::store::with_existing_retained_worker_admission_read(self.selection.held_authority(),
-                    |root, bytes, locked_keys| -> anyhow::Result<Response> {
-                        anyhow::ensure!(root.to_canonical_bytes()? == original_root
-                            && bytes == Some(source.admission_registry_bytes())
-                            && locked_keys.into_iter().collect::<BTreeMap<_, _>>() == keys.iter().cloned().collect::<BTreeMap<_, _>>(),
-                            "ordinary Stop locked original source changed");
-                        verify()?;
-                        if active { return Ok(Response::NotQuiescent { reason: Busy::AcceptedTurn }); }
-                        let admission = OrdinaryRetainedStopAdmissionV1 { request,
-                            existing_acknowledgment: intent.acknowledgment.as_ref(), verify: &verify };
-                        retire(&admission)
-                    }).map_err(|error| anyhow::anyhow!("ordinary Stop locked source refused: {error:?}"))?
+                stage.set("locked_original_control_sources");
+                source.with_locked_original_admission(self.selection.held_authority(), || {
+                    verify()?;
+                    if active { return Ok(Response::NotQuiescent { reason: Busy::AcceptedTurn }); }
+                    let admission = OrdinaryRetainedStopAdmissionV1 { request,
+                        existing_acknowledgment: intent.acknowledgment.as_ref(), verify: &verify };
+                    stage.set("native_retirement");
+                    let result = retire(&admission);
+                    if result.is_ok() {
+                        stage.set("final_control_sources");
+                    }
+                    result
+                })
+            }).inspect_err(|_| {
+                tracing::warn!(participant_id = request.target_participant_id,
+                    stop_request_id = request.stop_request_id,
+                    stage = stage.get(), "Retained World Stop refused");
             })
     }
 }
@@ -1050,7 +1055,7 @@ impl RetainedWorkerRuntime {
                 let completed_at = TimestampV1::parse(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))?;
                 let mut nonce = [0u8; 16]; rand::rngs::OsRng.fill_bytes(&mut nonce);
                 let temp_name = format!("admission-registry--{}.tmp", lower_hex(&nonce));
-                let storage = super::super::host_session_authority::store::retained_worker_admission_storage_existing_for_authority(selection.held_authority())
+                let storage = source.existing_admission_storage(selection.held_authority())
                     .map_err(|error| anyhow::anyhow!("{error:?}"))?;
                 let mut semantic_failure = None;
                 let result = storage.transaction_existing_control(&|| verify_native(None)
@@ -1065,7 +1070,7 @@ impl RetainedWorkerRuntime {
                         &cut.accepted_work_ids, completed_at, &key), &mut semantic_failure)?;
                     candidate.ordinary_stops_v1 = Some(stops);
                     if !changed { return Ok(record); }
-                    let bytes = retain_semantic_error(encode_canonical(&candidate, "encode ordinary Stop closed lifecycle"), &mut semantic_failure)?;
+                    let bytes = retain_semantic_error(encode_control_candidate(&candidate, &key, "encode ordinary Stop closed lifecycle"), &mut semantic_failure)?;
                     retain_semantic_error(decode_held_retained_admission_source(source.snapshot(), Some(&bytes), &keys,
                         &request.orchestration_session_id, &world), &mut semantic_failure)?;
                     transaction.replace_registry_with_source_guard(&temp_name, &bytes, &|| verify_native(Some(&temp_name))

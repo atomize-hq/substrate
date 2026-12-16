@@ -223,7 +223,34 @@ pub(crate) fn consume_ordinary_home_handoff() -> Result<OrdinaryNativeChildV1> {
     stream.write_all(locator.nonce.as_bytes())?;
     stream.shutdown(std::net::Shutdown::Write)?;
     let mut reply = Vec::new();
-    stream.take(4097).read_to_end(&mut reply)?;
+    let wait_started = std::time::Instant::now();
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "SUBSTRATE_HANDOFF_TRACE {} start 0 none 0",
+        std::process::id()
+    );
+    let outcome = stream.take(4097).read_to_end(&mut reply);
+    match &outcome {
+        Ok(_) => {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "SUBSTRATE_HANDOFF_TRACE {} ok {} none 0",
+                std::process::id(),
+                wait_started.elapsed().as_micros()
+            );
+        }
+        Err(error) => {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "SUBSTRATE_HANDOFF_TRACE {} error {} {:?} {}",
+                std::process::id(),
+                wait_started.elapsed().as_micros(),
+                error.kind(),
+                error.raw_os_error().unwrap_or(0)
+            );
+        }
+    }
+    outcome?;
     if reply.len() > 4096 {
         bail!("ordinary handoff reply too large");
     }

@@ -4602,9 +4602,10 @@ fn successor_resume_complete_cut_join_and_current_resolution_survive_released_tr
     fs::remove_file(&transport_path).unwrap();
     fs::write(
         authority_root_path.join("authority-v1/state-root-v1.json"),
-        super::store_schema::VersionedStateRoot::V3(Box::new(released_root.clone()))
-            .to_canonical_bytes()
-            .unwrap(),
+        super::store::encode_authority_test_root(
+            authority.trusted_root(),
+            &super::store_schema::VersionedStateRoot::V3(Box::new(released_root.clone())),
+        ),
     )
     .unwrap();
     assert!(!transport_path.exists());
@@ -5684,6 +5685,100 @@ fn parked_hsa_stop_terminalizes_without_delivery_and_exact_retry_joins() {
     let mut substituted = stop_request;
     substituted.request_id = "stop-request-substituted".into();
     assert!(authority.issue_stop(&current, &substituted).is_err());
+}
+
+#[test]
+fn active_hsa_stop_after_retained_registration_requires_exact_live_owner() {
+    let (_parent, authority, start, _continuation) = applied_world_start_for_continuity();
+    let session_id = &start.orchestration_session_id;
+    let before = authority.resolve_current_exact(session_id, None).unwrap();
+    let plan = RetainedWorkerRegistrationPlanV1 {
+        registration_request_id: "stop-regression-registration".into(),
+        orchestration_session_id: session_id.clone(),
+        expected_authority: RetainedWorkerAuthorityPreconditionV1 {
+            authority_store_id: before.observation.authority_store_id.clone(),
+            authority_revision: before.observation.authority_revision,
+            authority_record_commitment: before.observation.authority_record_commitment.clone(),
+        },
+        retained_participant_id: "stop-regression-worker".into(),
+        descriptor: AgentDescriptorV1 {
+            schema_version: 1,
+            agent_id: "stop-regression-world".into(),
+            backend_id: "cli:codex-world".into(),
+            backend_kind: RuntimeBackendKindV1::Codex,
+            protocol: "substrate.agent.session".into(),
+            execution_scope: AgentExecutionScopeV1::World,
+            binary_path: "/usr/bin/codex".into(),
+        },
+        internal_uaa_session_id: "stop-regression-uaa".into(),
+    };
+    let current_request = stop_request(&before);
+    RetainedWorkerRuntime
+        .register_retained_target(&authority, &plan)
+        .expect("register exact retained participant");
+    let current = authority.resolve_current_exact(session_id, None).unwrap();
+    assert_eq!(current.caller.participant_id, before.caller.participant_id);
+    assert!(current.host_attach_contract.capabilities.session_stop);
+    assert_eq!(
+        current.authority.authoritative_participant_lineage.last(),
+        Some(&plan.retained_participant_id)
+    );
+
+    let root = authority.read_a12b_root().unwrap();
+    let stale = authority.issue_stop(&before, &current_request).unwrap_err();
+    assert_eq!(
+        stale.to_string(),
+        "HSA Stop authority precondition is stale or mismatched"
+    );
+    let mut request = stop_request(&current);
+    request.issued_at = current.authority.updated_at.clone();
+    let mut substituted = request.clone();
+    substituted.authoritative_participant_id = plan.retained_participant_id;
+    assert!(authority.issue_stop(&current, &substituted).is_err());
+    assert!(authority
+        .stop_transaction_for_session(session_id)
+        .unwrap()
+        .is_none());
+    assert_eq!(authority.read_a12b_root().unwrap(), root);
+
+    let mut missing_registration = root;
+    missing_registration
+        .retained_worker_registration_journal
+        .clear();
+    assert!(!missing_registration
+        .stop_lineage_matches_active_host(&current.authority, &current.caller.participant_id));
+    let HostSessionStopIssueOutcomeV1::Issued(intent) =
+        authority.issue_stop(&current, &request).unwrap()
+    else {
+        panic!("exact Host Stop must issue after passive retained registration");
+    };
+    let mut completion = stop_completion_request(&intent, None);
+    completion.completed_at = request.issued_at.clone();
+    assert!(authority.complete_stop(&completion).is_err());
+    let delivery = AcceptHostSessionStopDeliveryRequestV1 {
+        intent_id: intent.intent_id.clone(),
+        request_id: intent.request_id.clone(),
+        payload_commitment: intent.payload_commitment.clone(),
+        orchestration_session_id: intent.orchestration_session_id.clone(),
+        authoritative_participant_id: intent.authoritative_participant_id.clone(),
+        authority_revision: intent.authority_before.authority_revision,
+        authority_record_commitment: intent.authority_record_commitment_before.clone(),
+        acceptance_id: "stop-retained-regression-acceptance".into(),
+        accepted_at: request.issued_at.clone(),
+    };
+    authority.accept_stop_delivery(&delivery).unwrap();
+    let mut completion = stop_completion_request(&intent, Some(&delivery.acceptance_id));
+    completion.completed_at = delivery.accepted_at;
+    authority.complete_stop(&completion).unwrap();
+    let terminal = authority.resolve_current_exact(session_id, None).unwrap();
+    assert_eq!(
+        terminal.authority.lifecycle_posture,
+        HostSessionPostureV1::Terminal
+    );
+    assert_eq!(
+        terminal.authority.authoritative_participant_lineage,
+        request.authoritative_lineage
+    );
 }
 
 #[test]

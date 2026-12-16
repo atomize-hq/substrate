@@ -141,6 +141,9 @@ impl From<ReadOnlyAuthoritySnapshotErrorV1> for CurrentAuthoritySnapshotErrorV1 
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(super) use platform::with_matching_history_root;
+
 /// Existing reconciling current-authority admission followed by one guarded
 /// typed-object scope. No snapshot or freshness permission escapes the callback.
 #[cfg(target_os = "linux")]
@@ -162,6 +165,7 @@ pub(super) use platform::{
 pub(super) use platform::{set_current_host_run_read_hook, CurrentHostRunReadPhaseV1};
 #[cfg(target_os = "linux")]
 pub(super) use platform::{
+    with_existing_current_host_run_snapshot_classified_opened,
     with_existing_current_host_run_snapshot_opened, CurrentHostRunReadViewV1,
 };
 
@@ -344,6 +348,18 @@ pub(crate) fn dispatch_policy_commitment_storage_for_authority(
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) fn with_effect_cap<T>(
+    authority: &super::facade::HostSessionAuthority,
+    turn_target: Option<(&str, &str)>,
+    operation: impl FnOnce(
+        &str,
+        &DispatchPolicyCommitmentPhysicalSnapshotV1,
+    ) -> Result<T, BootstrapError>,
+) -> Result<T, BootstrapError> {
+    platform::with_effect_cap(authority.trusted_root(), turn_target, operation)
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn dispatch_policy_commitment_storage_for_ordinary_publication(
     authority: &super::facade::HostSessionAuthority,
     publication: super::world_bound_controller::AuthenticatedOrdinaryWorldPublicationV1,
@@ -369,7 +385,7 @@ pub(crate) fn retained_worker_admission_storage_for_authority(
 
 /// Existing-only storage for an independently authorized lifecycle publisher.
 /// Acquiring it neither reconciles state nor grants operation permission.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", test))]
 pub(crate) fn retained_worker_admission_storage_existing_for_authority(
     authority: &super::facade::HostSessionAuthority,
 ) -> Result<RetainedWorkerAdmissionStorageV1, BootstrapError> {
@@ -403,6 +419,22 @@ pub(super) fn upgrade_greenfield_root_opened(
     root: &TrustedAuthorityRoot,
 ) -> Result<RootUpgradeOutcomeV1, BootstrapError> {
     platform::upgrade_greenfield_root_opened(root)
+}
+
+#[cfg(test)]
+pub(super) fn encode_authority_test_root(
+    opened: &TrustedAuthorityRoot,
+    root: &VersionedStateRoot,
+) -> Vec<u8> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        platform::encode_authority_fixture(opened, root)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = opened;
+        root.to_canonical_bytes().unwrap()
+    }
 }
 
 #[cfg(test)]
@@ -892,6 +924,20 @@ enum LegacyMutationV1 {
     CreateMissingSessions,
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub(crate) struct CurrentHostRunCutAdvancedV1;
+
+#[cfg(target_os = "linux")]
+impl fmt::Display for CurrentHostRunCutAdvancedV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("current Host run custody refused (authority root advanced)")
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl std::error::Error for CurrentHostRunCutAdvancedV1 {}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct BootstrapError(&'static str);
 
@@ -1113,7 +1159,8 @@ mod platform {
     #[path = "transaction.rs"]
     mod transaction;
     #[cfg(target_os = "linux")]
-    pub(super) use dispatch_policy_commitment::dispatch_policy_commitment_storage_opened_with_publication;
+    pub(in crate::execution::agent_runtime::host_session_authority) use transaction::with_matching_history_root;
+
     #[cfg(target_os = "linux")]
     use dispatch_policy_commitment::DispatchPolicyCommitmentReadCapabilityV1;
     pub(crate) use dispatch_policy_commitment::DispatchPolicyCommitmentStorageTransactionV1;
@@ -1121,6 +1168,10 @@ mod platform {
     pub(super) use dispatch_policy_commitment::{
         dispatch_policy_commitment_registry_exists_opened,
         dispatch_policy_commitment_storage_opened,
+    };
+    #[cfg(target_os = "linux")]
+    pub(super) use dispatch_policy_commitment::{
+        dispatch_policy_commitment_storage_opened_with_publication, with_effect_cap,
     };
     #[cfg(target_os = "linux")]
     pub(crate) use dispatch_policy_commitment::{
@@ -1174,6 +1225,7 @@ mod platform {
     };
     #[cfg(target_os = "linux")]
     pub(in crate::execution::agent_runtime::host_session_authority) use transaction::{
+        with_existing_current_host_run_snapshot_classified_opened,
         with_existing_current_host_run_snapshot_opened, CurrentHostRunReadViewV1,
     };
     #[cfg(target_os = "linux")]
@@ -1254,7 +1306,7 @@ mod platform {
             Ok(AcceptedWorkAuthorityPhysicalSnapshotV1 {
                 authority_root_identity: transaction.authority_root_identity().clone(),
                 authority_store_id: transaction.authority_store_id().to_owned(),
-                hsa_state_root_bytes: transaction.root_bytes().to_vec(),
+                hsa_state_root_bytes: transaction.root_bytes()?,
                 hsa_root_revision_at_read: transaction.root_revision(),
                 e2,
                 b1,
@@ -1276,6 +1328,30 @@ mod platform {
     }
 
     impl RetainedWorkerAdmissionStorageV1 {
+        /// Join the existing writer to the already-authenticated original
+        /// authority. Each effect still enters the locked control transaction
+        /// and verifies its full source cut and exact admission preimage.
+        #[cfg(target_os = "linux")]
+        pub(crate) fn from_held_control_sources(
+            authority: &super::super::facade::HostSessionAuthority,
+            source: &HeldRetainedAdmissionAuthorityControlSourcesV1,
+        ) -> Result<Self, BootstrapError> {
+            source
+                .verify_before_publication(None)
+                .map_err(|_| BootstrapError::ordinary_control_source_guard())?;
+            let root = authority
+                .trusted_root()
+                .reopen_for_dispatch_policy_commitment_storage()
+                .map_err(|_| BootstrapError("open exact held admission authority root"))?;
+            let snapshot = source.snapshot();
+            if root.identity() != snapshot.authority_root_identity() {
+                return Err(BootstrapError("held admission authority identity differs"));
+            }
+            Ok(Self {
+                root,
+                authority_store_id: snapshot.authority_store_id().to_owned(),
+            })
+        }
         #[cfg(target_os = "linux")]
         pub(crate) fn transaction_existing_control<T>(
             &self,
@@ -1475,6 +1551,20 @@ mod platform {
                     "retained admission registry temp name is invalid",
                 ));
             }
+            let previous = self.read_registry()?;
+            let keys = self.read_keys()?;
+            if previous.is_none() {
+                return Err(BootstrapError("admission publication existence changed"));
+            }
+            let signed =
+                crate::execution::agent_runtime::retained_worker_runtime::seal_claim_publication(
+                    self.authority_root.authority_store_id(),
+                    previous.as_deref(),
+                    &keys,
+                    bytes,
+                )
+                .map_err(|_| BootstrapError("admission predecessor or claim seal invalid"))?;
+            let bytes = signed.as_slice();
             let mut temp = self
                 .tmp
                 .create_admission_registry_temp(temp_name)
@@ -1486,6 +1576,11 @@ mod platform {
                     .map_err(|_| BootstrapError("sync retained admission registry temp"))?;
                 #[cfg(all(test, target_os = "linux"))]
                 crate::execution::agent_runtime::retained_worker_runtime::run_ordinary_population_before_publication_hook();
+                if self.read_registry()? != previous || self.read_keys()? != keys {
+                    return Err(BootstrapError(
+                        "admission registry or key changed during staging",
+                    ));
+                }
                 verify()
             })();
             if let Err(error) = staged {
@@ -1518,6 +1613,16 @@ mod platform {
                     "retained admission registry temp name is invalid",
                 ));
             }
+            let previous = self.read_registry()?;
+            let signed =
+                crate::execution::agent_runtime::retained_worker_runtime::seal_claim_publication(
+                    self.authority_root.authority_store_id(),
+                    previous.as_deref(),
+                    &self.read_keys()?,
+                    bytes,
+                )
+                .map_err(|_| BootstrapError("seal staged admission claims"))?;
+            let bytes = signed.as_slice();
             let mut temp = self
                 .tmp
                 .create_file(temp_name)
@@ -1542,6 +1647,20 @@ mod platform {
                     "retained admission registry temp name is invalid",
                 ));
             }
+            let previous = self.read_registry()?;
+            let keys = self.read_keys()?;
+            if previous.is_some() != replace {
+                return Err(BootstrapError("admission publication existence changed"));
+            }
+            let signed =
+                crate::execution::agent_runtime::retained_worker_runtime::seal_claim_publication(
+                    self.authority_root.authority_store_id(),
+                    previous.as_deref(),
+                    &keys,
+                    bytes,
+                )
+                .map_err(|_| BootstrapError("admission predecessor or claim seal invalid"))?;
+            let bytes = signed.as_slice();
             let mut temp = self
                 .tmp
                 .create_file(temp_name)
@@ -1550,6 +1669,11 @@ mod platform {
                 .map_err(|_| BootstrapError("write retained admission registry temp"))?;
             temp.sync()
                 .map_err(|_| BootstrapError("sync retained admission registry temp"))?;
+            if self.read_registry()? != previous || self.read_keys()? != keys {
+                return Err(BootstrapError(
+                    "admission registry or key changed during staging",
+                ));
+            }
             if replace {
                 self.tmp
                     .rename_replace(
@@ -1584,6 +1708,14 @@ mod platform {
         let rebound =
             TrustedAuthorityRoot::open(std::path::Path::new(&opened.identity().physical_path))
                 .map_err(|_| BootstrapError("open retained admission authority root"))?;
+        #[cfg(target_os = "linux")]
+        let rebound = if let Some(owner) = &opened.directory().current_owner {
+            rebound.ordinary_owner(owner)
+        } else if opened.directory().current_only {
+            rebound.ordinary_current()
+        } else {
+            rebound
+        };
         if rebound.identity() != opened.identity() {
             return Err(BootstrapError(
                 "retained admission authority root identity mismatch",
@@ -1600,7 +1732,7 @@ mod platform {
         })
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", test))]
     pub(super) fn retained_worker_admission_storage_existing_opened(
         opened: &TrustedAuthorityRoot,
     ) -> Result<RetainedWorkerAdmissionStorageV1, BootstrapError> {
@@ -1750,6 +1882,27 @@ mod platform {
         };
         let keys = open_component(RETAINED_ADMISSION_KEYS_DIRECTORY)?;
         let tmp = open_component(RETAINED_ADMISSION_TEMP_DIRECTORY)?;
+        if registry_exists
+            && (!tmp
+                .entries()
+                .map_err(|_| BootstrapError("inspect pending claims"))?
+                .is_empty()
+                || keys
+                    .entries()
+                    .map_err(|_| BootstrapError("inspect pending claim keys"))?
+                    .iter()
+                    .any(|e| admission_key_temp_file_name(&e.name)))
+        {
+            let bytes = admission
+                .open_file(RETAINED_ADMISSION_REGISTRY_FILE)
+                .and_then(|f| f.read_all())
+                .map_err(|_| BootstrapError("read claim recovery owner"))?;
+            if !crate::execution::agent_runtime::retained_worker_runtime::recognize_claim_format(
+                &bytes,
+            ) {
+                return Err(BootstrapError("unrecognized claim format before recovery"));
+            }
+        }
         reconcile_retained_admission_key_temps(&keys)?;
         reconcile_retained_admission_temps(&tmp)?;
         admission
@@ -2639,6 +2792,18 @@ mod platform {
         layout: &StoreLayout<'_>,
         root: &StateRootV3,
     ) -> Result<(), BootstrapError> {
+        // Only the registration writer needs the complete cross-owner
+        // uniqueness proof. A normal read only expands its named owner.
+        let mut complete;
+        let root = if root.current_v31.branches.len() != root.current_v31.claims.len() {
+            complete = root.clone();
+            layout
+                .load_owner_claims(&mut complete, None)
+                .map_err(|_| BootstrapError("retained publication owner mismatch"))?;
+            &complete
+        } else {
+            root
+        };
         super::super::facade::validate_v3_schema_and_exact_history_with_reader(root, |reference| {
             let bytes = layout
                 .read_object_bytes(reference)
@@ -2679,6 +2844,7 @@ mod platform {
             .read_existing_versioned_without_reconciliation(transaction.root.bootstrap_home())
             .map_err(|_| BootstrapError("reread locked root for retained V3 candidate"))?;
         if current != transaction.root
+            || !matches!(&current, VersionedStateRoot::V3(base) if candidate.current_v31 == base.current_v31)
             || candidate.root_revision
                 != expected_root_revision
                     .checked_add(1)
@@ -2693,7 +2859,8 @@ mod platform {
                 "retained V3 publication identity or revision is invalid",
             ));
         }
-        validate_retained_v3_semantics_and_storage(transaction.layout, candidate)?;
+        // Each publication checkpoint authenticates the locked base above and
+        // the proposed graph below. Recheck physical identity across validation.
         transaction
             .legacy
             .revalidate(transaction.layout.bootstrap)
@@ -2702,16 +2869,27 @@ mod platform {
             .trusted_root
             .revalidate()
             .map_err(|_| BootstrapError("revalidate trusted root after retained V3 candidate"))?;
-        let current = transaction
+        validate_retained_v3_semantics_and_storage(transaction.layout, candidate)?;
+        let bytes = transaction
             .layout
-            .read_existing_versioned_without_reconciliation(transaction.root.bootstrap_home())
+            .read_versioned_root_bytes()
             .map_err(|_| BootstrapError("reread retained V3 locked root after validation"))?;
-        if current != transaction.root {
+        let decoded = VersionedStateRoot::decode(&bytes)
+            .map_err(|_| BootstrapError("decode retained base"))?;
+        if transaction
+            .layout
+            .open_current(decoded)
+            .map_err(|_| BootstrapError("authenticate retained base"))?
+            != current
+        {
             return Err(BootstrapError(
                 "locked authority root changed during retained V3 validation",
             ));
         }
-        validate_retained_v3_semantics_and_storage(transaction.layout, candidate)
+        transaction
+            .legacy
+            .revalidate(transaction.layout.bootstrap)
+            .map_err(|_| BootstrapError("legacy state changed during retained V3 validation"))
     }
 
     #[cfg(test)]
@@ -4273,9 +4451,9 @@ mod platform {
             nonce: nonce(nonce_bytes),
         }
         .file_name();
-        let bytes = root
-            .to_canonical_bytes()
-            .map_err(|_| BootstrapError("encode versioned replacement state root"))?;
+        let bytes = layout
+            .encode_current(root, &temp_name)
+            .map_err(|e| BootstrapError(e.0))?;
         let mut temp = layout
             .tmp
             .create_file(&temp_name)
@@ -4288,6 +4466,9 @@ mod platform {
             .revalidate(layout.bootstrap)
             .map_err(|_| BootstrapError("revalidate legacy state before versioned root replace"))?;
         validate_candidate()?;
+        layout
+            .verify_encoded_current(&bytes, root)
+            .map_err(|e| BootstrapError(e.0))?;
         trusted_root
             .revalidate()
             .map_err(|_| BootstrapError("revalidate trusted root before versioned replace"))?;
@@ -4295,6 +4476,20 @@ mod platform {
             .tmp
             .rename_replace(&temp_name, temp, &layout.authority, ROOT_FILE)
             .map_err(|_| BootstrapError("replace versioned authority state root"))
+    }
+
+    #[cfg(test)]
+    pub(super) fn encode_authority_fixture(
+        opened: &TrustedAuthorityRoot,
+        root: &VersionedStateRoot,
+    ) -> Vec<u8> {
+        let layout = StoreLayout::open(opened.directory()).unwrap();
+        let _lock = layout.root_lock.lock_exclusive().unwrap();
+        let temp = TempNameV1::Root {
+            root_revision: root.root_revision(),
+            nonce: nonce([0x95; 16]),
+        };
+        layout.encode_current(root, &temp.file_name()).unwrap()
     }
 
     #[cfg(test)]

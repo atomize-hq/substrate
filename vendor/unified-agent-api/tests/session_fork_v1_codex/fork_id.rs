@@ -112,15 +112,19 @@ async fn fork_id_does_not_list_and_starts_turn_on_forked_thread() {
 }
 
 #[tokio::test]
-async fn fork_id_oversize_forked_thread_id_is_treated_as_unknown_omits_handle_facet_and_warns_once()
-{
+async fn fork_id_oversize_forked_thread_id_refuses_before_child_input() {
     let prompt = "hello world";
     let source_thread_id = "thread-123";
     let oversize = "a".repeat(1025);
+    let request_log = request_log_file();
 
     let backend = CodexBackend::new(CodexBackendConfig {
         binary: Some(fake_codex_app_server_binary()),
         env: [
+            (
+                "FAKE_CODEX_APP_SERVER_REQUEST_LOG".to_string(),
+                request_log.path().to_string_lossy().into_owned(),
+            ),
             (
                 "FAKE_CODEX_APP_SERVER_SCENARIO".to_string(),
                 "fork_id_success_oversize_thread_id".to_string(),
@@ -168,30 +172,21 @@ async fn fork_id_oversize_forked_thread_id_is_treated_as_unknown_omits_handle_fa
         "expected oversize forked thread id to be treated as unknown (no handle facet)"
     );
 
-    let warnings: Vec<&AgentWrapperEvent> = seen
-        .iter()
-        .filter(|ev| ev.kind == AgentWrapperEventKind::Status)
-        .filter(|ev| {
-            ev.message.as_deref().is_some_and(|message| {
-                message.contains("session handle id oversize")
-                    && message.contains("len_bytes=1025")
-                    && !message.contains(&oversize)
-            })
-        })
-        .collect();
-    assert_eq!(warnings.len(), 1, "expected exactly one oversize warning");
-
     assert!(
         !any_event_contains(&seen, &oversize),
         "expected oversize id to not appear in message/text/data"
     );
 
-    let completion = tokio::time::timeout(Duration::from_secs(2), completion)
+    let result = tokio::time::timeout(Duration::from_secs(2), completion)
         .await
-        .expect("completion resolves")
-        .expect("completion ok");
-    assert!(completion.status.success());
-    assert_eq!(completion.data, None);
+        .expect("completion resolves");
+    assert!(matches!(result,
+        Err(AgentWrapperError::Backend { message })
+        if message == "codex app-server rpc error"
+    ));
+    let methods = read_logged_request_methods(&request_log);
+    assert!(methods.iter().any(|method| method == "thread/fork"));
+    assert!(!methods.iter().any(|method| method == "turn/start"));
 }
 
 #[tokio::test]

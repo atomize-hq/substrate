@@ -403,6 +403,11 @@ fn build_e3_authenticated_uds_router(
             "/v1/ordinary/work/cancel",
             post(handlers::ordinary_accepted_work_cancel),
         );
+    #[cfg(target_pointer_width = "64")]
+    let routes = routes.route(
+        "/v1/ordinary/world/retire",
+        post(handlers::ordinary_public_world_retire),
+    );
     // Ordinary Host admission needs authenticated installed-home/peer custody,
     // while protected preparation additionally needs its complete E3 owner.
     let routes = if service.e3_projection_preparations.is_some() {
@@ -1109,6 +1114,7 @@ mod tests {
             "/v1/ordinary/member/execute/stream",
             "/v1/ordinary/repl/world/adopt",
             "/v1/ordinary/work/cancel",
+            "/v1/ordinary/world/retire",
             "/v1/ordinary/member/bootstrap/control",
         ] {
             let polled = Arc::new(AtomicBool::new(false));

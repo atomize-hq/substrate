@@ -388,7 +388,9 @@ impl super::super::HostSessionAuthority {
         for object in &objects {
             insert_world_controller_object(&mut proposed, object)?;
         }
-        proposed.validate()?;
+        // The structural precheck can defer ancestry that requires authenticated
+        // object history. The edge below and the locked publisher check it.
+        super::super::facade::validate_v3_schema_with_external_exact_authority_history(&proposed)?;
         verify_world_controller_completion_v4_edge(
             &proposed,
             &proposed.successor_transition_intent_map[&b.intent_id],

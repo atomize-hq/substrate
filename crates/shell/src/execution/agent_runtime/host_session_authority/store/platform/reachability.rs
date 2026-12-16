@@ -262,7 +262,24 @@ pub(super) fn collect_reachable_objects_v3(
     root: &StateRootV3,
 ) -> Result<std::collections::BTreeMap<String, ReachableObjectV1>, StoreError> {
     let mut reachable = std::collections::BTreeMap::new();
-    collect_namespace_refs(&mut reachable, root.session_namespace_map.values())?;
+    for (session, record) in &root.session_namespace_map {
+        if let (Some(deps), SessionNamespaceRecordV1::Authority(authority)) =
+            (root.current_v31.claims.get(session), record)
+        {
+            // Historical handle IDs still participate in the exact authority
+            // commitment. Their files are needed only for live references.
+            let mut projected = authority.clone();
+            projected
+                .internal_resume_handle_refs
+                .clone_from(&deps.live_handles);
+            collect_namespace_refs(
+                &mut reachable,
+                std::iter::once(&SessionNamespaceRecordV1::Authority(projected)),
+            )?;
+        } else {
+            collect_namespace_refs(&mut reachable, std::iter::once(record))?;
+        }
+    }
     for allocation in root.fork_successor_allocation_map.values() {
         for authority in [
             allocation.source_authority_before.as_ref(),

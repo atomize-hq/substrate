@@ -1,0 +1,225 @@
+//! Authenticate the settled exact World before its service owner retires it.
+
+use anyhow::{ensure, Context, Result};
+use sha2::{Digest, Sha256};
+use world_api::{SharedWorldBindingSnapshot, SharedWorldBindingState};
+
+use super::{
+    repl_world_replacement::pinned_producer_nonce,
+    schema::{HostSessionPostureV1, HostSessionTransitionCallerKindV1, WorldBindingV1},
+    store_schema::{
+        HostSessionStopIntentStateV1, StartTransactionRecordV1, StartTransactionStateV1,
+        StateRootV3, VersionedStateRoot,
+    },
+};
+use crate::execution::agent_runtime::{
+    dispatch_policy_commitment::{
+        decode_world_controller_e2_session_sources, DispatchPolicyCommitmentSubjectV1,
+    },
+    native_launch_context::AuthenticatedOrdinarySelectionV1,
+    retained_worker_runtime::authenticate_world_retirement_worker_sources,
+    state_store::authenticate_ordinary_world_work_session_cut_v1,
+    world_work_execution_supervisor::decode_ordinary_accepted_observation,
+};
+
+#[derive(Clone, Copy)]
+enum TerminalWorldRoute<'a> {
+    Repl {
+        producer_nonce: &'a str,
+        policy_hash: &'a str,
+    },
+    Public,
+}
+
+impl StateRootV3 {
+    pub(crate) fn direct_public_world_start_transaction(
+        &self,
+        session: &str,
+        intent_id: &str,
+        world: &WorldBindingV1,
+    ) -> Option<&StartTransactionRecordV1> {
+        if self.repl_bootstrap_worlds.contains_key(session)
+            || self.attached_repl_turns.contains_key(session)
+            || self
+                .transition_intent_map
+                .get(intent_id)?
+                .world_binding
+                .as_ref()
+                != Some(world)
+        {
+            return None;
+        }
+        let mut matches = self.start_transaction_map.values().filter(|transaction| {
+            transaction.orchestration_session_id == session
+                && transaction.start_intent_id == intent_id
+                && transaction.public_scope == "world"
+                && transaction.world_id.as_deref() == Some(world.world_id.as_str())
+                && transaction.world_generation == Some(world.world_generation)
+                && matches!(
+                    transaction.state,
+                    StartTransactionStateV1::PublicResponseDelivered { .. }
+                )
+        });
+        let row = matches.next()?;
+        matches.next().is_none().then_some(row)
+    }
+}
+
+impl AuthenticatedOrdinarySelectionV1 {
+    /// Join completed native Stop and settled accepted work to the live
+    /// producer's exact World. The synchronous backend effect runs under the
+    /// original authority and work-source guards.
+    /// ```no_run
+    /// # fn finish(selection: &substrate_shell::AuthenticatedOrdinarySelectionV1, world: &world_api::SharedWorldBindingSnapshot, nonce: &str, policy: &str, uid: u32) -> anyhow::Result<bool> {
+    /// selection.with_terminal_repl_world_retirement(world, nonce, policy, uid, |_stop| Ok(()))
+    /// # }
+    /// ```
+    pub fn with_terminal_repl_world_retirement(
+        &self,
+        binding: &SharedWorldBindingSnapshot,
+        producer_nonce: &str,
+        policy_hash: &str,
+        peer_uid: u32,
+        retire: impl FnOnce(&str) -> Result<()>,
+    ) -> Result<bool> {
+        self.with_terminal_world_retirement(
+            binding,
+            TerminalWorldRoute::Repl {
+                producer_nonce,
+                policy_hash,
+            },
+            peer_uid,
+            |stop, _| retire(stop),
+        )
+    }
+
+    /// Authenticate retirement for a directly created public World.
+    /// ```no_run
+    /// # fn close(selection: &substrate_shell::AuthenticatedOrdinarySelectionV1, binding: &world_api::SharedWorldBindingSnapshot, uid: u32) -> anyhow::Result<bool> {
+    /// selection.with_terminal_public_world_retirement(binding, uid, |_, _| Ok(()))
+    /// # }
+    /// ```
+    pub fn with_terminal_public_world_retirement(
+        &self,
+        binding: &SharedWorldBindingSnapshot,
+        peer_uid: u32,
+        retire: impl FnOnce(&str, &std::path::Path) -> Result<()>,
+    ) -> Result<bool> {
+        self.with_terminal_world_retirement(binding, TerminalWorldRoute::Public, peer_uid, retire)
+    }
+
+    fn with_terminal_world_retirement(
+        &self,
+        binding: &SharedWorldBindingSnapshot,
+        route: TerminalWorldRoute<'_>,
+        peer_uid: u32,
+        retire: impl FnOnce(&str, &std::path::Path) -> Result<()>,
+    ) -> Result<bool> {
+        self.require_ordinary_service_home()?;
+        let world = WorldBindingV1 {
+            world_id: binding.world_id.clone(),
+            world_generation: binding.world_generation,
+        };
+        self.with_ordinary_inspection_sources_v1(|_, facts| {
+            let current = &facts.current;
+            if current.authority.lifecycle_posture != HostSessionPostureV1::Terminal {
+                return Ok(false);
+            }
+            let session = self.original_session_id();
+            ensure!(
+                binding.binding_state == SharedWorldBindingState::Active
+                    && binding.orchestration_session_id == session
+                    && current.authority.world_binding.as_ref() == Some(&world)
+                    && matches!(self.native_principal(), transport_api_types::PlatformPrincipalV1::Unix { uid, .. } if *uid == peer_uid && peer_uid != 0),
+                "World retirement differs from the exact stopped World"
+            );
+            facts.with_retained_sources(|snapshot, admission, keys, supervisor| -> Result<bool> {
+                let VersionedStateRoot::V3(root) = VersionedStateRoot::decode(snapshot.hsa_state_root_bytes())? else {
+                    anyhow::bail!("World retirement requires the exact V3 authority");
+                };
+                match route {
+                    TerminalWorldRoute::Repl { producer_nonce, policy_hash } => {
+                        let nonce_hash = format!("{:x}", Sha256::digest(producer_nonce.as_bytes()));
+                        ensure!(
+                            facts.original_start.caller.kind == HostSessionTransitionCallerKindV1::Repl
+                                && facts.original_start.target_authoritative_participant_id == current.caller.participant_id
+                                && current.current_policy.canonical_policy_snapshot_sha256 == policy_hash
+                                && pinned_producer_nonce(&root, session, &world) == Some(nonce_hash.as_str()),
+                            "World retirement differs from original live REPL producer"
+                        );
+                    }
+                    TerminalWorldRoute::Public => ensure!(
+                        self.requested_selection().placement == transport_api_types::AgentSelectionPlacementV1::World
+                            && root.direct_public_world_start_transaction(session, &facts.original_start.intent_id, &world)
+                                .is_some_and(|transaction| transaction.public_backend_id == self.requested_selection().backend_id),
+                        "World retirement differs from original public World Start"
+                    ),
+                }
+                let mut stops = root.stop_transaction_map.values().filter(|stop| {
+                    stop.orchestration_session_id == session
+                });
+                let stop = stops.next().context("World retirement requires an exact completed Stop")?;
+                ensure!(
+                    stops.next().is_none()
+                        && stop.authority_before.world_binding.as_ref() == Some(&world)
+                        && stop.authoritative_participant_id == current.caller.participant_id
+                        && matches!(&stop.state, HostSessionStopIntentStateV1::Completed {
+                            delivery_acceptance_id,
+                            authority_revision_after,
+                            authority_record_commitment_after,
+                            ..
+                        } if *authority_revision_after == current.observation.authority_revision
+                            && authority_record_commitment_after == &current.observation.authority_record_commitment
+                            && (delivery_acceptance_id.is_some()
+                                || (matches!(route, TerminalWorldRoute::Public)
+                                    && stop.authority_before.lifecycle_posture != HostSessionPostureV1::ActiveAttached))),
+                    "World retirement has no exact native Stop closeout"
+                );
+
+                let retired = authenticate_world_retirement_worker_sources(snapshot, admission, keys, session, &world)?;
+                let work = authenticate_ordinary_world_work_session_cut_v1(snapshot, session, &world)?;
+                let settled = work.acceptances();
+                ensure!(
+                    work.proposals().len() == settled.len()
+                        && work.proposals().iter().all(|proposal| settled.iter().any(|receipt| {
+                            receipt.acceptance_record_id == proposal.acceptance_context.proposed_acceptance_record_id
+                        })),
+                    "World retirement has unresolved accepted work proposals"
+                );
+                for receipt in settled {
+                    let checked = decode_ordinary_accepted_observation(snapshot, supervisor, receipt)?;
+                    ensure!(
+                        checked.interruption.is_none() && checked.terminal.is_some(),
+                        "World retirement requires checked terminal work"
+                    );
+                }
+                let (reservations, commitments) = decode_world_controller_e2_session_sources(snapshot, session, &world)?;
+                ensure!(
+                    reservations.iter().all(|reservation| retired.iter().any(|activation| {
+                        activation.reservation_ref.as_ref().is_some_and(|reference| {
+                            reference.reservation_id == reservation.reservation_id
+                                && reference.reservation_hash == reservation.reservation_hash
+                                && activation.commitment_ref.commitment_id == reservation.proposed_commitment_id
+                        })
+                    })) && commitments.iter().all(|commitment| {
+                        match &commitment.subject {
+                            DispatchPolicyCommitmentSubjectV1::RetainedWorkerLaunch { .. }
+                            | DispatchPolicyCommitmentSubjectV1::RetainedWorkerFork { .. } => retired.iter().any(|activation| {
+                                activation.commitment_ref.commitment_id == commitment.commitment_id
+                            }),
+                            DispatchPolicyCommitmentSubjectV1::EphemeralWork { .. }
+                            | DispatchPolicyCommitmentSubjectV1::RetainedWorkerTurn { .. } => settled.iter().any(|receipt| {
+                                receipt.request_id == commitment.request_id
+                            }),
+                        }
+                    }),
+                    "World retirement has unresolved E2 work"
+                );
+                retire(&stop.intent_id, std::path::Path::new(
+                    &current.authority.workspace_binding.workspace_root.physical_path,
+                ))?;
+                Ok(true)
+            })?
+        })
+    }
+}

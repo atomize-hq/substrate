@@ -206,6 +206,13 @@ struct RetainedTurnWorkerCapIdentity {
     application_revision: u64,
 }
 
+/// The reservation and submitted request whose durable release must agree.
+struct OrdinaryReleaseWitness<'a> {
+    registry: &'a MemberTurnJoinRegistry,
+    reservation: &'a MemberTurnJoinReservation,
+    submit: &'a MemberTurnSubmitRequestV1,
+}
+
 struct ActiveBootstrapRuntime {
     span_id: String,
     terminal: Option<NativeTerminalObservation>,
@@ -357,6 +364,12 @@ impl PinnedOrdinaryForkSourceV1 {
             // authenticates its own current turn, never this retired bootstrap.
             return self.history.revalidate();
         }
+        self.revalidate_initial()
+    }
+
+    // Initial handoff must not accept the post-transfer history-only path.
+    fn revalidate_initial(&self) -> Result<()> {
+        self.history.in_use.require_usable()?;
         self.ownership.require_initial_source(&self.active)?;
         let original = self
             .active
@@ -673,8 +686,10 @@ impl OrdinaryNativeWorkerHistoryV1 {
         &self,
         effect: &crate::service::OrdinaryWorldEffectContextV1,
     ) -> Result<()> {
+        // prepare_ordinary_native_runtime_env checked this effect immediately
+        // before matching Resume. Only inspect the immutable admission here.
+        // Close again after the physical history observation below.
         effect.turn_admission()?;
-        effect.revalidate_for_effect()?;
         let mut current = effect.authenticated_runtime();
         match (&self.runtime, &mut current) {
             (
@@ -852,7 +867,16 @@ impl PreparedOrdinaryNativeHomeV1 {
         effect: Arc<crate::service::OrdinaryWorldEffectContextV1>,
         #[cfg(test)] ordinary_native_fixture: Option<Arc<CheckedOrdinaryNativeFixtureV1>>,
     ) -> Result<Self> {
-        let (name, content) = ordinary_native_config(workspace_dir, selected, wiring)?;
+        let (name, mut content) = ordinary_native_config(workspace_dir, selected, wiring)?;
+        if selected.selection.harness == transport_api_types::AgentHarnessFamilyV1::Codex {
+            let (request, recommendation) = effect.worker_fork_intent_permissions()?;
+            if request || recommendation {
+                let origin = ordinary_native_managed_origin(&wiring.openai_base_url)?;
+                content.push_str(&format!(
+                    "\n[mcp_servers.substrate_worker]\nurl = \"{origin}/v1/worker-fork-intents?request={request}&recommendation={recommendation}\"\n"
+                ));
+            }
+        }
         let config_sha256 = history.write_config(name, &content)?;
         let home = Self {
             _history_use: history_use,
@@ -1530,6 +1554,7 @@ async fn issue_ordinary_home_handoff(
             loop {
                 let (mut stream, _) = listener.accept().await?;
                 let callback_started = std::time::Instant::now();
+                let stage = std::sync::atomic::AtomicU8::new(0);
                 let callback = async {
                     // The SDK starts this process directly; every submitted launcher step
                     // execs in-place. Kernel peer identity is checked in both directions.
@@ -1617,6 +1642,7 @@ async fn issue_ordinary_home_handoff(
                             "ordinary actual child working directory differs from held workspace"
                         );
                     }
+                    stage.store(1, std::sync::atomic::Ordering::Relaxed);
                     let probe = match selected_harness {
                         transport_api_types::AgentHarnessFamilyV1::Codex => {
                             if initial_fork {
@@ -1665,14 +1691,36 @@ async fn issue_ordinary_home_handoff(
                         "before_current_effect_revalidation",
                         json!({"peer_pid":peer.pid,"elapsed_us":callback_started.elapsed().as_micros()}),
                     );
-                    #[cfg(not(test))]
-                    effect.revalidate_for_effect()?;
+                    stage.store(2, std::sync::atomic::Ordering::Relaxed);
+                    tracing::debug!(target: "substrate::ordinary_home_io", peer_pid = peer.pid, phase = "effect_source_begin", elapsed_us = callback_started.elapsed().as_micros() as u64);
+                    // Synthetic fixtures add their own checked boundary; the real
+                    // initial-Fork source join below already revalidates the same
+                    // current effect on both sides of the source admission join.
                     #[cfg(test)]
-                    match fixture.as_ref() {
-                        // This existing checked fixture method performs its
-                        // physical+worker checks and a full current effect join.
-                        Some(fixture) => fixture.revalidate_for_effect(&effect)?,
-                        None => effect.revalidate_for_effect()?,
+                    let fixture_checked = if let Some(fixture) = fixture.as_ref() {
+                        fixture.revalidate_for_effect(&effect)?;
+                        true
+                    } else {
+                        false
+                    };
+                    #[cfg(not(test))]
+                    let fixture_checked = false;
+                    if initial_fork {
+                        let source = history
+                            .fork_source
+                            .as_ref()
+                            .context("ordinary initial Fork source disappeared")?;
+                        if !Arc::ptr_eq(&source.effect, &effect) {
+                            anyhow::bail!("ordinary Fork source effect changed");
+                        }
+                        source.revalidate_initial()?;
+                    } else {
+                        if !fixture_checked {
+                            effect.revalidate_for_effect()?;
+                        }
+                        if let Some(source) = &history.fork_source {
+                            source.revalidate()?;
+                        }
                     }
                     #[cfg(test)]
                     observe_ordinary_home_stage_for_test(
@@ -1684,15 +1732,15 @@ async fn issue_ordinary_home_handoff(
                         "after_fixture_revalidation",
                         json!({"peer_pid":peer.pid,"elapsed_us":callback_started.elapsed().as_micros()}),
                     );
-                    if let Some(source) = &history.fork_source {
-                        source.revalidate()?;
-                    }
+                    tracing::debug!(target: "substrate::ordinary_home_io", peer_pid = peer.pid, phase = "effect_source_end", elapsed_us = callback_started.elapsed().as_micros() as u64);
+                    stage.store(3, std::sync::atomic::Ordering::Relaxed);
                     history.revalidate()?;
                     #[cfg(test)]
                     observe_ordinary_home_stage_for_test(
                         "after_history_revalidation",
                         json!({"peer_pid":peer.pid,"elapsed_us":callback_started.elapsed().as_micros()}),
                     );
+                    tracing::debug!(target: "substrate::ordinary_home_io", peer_pid = peer.pid, phase = "history_end", elapsed_us = callback_started.elapsed().as_micros() as u64);
                     let (config_name, pinned_digest) = history
                         .config
                         .lock()
@@ -1738,18 +1786,64 @@ async fn issue_ordinary_home_handoff(
                                 "peer_state_error":peer_state.err().map(|error|error.to_string())}),
                         );
                     }
-                    stream.write_all(&bytes).await?;
+                    stage.store(4, std::sync::atomic::Ordering::Relaxed);
+                    tracing::debug!(target: "substrate::ordinary_home_io", peer_pid = peer.pid, phase = "reply_write_begin", elapsed_us = callback_started.elapsed().as_micros() as u64);
+                    stream.write_all(&bytes).await.inspect_err(|error| {
+                        observe_ordinary_home_io_failure(
+                            "reply_write",
+                            peer.pid,
+                            callback_started,
+                            error,
+                        )
+                    })?;
+                    tracing::debug!(target: "substrate::ordinary_home_io", peer_pid = peer.pid, phase = "reply_write_end", elapsed_us = callback_started.elapsed().as_micros() as u64);
                     #[cfg(test)]
                     observe_ordinary_home_stage_for_test(
                         "reply_written",
                         json!({"peer_pid":peer.pid,"elapsed_us":callback_started.elapsed().as_micros()}),
                     );
-                    stream.shutdown().await?;
+                    stream.shutdown().await.inspect_err(|error| {
+                        observe_ordinary_home_io_failure(
+                            "reply_shutdown",
+                            peer.pid,
+                            callback_started,
+                            error,
+                        )
+                    })?;
+                    tracing::debug!(target: "substrate::ordinary_home_io", peer_pid = peer.pid, phase = "reply_shutdown_end", elapsed_us = callback_started.elapsed().as_micros() as u64);
                     Ok::<_, anyhow::Error>(probe.is_none())
                 };
-                let used = tokio::time::timeout(HOME_REPLY_TIMEOUT, callback)
-                    .await
-                    .context("ordinary home callback deadline")??;
+                let used = match tokio::time::timeout(HOME_REPLY_TIMEOUT, callback).await {
+                    Ok(Ok(used)) => used,
+                    result => {
+                        let stage = [
+                            "peer_and_nonce",
+                            "sdk_argv",
+                            "current_effect",
+                            "native_history",
+                            "reply",
+                        ][usize::from(stage.load(std::sync::atomic::Ordering::Relaxed))];
+                        let detail = result.as_ref().ok().and_then(|inner| inner.as_ref().err()).and_then(|error| {
+                            error.chain().filter_map(|cause| {
+                                let message = cause.to_string();
+                                match message.as_str() {
+                                    "ordinary current authority/caller changed; refresh required" => Some("current_cut_advanced"),
+                                    "ordinary Host parked during current authority validation" => Some("host_parked_during_current_cut"),
+                                    "ordinary current parent is incompatible with held World realization" => Some("parent_recipe_changed"),
+                                    "ordinary original World producer custody changed" => Some("producer_custody_changed"),
+                                    "ordinary actual World generation/binding changed" => Some("world_binding_changed"),
+                                    "ordinary requested account changed" => Some("requested_account_changed"),
+                                    "native_effect_parent" => Some("parent_validation"),
+                                    "native_effect_custody" => Some("physical_custody"),
+                                    "native_effect_admission" => Some("runtime_admission"),
+                                    _ => None,
+                                }
+                            }).last()
+                        }).unwrap_or("unclassified");
+                        tracing::warn!(%stage, %detail, timeout = result.is_err(), "ordinary child home handoff refused");
+                        result.context("ordinary home callback deadline")??
+                    }
+                };
                 if used {
                     return Ok::<_, anyhow::Error>(true);
                 }
@@ -3833,19 +3927,18 @@ impl MemberRuntimeManager {
             if !persistence_failed && clean_ordinary_completion {
                 if let Some(root) = std::env::var_os("SUBSTRATE_TEST_ORDINARY_ROOT") {
                     let root = Path::new(&root);
-                    if root.join("pause-c07-after-exit").is_file() {
-                        if fs::write(root.join("c07-exit-slot-held"), &span_id).is_err()
+                    if root.join("pause-c07-after-exit").is_file()
+                        && (fs::write(root.join("c07-exit-slot-held"), &span_id).is_err()
                             || tokio::time::timeout(std::time::Duration::from_secs(30), async {
                                 while !root.join("release-c07-after-exit").is_file() {
                                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                                 }
                             })
                             .await
-                            .is_err()
-                        {
-                            persistence_failed = true;
-                            tracing::error!("component C07 release barrier failed");
-                        }
+                            .is_err())
+                    {
+                        persistence_failed = true;
+                        tracing::error!("component C07 release barrier failed");
                     }
                 }
             }
@@ -3891,9 +3984,11 @@ impl MemberRuntimeManager {
                         &span_id,
                         &original_native_session_id,
                         &closed,
-                        &witness_registry,
-                        &witness_reservation,
-                        &witness_request,
+                        OrdinaryReleaseWitness {
+                            registry: &witness_registry,
+                            reservation: &witness_reservation,
+                            submit: &witness_request,
+                        },
                     ) {
                         tracing::warn!(error = %error, "ordinary durable release remains quarantined");
                     }
@@ -5144,10 +5239,13 @@ impl MemberRuntimeManager {
         span_id: &str,
         native_session_id: &str,
         closed: &OrdinaryNativeHistoryUseClosedV1,
-        registry: &MemberTurnJoinRegistry,
-        reservation: &MemberTurnJoinReservation,
-        submit: &MemberTurnSubmitRequestV1,
+        witness: OrdinaryReleaseWitness<'_>,
     ) -> Result<()> {
+        let OrdinaryReleaseWitness {
+            registry,
+            reservation,
+            submit,
+        } = witness;
         let mut turns = self
             .active_turns_by_span_id
             .write()
@@ -7233,7 +7331,34 @@ fn normalized_world_worker_sanitized_object(
     object
         .iter()
         .filter(|(key, _)| !normalized_world_worker_secret_key(key))
-        .map(|(key, value)| (key.clone(), normalized_world_worker_sanitized_value(value)))
+        .map(|(key, value)| {
+            let value = if let Some(intent) = value.as_object().filter(|_| key == "fork_intent") {
+                serde_json::Value::Object(
+                    intent
+                        .iter()
+                        .filter_map(|(field, value)| {
+                            if !matches!(
+                                field.as_str(),
+                                "reason" | "goal" | "context_handoff_summary"
+                            ) {
+                                return None;
+                            }
+                            value.as_str().map(|text| {
+                                (
+                                    field.clone(),
+                                    serde_json::Value::String(substrate_common::redact_sensitive(
+                                        text,
+                                    )),
+                                )
+                            })
+                        })
+                        .collect(),
+                )
+            } else {
+                normalized_world_worker_sanitized_value(value)
+            };
+            (key.clone(), value)
+        })
         .collect()
 }
 

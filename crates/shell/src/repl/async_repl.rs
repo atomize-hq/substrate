@@ -1544,9 +1544,10 @@ pub(crate) fn run_async_repl(
             io::stdout().flush().ok();
         }
 
-        if let Some(session) = world_session.take() {
-            let _ = session.client.close().await;
-        }
+        let world_close = match world_session.take() {
+            Some(session) => session.client.close().await,
+            None => Ok(()),
+        };
 
         if let Some(err) = fatal_runtime_error.as_ref() {
             let (exit_code, message) = runtime_loop_exit(err);
@@ -1556,6 +1557,10 @@ pub(crate) fn run_async_repl(
             return Ok(exit_code);
         }
 
+        if let Err(error) = world_close {
+            write_best_effort_stderr_line(&format!("substrate: World closeout unresolved: {error:#}"));
+            return Ok(1);
+        }
         let exit_code = match termination_cause {
             ReplTerminationCause::NormalExit => auto_sync_exit_code,
             ReplTerminationCause::AbnormalTerminalLoss => 1,
@@ -8955,10 +8960,11 @@ async fn start_host_orchestrator_runtime_with_prepared_prompt_and_toolbox_reques
                             })?;
                     let observation = &resolved.observation;
                     let registry =
-                        crate::execution::agent_runtime::state_store::WorldWorkReceiptRegistry::bind(
+                        crate::execution::agent_runtime::state_store::WorldWorkReceiptRegistry::bind_ordinary(
                             Path::new(&observation.bootstrap_home.physical_path),
                             &observation.bootstrap_home,
                             &observation.authority_store_id,
+                            selection.original_session_id(),
                         )
                         .map_err(runtime_bootstrap_failure_from_anyhow)?;
                     registry
@@ -12699,6 +12705,7 @@ fn decode_internal_toolbox_legacy_world_dispatch_outcome(
                                 ))
                             })?;
                         Ok(InspectWorldWorkerOutcomeV1 {
+                            result: None,
                             bootstrap_snapshot: inspect.bootstrap_snapshot,
                             stop_snapshot: inspect.stop_snapshot,
                             request_id: inspect.request_id,
@@ -12720,7 +12727,7 @@ fn decode_internal_toolbox_legacy_world_dispatch_outcome(
                             summary: inspect.summary,
                         })
                     })
-                    .context("failed to decode normalized inspect_world_worker outcome")?,
+                    .map(Box::new).context("failed to decode normalized inspect_world_worker outcome")?,
             ))
         }
         WorldDispatchActionV1::CancelWorldWork => Ok(WorldDispatchOutcomeV1::CancelWorldWork(
@@ -13478,7 +13485,7 @@ async fn handle_internal_toolbox_world_dispatch_request(
                 .await;
             }
             WorldDispatchActionV1::ForkWorldWorker => {
-                return handle_ordinary_fork_world_worker_request(
+                let outcome = handle_ordinary_fork_world_worker_request(
                     request,
                     startup_context,
                     Arc::clone(&selection),
@@ -13486,7 +13493,17 @@ async fn handle_internal_toolbox_world_dispatch_request(
                     agent_printer,
                     telemetry,
                 )
-                .await;
+                .await?;
+                if let WorldDispatchOutcomeV1::ForkWorldWorker(fork) = &outcome {
+                    if startup_context
+                        .store
+                        .settle_accepted_worker_fork_intent(fork)
+                        .is_err()
+                    {
+                        tracing::warn!("accepted worker Fork review remains unresolved");
+                    }
+                }
+                return Ok(outcome);
             }
             _ => {}
         }
@@ -17475,7 +17492,11 @@ async fn start_remote_member_runtime_with_prepared_and_ordinary_selection(
     // Installed members authenticate and publish their durable registration
     // before the startup signal arrives. Give that path a bounded observation
     // window without resending the launch when it expires.
-    let ownership_timeout = if authority_managed || ordinary_fork_authenticated {
+    let ownership_timeout = if ordinary_fork_authenticated {
+        // Fork waits for checked native child completion and registration.
+        // The transport may already be open while those proofs are acquired.
+        Duration::from_secs(1200)
+    } else if authority_managed {
         Duration::from_secs(90)
     } else {
         Duration::from_secs(10)
@@ -23300,6 +23321,7 @@ mod tests {
             runtime_manifest_snapshot,
         );
         let outcome = InspectWorldWorkerOutcomeV1 {
+            result: None,
             bootstrap_snapshot: None,
             stop_snapshot: None,
             request_id: "req-b4-preserve-inspect".to_string(),

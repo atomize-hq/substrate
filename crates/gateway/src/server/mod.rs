@@ -6,6 +6,8 @@ mod oauth_handlers;
 mod openai_compat;
 pub mod openai_conformance_test_support;
 mod openai_responses;
+#[cfg(target_os = "linux")]
+mod worker_fork_intent;
 
 use crate::auth::codex_auth_context::{
     install_integrated_codex_auth_handoff, CodexIntegratedAuthHandoff,
@@ -620,6 +622,12 @@ pub async fn start_server(
     #[cfg(target_os = "linux")]
     let app = match managed_admission {
         Some(admission) => build_managed_host_app(state, admission),
+        None if mode == GatewayMode::InWorld && config.server.host == "127.0.0.1" => {
+            build_app(state).route(
+                worker_fork_intent::PATH,
+                post(worker_fork_intent::handle).layer(axum::extract::DefaultBodyLimit::max(8192)),
+            )
+        }
         None => build_app(state),
     };
     #[cfg(not(target_os = "linux"))]

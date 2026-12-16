@@ -81,7 +81,9 @@ mod imp {
             session_nonce: String,
             confirmed: tokio::sync::oneshot::Sender<()>,
         },
-        Closing,
+        Closing {
+            confirmed: tokio::sync::oneshot::Sender<()>,
+        },
         Closed,
     }
 
@@ -375,7 +377,7 @@ mod imp {
                             "protocol error: attempted exec during bootstrap retirement"
                         ));
                     }
-                    SessionState::Closing | SessionState::Closed => {
+                    SessionState::Closing { .. } | SessionState::Closed => {
                         return Err(anyhow!("protocol error: attempted exec after close"));
                     }
                 }
@@ -444,23 +446,34 @@ mod imp {
         }
 
         pub(crate) async fn close(self) -> Result<()> {
-            {
-                let mut guard = self.state.lock().await;
-                *guard = SessionState::Closing;
+            let (confirmed, waiter) = tokio::sync::oneshot::channel();
+            *self.state.lock().await = SessionState::Closing { confirmed };
+            #[cfg(target_os = "linux")]
+            let require_acknowledgment = self.installed_service;
+            #[cfg(not(target_os = "linux"))]
+            let require_acknowledgment = false;
+            let result = async {
+                let payload =
+                    serde_json::to_string(&ClientFrame::Close).context("serialize close frame")?;
+                let sent = self
+                    .sink
+                    .lock()
+                    .await
+                    .send(tungs::tungstenite::Message::Text(payload))
+                    .await;
+                if require_acknowledgment {
+                    sent.context("send World close")?;
+                    tokio::time::timeout(std::time::Duration::from_secs(30), waiter)
+                        .await
+                        .context("World close confirmation timed out")?
+                        .context("World close was not confirmed")?;
+                }
+                Ok(())
             }
-            let payload =
-                serde_json::to_string(&ClientFrame::Close).context("serialize close frame")?;
-            let _ = self
-                .sink
-                .lock()
-                .await
-                .send(tungs::tungstenite::Message::Text(payload))
-                .await;
-
-            // Let the read loop observe `exit` / close if it arrives; then stop it.
+            .await;
             self.read_task.abort();
             let _ = self.read_task.await;
-            Ok(())
+            result
         }
 
         #[cfg(target_os = "linux")]
@@ -665,8 +678,8 @@ mod imp {
                 }
                 Message::Pong(_) => {}
                 Message::Close(_) => {
-                    let closing = matches!(*state.lock().await, SessionState::Closing);
-                    if !closing {
+                    let closed = matches!(*state.lock().await, SessionState::Closed);
+                    if !closed {
                         publish_fatal(
                             "world session closed unexpectedly (protocol fail-closed)".to_string(),
                         );
@@ -694,8 +707,8 @@ mod imp {
             }
         }
 
-        let closing = matches!(*state.lock().await, SessionState::Closing);
-        if closing {
+        let closed = matches!(*state.lock().await, SessionState::Closed);
+        if closed {
             Ok(())
         } else {
             publish_fatal(
@@ -828,8 +841,11 @@ mod imp {
             }
             ServerFrame::Exit { code } => {
                 let mut guard = state.lock().await;
-                if matches!(*guard, SessionState::Closing) {
-                    *guard = SessionState::Closed;
+                if let SessionState::Closing { confirmed } =
+                    std::mem::replace(&mut *guard, SessionState::Closed)
+                {
+                    anyhow::ensure!(code == 0, "World close failed with code {code}");
+                    let _ = confirmed.send(());
                     Ok(())
                 } else {
                     Err(anyhow!(
@@ -1051,6 +1067,22 @@ mod imp {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[tokio::test]
+        async fn close_requires_successful_exit_from_the_current_connection() {
+            let stdout: StdoutCallback = Arc::new(|_| {});
+            for code in [0, 1] {
+                let (confirmed, waiter) = tokio::sync::oneshot::channel();
+                let state = Arc::new(Mutex::new(SessionState::Closing { confirmed }));
+                let result = handle_server_frame(ServerFrame::Exit { code }, &state, &stdout).await;
+                assert_eq!(result.is_ok(), code == 0);
+                assert_eq!(waiter.await.is_ok(), code == 0);
+            }
+            let (confirmed, waiter) = tokio::sync::oneshot::channel();
+            let state = Arc::new(Mutex::new(SessionState::Closing { confirmed }));
+            fail_closed(&state).await;
+            assert!(waiter.await.is_err());
+        }
 
         #[cfg(target_os = "linux")]
         #[tokio::test]

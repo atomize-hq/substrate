@@ -41,13 +41,16 @@ struct PendingInitialControlV1 {
     control_request_id: String,
     control: OrdinaryInitialBootstrapControlOperationV1,
     signal: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    closed_before_receiver: bool,
 }
 
-/// Admitted Source intent only; it cannot identify a Root receiver or attest
-/// delivery, SDK admission, process absence, retirement or capacity release.
+/// Source intent and, for an interrupted Spawn, its authenticated closeout
+/// before receiver admission.
 pub(crate) struct InitialBootstrapPendingControlReceiptV1 {
     pub(crate) control_request_id: String,
     pub(crate) target_participant_id: String,
+    pub(crate) closed_before_receiver: bool,
 }
 
 mod pending_controls_codec {
@@ -193,12 +196,24 @@ impl OrdinaryBootstrapReceiverRegistryV1 {
             .by_activation
             .values()
             .filter(|record| record.retirement_v1.is_some())
-            .fold((0, 0), |(spawn, fork), record| {
-                match record.activation.launch_kind {
+            .fold(
+                (self.closed_before_receiver_activations().count() as u64, 0),
+                |(spawn, fork), record| match record.activation.launch_kind {
                     E2MemberLaunchKindV1::FreshSpawn => (spawn + 1, fork),
                     E2MemberLaunchKindV1::Fork => (spawn, fork + 1),
-                }
-            })
+                },
+            )
+    }
+
+    pub(super) fn closed_before_receiver_activations(
+        &self,
+    ) -> impl Iterator<Item = &E2MemberLaunchActivationCarrierV1> {
+        self.body
+            .pending_controls_v1
+            .values()
+            .flatten()
+            .filter(|control| control.closed_before_receiver)
+            .map(|control| &control.activation)
     }
 
     pub(super) fn retired_activations(
@@ -329,6 +344,9 @@ impl OrdinaryBootstrapReceiverRegistryV1 {
                         OrdinaryInitialBootstrapControlOperationV1::StopBootstrap {},
                     ),
                     retirement_id: None,
+                    closed_before_receiver: pending
+                        .iter()
+                        .any(|control| control.closed_before_receiver),
                 },
             ));
         };
@@ -357,6 +375,7 @@ impl OrdinaryBootstrapReceiverRegistryV1 {
                     .retirement_v1
                     .as_ref()
                     .map(|report| report.observation().retirement_id.clone()),
+                closed_before_receiver: false,
             },
         ))
     }
@@ -446,6 +465,12 @@ impl OrdinaryBootstrapReceiverRegistryV1 {
                     || !operations.insert(&control.control)
                     || sender_claim(registry, &control.original_start, a)?.as_ref()
                         != Some(&control.original_sender_claim_id)
+                {
+                    return Err(conflict());
+                }
+                if control.closed_before_receiver
+                    && (self.body.by_activation.contains_key(id)
+                        || !is_interrupted_spawn_stop(registry, control))
                 {
                     return Err(conflict());
                 }
@@ -541,6 +566,56 @@ impl OrdinaryBootstrapReceiverRegistryV1 {
         }
         Ok(())
     }
+}
+
+/// The Root must publish a receiver before native bootstrap. Its CAS cannot
+/// consume this interrupted sender even if it captured the earlier registry.
+fn is_interrupted_spawn_stop(
+    registry: &RetainedWorkerAdmissionRegistryV1,
+    control: &PendingInitialControlV1,
+) -> bool {
+    let activation = &control.activation;
+    activation.launch_kind == E2MemberLaunchKindV1::FreshSpawn
+        && matches!(
+            control.control,
+            OrdinaryInitialBootstrapControlOperationV1::StopBootstrap {}
+        )
+        && registry
+            .records_by_session
+            .get(&activation.orchestration_session_id)
+            .and_then(|records| records.get(&activation.retained_participant_id))
+            .is_some_and(|record| {
+                matches!(
+                    &record.state,
+                    RetainedWorkerAdmissionStateV1::InterruptedNonterminal {
+                        transport_claim_id: Some(claim),
+                        transport_span_id: None,
+                        stream_id: None,
+                        last_frame_sequence: None,
+                        ..
+                    } if claim == &control.original_sender_claim_id
+                )
+            })
+        && registry
+            .ordinary_stops_v1
+            .as_ref()
+            .and_then(|stops| {
+                stops.record(
+                    &activation.orchestration_session_id,
+                    &activation.retained_participant_id,
+                )
+            })
+            .is_none()
+        && registry
+            .native_lifecycle_v1
+            .as_ref()
+            .and_then(|lifecycle| {
+                lifecycle.native_completion_for(
+                    &activation.orchestration_session_id,
+                    &activation.retained_participant_id,
+                )
+            })
+            .is_none()
 }
 
 fn sender_claim(
@@ -770,6 +845,33 @@ impl RetainedWorkerRuntime {
         selection: &super::super::native_launch_context::AuthenticatedOrdinarySelectionV1,
         request: &super::super::dispatch_contract::ValidatedWorldDispatchRequestV1,
     ) -> anyhow::Result<Option<InitialBootstrapPendingControlReceiptV1>> {
+        self.initial_bootstrap_control_before_receiver(selection, request, false)
+    }
+
+    pub(crate) fn reconcile_initial_bootstrap_stop_before_receiver(
+        &self,
+        selection: &super::super::native_launch_context::AuthenticatedOrdinarySelectionV1,
+        request: &super::super::dispatch_contract::ValidatedWorldDispatchRequestV1,
+    ) -> anyhow::Result<()> {
+        use super::super::dispatch_contract::WorldDispatchActionV1;
+        anyhow::ensure!(
+            request.action == WorldDispatchActionV1::StopWorldWorker,
+            "expected an initial worker Stop"
+        );
+        let receipt = self.initial_bootstrap_control_before_receiver(selection, request, true)?;
+        anyhow::ensure!(
+            receipt.is_some_and(|receipt| receipt.closed_before_receiver),
+            "exact pending Stop has no authenticated closeout before receiver admission"
+        );
+        Ok(())
+    }
+
+    fn initial_bootstrap_control_before_receiver(
+        &self,
+        selection: &super::super::native_launch_context::AuthenticatedOrdinarySelectionV1,
+        request: &super::super::dispatch_contract::ValidatedWorldDispatchRequestV1,
+        recovery_only: bool,
+    ) -> anyhow::Result<Option<InitialBootstrapPendingControlReceiptV1>> {
         use super::super::dispatch_contract::*;
         if request.mode != WorldDispatchModeV1::Retained
             || !matches!(
@@ -844,16 +946,23 @@ impl RetainedWorkerRuntime {
             let existing = registry.ordinary_bootstrap_receivers_v1.as_ref()
                 .and_then(|receivers| receivers.body.pending_controls_v1.get(&activation.activation_id))
                 .and_then(|controls| controls.iter().find(|control| control.control == operation)).cloned();
-            let intent = existing.clone().unwrap_or_else(|| PendingInitialControlV1 {
+            if recovery_only && existing.as_ref().is_none_or(|intent| intent.control_request_id != request.request_id) {
+                verify_sources(None)?;
+                return Ok(None);
+            }
+            let mut intent = existing.clone().unwrap_or_else(|| PendingInitialControlV1 {
                 original_start: start.clone(), activation: activation.clone(), original_sender_claim_id: sender.clone(),
-                control_request_id: request.request_id.clone(), control: operation, signal: "INT".into(),
+                control_request_id: request.request_id.clone(), control: operation, signal: "INT".into(), closed_before_receiver: false,
             });
             anyhow::ensure!(intent.original_start == start && intent.activation == activation && intent.original_sender_claim_id == sender,
                 "initial pending intent original source changed");
             let cleanup = existing.is_some() && matches!(intent.control, OrdinaryInitialBootstrapControlOperationV1::StopBootstrap {});
+            let reconcile = cleanup && request.request_id == intent.control_request_id
+                && !intent.closed_before_receiver && is_interrupted_spawn_stop(&registry, &intent);
             let policy_request = initial_control_policy_request_from_source(selection, context, source,
                 InitialControlPolicySourceV1 { start: &intent.original_start, activation: &intent.activation,
-                    control: &intent.control, request_id: &intent.control_request_id }, !cleanup)?;
+                    control: &intent.control, request_id: &intent.control_request_id },
+                !cleanup || reconcile || intent.closed_before_receiver)?;
             let verify = |temp| -> anyhow::Result<()> {
                 verify_sources(temp)?;
                 let policy = crate::execution::policy_model::resolve_effective_policy_for_bootstrap_home(
@@ -861,17 +970,23 @@ impl RetainedWorkerRuntime {
                 crate::execution::orchestrator_world_dispatch::enforce_world_dispatch_read_or_effect_policy(&policy_request, &policy)
             };
             verify(None)?;
+            intent.closed_before_receiver |= reconcile;
             let receipt = InitialBootstrapPendingControlReceiptV1 { control_request_id: intent.control_request_id.clone(),
-                target_participant_id: target.to_owned() };
-            if existing.is_some() { return Ok(Some(receipt)); }
+                target_participant_id: target.to_owned(), closed_before_receiver: intent.closed_before_receiver };
+            if existing.is_some() && !reconcile { return Ok(Some(receipt)); }
             let (_, key) = load_committed_admission_key(selection.authority_store_id(), &registry, &keys).map_err(|error| anyhow::anyhow!("{error}"))?;
             let mut receivers = registry.ordinary_bootstrap_receivers_v1.take().unwrap_or_else(|| OrdinaryBootstrapReceiverRegistryV1::new(&key));
             let controls = receivers.body.pending_controls_v1.entry(activation.activation_id.clone()).or_default();
-            controls.push(intent); controls.sort_by(|a, b| a.control.cmp(&b.control));
+            if let Some(stored) = controls.iter_mut().find(|stored| stored.control == intent.control) {
+                *stored = intent;
+            } else {
+                controls.push(intent);
+                controls.sort_by(|a, b| a.control.cmp(&b.control));
+            }
             receivers.mac_hex = receivers.expected_mac(&key).map_err(|error| anyhow::anyhow!("{error}"))?;
             registry.ordinary_bootstrap_receivers_v1 = Some(receivers);
-            let bytes = encode_canonical(&registry, "encode initial pending control intent").map_err(|error| anyhow::anyhow!("{error}"))?;
-            let storage = super::super::host_session_authority::store::retained_worker_admission_storage_existing_for_authority(selection.held_authority())
+            let bytes = encode_control_candidate(&registry, &key, "encode initial pending control intent").map_err(|error| anyhow::anyhow!("{error}"))?;
+            let storage = source.existing_admission_storage(selection.held_authority())
                 .map_err(|error| anyhow::anyhow!("{error:?}"))?;
             let temp = format!("admission-registry--{}.tmp", uuid::Uuid::now_v7().simple());
             let guard_error = || super::super::host_session_authority::store::BootstrapError::ordinary_control_source_guard();
@@ -1044,8 +1159,8 @@ impl RetainedWorkerRuntime {
             }
             receiver.retirement_v1 = Some(report.clone());
             receivers.mac_hex = receivers.expected_mac(&key).map_err(|error| anyhow::anyhow!("{error}"))?;
-            let bytes = encode_canonical(&registry, "encode initial retirement").map_err(|error| anyhow::anyhow!("{error}"))?;
-            let storage = super::super::host_session_authority::store::retained_worker_admission_storage_existing_for_authority(selection.held_authority())
+            let bytes = encode_control_candidate(&registry, &key, "encode initial retirement").map_err(|error| anyhow::anyhow!("{error}"))?;
+            let storage = source.existing_admission_storage(selection.held_authority())
                 .map_err(|error| anyhow::anyhow!("{error:?}"))?;
             let temp = format!("admission-registry--{}.tmp", uuid::Uuid::now_v7().simple());
             let guard_error = || super::super::host_session_authority::store::BootstrapError::ordinary_control_source_guard();
@@ -1243,8 +1358,8 @@ impl RetainedWorkerRuntime {
             record.controls_v1.push(wire.clone());
             record.controls_v1.sort_by(|a,b| a.control.cmp(&b.control));
             receivers.mac_hex = receivers.expected_mac(&key).map_err(|error| anyhow::anyhow!("{error}"))?;
-            let bytes = encode_canonical(&registry, "encode initial control grant").map_err(|error| anyhow::anyhow!("{error}"))?;
-            let storage = super::super::host_session_authority::store::retained_worker_admission_storage_existing_for_authority(selection.held_authority())
+            let bytes = encode_control_candidate(&registry, &key, "encode initial control grant").map_err(|error| anyhow::anyhow!("{error}"))?;
+            let storage = source.existing_admission_storage(selection.held_authority())
                 .map_err(|error| anyhow::anyhow!("{error:?}"))?;
             let temp = format!("admission-registry--{}.tmp", uuid::Uuid::now_v7().simple());
             let guard_error = || super::super::host_session_authority::store::BootstrapError::ordinary_control_source_guard();
@@ -1377,7 +1492,9 @@ impl RetainedWorkerRuntime {
         let execute_sha256 = lower_hex(&Sha256::digest(
             serde_json::to_vec(request).map_err(|_| conflict())?,
         ));
+        let stage = std::cell::Cell::new("lifecycle_source_capture");
         selection.with_ordinary_lifecycle_control_sources_v1(&member.participant_id, |context, source, verify, record_publication| {
+            stage.set("exact_request_and_policy");
             let current = &source.facts.current;
             let start = crate::execution::orchestrator_world_dispatch::ordinary_start_selection_carrier(selection)?;
             let world = current.authority.world_binding.as_ref().ok_or_else(|| anyhow::anyhow!("bootstrap receiver current World absent"))?;
@@ -1393,7 +1510,10 @@ impl RetainedWorkerRuntime {
                 "bootstrap receiver changed current Host/World/source roles");
             let policy = crate::execution::policy_model::resolve_effective_policy_for_bootstrap_home(
                 std::path::Path::new(selection.workspace_root()), &selection.held_authority().bootstrap_home())?;
-            selection.revalidate_requested_account(&policy)?;
+            selection.revalidate_requested_account_for_retained_receiver(
+                &policy, source, verify, |check| stage.set(check),
+            )?;
+            stage.set("effective_steering");
             let terminal = crate::ReplTerminalWorldInputLookupV1::is_terminal_request_id(&activation.request_id);
             let steering = match terminal_input {
                 Some(proof) => {
@@ -1418,6 +1538,7 @@ impl RetainedWorkerRuntime {
                 && steering.allowed_modes.iter().any(|value| value == "retained")
                 && steering.allowed_backends.iter().any(|value| value == &activation.target_backend_id)
                 && steering.max_live_retained_workers != 0, "bootstrap receiver current policy refuses launch");
+            stage.set("sender_and_registry");
             let keys = source.admission_key_files();
             let (_, registry) = decode_held_retained_admission_source(source.snapshot(), Some(source.admission_registry_bytes()), &keys,
                 &member.orchestration_session_id, world).map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -1461,12 +1582,14 @@ impl RetainedWorkerRuntime {
             receivers.body.by_activation.insert(activation.activation_id.clone(), receiver);
             receivers.mac_hex = receivers.expected_mac(&key).map_err(|error| anyhow::anyhow!("{error}"))?;
             registry.ordinary_bootstrap_receivers_v1 = Some(receivers);
-            let bytes = encode_canonical(&registry, "encode bootstrap receiver consumption").map_err(|error| anyhow::anyhow!("{error}"))?;
-            let storage = super::super::host_session_authority::store::retained_worker_admission_storage_existing_for_authority(selection.held_authority())
-                .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+            let bytes = encode_control_candidate(&registry, &key, "encode bootstrap receiver consumption").map_err(|error| anyhow::anyhow!("{error}"))?;
+            stage.set("existing_control_storage");
+            let storage = source.existing_admission_storage(selection.held_authority())
+                ?;
             let mut nonce = [0u8;16]; rand::rngs::OsRng.fill_bytes(&mut nonce);
             let temp_name = format!("admission-registry--{}.tmp", lower_hex(&nonce));
             let guard_error = || super::super::host_session_authority::store::BootstrapError::ordinary_control_source_guard();
+            stage.set("registry_publication");
             storage.transaction_existing_control(&|| verify(None).map_err(|_| guard_error()), |transaction| {
                 if transaction.read_registry()?.as_deref() != Some(source.admission_registry_bytes()) { return Err(guard_error()); }
                 transaction.with_existing_e2_population_source(|physical, verify_e2| {
@@ -1482,8 +1605,23 @@ impl RetainedWorkerRuntime {
                     })?;
                     record_publication(&bytes).map_err(|_| guard_error())
                 })
-            }).map_err(|error| anyhow::anyhow!("bootstrap receiver publication refused: {error:?}"))?;
+            })?;
+            stage.set("lifecycle_source_finalizer");
             Ok(())
-        }).map_err(|error| RetainedWorkerRuntimeError(error.to_string()))
+        }).map_err(|error| {
+            // BootstrapError exposes only fixed storage labels. Account and
+            // arbitrary source errors stay private.
+            let storage_reason = error.downcast_ref::<
+                super::super::host_session_authority::store::BootstrapError
+            >().map(ToString::to_string);
+            tracing::warn!(
+                event = "ordinary_retained_bootstrap_receiver_refused",
+                service_span_id,
+                stage = stage.get(),
+                storage_reason,
+                "Initial retained receiver refused"
+            );
+            RetainedWorkerRuntimeError(error.to_string())
+        })
     }
 }

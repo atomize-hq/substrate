@@ -662,6 +662,87 @@ impl LinuxLocalBackend {
         Ok(handle)
     }
 
+    /// Retire the exact live REPL World authorized by checked terminal Stop.
+    /// Keep the overlay and diff evidence under the original World.
+    /// ```no_run
+    /// # #[cfg(target_os = "linux")]
+    /// # fn retire(backend: &world::LinuxLocalBackend, world: &world_api::SharedWorldBindingSnapshot, incarnation: &world::LiveReplWorkspaceWorldIncarnationV1, spec: &world_api::WorldSpec, policy: &str, stop: &str, remove: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
+    /// backend.retire_terminal_repl_world(world, incarnation, spec, policy, stop, remove)
+    /// # }
+    /// ```
+    #[cfg(target_os = "linux")]
+    pub fn retire_terminal_repl_world(
+        &self,
+        binding: &world_api::SharedWorldBindingSnapshot,
+        incarnation: &LiveReplWorkspaceWorldIncarnationV1,
+        original_spec: &WorldSpec,
+        original_policy_hash: &str,
+        stop_intent: &str,
+        remove_idle_cgroup: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        self.check_platform()?;
+        let _ownership = self
+            .shared_owner_mutex
+            .lock()
+            .map_err(|_| anyhow::anyhow!("terminal REPL World owner busy"))?;
+        let mut cache = self
+            .session_cache
+            .write()
+            .map_err(|_| anyhow::anyhow!("terminal REPL World cache busy"))?;
+        let world = cache
+            .get_mut(&binding.world_id)
+            .context("terminal REPL World is not cached")?;
+        anyhow::ensure!(
+            incarnation.incarnation == world.repl_workspace_world_incarnation()
+                && incarnation.policy_hash == original_policy_hash,
+            "terminal REPL World incarnation differs"
+        );
+        world.retire_terminal_repl_world(
+            binding,
+            original_spec,
+            original_policy_hash,
+            stop_intent,
+            remove_idle_cgroup,
+        )
+    }
+
+    /// Retire a direct shared World after the service proves exact terminal Stop ownership.
+    /// The backend joins durable birth custody and keeps the raw overlay.
+    /// ```no_run
+    /// # #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    /// # fn close(backend: &world::LinuxLocalBackend, binding: &world_api::SharedWorldBindingSnapshot, workspace: &std::path::Path) -> anyhow::Result<()> {
+    /// backend.retire_terminal_public_world(binding, workspace, "stop-id", |_path| Ok(()))
+    /// # }
+    /// ```
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    pub fn retire_terminal_public_world(
+        &self,
+        binding: &world_api::SharedWorldBindingSnapshot,
+        workspace: &std::path::Path,
+        stop_intent: &str,
+        remove_idle_cgroup: impl FnOnce(&std::path::Path) -> Result<()>,
+    ) -> Result<()> {
+        self.check_platform()?;
+        let _ownership = self
+            .shared_owner_mutex
+            .lock()
+            .map_err(|_| anyhow::anyhow!("public World ownership is unavailable"))?;
+        let mut cache = self
+            .session_cache
+            .write()
+            .map_err(|_| anyhow::anyhow!("public World cache is unavailable"))?;
+        SessionWorld::retire_terminal_public_world_at_root(
+            &SessionWorld::shared_root_dir(),
+            binding,
+            workspace,
+            stop_intent,
+            remove_idle_cgroup,
+        )?;
+        // The active cached entry retains its raw overlay when dropped.
+        cache.remove(&binding.world_id);
+        Ok(())
+    }
+
     /// Release an unadopted REPL World after its persistent producer stops.
     /// Returns `true` when this call removed the exact cached reservation.
     ///

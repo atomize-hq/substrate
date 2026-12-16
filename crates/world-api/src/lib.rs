@@ -53,6 +53,8 @@ pub enum SharedWorldBindingState {
     Active,
     Replacing,
     Replaced,
+    Retiring,
+    Retired,
     Abandoned,
 }
 

@@ -477,6 +477,15 @@ async fn stderr_task(
             }
         };
 
+        // Temporary bounded diagnostics: never forward native stderr content.
+        let parts: Vec<_> = line.split_whitespace().collect();
+        if let ["SUBSTRATE_HANDOFF_TRACE", pid, phase, elapsed, kind, errno] = parts.as_slice() {
+            if let (Ok(pid), Ok(elapsed), Ok(errno)) = (pid.parse::<u32>(), elapsed.parse::<u64>(), errno.parse::<i32>()) {
+                if matches!(*phase, "start" | "ok" | "error") && matches!(*kind, "none" | "TimedOut" | "WouldBlock" | "BrokenPipe" | "ConnectionReset" | "UnexpectedEof" | "Interrupted" | "Other") {
+                    tracing::debug!(target: "codex::mcp::safe_lifecycle", child_pid = pid, phase = *phase, elapsed_us = elapsed, error_kind = *kind, errno, "ordinary launcher wait");
+                }
+            }
+        }
         if mirror_stdio {
             eprintln!("[mcp stderr] {line}");
         } else {

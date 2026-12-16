@@ -717,3 +717,12 @@ mod linux {
         }
     }
 }
+
+impl ReplTerminalWorldInputRecordV1 {
+    pub(in crate::execution::agent_runtime::host_session_authority) fn owns_settlement_session(
+        &self,
+        session: &str,
+    ) -> bool {
+        self.session_id == session
+    }
+}

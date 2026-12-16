@@ -1820,7 +1820,7 @@ fn assert_world_member_absent_for_interval(
                 "ordinary World command must leave no retained worker"
             );
             assert!(
-                root["retained_worker_registration_journal"]
+                root["current_v31"]["population"]
                     .as_object()
                     .expect("retained worker registrations")
                     .is_empty(),
@@ -3584,9 +3584,7 @@ fn c3_targeted_world_turn_reuses_surviving_same_backend_fork_child_after_source_
         authority["authoritative_participant_lineage"],
         serde_json::json!([host_id, source_id, child_id])
     );
-    let registrations = root["retained_worker_registration_journal"]
-        .as_object()
-        .unwrap();
+    let registrations = root["current_v31"]["population"].as_object().unwrap();
     assert_eq!(
         registrations.len(),
         2,
@@ -4110,7 +4108,7 @@ fi
 #[cfg(target_os = "linux")]
 fn read_c3_terminal_retained_member(substrate_home: &Path, session_id: &str) -> Value {
     let root = read_repl_authority_root(substrate_home);
-    let registrations = root["retained_worker_registration_journal"]
+    let registrations = root["current_v31"]["population"]
         .as_object()
         .expect("retained worker registrations");
     assert_eq!(registrations.len(), 1, "{registrations:#?}");
@@ -6325,7 +6323,25 @@ fn c3_internal_toolbox_stop_world_worker_rejects_stale_attached_host_owner_befor
         .args(["stop", "--session", session, "--json"])
         .output()
         .expect("close the exact reattached Host through normal public Stop");
-    assert!(stop.status.success(), "clean up reattached Host: {stop:?}");
+    // Neither owner issued a Worker Stop. Closing the reattached Host must
+    // not claim that this still-routable worker's World was retired.
+    assert_eq!(stop.status.code(), Some(2), "{stop:?}");
+    assert!(
+        String::from_utf8_lossy(&stop.stderr).contains(
+            "world_retirement_unresolved: Host is Terminal; public World retirement is unresolved"
+        ),
+        "{stop:?}"
+    );
+    let terminal_root = read_repl_authority_root(&substrate_home);
+    let (stopped_session, terminal) = single_repl_session_authority(&terminal_root);
+    assert_eq!(stopped_session, session);
+    assert_eq!(terminal["lifecycle_posture"]["kind"], "Terminal");
+    assert_eq!(terminal["active_authoritative_participant_id"], successor);
+    assert_eq!(fs::read(&admission_path).unwrap(), admission_before);
+    assert_eq!(
+        fs::metadata(&cgroup).expect("unretired World").ino(),
+        cgroup_inode
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -7474,7 +7490,7 @@ fn read_repl_retained_reuse_state(substrate_home: &Path, session_id: &str) -> Va
     let root = read_repl_authority_root(substrate_home);
     let (recorded_session, authority) = single_repl_session_authority(&root);
     assert_eq!(recorded_session, session_id);
-    let registrations = root["retained_worker_registration_journal"]
+    let registrations = root["current_v31"]["population"]
         .as_object()
         .expect("authenticated retained registrations");
     assert_eq!(registrations.len(), 1, "{registrations:#?}");
@@ -7655,7 +7671,7 @@ printf '{"type":"turn.completed","thread_id":"c3-parked-host-thread","turn_id":"
         .as_array()
         .unwrap()
         .is_empty());
-    assert!(parked["retained_worker_registration_journal"]
+    assert!(parked["current_v31"]["population"]
         .as_object()
         .unwrap()
         .is_empty());
@@ -8236,9 +8252,9 @@ fn c3_parent_binding_persists_before_world_restarted_publishes() {
         .as_object()
         .expect("retained launch authority index")
         .is_empty());
-    assert!(final_root["retained_worker_registration_journal"]
+    assert!(final_root["current_v31"]["population"]
         .as_object()
-        .expect("retained registration journal")
+        .expect("retained registration population")
         .is_empty());
 }
 
@@ -8468,9 +8484,7 @@ fn assert_installed_repl_retained_rollover(prefix: &str, case: C3RolloverCase) {
     let old_participant = old["registration"]["retained_participant_id"]
         .as_str()
         .expect("exact original member");
-    let old_registration = old["registration"]["registration_id"]
-        .as_str()
-        .expect("old registration ID");
+    assert!(old["registration"]["registration_id"].is_string());
     let before = read_repl_authority_root(&substrate_home);
     let (_, previous) = single_repl_session_authority(&before);
     assert_eq!(
@@ -8589,7 +8603,7 @@ fn assert_installed_repl_retained_rollover(prefix: &str, case: C3RolloverCase) {
         "committed invalidation must precede alert"
     );
     assert_eq!(
-        at_alert["retained_worker_registration_journal"][old_registration], old["registration"],
+        at_alert["current_v31"]["population"][old_participant], old["registration"],
         "first-generation ownership remains historical authority",
     );
     assert!(authority["retained_worker_refs"]
@@ -8639,8 +8653,8 @@ fn assert_installed_repl_retained_rollover(prefix: &str, case: C3RolloverCase) {
             before["repl_terminal_world_inputs"]
         );
         assert_eq!(
-            at_alert["retained_worker_registration_journal"],
-            before["retained_worker_registration_journal"],
+            at_alert["current_v31"]["population"],
+            before["current_v31"]["population"],
         );
     }
 
@@ -8657,11 +8671,11 @@ fn assert_installed_repl_retained_rollover(prefix: &str, case: C3RolloverCase) {
             current_authority["active_authoritative_participant_id"],
             parent
         );
-        let registrations = state["retained_worker_registration_journal"]
+        let registrations = state["current_v31"]["population"]
             .as_object()
             .expect("old and new registrations");
         assert_eq!(registrations.len(), 2);
-        assert_eq!(registrations[old_registration], old["registration"]);
+        assert_eq!(registrations[old_participant], old["registration"]);
         let mut successors = registrations
             .values()
             .filter(|entry| entry["world_binding"] == *binding);
@@ -8847,7 +8861,7 @@ fn c3_rollover_current_world_members(
     let references = authority["retained_worker_refs"]
         .as_array()
         .expect("retained worker reference set");
-    let journal = root["retained_worker_registration_journal"]
+    let journal = root["current_v31"]["population"]
         .as_object()
         .expect("retained HSA registration journal");
     let registry = read_c3_terminal_retained_json(
@@ -9240,11 +9254,12 @@ printf '{"type":"result","subtype":"success","session_id":"%s","is_error":false}
     );
     assert_eq!(next["world_binding"]["world_id"], successor);
     assert_eq!(next["world_binding"]["world_generation"], 1);
-    let registration_id = current_member["registration"]["registration_id"]
+    assert!(current_member["registration"]["registration_id"].is_string());
+    let historical_participant = current_member["registration"]["retained_participant_id"]
         .as_str()
-        .expect("historical registration ID");
+        .expect("historical participant ID");
     assert_eq!(
-        at_alert["retained_worker_registration_journal"][registration_id],
+        at_alert["current_v31"]["population"][historical_participant],
         current_member["registration"]
     );
     assert_eq!(
@@ -9309,9 +9324,9 @@ fn read_c3_cross_session_retained(substrate_home: &Path, session_id: &str) -> Va
     assert_eq!(authority["orchestration_session_id"], session_id);
     assert_eq!(authority["lifecycle_posture"]["kind"], "ActiveAttached");
 
-    let mut registrations = root["retained_worker_registration_journal"]
+    let mut registrations = root["current_v31"]["population"]
         .as_object()
-        .expect("HSA retained journal")
+        .expect("HSA retained population")
         .values()
         .filter(|row| row["orchestration_session_id"] == session_id);
     let registration = registrations

@@ -81,7 +81,8 @@ pub(crate) fn authenticate_world_controller_work_attention_cut<'capture, 'source
             let completed = bootstrap_sources
                 .completed_bootstraps
                 .iter()
-                .chain(bootstrap_sources.retired_bootstraps.iter())
+                .chain(&bootstrap_sources.retired_bootstraps)
+                .chain(&bootstrap_sources.closed_before_receiver)
                 .any(|activation| {
                     activation
                         .reservation_ref
@@ -140,16 +141,17 @@ pub(crate) fn authenticate_world_controller_work_attention_cut<'capture, 'source
                             && activation.commitment_ref.exact_linkage_hash
                                 == commitment.exact_linkage_hash
                     });
-            let bootstrap_retired = bootstrap_sources
+            let bootstrap_closed = bootstrap_sources
                 .retired_bootstraps
                 .iter()
+                .chain(&bootstrap_sources.closed_before_receiver)
                 .any(|activation| {
                     activation.commitment_ref.authority_store_id == commitment.authority_store_id
                         && activation.commitment_ref.commitment_id == commitment.commitment_id
                         && activation.commitment_ref.exact_linkage_hash
                             == commitment.exact_linkage_hash
                 });
-            if !accepted && !bootstrap_completed && !bootstrap_retired {
+            if !accepted && !bootstrap_completed && !bootstrap_closed {
                 unresolved_e2_source_ids.push(id);
             }
         }
@@ -321,58 +323,58 @@ pub(crate) fn authenticate_world_controller_work_attention_cut<'capture, 'source
                     && claim.observer_epoch() == observation.claim.observer_epoch,
                 "World journal claim differs from authenticated E2 receipt"
             );
-            match &acceptance.work_identity {
-                AcceptedWorldWorkIdentityV1::RetainedTurn { .. } => {
-                    let expected = expected_retained_obligation_materialization_from_observation(
-                        acceptance,
-                        observation,
-                    )?;
-                    let Some(state) = states.get(id) else {
-                        unresolved_work_acceptance_ids.push(id.clone());
-                        continue;
-                    };
-                    validate_state_matches_acceptance(state, acceptance)?;
-                    let stored_events = events.get(id).map(Vec::as_slice).unwrap_or(&[]);
-                    if state.terminal_event_id != expected.terminal_event_id
-                        || state.terminal_event_sequence != expected.terminal_event_sequence
-                        || state.materialized_through_event_sequence
-                            != expected.materialized_through_event_sequence
-                        || stored_events != expected.materialized_events
-                    {
-                        unresolved_work_acceptance_ids.push(id.clone());
-                        continue;
-                    }
-                    let stored_obligations = obligations.get(id).map(Vec::as_slice).unwrap_or(&[]);
-                    if stored_obligations.len() != expected.projected_obligations.len()
-                        || expected.projected_obligations.iter().any(|expected| {
-                            !stored_obligations.iter().any(|stored| {
-                                stored.matches_c1_materialization_projection(expected)
-                            })
-                        })
-                    {
-                        unresolved_work_acceptance_ids.push(id.clone());
-                        continue;
-                    }
-                    unresolved_attention.extend(
-                        unresolved_attention_entries_for_materialized_obligations(
-                            stored_obligations,
-                        )?,
-                    );
+            let retained = matches!(
+                acceptance.work_identity,
+                AcceptedWorldWorkIdentityV1::RetainedTurn { .. }
+            );
+            if !retained {
+                // A completion notice supplies no evidence about ephemeral attention.
+                unresolved_attention_acceptance_ids.push(id.clone());
+            }
+            if retained || states.contains_key(id) {
+                let expected = expected_retained_obligation_materialization_from_observation(
+                    acceptance,
+                    observation,
+                )?;
+                let Some(state) = states.get(id) else {
+                    unresolved_work_acceptance_ids.push(id.clone());
+                    continue;
+                };
+                validate_state_matches_acceptance(state, acceptance)?;
+                let stored_events = events.get(id).map(Vec::as_slice).unwrap_or(&[]);
+                if state.terminal_event_id != expected.terminal_event_id
+                    || state.terminal_event_sequence != expected.terminal_event_sequence
+                    || state.materialized_through_event_sequence
+                        != expected.materialized_through_event_sequence
+                    || stored_events != expected.materialized_events
+                {
+                    unresolved_work_acceptance_ids.push(id.clone());
+                    continue;
                 }
-                AcceptedWorldWorkIdentityV1::EphemeralTask { .. } => {
-                    unresolved_attention_acceptance_ids.push(id.clone());
-                    // C1's retained-event materializer cannot certify a different
-                    // event family. Preserve uncertainty instead of discarding it.
-                    if observation.journal.iter().any(|entry| {
-                        entry.event_identity.is_some()
-                            && entry.event_identity.as_ref() != Some(&terminal.event_identity)
-                    }) || states.contains_key(id)
-                        || events.contains_key(id)
-                        || obligations.contains_key(id)
-                    {
-                        unresolved_work_acceptance_ids.push(id.clone());
-                        continue;
-                    }
+                let stored_obligations = obligations.get(id).map(Vec::as_slice).unwrap_or(&[]);
+                if stored_obligations.len() != expected.projected_obligations.len()
+                    || expected.projected_obligations.iter().any(|expected| {
+                        !stored_obligations
+                            .iter()
+                            .any(|stored| stored.matches_c1_materialization_projection(expected))
+                    })
+                {
+                    unresolved_work_acceptance_ids.push(id.clone());
+                    continue;
+                }
+                unresolved_attention.extend(
+                    unresolved_attention_entries_for_materialized_obligations(stored_obligations)?,
+                );
+            } else {
+                // Keep uncertainty when the ephemeral observation lacks a matching ledger.
+                if observation.journal.iter().any(|entry| {
+                    entry.event_identity.is_some()
+                        && entry.event_identity.as_ref() != Some(&terminal.event_identity)
+                }) || events.contains_key(id)
+                    || obligations.contains_key(id)
+                {
+                    unresolved_work_acceptance_ids.push(id.clone());
+                    continue;
                 }
             }
             completed_work.push(WorldControllerCompletedWorkV1 {

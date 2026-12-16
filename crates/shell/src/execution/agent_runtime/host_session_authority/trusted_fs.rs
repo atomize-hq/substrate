@@ -423,6 +423,8 @@ mod platform {
 
     #[derive(Debug)]
     pub(crate) struct TrustedDirectory {
+        pub(crate) current_only: bool,
+        pub(crate) current_owner: Option<String>,
         file: File,
         device_id: u64,
         owner_uid: libc::uid_t,
@@ -610,6 +612,55 @@ mod platform {
 
     pub(crate) struct TrustedOwnedFileLock {
         file: Option<File>,
+        perf: Option<(std::time::Instant, std::time::Duration, Vec<usize>)>,
+    }
+
+    #[cfg(target_env = "gnu")]
+    #[inline(never)]
+    fn perf_authority_caller_stack() -> Vec<usize> {
+        static BASE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let base = *BASE.get_or_init(|| {
+            let mut info = std::mem::MaybeUninit::<libc::Dl_info>::uninit();
+            // SAFETY: the diagnostic function is mapped; dladdr initializes info on success.
+            unsafe {
+                if libc::dladdr(
+                    perf_authority_caller_stack as *const libc::c_void,
+                    info.as_mut_ptr(),
+                ) == 0
+                {
+                    return 0;
+                }
+                info.assume_init().dli_fbase as usize
+            }
+        });
+        if base == 0 {
+            return Vec::new();
+        }
+        let mut frames = [std::ptr::null_mut(); 48];
+        // SAFETY: frames supplies exactly 48 writable slots for instruction pointers.
+        let count = unsafe { libc::backtrace(frames.as_mut_ptr(), 48) };
+        frames
+            .iter()
+            .take(count.max(0) as usize)
+            .map(|address| (*address as usize).saturating_sub(base).saturating_sub(1))
+            .collect()
+    }
+
+    #[cfg(not(target_env = "gnu"))]
+    fn perf_authority_caller_stack() -> Vec<usize> {
+        Vec::new()
+    }
+
+    fn perf_authority_lock_matches(device: u64, inode: u64) -> bool {
+        static IDENTITY: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+        IDENTITY
+            .get_or_init(|| {
+                let value = std::env::var("SUBSTRATE_AUTHORITY_AB_LOCK").ok()?;
+                let (device, inode) = value.split_once(':')?;
+                Some((device.parse().ok()?, inode.parse().ok()?))
+            })
+            .as_ref()
+            == Some(&(device, inode))
     }
 
     impl TrustedFileLock<'_> {
@@ -638,8 +689,32 @@ mod platform {
     impl Drop for TrustedOwnedFileLock {
         fn drop(&mut self) {
             if let Some(file) = self.file.take() {
+                let held = self
+                    .perf
+                    .take()
+                    .map(|(acquired, wait, stack)| (acquired.elapsed(), wait, stack));
                 // SAFETY: descriptor is live and owns this flock through dup(2).
                 unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+                if let Some((held, wait, stack)) = held {
+                    let end = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_micros();
+                    eprintln!(
+                        "authority_ab_lock {} {} {}",
+                        end,
+                        wait.as_micros(),
+                        held.as_micros()
+                    );
+                    if !stack.is_empty() {
+                        let offsets = stack
+                            .iter()
+                            .map(|offset| format!("{offset:x}"))
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        eprintln!("authority_ab_callers {end} {offsets}");
+                    }
+                }
             }
         }
     }
@@ -701,6 +776,12 @@ mod platform {
 
     #[cfg(target_os = "linux")]
     impl TrustedEntryMetadataV1 {
+        pub(crate) fn identifies_directory(&self, entry: &DirectoryEntry) -> bool {
+            entry.kind == EntryKind::Directory
+                && self.device_id == entry.device_id
+                && self.inode == entry.inode
+        }
+
         /// For an owner publishing a sibling file: directory contents/timestamps
         /// may advance, while the original directory and security cannot.
         pub(crate) fn same_identity_and_security(self, other: Self) -> bool {
@@ -739,6 +820,8 @@ mod platform {
                 config_projection::CanonicalDirectoryV1::capture_linux_from_fd(file.as_fd())?;
             Ok(Self {
                 directory: TrustedDirectory {
+                    current_only: false,
+                    current_owner: None,
                     file,
                     device_id: root.directory.device_id,
                     owner_uid: root.directory.owner_uid,
@@ -762,6 +845,8 @@ mod platform {
                 config_projection::CanonicalDirectoryV1::capture_linux_from_fd(file.as_fd())?;
             Ok(Self {
                 directory: TrustedDirectory {
+                    current_only: false,
+                    current_owner: None,
                     file,
                     device_id: stat.st_dev,
                     owner_uid: effective_uid(),
@@ -784,6 +869,8 @@ mod platform {
                 .revalidate_linux_from_fd(self.directory.file.as_fd())
                 .map_err(|_| Security)?;
             let mut directory = TrustedDirectory {
+                current_only: false,
+                current_owner: None,
                 file: self.directory.file.try_clone().map_err(|_| Security)?,
                 device_id: self.directory.device_id,
                 owner_uid: self.directory.owner_uid,
@@ -812,6 +899,8 @@ mod platform {
                 }
                 snapshot.push((name.to_string(), entry));
                 directory = TrustedDirectory {
+                    current_only: false,
+                    current_owner: None,
                     file,
                     device_id: stat.st_dev,
                     owner_uid: directory.owner_uid,
@@ -1062,6 +1151,19 @@ mod platform {
     }
 
     impl TrustedAuthorityRoot {
+        #[cfg(target_os = "linux")]
+        pub(crate) fn ordinary_current(mut self) -> Self {
+            self.directory.current_only = true;
+            self
+        }
+
+        #[cfg(target_os = "linux")]
+        pub(crate) fn ordinary_owner(mut self, session: &str) -> Self {
+            self.directory.current_only = true;
+            self.directory.current_owner = Some(session.to_owned());
+            self
+        }
+
         pub(in crate::execution::agent_runtime::host_session_authority) fn reopen_for_dispatch_policy_commitment_storage(
             &self,
         ) -> Result<Self, TrustedFsError> {
@@ -1072,8 +1174,13 @@ mod platform {
                     hook(self);
                 }
             });
-            let reopened =
+            let mut reopened =
                 Self::open_for_owner(Path::new(&self.identity.physical_path), self.owner_uid)?;
+            reopened.directory.current_only = self.directory.current_only;
+            reopened
+                .directory
+                .current_owner
+                .clone_from(&self.directory.current_owner);
             #[cfg(all(test, target_os = "linux"))]
             STORAGE_REOPEN_AFTER_OPEN.with(|hook| {
                 if let Some(hook) = hook.borrow_mut().take() {
@@ -1167,6 +1274,8 @@ mod platform {
             })?;
             let root = Self {
                 directory: TrustedDirectory {
+                    current_only: false,
+                    current_owner: None,
                     file,
                     device_id: stat.st_dev as u64,
                     owner_uid,
@@ -1961,6 +2070,8 @@ mod platform {
         device_id: u64,
     ) -> Result<bool, PrivateHomeCandidateRollback> {
         let directory = TrustedDirectory {
+            current_only: false,
+            current_owner: None,
             file: opened
                 .try_clone()
                 .map_err(|_| PrivateHomeCandidateRollback::PreservedValidationUnavailable)?,
@@ -2202,6 +2313,8 @@ mod platform {
             )?;
             validate_open_directory(&file, self.device_id, self.owner_uid, false)?;
             Ok(Self {
+                current_only: false,
+                current_owner: None,
                 file,
                 device_id: self.device_id,
                 owner_uid: self.owner_uid,
@@ -2256,6 +2369,8 @@ mod platform {
             )?;
             validate_open_directory(&file, self.device_id, self.owner_uid, true)?;
             Ok(Self {
+                current_only: false,
+                current_owner: None,
                 file,
                 device_id: self.device_id,
                 owner_uid: self.owner_uid,
@@ -2407,8 +2522,7 @@ mod platform {
                 libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
                 0,
             )?;
-            validate_open_file(&file, self.device_id, self.owner_uid)?;
-            let stat = fstat(file.as_raw_fd())?;
+            let stat = validate_open_file(&file, self.device_id, self.owner_uid)?;
             Ok(TrustedFile {
                 file,
                 device_id: stat.st_dev as u64,
@@ -2445,22 +2559,7 @@ mod platform {
             &self,
             expected: &DirectoryEntry,
         ) -> Result<TrustedEntryMetadataV1, TrustedFsError> {
-            self.revalidate_entry(expected)?;
-            let stat = match expected.kind {
-                EntryKind::Directory => {
-                    let opened = self.open_directory(&expected.name)?;
-                    fstat(opened.file.as_raw_fd())?
-                }
-                EntryKind::RegularFile => {
-                    let opened = self.open_file_entry(expected)?;
-                    fstat(opened.file.as_raw_fd())?
-                }
-                EntryKind::Symlink | EntryKind::Other => {
-                    return Err(TrustedFsError::new(
-                        "unsafe authority entry has no trusted metadata",
-                    ));
-                }
-            };
+            let stat = self.revalidated_entry_stat(expected)?;
             trusted_entry_metadata(&stat)
         }
 
@@ -2483,8 +2582,14 @@ mod platform {
                     "trusted authority file metadata changed during read",
                 ));
             }
-            self.revalidate_entry(expected)?;
-            if self.entry_metadata(expected)? != before {
+            // The descriptor is still open. Check ACLs on that inode and
+            // compare *all* metadata at the no-follow name after reading.
+            // Opening the name a second time adds no identity evidence.
+            validate_open_file(&opened.file, self.device_id, self.owner_uid)?;
+            let named = self
+                .stat_entry(&expected.name)?
+                .ok_or_else(|| TrustedFsError::new("trusted authority file disappeared"))?;
+            if trusted_entry_metadata(&named)? != before {
                 return Err(TrustedFsError::new(
                     "trusted authority named entry changed during read",
                 ));
@@ -2496,6 +2601,28 @@ mod platform {
             Ok(self
                 .stat_entry(name)?
                 .map(|stat| kind_from_mode(stat.st_mode)))
+        }
+
+        /// Observe one named component without enumerating unrelated entries.
+        #[cfg_attr(target_os = "linux", allow(clippy::unnecessary_cast))]
+        pub(crate) fn named_entry(
+            &self,
+            name: &str,
+        ) -> Result<Option<DirectoryEntry>, TrustedFsError> {
+            let Some(stat) = self.stat_entry(name)? else {
+                return Ok(None);
+            };
+            if stat.st_dev as u64 != self.device_id {
+                return Err(TrustedFsError::new(
+                    "trusted directory contains cross-filesystem entry",
+                ));
+            }
+            Ok(Some(DirectoryEntry {
+                name: name.to_owned(),
+                kind: kind_from_mode(stat.st_mode),
+                device_id: stat.st_dev as u64,
+                inode: stat.st_ino as u64,
+            }))
         }
 
         fn stat_entry(&self, name: &str) -> Result<Option<libc::stat>, TrustedFsError> {
@@ -2521,6 +2648,13 @@ mod platform {
             Ok(Some(unsafe { stat.assume_init() }))
         }
 
+        pub(crate) fn revalidate_entry(
+            &self,
+            expected: &DirectoryEntry,
+        ) -> Result<(), TrustedFsError> {
+            self.revalidated_entry_stat(expected).map(|_| ())
+        }
+
         #[cfg_attr(
             target_os = "linux",
             allow(
@@ -2528,10 +2662,10 @@ mod platform {
                 reason = "Darwin dev_t and ino_t require normalization to u64"
             )
         )]
-        pub(crate) fn revalidate_entry(
+        fn revalidated_entry_stat(
             &self,
             expected: &DirectoryEntry,
-        ) -> Result<(), TrustedFsError> {
+        ) -> Result<libc::stat, TrustedFsError> {
             let current = self
                 .stat_entry(&expected.name)?
                 .ok_or_else(|| TrustedFsError::new("scanned authority entry disappeared"))?;
@@ -2543,14 +2677,26 @@ mod platform {
                     "authority entry changed after safe enumeration",
                 ));
             }
+            let name = component(&expected.name)?;
+            let open = |flags| {
+                openat_file(
+                    self.file.as_raw_fd(),
+                    &name,
+                    flags | libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                    0,
+                )
+            };
+            // Use the metadata that actually passed the owner, mode, device
+            // and ACL checks. The preceding named observation is independent.
             let opened = match expected.kind {
-                EntryKind::Directory => {
-                    let opened = self.open_directory(&expected.name)?;
-                    fstat(opened.file.as_raw_fd())?
-                }
+                EntryKind::Directory => validate_open_directory(
+                    &open(libc::O_DIRECTORY)?,
+                    self.device_id,
+                    self.owner_uid,
+                    true,
+                )?,
                 EntryKind::RegularFile => {
-                    let opened = self.open_file(&expected.name)?;
-                    fstat(opened.file.as_raw_fd())?
+                    validate_open_file(&open(0)?, self.device_id, self.owner_uid)?
                 }
                 EntryKind::Symlink | EntryKind::Other => {
                     return Err(TrustedFsError::new(
@@ -2564,7 +2710,7 @@ mod platform {
                     "opened authority entry differs from scanned identity",
                 ));
             }
-            Ok(())
+            Ok(opened)
         }
 
         pub(crate) fn entries(&self) -> Result<Vec<DirectoryEntry>, TrustedFsError> {
@@ -2735,6 +2881,11 @@ mod platform {
     }
 
     impl TrustedFile {
+        pub(crate) fn checked_size(&self) -> Result<u64, TrustedFsError> {
+            u64::try_from(fstat(self.file.as_raw_fd())?.st_size)
+                .map_err(|_| TrustedFsError::new("invalid trusted file size"))
+        }
+
         pub(crate) fn write_all(&mut self, bytes: &[u8]) -> Result<(), TrustedFsError> {
             use std::io::Write as _;
 
@@ -2768,11 +2919,22 @@ mod platform {
                 .file
                 .try_clone()
                 .map_err(io_error("duplicate trusted lock descriptor"))?;
+            let started = perf_authority_lock_matches(self.device_id, self.inode).then(|| {
+                let stack = perf_authority_caller_stack();
+                (std::time::Instant::now(), stack)
+            });
             // SAFETY: both descriptors reference the same live open-file description.
             if unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_EX) } != 0 {
                 return Err(io_error_value("acquire owned trusted file lock"));
             }
-            Ok(TrustedOwnedFileLock { file: Some(owned) })
+            let perf = started.map(|(started, stack)| {
+                let acquired = std::time::Instant::now();
+                (acquired, acquired.duration_since(started), stack)
+            });
+            Ok(TrustedOwnedFileLock {
+                file: Some(owned),
+                perf,
+            })
         }
 
         pub(crate) fn try_lock_exclusive(
@@ -3691,7 +3853,7 @@ mod platform {
         file: &File,
         expected_device: u64,
         owner_uid: libc::uid_t,
-    ) -> Result<(), TrustedFsError> {
+    ) -> Result<libc::stat, TrustedFsError> {
         let stat = fstat(file.as_raw_fd())?;
         if kind_from_mode(stat.st_mode) != EntryKind::RegularFile
             || stat.st_uid != owner_uid
@@ -3702,7 +3864,8 @@ mod platform {
                 "trusted file type/owner/mode/device mismatch",
             ));
         }
-        validate_acl(file.as_raw_fd())
+        validate_acl(file.as_raw_fd())?;
+        Ok(stat)
     }
 
     #[cfg(target_os = "linux")]

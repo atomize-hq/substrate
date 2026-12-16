@@ -57,10 +57,8 @@ impl LegacyCollectionObservation {
                 .map(|value: &ObservedLegacyDirectory| &value.directory)
                 .unwrap_or(root);
             let entry = parent
-                .entries()
-                .map_err(|_| StoreError("enumerate legacy authority path"))?
-                .into_iter()
-                .find(|entry| entry.name == *name);
+                .named_entry(name)
+                .map_err(|_| StoreError("inspect exact legacy authority path"))?;
             let Some(entry) = entry else {
                 missing_suffix.extend(names[index..].iter().map(|value| (*value).to_string()));
                 break;
@@ -171,4 +169,49 @@ fn inspect_legacy_level(directory: &TrustedDirectory) -> Result<bool, StoreError
         }
     }
     Ok(!entries.is_empty())
+}
+
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+mod tests {
+    use super::LegacyObservation;
+    use crate::execution::agent_runtime::host_session_authority::trusted_fs::TrustedAuthorityRoot;
+    use std::{
+        ffi::OsStr,
+        fs,
+        os::unix::{ffi::OsStrExt, fs::PermissionsExt},
+    };
+
+    #[test]
+    fn test_legacy_exclusion_checks_exact_paths_and_revalidates_absence() {
+        let home = tempfile::tempdir_in(std::env::var_os("HOME").unwrap()).unwrap();
+        fs::set_permissions(home.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let trusted = TrustedAuthorityRoot::open(home.path()).unwrap();
+        let run = trusted
+            .directory()
+            .create_directory_entry_exclusive("run")
+            .unwrap()
+            .1;
+        run.create_directory_entry_exclusive("agent-hub").unwrap();
+        let hub = home.path().join("run/agent-hub");
+        // A name that a full inventory refuses must not affect exact exclusion.
+        fs::write(hub.join(OsStr::from_bytes(b"unrelated-\xff")), b"").unwrap();
+        let observed = LegacyObservation::capture(trusted.directory()).unwrap();
+        assert!(!observed.has_artifact);
+        observed.revalidate(trusted.directory()).unwrap();
+
+        fs::create_dir(hub.join("participants")).unwrap();
+        assert!(observed.revalidate(trusted.directory()).is_err());
+        let entry = hub.join("participants/legacy-record.json");
+        fs::write(&entry, b"{}").unwrap();
+        fs::set_permissions(&entry, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            LegacyObservation::capture(trusted.directory())
+                .unwrap()
+                .has_artifact
+        );
+
+        std::os::unix::fs::symlink("participants", hub.join("sessions")).unwrap();
+        assert!(LegacyObservation::capture(trusted.directory()).is_err());
+    }
 }

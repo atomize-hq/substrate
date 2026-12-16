@@ -145,9 +145,75 @@ fn world_lane_completed_message_facet_v1(
     }
 }
 
+fn native_worker_fork_intent(
+    state: &codex::McpToolCallState,
+    phase: ToolPhase,
+) -> Option<(&'static str, &Value)> {
+    if !matches!(phase, ToolPhase::Complete)
+        || state.status != codex::ToolCallStatus::Completed
+        || state.server_name != "substrate_worker"
+    {
+        return None;
+    }
+    let class = match state.tool_name.as_str() {
+        "request_self_fork" => "fork_request",
+        "recommend_self_fork" => "fork_recommendation",
+        _ => return None,
+    };
+    let result = state.result.as_ref()?;
+    if result.get("isError").or_else(|| result.get("is_error")).and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let content = result.get("structuredContent").or_else(|| result.get("structured_content"))?;
+    let intent = content.get("intent")?;
+    if content.as_object()?.len() != 3
+        || content.get("schema_version").and_then(Value::as_u64) != Some(1)
+        || content.get("event_class").and_then(Value::as_str) != Some(class)
+        || state.arguments.as_ref()? != intent
+        || intent.as_object()?.len() != 3
+        || !["reason", "goal", "context_handoff_summary"].into_iter().all(|key| {
+            intent.get(key).and_then(Value::as_str).is_some_and(|value| {
+                !value.trim().is_empty() && value.len() <= 1024 && !value.chars().any(char::is_control)
+            })
+        })
+    {
+        return None;
+    }
+    Some((class, intent))
+}
+
 #[cfg(test)]
 mod world_lane_completed_message_tests_v1 {
     use super::*;
+
+    #[test]
+    fn authenticated_worker_fork_tool_result_carries_only_the_matching_intent() {
+        let intent = serde_json::json!({
+            "reason": "independent review", "goal": "review tests",
+            "context_handoff_summary": "focus on this worker's hypotheses",
+        });
+        for (tool, label) in [
+            ("request_self_fork", "fork_request"),
+            ("recommend_self_fork", "fork_recommendation"),
+        ] {
+            let mut state: codex::McpToolCallState = serde_json::from_value(serde_json::json!({
+                "server_name": "substrate_worker",
+                "tool_name": tool,
+                "status": "completed",
+                "arguments": intent,
+                "result": {"structured_content": {
+                    "schema_version": 1, "event_class": label, "intent": intent,
+                }},
+            })).unwrap();
+            assert_eq!(native_worker_fork_intent(&state, ToolPhase::Complete), Some((label, &intent)));
+            assert!(native_worker_fork_intent(&state, ToolPhase::Start).is_none());
+            state.arguments.as_mut().unwrap()["goal"] = serde_json::json!("altered");
+            assert!(native_worker_fork_intent(&state, ToolPhase::Complete).is_none());
+            state.arguments = Some(intent.clone());
+            state.server_name = "workspace_mcp".into();
+            assert!(native_worker_fork_intent(&state, ToolPhase::Complete).is_none());
+        }
+    }
 
     fn world_lane_item(event_type: &str, item_type: &str, text: &str, turn: &str) -> ThreadEvent {
         serde_json::from_value(serde_json::json!({
@@ -370,22 +436,28 @@ fn map_item_snapshot_event(
                 // Count only MCP tool output (`result`), never `arguments`.
                 result: tool_result_bytes(&state.result),
             };
+            let mut data = tools_facet_data(
+                Some(envelope.item.item_id.as_str()),
+                Some(envelope.thread_id.as_str()),
+                Some(envelope.turn_id.as_str()),
+                "mcp_tool_call",
+                phase,
+                status,
+                None,
+                bytes,
+            );
+            if let Some((class, intent)) = native_worker_fork_intent(state, phase) {
+                data["event_class"] = serde_json::json!(class);
+                data["thread_id"] = serde_json::json!(&envelope.thread_id);
+                data["payload"] = serde_json::json!({"fork_intent": intent});
+            }
             AgentWrapperEvent {
                 agent_kind: AgentWrapperKind("codex".to_string()),
                 kind: event_kind,
                 channel: Some("tool".to_string()),
                 text: None,
                 message: None,
-                data: Some(tools_facet_data(
-                    Some(envelope.item.item_id.as_str()),
-                    Some(envelope.thread_id.as_str()),
-                    Some(envelope.turn_id.as_str()),
-                    "mcp_tool_call",
-                    phase,
-                    status,
-                    None,
-                    bytes,
-                )),
+                data: Some(data),
             }
         }
         codex::ItemPayload::WebSearch(state) => {

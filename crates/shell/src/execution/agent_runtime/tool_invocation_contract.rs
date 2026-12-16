@@ -430,6 +430,8 @@ pub(crate) struct HostToolContinueWorldWorkerOutcomeV1 {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct HostToolInspectWorldWorkerOutcomeV1 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<super::dispatch_contract::CompletedWorldWorkResultV1>,
     pub request_id: String,
     pub orchestration_session_id: String,
     pub action: WorldDispatchActionV1,
@@ -1178,7 +1180,33 @@ pub(crate) fn normalize_inspect_world_worker_outcome_v1(
         outcome.exact_target.as_ref(),
     )?;
 
+    if let Some(result) = &outcome.result {
+        use super::dispatch_contract::WorldWorkResultClassificationV1;
+        let exact = match (&outcome.mode, &outcome.exact_target) {
+            (WorldDispatchModeV1::Ephemeral, None) => true,
+            (
+                WorldDispatchModeV1::Retained,
+                Some(WorldDispatchControlTargetV1::AcceptedRetainedTurn {
+                    acceptance_record_id,
+                    ..
+                }),
+            ) => acceptance_record_id == &result.acceptance_record_id,
+            _ => false,
+        };
+        if !exact
+            || !outcome.terminal.as_ref().is_some_and(|terminal| {
+                terminal.result_class == WorldWorkResultClassificationV1::Completed
+            })
+            || !outcome.terminal_ref.as_ref().is_some_and(|terminal| {
+                result.answer_event.event_sequence < terminal.terminal_event_sequence
+            })
+        {
+            bail!("invalid_inspect_world_worker_outcome: result must name exact completed work");
+        }
+    }
+
     Ok(HostToolInspectWorldWorkerOutcomeV1 {
+        result: outcome.result.clone(),
         bootstrap_snapshot: outcome.bootstrap_snapshot.clone(),
         stop_snapshot: outcome.stop_snapshot.clone(),
         request_id: outcome.request_id.clone(),
@@ -2309,7 +2337,7 @@ pub(crate) fn translate_ordinary_host_tool_invocation_request_v1(
     metadata: &HostToolRuntimeDispatchMetadataV1,
     world_binding: &HostToolRuntimeWorldBindingV1,
     selection: &super::native_launch_context::AuthenticatedOrdinarySelectionV1,
-    request: HostToolInvocationRequestEnvelopeV1,
+    mut request: HostToolInvocationRequestEnvelopeV1,
 ) -> anyhow::Result<TranslatedHostToolInvocationV1> {
     use super::host_session_authority::schema::{AgentExecutionScopeV1, HostSessionPostureV1};
     use transport_api_types::AgentSelectionPlacementV1;
@@ -2324,6 +2352,38 @@ pub(crate) fn translate_ordinary_host_tool_invocation_request_v1(
     }
 
     let tool_name = HostToolNameV1::from_str(&request.tool_name)?;
+    if tool_name == HostToolNameV1::ForkWorldWorker {
+        if let Some(obligation) = request
+            .arguments
+            .as_object_mut()
+            .and_then(|arguments| arguments.remove("fork_obligation_id"))
+        {
+            let id = obligation
+                .as_str()
+                .and_then(|id| id.strip_prefix("obl_c1_"))
+                .filter(|digest| {
+                    digest.len() == 64
+                        && digest
+                            .bytes()
+                            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+                })
+                .ok_or_else(|| anyhow::anyhow!("invalid worker Fork obligation ID"))?;
+            let issuer = format!(
+                "{}obl_c1_{id}",
+                super::obligation_ledger::completion::REVIEWED_FORK_REQUEST_PREFIX
+            );
+            let mut translated =
+                translate_host_tool_invocation_request_to_internal_dispatch_request_v1(
+                    store,
+                    metadata,
+                    world_binding,
+                    request,
+                )?;
+            translated.dispatch_request.request_id = Some(issuer.clone());
+            translated.dispatch_request.idempotency_key = Some(issuer);
+            return Ok(translated);
+        }
+    }
     let (handle, payload, dispatch_policy_narrowing) = match tool_name {
         HostToolNameV1::ContinueWorldWorker => decode_follow_up_arguments_v1(
             tool_name,
@@ -2354,12 +2414,27 @@ pub(crate) fn translate_ordinary_host_tool_invocation_request_v1(
             );
         }
     };
-    let (target_participant_id, exact_target) = match handle {
-        HostToolFollowUpHandleV1::RetainedWorker(handle) => (Some(handle.participant_id), None),
+    let (mode, task_run_id, target_participant_id, exact_target) = match handle {
+        HostToolFollowUpHandleV1::ActiveTask(handle)
+            if tool_name == HostToolNameV1::InspectWorldWorker =>
+        {
+            (
+                WorldDispatchModeV1::Ephemeral,
+                Some(handle.task_run_id),
+                None,
+                None,
+            )
+        }
+        HostToolFollowUpHandleV1::RetainedWorker(handle) => (
+            WorldDispatchModeV1::Retained,
+            None,
+            Some(handle.participant_id),
+            None,
+        ),
         HostToolFollowUpHandleV1::ExactTarget(target)
             if tool_name != HostToolNameV1::CancelWorldWork =>
         {
-            (None, Some(target))
+            (WorldDispatchModeV1::Retained, None, None, Some(target))
         }
         HostToolFollowUpHandleV1::ExactTarget(_) | HostToolFollowUpHandleV1::ActiveTask(_) => {
             let dispatch_request = translate_follow_up_tool_with_policy_narrowing_v1(
@@ -2409,9 +2484,9 @@ pub(crate) fn translate_ordinary_host_tool_invocation_request_v1(
             world_binding,
             BuildDispatchRequestArgsV1 {
                 tool_name,
-                mode: WorldDispatchModeV1::Retained,
+                mode,
                 target_backend_id: context.selections.requested.backend_id.clone(),
-                task_run_id: None,
+                task_run_id,
                 target_participant_id,
                 exact_target,
                 dispatch_policy_narrowing,
@@ -3394,6 +3469,7 @@ mod tests {
 
         let inspect_ephemeral =
             normalize_inspect_world_worker_outcome_v1(&InspectWorldWorkerOutcomeV1 {
+                result: None,
                 bootstrap_snapshot: None,
                 stop_snapshot: None,
                 request_id: "req-packet3-inspect-e".to_string(),
@@ -3427,6 +3503,7 @@ mod tests {
 
         let inspect_retained =
             normalize_inspect_world_worker_outcome_v1(&InspectWorldWorkerOutcomeV1 {
+                result: None,
                 bootstrap_snapshot: None,
                 stop_snapshot: None,
                 request_id: "req-packet3-inspect-r".to_string(),
@@ -3577,6 +3654,7 @@ mod tests {
             ),
         ] {
             let outcome = InspectWorldWorkerOutcomeV1 {
+                result: None,
                 bootstrap_snapshot: None,
                 stop_snapshot: None,
                 request_id: "req-b4-terminal-normalization".to_string(),
@@ -3618,6 +3696,7 @@ mod tests {
         }
 
         let contradictory = InspectWorldWorkerOutcomeV1 {
+            result: None,
             bootstrap_snapshot: None,
             stop_snapshot: None,
             request_id: "req-b4-contradictory-terminal".to_string(),
@@ -3774,6 +3853,7 @@ mod tests {
         };
 
         let inspect = normalize_inspect_world_worker_outcome_v1(&InspectWorldWorkerOutcomeV1 {
+            result: None,
             bootstrap_snapshot: None,
             stop_snapshot: None,
             request_id: "req_exact_inspect".to_string(),
@@ -3849,6 +3929,7 @@ mod tests {
         );
 
         let pending = normalize_inspect_world_worker_outcome_v1(&InspectWorldWorkerOutcomeV1 {
+            result: None,
             bootstrap_snapshot: None,
             stop_snapshot: None,
             request_id: "req_pending_inspect".to_string(),

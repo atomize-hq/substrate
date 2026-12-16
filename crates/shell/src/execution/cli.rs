@@ -558,6 +558,18 @@ pub struct AgentSessionControlArgs {
     pub json: bool,
 }
 
+#[derive(Args, Debug)]
+pub struct AgentStopArgs {
+    #[command(flatten)]
+    pub session: AgentSessionControlArgs,
+    /// Exact retained worker to recover before receiver admission (Linux)
+    #[arg(long, requires = "pending_stop")]
+    pub worker: Option<String>,
+    /// Exact ID of the already recorded worker Stop
+    #[arg(long, requires = "worker")]
+    pub pending_stop: Option<String>,
+}
+
 #[derive(Args, Debug, Default)]
 pub struct AgentTurnArgs {
     #[arg(long = "session", value_name = "ORCHESTRATION_SESSION_ID")]
@@ -597,6 +609,9 @@ pub enum AgentAction {
     List(AgentViewArgs),
     /// Show the current pure-agent and nested gateway-backed status view
     Status(AgentViewArgs),
+    /// Read checked World completion notices for an exact Host session
+    #[cfg(target_os = "linux")]
+    Inbox(AgentSessionControlArgs),
     /// Validate deterministic startability of the agent control plane
     Doctor(AgentDoctorArgs),
     /// Start a new orchestration session from an exact backend id
@@ -608,8 +623,8 @@ pub enum AgentAction {
     Reattach(AgentSessionControlArgs),
     /// Fork a new orchestration session from the exact orchestration session
     Fork(AgentSessionControlArgs),
-    /// Stop the exact orchestration session through the private owner transport
-    Stop(AgentSessionControlArgs),
+    /// Stop a session, or reconcile an exact pending worker Stop
+    Stop(AgentStopArgs),
     #[command(name = "__owner-helper", hide = true)]
     OwnerHelper(AgentOwnerHelperArgs),
     /// Inspect the internal orchestration toolbox surface
@@ -694,6 +709,42 @@ mod tests {
     };
     use clap::{CommandFactory, Parser};
     use serde_json::json;
+
+    #[test]
+    fn test_agent_stop_worker_recovery_requires_both_exact_ids() {
+        let valid = [
+            "substrate",
+            "agent",
+            "stop",
+            "--session",
+            "session",
+            "--worker",
+            "worker",
+            "--pending-stop",
+            "request",
+        ];
+        let parsed = Cli::try_parse_from(valid).unwrap();
+        let Some(SubCommands::Agent(AgentCmd {
+            action: AgentAction::Stop(args),
+        })) = parsed.sub
+        else {
+            panic!("expected agent stop");
+        };
+        assert_eq!(args.worker.as_deref(), Some("worker"));
+        assert_eq!(args.pending_stop.as_deref(), Some("request"));
+        assert!(Cli::try_parse_from(&valid[..7]).is_err());
+        assert!(Cli::try_parse_from([
+            "substrate",
+            "agent",
+            "stop",
+            "--session",
+            "session",
+            "--pending-stop",
+            "request"
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from(&valid[..5]).is_ok());
+    }
 
     fn parse_start_args(args: &[&str]) -> super::AgentStartArgs {
         let cli = Cli::try_parse_from(args).expect("agent start should parse");

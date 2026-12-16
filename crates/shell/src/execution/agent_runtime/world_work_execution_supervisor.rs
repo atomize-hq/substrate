@@ -392,6 +392,98 @@ pub(crate) struct WorldWorkExecutionObservationV1 {
     pub(crate) interruption: Option<WorldWorkObservationInterruptionV1>,
 }
 
+#[cfg(target_os = "linux")]
+impl WorldWorkExecutionObservationV1 {
+    /// Read the last completed assistant message from the exact successful receipt.
+    /// Progress text, stdout, interrupted work, and provider diagnostics do not qualify.
+    pub(crate) fn completed_answer(
+        &self,
+    ) -> Result<Option<super::dispatch_contract::CompletedWorldWorkResultV1>> {
+        use substrate_common::agent_events::AgentEventKind;
+
+        let Some(terminal) = &self.terminal else {
+            return Ok(None);
+        };
+        if terminal.exit_code != 0 || self.interruption.is_some() {
+            return Ok(None);
+        }
+        for entry in self.journal.iter().rev() {
+            let ExecuteStreamFrame::Event { event, .. } = entry.decode_and_validate(&self.claim)?
+            else {
+                continue;
+            };
+            if event.kind != AgentEventKind::TaskProgress
+                || event.channel.as_deref() != Some("assistant")
+            {
+                continue;
+            }
+            let Some(data) = event.data.get("uaa_event") else {
+                continue;
+            };
+            let Some(message) = data.get("completed_agent_message") else {
+                continue;
+            };
+            let Some(text) = checked_completed_answer_text(data, message) else {
+                return Ok(None);
+            };
+            let identity = event
+                .event_identity
+                .context("completed answer omitted its event identity")?;
+            anyhow::ensure!(
+                event.orchestration_session_id == self.claim.orchestration_session_id
+                    && event.world_id.as_deref() == Some(&self.claim.world_id)
+                    && event.world_generation == Some(self.claim.world_generation)
+                    && event.backend_id.as_deref() == Some(&self.claim.target_backend_id)
+                    && event.span_id.as_deref() == Some(&self.claim.runtime_submission_id)
+                    && identity.event_sequence < terminal.terminal_identity.terminal_event_sequence,
+                "completed answer differs from the checked World work receipt"
+            );
+            if let AcceptedWorldWorkIdentityV1::RetainedTurn {
+                active_run_id,
+                target_participant_id,
+                ..
+            } = &self.claim.work_identity
+            {
+                anyhow::ensure!(
+                    event.run_id == *active_run_id
+                        && event.participant_id.as_deref() == Some(target_participant_id),
+                    "completed answer differs from the exact retained turn"
+                );
+            }
+            return Ok(Some(super::dispatch_contract::CompletedWorldWorkResultV1 {
+                acceptance_record_id: self.claim.acceptance_record_id.clone(),
+                answer_event: identity,
+                text: text.into(),
+            }));
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn checked_completed_answer_text<'a>(
+    envelope: &serde_json::Value,
+    message: &'a serde_json::Value,
+) -> Option<&'a str> {
+    if envelope.as_object()?.len() != 2
+        || envelope.get("event_class")?.as_str()? != "reply"
+        || message.as_object()?.len() != 7
+        || message.get("schema_version")?.as_u64()? != 1
+        || message.get("kind")?.as_str()? != "completed_agent_message"
+        || message.get("id_origin")?.as_str()? != "sdk_normalized"
+        || !["thread_id", "turn_id", "item_id"].iter().all(|name| {
+            message
+                .get(*name)
+                .and_then(|value| value.as_str())
+                .is_some()
+        })
+        || serde_json::to_vec(envelope).ok()?.len() > 16_384
+    {
+        return None;
+    }
+    message.get("text")?.as_str()
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum WorldWorkRecoveryAttemptV1 {
     Recovered(Vec<WorldWorkExecutionObservationV1>),
@@ -741,6 +833,35 @@ impl WorldWorkExecutionSupervisor {
                 substrate_home,
                 expected_root,
                 expected_authority_store_id,
+            )
+            .context("bind activated-authority execution-supervisor storage")?;
+        Ok(Self {
+            storage,
+            authority_store_id: expected_authority_store_id.to_string(),
+            observer_instance_id: observer_instance_id.to_string(),
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn bind_ordinary(
+        substrate_home: &Path,
+        expected_root: &CanonicalDirectoryV1,
+        expected_authority_store_id: &str,
+        owner: &str,
+    ) -> Result<Self> {
+        let observer_instance_id = current_observer_instance_id();
+        if expected_authority_store_id.trim().is_empty() {
+            anyhow::bail!("B2.1 supervisor requires authority_store_id");
+        }
+        if observer_instance_id.trim().is_empty() {
+            anyhow::bail!("B2.1 supervisor requires observer_instance_id");
+        }
+        let storage =
+            super::host_session_authority::store::WorldWorkExecutionSupervisorStorageV1::bind_ordinary(
+                substrate_home,
+                expected_root,
+                expected_authority_store_id,
+                owner,
             )
             .context("bind activated-authority execution-supervisor storage")?;
         Ok(Self {
@@ -1674,7 +1795,9 @@ pub(crate) fn with_ordinary_retained_cancel_admission_v1(
             && request.world_generation == *world_generation,
         "ordinary cancellation changed actual owner scope"
     );
+    let stage = std::cell::Cell::new("capture_lifecycle_sources");
     selection.with_ordinary_lifecycle_control_sources_v1(participant_id, |context, source, verify_native, _| {
+        stage.set("exact_principal_and_receipt");
         for principal in [selection.native_principal(), selection.requested_principal()] {
             anyhow::ensure!(matches!(principal, transport_api_types::PlatformPrincipalV1::Unix { uid, .. } if *uid == peer_uid),
                 "ordinary cancellation UDS peer differs from original principal");
@@ -1688,7 +1811,9 @@ pub(crate) fn with_ordinary_retained_cancel_admission_v1(
             && acceptance.caller_participant_id == *caller_participant_id
             && acceptance.target_backend_id == *backend_id && acceptance.caller_backend_id == context.selections.native.backend_id,
             "ordinary cancellation accepted native identity differs");
+        stage.set("exact_delivery_lease");
         let (checked, lease_expires_at) = checked_ordinary_cancel_delivery_lease(source.snapshot(), source.supervisor_bytes(), acceptance, request)?;
+        stage.set("exact_retained_owner");
         let row = super::retained_worker_runtime::read_ordinary_retained_worker_from_sources_v1(source.snapshot(),
             Some(source.admission_registry_bytes()), &source.admission_key_files(), &request.orchestration_session_id,
             &world, participant_id, &crate::execution::orchestrator_world_dispatch::ordinary_start_selection_carrier(selection)?)
@@ -1697,6 +1822,7 @@ pub(crate) fn with_ordinary_retained_cancel_admission_v1(
         row.validate_inspected_graph(graph).map_err(|error| anyhow::anyhow!("{error}"))?;
         anyhow::ensure!(graph.descriptor.agent_id == context.selections.requested.realized_agent_id,
             "ordinary cancellation requested R0 role differs");
+        stage.set("current_cancel_policy");
         let policy_request = match &request.control {
             OrdinaryAcceptedWorkCancelControlV1::CancelWork {} =>
                 ordinary_cancel_policy_for_current_actor(context, &source.facts.current, acceptance, request)?,
@@ -1715,16 +1841,21 @@ pub(crate) fn with_ordinary_retained_cancel_admission_v1(
             crate::execution::orchestrator_world_dispatch::enforce_world_dispatch_read_or_effect_policy(&policy_request, &policy)
         };
         verify()?;
-        let original_root = source.snapshot().hsa_state_root_bytes();
-        super::host_session_authority::store::with_existing_retained_worker_admission_read(selection.held_authority(), |root, bytes, keys| -> Result<bool> {
-            anyhow::ensure!(root.to_canonical_bytes()? == original_root && bytes == Some(source.admission_registry_bytes())
-                && keys.into_iter().collect::<BTreeMap<_, _>>() == source.admission_key_files().into_iter().collect::<BTreeMap<_, _>>(),
-                "ordinary cancellation locked original sources changed");
+        stage.set("locked_original_control_sources");
+        source.with_locked_original_admission(selection.held_authority(), || {
             verify()?;
+            stage.set("native_cancel");
             let result = if checked.terminal.is_some() { Ok(false) } else { cancel() };
+            stage.set("final_control_sources");
             verify()?;
             result
-        }).map_err(|error| anyhow::anyhow!("ordinary cancellation original source lock refused: {error:?}"))?
+        })
+    }).inspect_err(|_| {
+        tracing::warn!(
+            acceptance_record_id = request.acceptance_record_id,
+            stage = stage.get(),
+            "Retained World cancellation refused"
+        );
     })
 }
 
@@ -1931,6 +2062,33 @@ mod tests {
             RuntimeAcceptanceEvidenceV1, WorldWorkAcceptanceRecordV1,
         },
     };
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_completed_answer_requires_the_bounded_sdk_facet() {
+        let mut envelope = serde_json::json!({
+            "event_class": "reply",
+            "completed_agent_message": {
+                "schema_version": 1,
+                "kind": "completed_agent_message",
+                "id_origin": "sdk_normalized",
+                "thread_id": "native-thread",
+                "turn_id": "turn",
+                "item_id": "item",
+                "text": "  answer\n"
+            }
+        });
+        let text = |record: &serde_json::Value| {
+            checked_completed_answer_text(record, &record["completed_agent_message"])
+                .map(str::to_owned)
+        };
+        assert_eq!(text(&envelope).as_deref(), Some("  answer\n"));
+        envelope["completed_agent_message"]["text"] = serde_json::json!("x".repeat(16_384));
+        assert!(text(&envelope).is_none());
+        envelope["completed_agent_message"]["text"] = serde_json::json!("fake");
+        envelope["event_class"] = serde_json::json!("tool_result");
+        assert!(text(&envelope).is_none());
+    }
 
     fn with_supervisor<T>(f: impl FnOnce(WorldWorkExecutionSupervisor, PathBuf) -> T) -> T {
         let safe_parent = std::env::var_os("XDG_RUNTIME_DIR")

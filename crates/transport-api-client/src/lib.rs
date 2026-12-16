@@ -332,7 +332,7 @@ impl AgentClient {
                 transport_api_types::OrdinaryRetainedParkedResponseV1::Parked {
                     request: echoed,
                 } => {
-                    anyhow::ensure!(&echoed == request, "ordinary_parked_wrong_binding");
+                    anyhow::ensure!(echoed.as_ref() == request, "ordinary_parked_wrong_binding");
                     true
                 }
                 transport_api_types::OrdinaryRetainedParkedResponseV1::Unavailable {} => false,
@@ -2666,6 +2666,63 @@ impl AgentClient {
         Err(anyhow!(
             "ordinary_initial_control_unsupported_configuration"
         ))
+    }
+
+    /// Ask the installed service to retire one exact stopped public World.
+    ///
+    /// ```no_run
+    /// # async fn stop(request: &transport_api_types::OrdinaryPublicWorldRetirementV1) -> anyhow::Result<()> {
+    /// let client = transport_api_client::AgentClient::unix_socket("/run/substrate.sock")?;
+    /// client.retire_ordinary_public_world(request).await
+    /// # }
+    /// ```
+    #[cfg(target_os = "linux")]
+    pub async fn retire_ordinary_public_world(
+        &self,
+        request: &transport_api_types::OrdinaryPublicWorldRetirementV1,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            matches!(&self.transport, Transport::UnixSocket { path } if path == Path::new("/run/substrate.sock")),
+            "public World retirement requires the installed Unix socket"
+        );
+        request.validate().map_err(anyhow::Error::msg)?;
+        let bytes = serde_json::to_vec(request)?;
+        let mut builder =
+            hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new());
+        builder
+            .pool_max_idle_per_host(0)
+            .retry_canceled_requests(false);
+        let client = builder.build(HostGatewayInstanceConnectorV3);
+        let http = Request::builder()
+            .method(Method::POST)
+            .uri("http://localhost/v1/ordinary/world/retire")
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(bytes)))?;
+        let ack = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let response = client
+                .request(http)
+                .await
+                .map_err(classify_ordinary_stop_connect_error)?;
+            anyhow::ensure!(
+                response.status().is_success(),
+                "public World retirement is unresolved"
+            );
+            let bytes = http_body_util::Limited::new(response.into_body(), 2048)
+                .collect()
+                .await
+                .map_err(|_| anyhow!("invalid public World retirement acknowledgement"))?
+                .to_bytes();
+            Ok::<_, anyhow::Error>(serde_json::from_slice::<
+                transport_api_types::OrdinaryPublicWorldRetirementV1,
+            >(&bytes)?)
+        })
+        .await
+        .context("public World retirement acknowledgement timed out")??;
+        anyhow::ensure!(
+            ack == *request,
+            "public World retirement acknowledgement differs"
+        );
+        Ok(())
     }
 
     /// Submit one admitted ordinary Stop to the installed root-owned UDS. The

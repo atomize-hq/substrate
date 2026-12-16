@@ -367,6 +367,14 @@ pub(crate) struct ResolvedCurrentAuthorityV1 {
     pub(crate) bound_state_store: super::super::state_store::BoundAgentRuntimeStateStore,
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+pub(crate) enum RegistrationReadV1 {
+    Current,
+    LaunchWithAdmission,
+    ObserveWithAdmission,
+}
+
 /// Read facts only. This value has no issuance, dispatch or publication method.
 #[cfg(target_os = "linux")]
 pub(crate) struct OrdinarySelectionReadSourceV1<'scope, 'root> {
@@ -407,6 +415,54 @@ pub(crate) struct OrdinaryRetainedLifecycleControlReadSourceV1 {
 
 #[cfg(target_os = "linux")]
 impl OrdinaryRetainedLifecycleControlReadSourceV1 {
+    pub(crate) fn existing_admission_storage(
+        &self,
+        authority: &HostSessionAuthority,
+    ) -> Result<store::RetainedWorkerAdmissionStorageV1, store::BootstrapError> {
+        store::RetainedWorkerAdmissionStorageV1::from_held_control_sources(
+            authority,
+            &self.physical,
+        )
+    }
+
+    /// Serialize a local control effect with the original physical source.
+    /// The existing-only transaction supplies the lock, not a new source of authority.
+    pub(crate) fn with_locked_original_admission<T>(
+        &self,
+        authority: &HostSessionAuthority,
+        operation: impl FnOnce() -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let storage = self.existing_admission_storage(authority)?;
+        let guard_error = store::BootstrapError::ordinary_control_source_guard;
+        let original_root = VersionedStateRoot::decode(self.snapshot().hsa_state_root_bytes())?;
+        storage.transaction_existing_control(
+            &|| {
+                self.verify_before_publication(None)
+                    .map_err(|_| guard_error())
+            },
+            |transaction| {
+                if transaction.authority_root() != &original_root
+                    || transaction.read_registry()?.as_deref()
+                        != Some(self.admission_registry_bytes())
+                    || transaction
+                        .read_keys()?
+                        .into_iter()
+                        .collect::<BTreeMap<_, _>>()
+                        != self
+                            .admission_key_files()
+                            .into_iter()
+                            .collect::<BTreeMap<_, _>>()
+                {
+                    return Err(guard_error());
+                }
+                let result = operation();
+                self.verify_before_publication(None)
+                    .map_err(|_| guard_error())?;
+                Ok(result)
+            },
+        )?
+    }
+
     pub(crate) fn snapshot(&self) -> &store::AcceptedWorkAuthorityPhysicalSnapshotV1 {
         self.physical.snapshot()
     }
@@ -1786,18 +1842,34 @@ impl HostSessionAuthority {
                 "ordinary read origin Start differs".into(),
             ));
         }
-        let attach: HostAttachContractHashInputV1 = canonical_json::from_slice(
-            &read(&original.host_attach_contract_ref, None).map_err(AuthorityFacadeError)?,
-        )
-        .map_err(|error| AuthorityFacadeError(error.to_string()))?;
+        let attach: HostAttachContractHashInputV1 =
+            if current.authority.host_attach_contract_ref.as_ref()
+                == Some(&original.host_attach_contract_ref)
+            {
+                HostAttachContractHashInputV1 {
+                    schema_version: 1,
+                    contract: current.host_attach_contract.clone(),
+                }
+            } else {
+                canonical_json::from_slice(
+                    &read(&original.host_attach_contract_ref, None)
+                        .map_err(AuthorityFacadeError)?,
+                )
+                .map_err(|error| AuthorityFacadeError(error.to_string()))?
+            };
         let descriptor: AgentDescriptorHashInputV1 = canonical_json::from_slice(
             &read(&original.descriptor_ref, None).map_err(AuthorityFacadeError)?,
         )
         .map_err(|error| AuthorityFacadeError(error.to_string()))?;
-        let policy: PolicyObjectHashInputV1 = canonical_json::from_slice(
-            &read(&attach.contract.policy_ref, None).map_err(AuthorityFacadeError)?,
-        )
-        .map_err(|error| AuthorityFacadeError(error.to_string()))?;
+        let policy: PolicyObjectHashInputV1 =
+            if current.authority.current_policy_ref.as_ref() == Some(&attach.contract.policy_ref) {
+                current.current_policy.clone()
+            } else {
+                canonical_json::from_slice(
+                    &read(&attach.contract.policy_ref, None).map_err(AuthorityFacadeError)?,
+                )
+                .map_err(|error| AuthorityFacadeError(error.to_string()))?
+            };
         attach
             .validate()
             .map_err(|error| AuthorityFacadeError(error.to_string()))?;
@@ -1901,7 +1973,15 @@ impl HostSessionAuthority {
                 "retained lifecycle target must be exact".into(),
             ));
         }
-        let (physical, result) =
+        use super::super::dispatch_policy_commitment::ReadOnlyAuthoritySnapshotErrorV1 as SnapshotError;
+        const ADMISSION: &str = "authority-v1/retained-worker-admission-v1";
+        let mutable_component = |name: &str| match name {
+            "retained-worker-admission-v1" => Some("admission_directory"),
+            "registry-v1.json" => Some("admission_registry"),
+            "tmp" => Some("admission_temporary_directory"),
+            _ => None,
+        };
+        let capture = || {
             store::hold_existing_retained_admission_control_sources_with(self, |snapshot| {
                 let read = self.resolve_ordinary_selection_read_source(snapshot, session)?;
                 let journals = match snapshot.captured_root() {
@@ -1930,11 +2010,42 @@ impl HostSessionAuthority {
                     .transpose()?;
                 Ok((read.owned_facts(), graph))
             })
-            .map_err(|error| {
-                AuthorityFacadeError(format!(
-                    "retained lifecycle source custody refused: {error:?}"
-                ))
-            })?;
+        };
+        let (physical, result) = capture().map_err(|error| {
+            let (class, source) = match &error {
+                SnapshotError::Io { operation } => ("read", *operation),
+                SnapshotError::PartialNamespace {
+                    namespace,
+                    component,
+                } => (*namespace, *component),
+                SnapshotError::NamespaceChanged { namespace } => ("namespace_changed", *namespace),
+                SnapshotError::SnapshotEntryChanged {
+                    namespace: ADMISSION,
+                    name,
+                } => (
+                    "entry_changed",
+                    mutable_component(name).unwrap_or(ADMISSION),
+                ),
+                SnapshotError::SnapshotEntryChanged { namespace, .. } => {
+                    ("entry_changed", *namespace)
+                }
+                SnapshotError::UnsafeNamespaceEntry { namespace, .. }
+                | SnapshotError::UnsafeFileMetadata { namespace, .. }
+                | SnapshotError::UnsafeTemporaryMaterial { namespace, .. } => {
+                    ("unsafe_entry", *namespace)
+                }
+                SnapshotError::AuthorityRootReplaced => ("root_replaced", "authority"),
+                SnapshotError::AuthorityRootChangedWhileLocked => ("root_changed", "authority"),
+                SnapshotError::AuthorityTemporaryMaterialPresent { .. } => {
+                    ("temporary_material_present", "authority")
+                }
+                _ => ("authority_preflight", "authority"),
+            };
+            tracing::warn!(class, source, "Retained lifecycle physical capture refused");
+            AuthorityFacadeError(format!(
+                "retained lifecycle source custody refused: {error:?}"
+            ))
+        })?;
         let (facts, target_graph) = result?;
         let source = OrdinaryRetainedLifecycleControlReadSourceV1 {
             physical,
@@ -1968,55 +2079,184 @@ impl HostSessionAuthority {
         .map_err(|error| AuthorityFacadeError(error.to_string()))
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn retained_preflight_count_for_test() -> usize {
+        store::semantic_preflight_count_for_test()
+    }
+
     pub(crate) fn resolve_current_exact(
         &self,
         orchestration_session_id: &str,
         expected: Option<&AuthorityObservationV1>,
     ) -> Result<ResolvedCurrentAuthorityV1, AuthorityFacadeError> {
+        #[cfg(target_os = "linux")]
+        {
+            self.with_current_exact_and_preserved_start(
+                orchestration_session_id,
+                expected,
+                |current, _, _| current,
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            if orchestration_session_id.is_empty() {
+                return Err(AuthorityFacadeError(
+                    "orchestration session ID must be exact and non-empty".into(),
+                ));
+            }
+            self.resolve_current_exact_unbatched(orchestration_session_id, expected)
+        }
+    }
+
+    /// Resolve current authority and read preserved Start objects from the same
+    /// guarded root. The reader borrows that snapshot and must not reenter it.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_current_exact_and_preserved_start<T>(
+        &self,
+        orchestration_session_id: &str,
+        expected: Option<&AuthorityObservationV1>,
+        operation: impl FnOnce(
+            ResolvedCurrentAuthorityV1,
+            &StateRootV2,
+            &dyn Fn(&AuthorityObjectRefV1) -> anyhow::Result<Vec<u8>>,
+        ) -> T,
+    ) -> Result<T, AuthorityFacadeError> {
+        self.with_guarded_current_sources(
+            orchestration_session_id,
+            expected,
+            |current, root, read, _| operation(current, root, read),
+        )
+    }
+
+    /// The closing store-file check is for callers that keep the verified
+    /// authority across additional local reads inside this transaction.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_guarded_current_sources<T>(
+        &self,
+        orchestration_session_id: &str,
+        expected: Option<&AuthorityObservationV1>,
+        operation: impl FnOnce(
+            ResolvedCurrentAuthorityV1,
+            &StateRootV2,
+            &dyn Fn(&AuthorityObjectRefV1) -> anyhow::Result<Vec<u8>>,
+            &dyn Fn() -> anyhow::Result<()>,
+        ) -> T,
+    ) -> Result<T, AuthorityFacadeError> {
+        self.with_current_root_sources(
+            orchestration_session_id,
+            expected,
+            |current, preserved, read, verify, _| operation(current, preserved, read, verify),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_current_root_sources<T>(
+        &self,
+        orchestration_session_id: &str,
+        expected: Option<&AuthorityObservationV1>,
+        operation: impl FnOnce(
+            ResolvedCurrentAuthorityV1,
+            &StateRootV2,
+            &dyn Fn(&AuthorityObjectRefV1) -> anyhow::Result<Vec<u8>>,
+            &dyn Fn() -> anyhow::Result<()>,
+            &dyn Fn() -> Result<
+                Option<BTreeMap<u64, ResolvedSessionAuthorityV1>>,
+                AuthorityFacadeError,
+            >,
+        ) -> T,
+    ) -> Result<T, AuthorityFacadeError> {
+        self.with_current_registration_sources(
+            orchestration_session_id,
+            expected,
+            RegistrationReadV1::Current,
+            |current, root, read, verify, history, _, _, _| {
+                operation(current, root, read, verify, history)
+            },
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_current_registration_sources<T>(
+        &self,
+        orchestration_session_id: &str,
+        expected: Option<&AuthorityObservationV1>,
+        mode: RegistrationReadV1,
+        operation: impl FnOnce(
+            ResolvedCurrentAuthorityV1,
+            &StateRootV2,
+            &dyn Fn(&AuthorityObjectRefV1) -> anyhow::Result<Vec<u8>>,
+            &dyn Fn() -> anyhow::Result<()>,
+            &dyn Fn() -> Result<
+                Option<BTreeMap<u64, ResolvedSessionAuthorityV1>>,
+                AuthorityFacadeError,
+            >,
+            &VersionedStateRoot,
+            Option<&[u8]>,
+            Vec<(String, Vec<u8>)>,
+        ) -> T,
+    ) -> Result<T, AuthorityFacadeError> {
         if orchestration_session_id.is_empty() {
             return Err(AuthorityFacadeError(
                 "orchestration session ID must be exact and non-empty".into(),
             ));
         }
-        #[cfg(target_os = "linux")]
-        {
-            store::with_existing_reconciling_current_snapshot_opened(&self.root, |snapshot| {
-                let captured = snapshot.captured_root();
-                let read =
-                    |reference: &AuthorityObjectRefV1,
-                     context: Option<&ObjectVerificationContextV1>| {
-                        snapshot
-                            .read_typed_object(
-                                captured.authority_store_id(),
-                                captured.root_revision(),
-                                reference,
-                                context,
-                            )
-                            .map_err(|error| format!("{error:?}"))
-                    };
-                // Keep semantic refusal inside the callback so captured-source
-                // verification still runs and integrity failure takes precedence.
-                Ok(match captured {
-                    VersionedStateRoot::V1(_) => Err(AuthorityFacadeError(
+        let inspect = |snapshot: &store::ReadOnlyVersionedAuthorityTransactionV1<'_>| {
+            let captured = snapshot.captured_root();
+            let preserved = match captured {
+                VersionedStateRoot::V1(_) => {
+                    return Ok(Err(AuthorityFacadeError(
                         "current authority requires strict StateRootV2 or StateRootV3".into(),
-                    )),
-                    VersionedStateRoot::V2(root) => self
-                        .resolve_current_exact_from_preserved_start_root_with_reader(
-                            root,
-                            orchestration_session_id,
-                            expected,
-                            &read,
-                        ),
-                    VersionedStateRoot::V3(root) => {
-                        let preserved = root.preserved_v2_view();
-                        self.resolve_current_exact_from_preserved_start_root_with_reader(
-                            &preserved,
-                            orchestration_session_id,
-                            expected,
-                            &read,
-                        )
-                        .or_else(|_| {
-                            self.resolve_current_exact_from_v3_root_with_reader_v1(
+                    )));
+                }
+                VersionedStateRoot::V2(root) => std::borrow::Cow::Borrowed(root),
+                VersionedStateRoot::V3(root) => std::borrow::Cow::Owned(root.preserved_v2_view()),
+            };
+            let read = |reference: &AuthorityObjectRefV1,
+                        context: Option<&ObjectVerificationContextV1>| {
+                snapshot
+                    .read_typed_object(
+                        captured.authority_store_id(),
+                        captured.root_revision(),
+                        reference,
+                        context,
+                    )
+                    .map_err(|error| format!("{error:?}"))
+            };
+            // A signed, locked V3 selection already binds every transition
+            // and its producer. Resolve the highest exact current commitment
+            // and capture the live caller inputs directly. The legacy Start
+            // reconstruction below remains available to unrestricted callers.
+            let current = match captured {
+                VersionedStateRoot::V3(root)
+                    if !root.current_v31.seal.is_empty()
+                        && self.root.directory().current_owner.as_deref()
+                            == Some(orchestration_session_id) =>
+                {
+                    self.resolve_current_exact_from_v3_root_with_reader_v1(
+                        root,
+                        orchestration_session_id,
+                        expected,
+                        |authority| {
+                            exact_current_authority_proof_v3_with_reader(
+                                root,
+                                orchestration_session_id,
+                                authority.authority_revision,
+                                |reference| read(reference, None),
+                            )
+                        },
+                        &read,
+                    )
+                }
+                _ => self
+                    .resolve_current_exact_from_preserved_start_root_with_reader(
+                        &preserved,
+                        orchestration_session_id,
+                        expected,
+                        &read,
+                    )
+                    .or_else(|error| match captured {
+                        VersionedStateRoot::V3(root) => self
+                            .resolve_current_exact_from_v3_root_with_reader_v1(
                                 root,
                                 orchestration_session_id,
                                 expected,
@@ -2029,22 +2269,87 @@ impl HostSessionAuthority {
                                     )
                                 },
                                 &read,
-                            )
-                        })
-                    }
+                            ),
+                        _ => Err(error),
+                    }),
+            };
+            let read_original = |reference: &AuthorityObjectRefV1| {
+                read(reference, None).map_err(anyhow::Error::msg)
+            };
+            // The scope always finalizes its sources, including on a
+            // semantic refusal from either the resolver or the callback.
+            let verify_files = || {
+                snapshot
+                    .verify_selection_store_files()
+                    .map_err(anyhow::Error::from)
+            };
+            let selected_history = || match captured {
+                VersionedStateRoot::V3(root) => exact_v3_authority_history_with_reader(
+                    root,
+                    orchestration_session_id,
+                    |reference| read(reference, None),
+                )
+                .map(Some),
+                VersionedStateRoot::V2(_) => Ok(None),
+                VersionedStateRoot::V1(_) => Err(AuthorityFacadeError("expected V2 or V3".into())),
+            };
+            let consume = |root: &VersionedStateRoot, bytes: Option<&[u8]>, keys| {
+                current.map(|current| {
+                    operation(
+                        current,
+                        &preserved,
+                        &read_original,
+                        &verify_files,
+                        &selected_history,
+                        root,
+                        bytes,
+                        keys,
+                    )
                 })
-            })
-            .map_err(|error| match error {
-                store::CurrentAuthoritySnapshotErrorV1::Semantic(error) => store_error(error),
-                store::CurrentAuthoritySnapshotErrorV1::Custody(error) => AuthorityFacadeError(
-                    format!("reconciling current-authority custody refused: {error:?}"),
-                ),
-            })?
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            self.resolve_current_exact_unbatched(orchestration_session_id, expected)
-        }
+            };
+            if !matches!(mode, RegistrationReadV1::Current) {
+                // Admission, selected history and typed registration share
+                // the original lock. Both physical finalizers run on refusal.
+                snapshot.with_admission(consume)
+            } else {
+                Ok(consume(captured, None, Vec::new()))
+            }
+        };
+        let result = match mode {
+            RegistrationReadV1::ObserveWithAdmission => {
+                // A dispatch observation must never clean pending writer state.
+                // Both the admission and HSA guards finalize on semantic refusal.
+                store::with_existing_ordinary_selection_snapshot_opened(&self.root, |snapshot| {
+                    if let Err(error) = snapshot.verify_dispatch_root() {
+                        return Ok(Err(store_error(error)));
+                    }
+                    inspect(snapshot)
+                })
+                .map_err(store::CurrentAuthoritySnapshotErrorV1::Custody)
+            }
+            RegistrationReadV1::Current | RegistrationReadV1::LaunchWithAdmission => {
+                store::with_existing_reconciling_current_snapshot_opened(&self.root, inspect)
+            }
+        };
+        result.map_err(|error| match error {
+            store::CurrentAuthoritySnapshotErrorV1::Semantic(error) => {
+                tracing::debug!(stage = "current_authority_preflight", reason = %error,
+                    "Guarded current authority refused");
+                store_error(error)
+            }
+            store::CurrentAuthoritySnapshotErrorV1::Custody(error) => AuthorityFacadeError(
+                match mode {
+                    RegistrationReadV1::ObserveWithAdmission => {
+                        format!("dispatch observation custody refused: {error:?}")
+                    }
+                    _ => format!("reconciling current-authority custody refused: {error:?}"),
+                },
+            ),
+        })?
+        .inspect_err(|error| {
+            let reason = substrate_common::redact_sensitive(&error.to_string());
+            tracing::debug!(stage = "exact_current_record", %reason, "Guarded current authority refused");
+        })
     }
 
     // Preserve the existing platform implementation and a direct behavioral
@@ -2957,6 +3262,22 @@ pub(super) fn exact_v3_authority_history_from_root(
     root: &StateRootV3,
     orchestration_session_id: &str,
 ) -> Result<BTreeMap<u64, ResolvedSessionAuthorityV1>, AuthorityFacadeError> {
+    #[cfg(target_os = "linux")]
+    return store::with_matching_history_root(trusted_root, root, |snapshot| {
+        exact_v3_authority_history_with_reader(root, orchestration_session_id, |reference| {
+            snapshot
+                .read_typed_object(
+                    &root.authority_store_id,
+                    root.root_revision,
+                    reference,
+                    None,
+                )
+                .map_err(|error| format!("{error:?}"))
+        })
+    })
+    .map_err(|error| AuthorityFacadeError(format!("selected history custody: {error:?}")))?;
+
+    #[cfg(not(target_os = "linux"))]
     exact_v3_authority_history_with_reader(root, orchestration_session_id, |reference| {
         store::read_typed_object_v2_or_v3_opened(trusted_root, root.root_revision, reference, None)
             .map_err(|error| error.to_string())
@@ -3042,6 +3363,100 @@ where
     root.validate_with_exact_authority_history(&histories)
         .map_err(|error| AuthorityFacadeError(error.to_string()))
 }
+fn offer_retained_edges(
+    root: &StateRootV3,
+    orchestration_session_id: &str,
+    latest: &ResolvedSessionAuthorityV1,
+    next_revision: u64,
+    consumed: &BTreeSet<String>,
+    candidate: &mut Option<(String, ResolvedSessionAuthorityV1)>,
+) -> Result<(), AuthorityFacadeError> {
+    for registration in root.retained_worker_registration_journal.values() {
+        let key = format!("retained:{}", registration.registration_id);
+        if consumed.contains(&key)
+            || registration.orchestration_session_id != orchestration_session_id
+            || registration.authority_revision_before != latest.authority.authority_revision
+            || registration.authority_record_commitment_before != latest.authority_record_commitment
+        {
+            continue;
+        }
+        let request = root
+            .retained_worker_registration_request_index
+            .get(&registration.issuer_request_id)
+            .ok_or_else(|| {
+                AuthorityFacadeError("retained authority edge has no exact request".into())
+            })?;
+        let RetainedWorkerAuthorityRegistrationRequestStateV1::Applied {
+            authority_revision_after,
+            authority_record_commitment_after,
+        } = &request.state
+        else {
+            return Err(AuthorityFacadeError(
+                "retained authority journal request is not applied".into(),
+            ));
+        };
+        if request.registration_id != registration.registration_id
+            || request.orchestration_session_id != registration.orchestration_session_id
+            || request.authority_revision_before != registration.authority_revision_before
+            || request.authority_record_commitment_before
+                != registration.authority_record_commitment_before
+            || *authority_revision_after != registration.authority_revision_after
+            || *authority_record_commitment_after != registration.authority_record_commitment_after
+            || request.retained_participant_id != registration.retained_participant_id
+            || request.retained_worker_ref_id != registration.retained_worker_ref.ref_id
+            || request.retained_worker_commitment != registration.retained_worker_ref.commitment
+            || request.current_policy_ref != registration.current_policy_ref
+            || request.world_binding != registration.world_binding
+            || request.registered_at != registration.registered_at
+            || registration.authority_revision_after != next_revision
+            || latest.authority.current_policy_ref.as_ref()
+                != Some(&registration.current_policy_ref)
+            || latest.authority.world_binding.as_ref() != Some(&registration.world_binding)
+            || latest
+                .authority
+                .authoritative_participant_lineage
+                .contains(&registration.retained_participant_id)
+            || latest
+                .authority
+                .retained_worker_refs
+                .contains(&registration.retained_worker_ref)
+            || registration.registered_at.as_str() < latest.authority.updated_at.as_str()
+        {
+            return Err(AuthorityFacadeError(
+                "retained authority edge is stale, substituted, or inconsistent".into(),
+            ));
+        }
+        let mut next = latest.authority.clone();
+        next.authority_revision = registration.authority_revision_after;
+        next.authoritative_participant_lineage
+            .push(registration.retained_participant_id.clone());
+        next.retained_worker_refs
+            .push(registration.retained_worker_ref.clone());
+        next.updated_at = registration.registered_at.clone();
+        let state = resolved_session_authority(
+            root.root_revision,
+            &root.authority_store_id,
+            &root.bootstrap_home,
+            next,
+        )?;
+        if state.authoritative_lineage_commitment
+            != registration.authoritative_lineage_commitment_after
+        {
+            return Err(AuthorityFacadeError(
+                "retained authority lineage commitment is inconsistent".into(),
+            ));
+        }
+        offer_exact_authority_edge(
+            candidate,
+            key,
+            state,
+            Some(&registration.authority_record_commitment_after),
+        )?;
+    }
+
+    Ok(())
+}
+
 pub(super) fn exact_v3_authority_history_with_reader<F>(
     root: &StateRootV3,
     orchestration_session_id: &str,
@@ -3058,6 +3473,68 @@ where
         ));
     };
     let current = current.as_ref();
+    if let Some(deps) = root.current_v31.claims.get(orchestration_session_id) {
+        // The transition writer owns the sealed cut. A scoped R0 publication
+        // can extend it only with exact registration edges under this lock.
+        let invalid = || AuthorityFacadeError("claim dependency identity changed".into());
+        let mut history = BTreeMap::new();
+        for state in &deps.endpoints {
+            if state.orchestration_session_id != orchestration_session_id
+                || history
+                    .insert(
+                        state.authority_revision,
+                        resolved_session_authority(
+                            root.root_revision,
+                            &root.authority_store_id,
+                            &root.bootstrap_home,
+                            state.clone(),
+                        )?,
+                    )
+                    .is_some()
+            {
+                return Err(invalid());
+            }
+        }
+        let post = deps
+            .producer
+            .post_turn_application
+            .as_ref()
+            .ok_or_else(invalid)?;
+        let result = history
+            .get(&post.authority_revision_after)
+            .ok_or_else(invalid)?;
+        if result.authority_record_commitment != post.authority_record_commitment
+            || result.authority.internal_resume_handle_refs.last() != Some(&deps.produced)
+            || deps.consumed == deps.produced
+            || !history.contains_key(&1)
+        {
+            return Err(invalid());
+        }
+        let mut consumed = BTreeSet::new();
+        loop {
+            let (&revision, latest) = history.last_key_value().ok_or_else(invalid)?;
+            if revision == current.authority_revision {
+                if &latest.authority != current {
+                    return Err(invalid());
+                }
+                return Ok(history);
+            }
+            let next = revision.checked_add(1).ok_or_else(invalid)?;
+            let mut candidate = None;
+            offer_retained_edges(
+                root,
+                orchestration_session_id,
+                latest,
+                next,
+                &consumed,
+                &mut candidate,
+            )?;
+            let (key, state) = candidate.ok_or_else(invalid)?;
+            if !consumed.insert(key) || history.insert(next, state).is_some() {
+                return Err(invalid());
+            }
+        }
+    }
     let fork_allocations = root
         .fork_successor_allocation_map
         .values()
@@ -3458,90 +3935,14 @@ where
             offer_exact_authority_edge(&mut candidate, key, state, None)?;
         }
 
-        for registration in root.retained_worker_registration_journal.values() {
-            let key = format!("retained:{}", registration.registration_id);
-            if consumed.contains(&key)
-                || registration.orchestration_session_id != orchestration_session_id
-                || registration.authority_revision_before != latest.authority.authority_revision
-                || registration.authority_record_commitment_before
-                    != latest.authority_record_commitment
-            {
-                continue;
-            }
-            let request = root
-                .retained_worker_registration_request_index
-                .get(&registration.issuer_request_id)
-                .ok_or_else(|| {
-                    AuthorityFacadeError("retained authority edge has no exact request".into())
-                })?;
-            let RetainedWorkerAuthorityRegistrationRequestStateV1::Applied {
-                authority_revision_after,
-                authority_record_commitment_after,
-            } = &request.state
-            else {
-                return Err(AuthorityFacadeError(
-                    "retained authority journal request is not applied".into(),
-                ));
-            };
-            if request.registration_id != registration.registration_id
-                || request.orchestration_session_id != registration.orchestration_session_id
-                || request.authority_revision_before != registration.authority_revision_before
-                || request.authority_record_commitment_before
-                    != registration.authority_record_commitment_before
-                || *authority_revision_after != registration.authority_revision_after
-                || *authority_record_commitment_after
-                    != registration.authority_record_commitment_after
-                || request.retained_participant_id != registration.retained_participant_id
-                || request.retained_worker_ref_id != registration.retained_worker_ref.ref_id
-                || request.retained_worker_commitment != registration.retained_worker_ref.commitment
-                || request.current_policy_ref != registration.current_policy_ref
-                || request.world_binding != registration.world_binding
-                || request.registered_at != registration.registered_at
-                || registration.authority_revision_after != next_revision
-                || latest.authority.current_policy_ref.as_ref()
-                    != Some(&registration.current_policy_ref)
-                || latest.authority.world_binding.as_ref() != Some(&registration.world_binding)
-                || latest
-                    .authority
-                    .authoritative_participant_lineage
-                    .contains(&registration.retained_participant_id)
-                || latest
-                    .authority
-                    .retained_worker_refs
-                    .contains(&registration.retained_worker_ref)
-                || registration.registered_at.as_str() < latest.authority.updated_at.as_str()
-            {
-                return Err(AuthorityFacadeError(
-                    "retained authority edge is stale, substituted, or inconsistent".into(),
-                ));
-            }
-            let mut next = latest.authority.clone();
-            next.authority_revision = registration.authority_revision_after;
-            next.authoritative_participant_lineage
-                .push(registration.retained_participant_id.clone());
-            next.retained_worker_refs
-                .push(registration.retained_worker_ref.clone());
-            next.updated_at = registration.registered_at.clone();
-            let state = resolved_session_authority(
-                root.root_revision,
-                &root.authority_store_id,
-                &root.bootstrap_home,
-                next,
-            )?;
-            if state.authoritative_lineage_commitment
-                != registration.authoritative_lineage_commitment_after
-            {
-                return Err(AuthorityFacadeError(
-                    "retained authority lineage commitment is inconsistent".into(),
-                ));
-            }
-            offer_exact_authority_edge(
-                &mut candidate,
-                key,
-                state,
-                Some(&registration.authority_record_commitment_after),
-            )?;
-        }
+        offer_retained_edges(
+            root,
+            orchestration_session_id,
+            &latest,
+            next_revision,
+            &consumed,
+            &mut candidate,
+        )?;
 
         for successor in root.successor_transition_intent_map.values() {
             if successor.orchestration_session_id != orchestration_session_id {
@@ -4014,9 +4415,13 @@ where
     F: FnMut(&AuthorityObjectRefV1) -> Result<Vec<u8>, String>,
 {
     if root
-        .repl_world_replacements
-        .values()
-        .any(|record| record.session_id() == orchestration_session_id && record.is_committed())
+        .current_v31
+        .claims
+        .contains_key(orchestration_session_id)
+        || root
+            .repl_world_replacements
+            .values()
+            .any(|record| record.session_id() == orchestration_session_id && record.is_committed())
     {
         let history = exact_v3_authority_history_with_reader(
             root,
@@ -4029,7 +4434,7 @@ where
             .map(|(_, latest)| latest.authority_record_commitment.clone())
             .ok_or_else(|| {
                 AuthorityFacadeError(
-                    "current authority revision differs from the exact REPL World history".into(),
+                    "current authority revision differs from its exact transition history".into(),
                 )
             });
     }
@@ -6200,15 +6605,161 @@ mod e3_e_authenticated_read_tests {
         }
 
         #[test]
+        fn test_preserved_start_material_reads_one_guarded_root_after_publication() {
+            use super::super::{canonical_json, HostAttachContractHashInputV1};
+
+            let (_parent, authority) = started_authority();
+            let stale_root = authority.read_a12a_root().unwrap();
+            let original = &stale_root.transition_intent_map["e2-start-intent"];
+            publish_continuation(&authority, original);
+
+            assert!(authority
+                .read_authority_object_v2_at(stale_root.root_revision, &original.descriptor_ref)
+                .is_err());
+
+            let count = store::semantic_preflight_count_for_test();
+            let actual = authority
+                .with_current_exact_and_preserved_start(
+                    "e2-session",
+                    None,
+                    |current, root, read| -> anyhow::Result<_> {
+                        assert_eq!(current.observation.root_revision, root.root_revision);
+                        assert!(root.root_revision > stale_root.root_revision);
+                        let start = &root.transition_intent_map["e2-start-intent"];
+                        let attach = read(&start.host_attach_contract_ref)?;
+                        let contract: HostAttachContractHashInputV1 =
+                            canonical_json::from_slice(&attach)?;
+                        Ok((
+                            attach,
+                            read(&start.descriptor_ref)?,
+                            read(&contract.contract.policy_ref)?,
+                        ))
+                    },
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(store::semantic_preflight_count_for_test() - count, 1);
+
+            let current = authority.read_preserved_start_root_v2().unwrap();
+            let read = |reference| {
+                authority
+                    .read_authority_object_v2_at(current.root_revision, reference)
+                    .unwrap()
+            };
+            let attach = read(&original.host_attach_contract_ref);
+            let contract: HostAttachContractHashInputV1 =
+                canonical_json::from_slice(&attach).unwrap();
+            assert_eq!(
+                actual,
+                (
+                    attach,
+                    read(&original.descriptor_ref),
+                    read(&contract.contract.policy_ref),
+                )
+            );
+        }
+
+        #[test]
+        fn test_selection_closing_check_holds_writer_lock_through_one_preflight() {
+            use std::os::fd::AsRawFd;
+            let (_parent, authority) = started_authority();
+            let contender =
+                fs::File::open(home(&authority).join("authority-v1/lock/root.lock")).unwrap();
+            let try_write_lock = || {
+                // SAFETY: the separate, live file descriptor is owned by this test.
+                unsafe { libc::flock(contender.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }
+            };
+            let count = store::semantic_preflight_count_for_test();
+            authority
+                .with_guarded_current_sources("e2-session", None, |_, _, _, verify_files| {
+                    assert_eq!(try_write_lock(), -1);
+                    assert_eq!(
+                        std::io::Error::last_os_error().kind(),
+                        std::io::ErrorKind::WouldBlock
+                    );
+                    verify_files()
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(store::semantic_preflight_count_for_test() - count, 1);
+            assert_eq!(try_write_lock(), 0);
+        }
+
+        #[test]
+        fn test_selection_closing_check_refuses_concurrent_root_change_or_substitution() {
+            use crate::execution::agent_runtime::host_session_authority::canonical_json;
+            use std::os::unix::fs::MetadataExt;
+            for replace in [false, true] {
+                let (parent, authority) = started_authority();
+                let path = home(&authority).join("authority-v1/state-root-v1.json");
+                let mut injected = false;
+                let result = authority.with_guarded_current_sources(
+                    "e2-session",
+                    None,
+                    |_, _, _, verify_files| {
+                        let bytes = fs::read(&path).unwrap();
+                        if replace {
+                            let original = fs::metadata(&path).unwrap();
+                            fs::rename(&path, parent.path().join("held-root")).unwrap();
+                            fs::write(&path, bytes).unwrap();
+                            fs::set_permissions(&path, original.permissions()).unwrap();
+                            assert_ne!(fs::metadata(&path).unwrap().ino(), original.ino());
+                        } else {
+                            let mut root: serde_json::Value =
+                                serde_json::from_slice(&bytes).unwrap();
+                            root["root_revision"] =
+                                serde_json::json!(root["root_revision"].as_u64().unwrap() + 1);
+                            fs::write(&path, canonical_json::to_vec(&root).unwrap()).unwrap();
+                        }
+                        injected = true;
+                        verify_files()
+                    },
+                );
+                assert!(injected);
+                assert!(result.unwrap_err().to_string().contains("custody"));
+            }
+        }
+
+        #[test]
+        fn test_selection_closing_check_detects_new_store_files_and_legacy_state() {
+            for legacy in [false, true] {
+                let (_parent, authority) = started_authority();
+                let mut injected = false;
+                let result = authority.with_guarded_current_sources(
+                    "e2-session",
+                    None,
+                    |_, _, _, verify_files| {
+                        let path = if legacy {
+                            let directory = home(&authority).join("run/agent-hub/sessions");
+                            fs::create_dir_all(&directory).unwrap();
+                            directory.join("unexpected-session")
+                        } else {
+                            home(&authority).join("authority-v1/keys/unregistered-name")
+                        };
+                        fs::write(path, b"injected").unwrap();
+                        injected = true;
+                        let closing = verify_files();
+                        assert!(closing.is_err(), "closing store check accepted a new file");
+                        closing
+                    },
+                );
+                assert!(injected);
+                assert!(!matches!(result, Ok(Ok(()))));
+            }
+        }
+
+        #[test]
         fn test_current_exact_reconciling_read_finalizes_equal_byte_root_swap() {
             use std::{cell::Cell, os::unix::fs::MetadataExt as _, path::Path, rc::Rc};
-            for semantic_refusal in [false, true] {
+            for (stale_observation, refuse_start_material) in
+                [(false, false), (true, false), (false, true)]
+            {
                 let (parent, authority) = started_authority();
                 let mut expected = authority
                     .resolve_current_exact("e2-session", None)
                     .unwrap()
                     .observation;
-                if semantic_refusal {
+                if stale_observation {
                     expected.root_revision += 1;
                 }
                 let path = Path::new(&authority.trusted_root().identity().physical_path)
@@ -6225,13 +6776,27 @@ mod e3_e_authenticated_read_tests {
                     assert_ne!(fs::metadata(&path).unwrap().ino(), metadata.ino());
                     observed.set(true);
                 });
-                let result = authority.resolve_current_exact("e2-session", Some(&expected));
+                let failure = if refuse_start_material {
+                    authority
+                        .with_current_exact_and_preserved_start(
+                            "e2-session",
+                            Some(&expected),
+                            |_, _, _| -> anyhow::Result<()> {
+                                anyhow::bail!("injected Start-material refusal")
+                            },
+                        )
+                        .unwrap_err()
+                } else {
+                    authority
+                        .resolve_current_exact("e2-session", Some(&expected))
+                        .unwrap_err()
+                };
                 assert!(
                     changed.get(),
                     "exact current resolver did not finalize its captured sources"
                 );
                 assert!(
-                    result.unwrap_err().to_string().contains("custody"),
+                    failure.to_string().contains("custody"),
                     "physical source replacement must override success and semantic refusal"
                 );
             }
@@ -7104,12 +7669,17 @@ where
             ));
         }
     }
-    for registration in root
-        .retained_worker_registration_journal
-        .values()
-        .filter(|registration| registration.orchestration_session_id == session)
-    {
-        read(&registration.retained_worker_ref, None).map_err(AuthorityFacadeError)?;
+    // Only the complete audit owns every participant file. In a signed
+    // current view the lifecycle/inspection reader separately captures the
+    // exact target graph and keeps those guards through publication.
+    if root.current_v31.seal.is_empty() {
+        for registration in root
+            .retained_worker_registration_journal
+            .values()
+            .filter(|registration| registration.orchestration_session_id == session)
+        {
+            read(&registration.retained_worker_ref, None).map_err(AuthorityFacadeError)?;
+        }
     }
     visiting.remove(session);
     Ok(history)

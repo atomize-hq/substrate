@@ -1580,6 +1580,8 @@ pub(crate) struct RetainedInitialControlInspectSnapshotV1 {
     pub stop_request_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retirement_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closed_before_receiver: bool,
 }
 
 /// Bootstrap and admitted control/closeout DATA, never execution authority.
@@ -1645,9 +1647,20 @@ pub(crate) enum RetainedBootstrapKindV1 {
     Fork,
 }
 
+/// An answer projected from an exact, successfully completed World receipt.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CompletedWorldWorkResultV1 {
+    pub acceptance_record_id: String,
+    pub answer_event: substrate_common::agent_events::RuntimeEventIdentityV1,
+    pub text: String,
+}
+
 #[allow(dead_code)]
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct InspectWorldWorkerOutcomeV1 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<CompletedWorldWorkResultV1>,
     pub request_id: String,
     pub orchestration_session_id: String,
     pub action: WorldDispatchActionV1,
@@ -1838,7 +1851,7 @@ pub(crate) enum WorldDispatchOutcomeV1 {
     SpawnWorldWorkerPendingAdmission(SpawnWorldWorkerPendingAdmissionOutcomeV1),
     ForkWorldWorker(ForkWorldWorkerOutcomeV1),
     ContinueWorldWorker(ContinueWorldWorkerOutcomeV1),
-    InspectWorldWorker(InspectWorldWorkerOutcomeV1),
+    InspectWorldWorker(Box<InspectWorldWorkerOutcomeV1>),
     CancelWorldWork(CancelWorldWorkOutcomeV1),
     StopWorldWorker(StopWorldWorkerOutcomeV1),
 }
@@ -5202,35 +5215,37 @@ mod tests {
 
     #[test]
     fn world_dispatch_contract_round_trips_typed_inspect_outcome_shape() {
-        let outcome = WorldDispatchOutcomeV1::InspectWorldWorker(InspectWorldWorkerOutcomeV1 {
-            bootstrap_snapshot: None,
-            stop_snapshot: None,
-            request_id: "req-35".to_string(),
-            orchestration_session_id: "sess-35".to_string(),
-            action: WorldDispatchActionV1::InspectWorldWorker,
-            mode: WorldDispatchModeV1::Retained,
-            orchestrator_participant_id: "orch-35".to_string(),
-            target_participant_id: "ash-worker-35".to_string(),
-            target_backend_id: "cli:codex_world".to_string(),
-            world_id: "world-35".to_string(),
-            world_generation: 5,
-            exact_target: None,
-            snapshot: Some(RetainedWorkerInspectSnapshotV1 {
-                participant_state: AgentRuntimeSessionState::Running,
-                session_state: OrchestrationSessionState::Active,
-                session_posture: OrchestrationSessionPosture::AwaitingAttention,
-                authoritative_live: true,
-                attention_required: true,
-                parent_participant_id: Some("ash-parent-35".to_string()),
-                resumed_from_participant_id: None,
-            }),
-            ephemeral_snapshot: None,
-            terminal_ref: None,
-            terminal: None,
-            runtime_submission_id: None,
-            pending_admission: None,
-            summary: "inspect snapshot is authoritative".to_string(),
-        });
+        let outcome =
+            WorldDispatchOutcomeV1::InspectWorldWorker(Box::new(InspectWorldWorkerOutcomeV1 {
+                result: None,
+                bootstrap_snapshot: None,
+                stop_snapshot: None,
+                request_id: "req-35".to_string(),
+                orchestration_session_id: "sess-35".to_string(),
+                action: WorldDispatchActionV1::InspectWorldWorker,
+                mode: WorldDispatchModeV1::Retained,
+                orchestrator_participant_id: "orch-35".to_string(),
+                target_participant_id: "ash-worker-35".to_string(),
+                target_backend_id: "cli:codex_world".to_string(),
+                world_id: "world-35".to_string(),
+                world_generation: 5,
+                exact_target: None,
+                snapshot: Some(RetainedWorkerInspectSnapshotV1 {
+                    participant_state: AgentRuntimeSessionState::Running,
+                    session_state: OrchestrationSessionState::Active,
+                    session_posture: OrchestrationSessionPosture::AwaitingAttention,
+                    authoritative_live: true,
+                    attention_required: true,
+                    parent_participant_id: Some("ash-parent-35".to_string()),
+                    resumed_from_participant_id: None,
+                }),
+                ephemeral_snapshot: None,
+                terminal_ref: None,
+                terminal: None,
+                runtime_submission_id: None,
+                pending_admission: None,
+                summary: "inspect snapshot is authoritative".to_string(),
+            }));
 
         let json = serde_json::to_value(&outcome).expect("serialize inspect outcome");
         assert_eq!(

@@ -465,12 +465,12 @@ getfacl -cpn "${ACL_TREE}/metadata.json" | grep -Fxq $'group::r-x\t#effective:r-
 
 for round in 1 2; do
   (
-    group=substrate
-    tag=acl-regression
-    # Load helper functions without its fixed-path argument dispatch.
-    source <(sed -n '/^log_warn() {/,/^case "${mode}" in/{ /^case "${mode}" in/q; p; }' "${ACL_HELPER}")
+    # Load helper defaults and functions without its fixed-path dispatch.
+    # shellcheck source=/dev/null
+    source <(sed -n '/^group="substrate"/,/^case "${mode}" in/{ /^case "${mode}" in/q; p; }' "${ACL_HELPER}")
     collect_authorized_users() { users[12345]=1; }
     apply_tree_readonly_acl "${ACL_TREE}"
+    [[ "${users[12345]}" == 1 ]] || fail "ACL helper skipped the synthetic membership lookup"
   )
   [[ "$(stat -c %a "${ACL_TREE}/metadata.json")" == 640 ]] \
     || fail "ACL bridge changed metadata mode from 0640"

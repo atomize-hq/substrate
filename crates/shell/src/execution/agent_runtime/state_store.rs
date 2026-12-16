@@ -3250,7 +3250,7 @@ enum CompatibilityReadRootSynchronization {
     Unactivated {
         root_entries: Vec<super::host_session_authority::trusted_fs::DirectoryEntry>,
     },
-    Locked(CompatibilityReadRootLockScope),
+    Locked(Box<CompatibilityReadRootLockScope>),
 }
 
 impl<'a> FilesystemCompatibilityReadSource<'a> {
@@ -3427,7 +3427,7 @@ impl<'a> FilesystemCompatibilityReadSource<'a> {
             .revalidate_entry(&root_lock_entry)
             .and_then(|()| lock_directory.open_file_entry(&root_lock_entry).map(drop))
             .context("revalidate compatibility root lock after locking")?;
-        Ok(CompatibilityReadRootSynchronization::Locked(
+        Ok(CompatibilityReadRootSynchronization::Locked(Box::new(
             CompatibilityReadRootLockScope {
                 authority_entry,
                 authority,
@@ -3437,7 +3437,7 @@ impl<'a> FilesystemCompatibilityReadSource<'a> {
                 root_lock_file,
                 _lock: lock,
             },
-        ))
+        )))
     }
 
     fn validate_identity_component(value: &str, role: &str) -> Result<()> {
@@ -4440,6 +4440,29 @@ pub(crate) fn resolve_canonical_retained_world_dispatch_target(
     retained_participant_id: &str,
     target_backend_id: &str,
 ) -> Result<ResolvedCanonicalRetainedWorldDispatchTargetV1> {
+    resolve_retained_dispatch_target_for_observation(
+        authority,
+        current,
+        retained_participant_id,
+        target_backend_id,
+        #[cfg(target_os = "linux")]
+        None,
+    )
+}
+
+// Authenticate the ordinary turn at the target join. Other readers retain
+// compatibility lookup. No caller can supply a previously selected cap.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+pub(crate) fn resolve_retained_dispatch_target_for_observation(
+    authority: &super::host_session_authority::facade::HostSessionAuthority,
+    current: &super::host_session_authority::facade::ResolvedCurrentAuthorityV1,
+    retained_participant_id: &str,
+    target_backend_id: &str,
+    #[cfg(target_os = "linux")] turn: Option<(
+        &transport_api_types::MemberTurnSubmitRequestV1,
+        &transport_api_types::PolicySnapshotV3,
+    )>,
+) -> Result<ResolvedCanonicalRetainedWorldDispatchTargetV1> {
     use super::host_session_authority::schema::AuthorityObjectCommitmentV1;
     use super::retained_worker_runtime::{
         RetainedWorkerAdmissionStateV1, RetainedWorkerRegistrationResultV1, RetainedWorkerRuntime,
@@ -4456,21 +4479,140 @@ pub(crate) fn resolve_canonical_retained_world_dispatch_target(
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("canonical retained dispatch authority omits policy"))?;
     let runtime = RetainedWorkerRuntime;
-    // Service lookups retain the native owner's source custody. Recovery of
-    // staged writer state is a separate operation with native writer authority.
     #[cfg(target_os = "linux")]
-    let admission = runtime.read_existing_admission_record(
+    let authenticate_turn = |(request, snapshot): (
+        &transport_api_types::MemberTurnSubmitRequestV1,
+        &transport_api_types::PolicySnapshotV3,
+    )| {
+        anyhow::ensure!(
+            request.orchestration_session_id == current.authority.orchestration_session_id
+                && request.participant_id == retained_participant_id
+                && request.backend_id == target_backend_id,
+            "ordinary turn subject conflicts with target"
+        );
+        super::dispatch_policy_commitment::authenticate_ordinary_member_turn_policy_v1(
+            authority, request, snapshot,
+        )
+        .map_err(|error| anyhow::anyhow!("{error}"))
+    };
+    let build =
+        |admission: &super::retained_worker_runtime::RetainedWorkerAdmissionRecordV1,
+         #[cfg(target_os = "linux")]
+         root: &super::host_session_authority::store_schema::StateRootV2|
+         -> Result<RetainedWorkerRegistrationResultV1> {
+            let registration = match &admission.state {
+                RetainedWorkerAdmissionStateV1::Routable { registration, .. } => registration,
+                RetainedWorkerAdmissionStateV1::Terminal { .. } => {
+                    anyhow::bail!(
+                    "target_already_terminal: orchestration session {} retained worker {} is terminal",
+                    current.authority.orchestration_session_id,
+                    retained_participant_id
+                )
+                }
+                _ => {
+                    anyhow::bail!(
+                    "stale_linkage: orchestration session {} retained worker {} is not durably routable",
+                    current.authority.orchestration_session_id,
+                    retained_participant_id
+                )
+                }
+            };
+            if admission.authority_store_id != current.observation.authority_store_id
+                || admission.orchestration_session_id != current.authority.orchestration_session_id
+                || admission.retained_participant_id != retained_participant_id
+            {
+                anyhow::bail!(
+                "stale_linkage: retained worker {} admission truth conflicts with current dispatch authority",
+                retained_participant_id
+            );
+            }
+            if admission.backend_id != target_backend_id {
+                anyhow::bail!(
+                "backend_mismatch: orchestration session {} retained worker {} backend is {} not {}",
+                current.authority.orchestration_session_id,
+                retained_participant_id,
+                admission.backend_id,
+                target_backend_id
+            );
+            }
+            if admission.world_binding != *world_binding {
+                anyhow::bail!(
+                "world_binding_mismatch: orchestration session {} retained worker {} no longer matches the authoritative world binding",
+                current.authority.orchestration_session_id,
+                retained_participant_id
+            );
+            }
+            #[cfg(not(target_os = "linux"))]
+            let root = authority.read_preserved_start_root_v2()?;
+            let durable_registration = root
+                .retained_worker_registration_journal
+                .get(&registration.registration_id)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("canonical retained registration proof is absent")
+                })?;
+            if durable_registration.retained_worker_ref != registration.retained_worker_ref
+                || durable_registration.orchestration_session_id
+                    != current.authority.orchestration_session_id
+                || durable_registration.retained_participant_id != retained_participant_id
+            {
+                anyhow::bail!("canonical retained admission-to-R0 join conflicts");
+            }
+            // A queued admission can predate its registration. When both
+            // name the same revision they must bind the same commitment.
+            #[cfg(target_os = "linux")]
+            if admission.admission_authority_revision
+                > durable_registration.authority_revision_before
+                || (admission.admission_authority_revision
+                    == durable_registration.authority_revision_before
+                    && admission.admission_authority_record_commitment
+                        != durable_registration.authority_record_commitment_before)
+            {
+                anyhow::bail!("admission-time authority is not the exact recorded typed ancestor");
+            }
+            let canonical =
+                super::host_session_authority::canonical_json::to_vec(durable_registration)
+                    .context("encode canonical retained registration proof")?;
+            let target = RetainedWorkerRegistrationResultV1 {
+                registration_id: durable_registration.registration_id.clone(),
+                registration_commitment: AuthorityObjectCommitmentV1::CanonicalSha256 {
+                    digest_hex: format!("{:x}", Sha256::digest(canonical)),
+                },
+                authority_store_id: current.observation.authority_store_id.clone(),
+                orchestration_session_id: current.authority.orchestration_session_id.clone(),
+                retained_participant_id: retained_participant_id.to_string(),
+                retained_worker_ref: durable_registration.retained_worker_ref.clone(),
+                authority_revision_after: durable_registration.authority_revision_after,
+                authority_record_commitment_after: durable_registration
+                    .authority_record_commitment_after
+                    .clone(),
+            };
+            Ok(target)
+        };
+    #[cfg(target_os = "linux")]
+    let observation = runtime.observe_dispatch_target(
         authority,
         &current.authority.orchestration_session_id,
         retained_participant_id,
-    );
+        build,
+    )?;
     #[cfg(not(target_os = "linux"))]
-    let admission = runtime.read_admission_record(
-        authority,
-        &current.authority.orchestration_session_id,
-        retained_participant_id,
-    );
-    let Some(admission) = admission.map_err(|error| anyhow::anyhow!(error.to_string()))? else {
+    let observation = runtime
+        .read_admission_record(
+            authority,
+            &current.authority.orchestration_session_id,
+            retained_participant_id,
+        )?
+        .map(|admission| -> Result<_> {
+            let target = build(&admission)?;
+            let resolved = runtime.resolve_retained_target(authority, &target)?;
+            Ok((admission, resolved))
+        })
+        .transpose()?;
+    let Some((admission, resolved)) = observation else {
+        #[cfg(target_os = "linux")]
+        if let Some(input) = turn {
+            authenticate_turn(input)?;
+        }
         #[cfg(target_os = "linux")]
         return resolve_canonical_ordinary_fork_world_dispatch_target(
             authority,
@@ -4484,81 +4626,6 @@ pub(crate) fn resolve_canonical_retained_world_dispatch_target(
             retained_participant_id
         );
     };
-    let registration = match &admission.state {
-        RetainedWorkerAdmissionStateV1::Routable { registration, .. } => registration,
-        RetainedWorkerAdmissionStateV1::Terminal { .. } => {
-            anyhow::bail!(
-                "target_already_terminal: orchestration session {} retained worker {} is terminal",
-                current.authority.orchestration_session_id,
-                retained_participant_id
-            )
-        }
-        _ => {
-            anyhow::bail!(
-                "stale_linkage: orchestration session {} retained worker {} is not durably routable",
-                current.authority.orchestration_session_id,
-                retained_participant_id
-            )
-        }
-    };
-    if admission.authority_store_id != current.observation.authority_store_id
-        || admission.orchestration_session_id != current.authority.orchestration_session_id
-        || admission.retained_participant_id != retained_participant_id
-    {
-        anyhow::bail!(
-            "stale_linkage: retained worker {} admission truth conflicts with current dispatch authority",
-            retained_participant_id
-        );
-    }
-    if admission.backend_id != target_backend_id {
-        anyhow::bail!(
-            "backend_mismatch: orchestration session {} retained worker {} backend is {} not {}",
-            current.authority.orchestration_session_id,
-            retained_participant_id,
-            admission.backend_id,
-            target_backend_id
-        );
-    }
-    if admission.world_binding != *world_binding {
-        anyhow::bail!(
-            "world_binding_mismatch: orchestration session {} retained worker {} no longer matches the authoritative world binding",
-            current.authority.orchestration_session_id,
-            retained_participant_id
-        );
-    }
-    let root = authority
-        .read_preserved_start_root_v2()
-        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    let durable_registration = root
-        .retained_worker_registration_journal
-        .get(&registration.registration_id)
-        .ok_or_else(|| anyhow::anyhow!("canonical retained registration proof is absent"))?;
-    if durable_registration.retained_worker_ref != registration.retained_worker_ref
-        || durable_registration.orchestration_session_id
-            != current.authority.orchestration_session_id
-        || durable_registration.retained_participant_id != retained_participant_id
-    {
-        anyhow::bail!("canonical retained admission-to-R0 join conflicts");
-    }
-    let canonical = super::host_session_authority::canonical_json::to_vec(durable_registration)
-        .context("encode canonical retained registration proof")?;
-    let target = RetainedWorkerRegistrationResultV1 {
-        registration_id: durable_registration.registration_id.clone(),
-        registration_commitment: AuthorityObjectCommitmentV1::CanonicalSha256 {
-            digest_hex: format!("{:x}", Sha256::digest(canonical)),
-        },
-        authority_store_id: current.observation.authority_store_id.clone(),
-        orchestration_session_id: current.authority.orchestration_session_id.clone(),
-        retained_participant_id: retained_participant_id.to_string(),
-        retained_worker_ref: durable_registration.retained_worker_ref.clone(),
-        authority_revision_after: durable_registration.authority_revision_after,
-        authority_record_commitment_after: durable_registration
-            .authority_record_commitment_after
-            .clone(),
-    };
-    let resolved = runtime
-        .resolve_retained_target(authority, &target)
-        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     if resolved.descriptor.backend_id != target_backend_id
         || resolved.resume_handle.backend_id != target_backend_id
     {
@@ -4580,12 +4647,23 @@ pub(crate) fn resolve_canonical_retained_world_dispatch_target(
     {
         anyhow::bail!("canonical retained target graph conflicts with dispatch request");
     }
-    let policy_cap_compatibility = super::dispatch_policy_commitment::resolve_retained_worker_cap(
-        authority,
-        &current.authority.orchestration_session_id,
-        retained_participant_id,
-    )
-    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    #[cfg(target_os = "linux")]
+    let turn_cap = turn.map(authenticate_turn).transpose()?;
+    #[cfg(not(target_os = "linux"))]
+    let turn_cap = None;
+    let policy_cap_compatibility = match turn_cap {
+        Some(cap) => {
+            super::dispatch_policy_commitment::ResolvedPolicyCommitmentCompatibilityV1::Compatible {
+                cap,
+            }
+        }
+        None => super::dispatch_policy_commitment::resolve_retained_worker_cap(
+            authority,
+            &current.authority.orchestration_session_id,
+            retained_participant_id,
+        )
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?,
+    };
     if let super::dispatch_policy_commitment::ResolvedPolicyCommitmentCompatibilityV1::Compatible {
         cap,
     } = &policy_cap_compatibility
@@ -6225,6 +6303,28 @@ impl WorldWorkReceiptRegistry {
                 substrate_home,
                 expected_root,
                 expected_authority_store_id,
+            )
+            .context("bind activated-authority receipt-registry storage")?;
+        Ok(Self {
+            storage,
+            authority_store_id: expected_authority_store_id.to_string(),
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn bind_ordinary(
+        substrate_home: &Path,
+        expected_root: &super::host_session_authority::schema::CanonicalDirectoryV1,
+        expected_authority_store_id: &str,
+        owner: &str,
+    ) -> Result<Self> {
+        validate_world_work_required("authority_store_id", expected_authority_store_id)?;
+        let storage =
+            super::host_session_authority::store::WorldWorkReceiptRegistryStorageV1::bind_ordinary(
+                substrate_home,
+                expected_root,
+                expected_authority_store_id,
+                owner,
             )
             .context("bind activated-authority receipt-registry storage")?;
         Ok(Self {
@@ -10125,6 +10225,69 @@ impl AgentRuntimeStateStore {
     ) -> Result<()> {
         self.with_legacy_snapshot_transaction(|transaction| {
             self.persist_obligation_unlocked(transaction, obligation)
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn settle_accepted_worker_fork_intent(
+        &self,
+        fork: &super::dispatch_contract::ForkWorldWorkerOutcomeV1,
+    ) -> Result<()> {
+        use super::obligation_ledger::{
+            completion::REVIEWED_FORK_REQUEST_PREFIX, OrchestrationObligationReviewState,
+            OrchestrationObligationState,
+        };
+        let Some(id) = fork.request_id.strip_prefix(REVIEWED_FORK_REQUEST_PREFIX) else {
+            return Ok(());
+        };
+        self.with_legacy_snapshot_transaction(|transaction| {
+            let mut row = self
+                .load_obligation_transaction(transaction, &fork.orchestration_session_id, id)?
+                .context("accepted Fork's reviewed obligation is absent")?;
+            anyhow::ensure!(
+                row.has_c1_materialization_identity()
+                    && matches!(
+                        row.kind,
+                        OrchestrationObligationKind::ForkRequest
+                            | OrchestrationObligationKind::ForkRecommendation
+                    )
+                    && row.source_participant_id.as_deref() == Some(&fork.source_participant_id)
+                    && row.world_id.as_deref() == Some(&fork.world_id)
+                    && row.world_generation == Some(fork.world_generation)
+                    && row.source_journal_event.as_ref().is_some_and(|source| {
+                        matches!(&source.accepted_work_identity,
+                            AcceptedWorldWorkIdentityV1::RetainedTurn { target_participant_id, .. }
+                                if target_participant_id == &fork.source_participant_id)
+                    }),
+                "accepted Fork review changed its exact causal scope"
+            );
+            let note = format!(
+                "Host accepted worker Fork and created {}",
+                fork.child_participant_id
+            );
+            if !row.is_pending() {
+                anyhow::ensure!(
+                    row.review_state == OrchestrationObligationReviewState::Resolved
+                        && row.resolution_note.as_deref() == Some(&note),
+                    "worker Fork review already has a different disposition"
+                );
+                return Ok(());
+            }
+            let now = Utc::now();
+            if matches!(
+                row.attach_state,
+                OrchestrationObligationAttachState::Eligible
+                    | OrchestrationObligationAttachState::Claimed
+            ) {
+                row.mark_attach_superseded("Host accepted worker Fork", now);
+            }
+            row.state = OrchestrationObligationState::Resolved;
+            row.review_state = OrchestrationObligationReviewState::Resolved;
+            row.attention_required = false;
+            row.resolution_note = Some(note);
+            row.resolved_at = Some(now);
+            row.updated_at = now;
+            self.write_materialized_obligation_ledger_obligation(transaction, &row)
         })
     }
 

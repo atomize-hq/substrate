@@ -559,7 +559,12 @@ where
 {
     let value: T = canonical_json::from_slice(bytes)
         .map_err(|_| BootstrapError("canonical object bytes are invalid"))?;
-    canonical_sha256(&value).map_err(|_| BootstrapError("canonical object is invalid"))
+    value
+        .validate()
+        .map_err(|_| BootstrapError("canonical object is invalid"))?;
+    // Strict typed decoding already compared the canonical encoding with these bytes.
+    use sha2::{Digest, Sha256};
+    Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
 fn canonical_digest_terminal_handoff(bytes: &[u8]) -> Result<String, BootstrapError> {

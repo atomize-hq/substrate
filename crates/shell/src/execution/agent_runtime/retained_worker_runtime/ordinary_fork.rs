@@ -727,7 +727,10 @@ impl RetainedWorkerRuntime {
                     registry.ordinary_forks_v1 = Some(forks);
                     validate_admission_registry(&registry, transaction.authority_root())?;
                     validate_admission_e2_population(&registry, &population)?;
-                    load_committed_admission_key(transaction.authority_root().authority_store_id(), &registry, &keys)?;
+                    registry.ordinary_forks_v1.as_ref().ok_or_else(conflict)?.verify_mac(&key)?;
+                    verify_population().map_err(|error| RetainedWorkerRuntimeError(error.to_string()))?;
+                    if transaction.read_registry().map_err(|e|RetainedWorkerRuntimeError(e.to_string()))?.as_deref()!=Some(original)
+                        || transaction.read_keys().map_err(|e|RetainedWorkerRuntimeError(e.to_string()))?!=keys {return Err(conflict());}
                     let published = encode_canonical(&registry, "encode ordinary Fork registry")?;
                     if published != original {
                         #[cfg(test)]

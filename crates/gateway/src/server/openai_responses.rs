@@ -233,6 +233,17 @@ fn transform_openai_to_gateway_request(
             .ok_or("Invalid Responses input")?
             .clone();
         for item in &mut raw {
+            // Native Codex serializes absent reasoning content as JSON null.
+            // Leave every non-null value for the strict history decoder to reject.
+            if let Some(fields) = item.as_object_mut() {
+                if fields.get("type").and_then(serde_json::Value::as_str) == Some("reasoning")
+                    && fields
+                        .get("content")
+                        .is_some_and(serde_json::Value::is_null)
+                {
+                    fields.remove("content");
+                }
+            }
             if item.get("type").is_none() && item.get("role").is_some() {
                 item["type"] = "message".into();
             }
@@ -1716,6 +1727,38 @@ mod tests {
     use axum::body::to_bytes;
     use axum::http::{HeaderMap, HeaderValue};
     use serde_json::json;
+
+    #[test]
+    fn test_reasoning_history_accepts_only_absent_or_null_content() {
+        fn convert(item: serde_json::Value) -> Result<serde_json::Value, String> {
+            let request =
+                serde_json::from_value(json!({"model":"gpt-test", "input":[item]})).unwrap();
+            let request = transform_openai_to_gateway_request(request)?;
+            Ok(serde_json::to_value(&request.messages).unwrap())
+        }
+
+        let original = json!({"type":"reasoning","id":"r1","summary":[
+            {"type":"summary_text","text":"fixture summary"}
+        ],"encrypted_content":"opaque fixture"});
+        let expected = convert(original.clone()).unwrap();
+        let mut item = original.clone();
+        item["content"] = serde_json::Value::Null;
+        assert_eq!(convert(item.clone()).unwrap(), expected);
+        for content in [
+            json!([]),
+            json!([{"type":"reasoning_text","text":"fixture"}]),
+            json!(""),
+            json!({}),
+            json!(false),
+            json!(1),
+        ] {
+            item["content"] = content;
+            assert!(convert(item.clone()).is_err());
+        }
+        item["content"] = serde_json::Value::Null;
+        item["unexpected"] = serde_json::Value::Null;
+        assert!(convert(item).is_err());
+    }
 
     #[test]
     fn string_input_shorthand_maps_to_a_user_message() {

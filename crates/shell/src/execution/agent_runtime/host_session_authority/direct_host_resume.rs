@@ -963,7 +963,7 @@ fn authenticate_direct_host_birth_from_root(
         public_backend_id: transaction.public_backend_id.clone(),
         public_scope: transaction.public_scope.clone(),
     };
-    tx.verify()?;
+    tx.verify_observation()?;
     Ok((
         binding,
         matches!(
@@ -1001,7 +1001,7 @@ pub(crate) fn verify_direct_host_birth_binding_locked(
             "direct-host genesis does not match its durable birth proof",
         ));
     }
-    tx.verify()
+    tx.verify_observation()
 }
 
 /// Reconstruct a persisted publication's actor/input/history joins without

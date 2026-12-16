@@ -1,4 +1,6 @@
 use super::super::super::trusted_fs::TrustedFsError;
+#[cfg(target_os = "linux")]
+use super::super::CurrentHostRunCutAdvancedV1;
 use super::super::LegacyStateStoreDirectoryEntryV1;
 use super::legacy::ObservedLegacyDirectory;
 use super::*;
@@ -157,13 +159,27 @@ impl ReadOnlyFileGuardV1 {
     }
 
     fn verify(&self, parent: &TrustedDirectory) -> Result<(), ReadOnlyAuthoritySnapshotErrorV1> {
+        let is_admission_registry = self.namespace == "authority-v1/retained-worker-admission-v1"
+            && self.entry.name == RETAINED_ADMISSION_REGISTRY_FILE;
         let (bytes, metadata) = parent
             .read_regular_file_entry_stable_single_link(&self.entry)
-            .map_err(|_| ReadOnlyAuthoritySnapshotErrorV1::SnapshotEntryChanged {
-                namespace: self.namespace,
-                name: self.entry.name.clone(),
+            .map_err(|error| {
+                if is_admission_registry {
+                    tracing::warn!(reason = %error, "Held admission registry re-open refused");
+                }
+                ReadOnlyAuthoritySnapshotErrorV1::SnapshotEntryChanged {
+                    namespace: self.namespace,
+                    name: self.entry.name.clone(),
+                }
             })?;
         if bytes != self.bytes || metadata != self.metadata {
+            if is_admission_registry {
+                tracing::warn!(
+                    bytes_changed = bytes != self.bytes,
+                    metadata_changed = metadata != self.metadata,
+                    "Held admission registry changed"
+                );
+            }
             return Err(ReadOnlyAuthoritySnapshotErrorV1::SnapshotEntryChanged {
                 namespace: self.namespace,
                 name: self.entry.name.clone(),
@@ -189,18 +205,23 @@ impl ReadOnlyDirectoryGuardV1 {
         entry: &DirectoryEntry,
         namespace: &'static str,
     ) -> Result<Self, ReadOnlyAuthoritySnapshotErrorV1> {
+        Self::capture_with_listing(parent, entry, namespace, TrustedDirectory::entries)
+    }
+
+    fn capture_with_listing(
+        parent: &TrustedDirectory,
+        entry: &DirectoryEntry,
+        namespace: &'static str,
+        list: impl FnOnce(&TrustedDirectory) -> Result<Vec<DirectoryEntry>, TrustedFsError>,
+    ) -> Result<Self, ReadOnlyAuthoritySnapshotErrorV1> {
         if entry.kind != EntryKind::Directory {
             return Err(ReadOnlyAuthoritySnapshotErrorV1::UnsafeNamespaceEntry {
                 namespace,
                 name: entry.name.clone(),
             });
         }
-        parent.revalidate_entry(entry).map_err(|_| {
-            ReadOnlyAuthoritySnapshotErrorV1::SnapshotEntryChanged {
-                namespace,
-                name: entry.name.clone(),
-            }
-        })?;
+        // The retained no-follow descriptor is itself the checked open.
+        // Join it directly to the original name before listing its children.
         let directory = parent.open_directory(&entry.name).map_err(|_| {
             ReadOnlyAuthoritySnapshotErrorV1::UnsafeNamespaceEntry {
                 namespace,
@@ -213,16 +234,14 @@ impl ReadOnlyDirectoryGuardV1 {
                 name: entry.name.clone(),
             }
         })?;
-        let manifest = directory
-            .entries()
-            .map_err(|_| ReadOnlyAuthoritySnapshotErrorV1::Io {
-                operation: "enumerate read-only authority namespace",
-            })?;
-        parent.revalidate_entry(entry).map_err(|_| {
-            ReadOnlyAuthoritySnapshotErrorV1::SnapshotEntryChanged {
+        if !metadata.identifies_directory(entry) {
+            return Err(ReadOnlyAuthoritySnapshotErrorV1::SnapshotEntryChanged {
                 namespace,
                 name: entry.name.clone(),
-            }
+            });
+        }
+        let manifest = list(&directory).map_err(|_| ReadOnlyAuthoritySnapshotErrorV1::Io {
+            operation: "enumerate read-only authority namespace",
         })?;
         if parent.entry_metadata(entry).map_err(|_| {
             ReadOnlyAuthoritySnapshotErrorV1::SnapshotEntryChanged {
@@ -246,28 +265,57 @@ impl ReadOnlyDirectoryGuardV1 {
     }
 
     fn verify(&self, parent: &TrustedDirectory) -> Result<(), ReadOnlyAuthoritySnapshotErrorV1> {
-        parent.revalidate_entry(&self.entry).map_err(|_| {
-            ReadOnlyAuthoritySnapshotErrorV1::SnapshotEntryChanged {
+        self.verify_identity(parent)?;
+        self.verify_manifest()
+    }
+
+    fn verify_identity(
+        &self,
+        parent: &TrustedDirectory,
+    ) -> Result<(), ReadOnlyAuthoritySnapshotErrorV1> {
+        // A held descriptor pins the inode. Join the no-follow name to it
+        // and recheck the complete original metadata and ACL on that inode.
+        if parent
+            .named_entry(&self.entry.name)
+            .map_err(|_| ReadOnlyAuthoritySnapshotErrorV1::SnapshotEntryChanged {
                 namespace: self.namespace,
                 name: self.entry.name.clone(),
-            }
-        })?;
-        if parent.entry_metadata(&self.entry).map_err(|_| {
-            ReadOnlyAuthoritySnapshotErrorV1::SnapshotEntryChanged {
-                namespace: self.namespace,
-                name: self.entry.name.clone(),
-            }
-        })? != self.metadata
+            })?
+            .as_ref()
+            != Some(&self.entry)
             || self.directory.metadata().map_err(|_| {
                 ReadOnlyAuthoritySnapshotErrorV1::NamespaceChanged {
                     namespace: self.namespace,
                 }
             })? != self.metadata
-            || self.directory.entries().map_err(|_| {
-                ReadOnlyAuthoritySnapshotErrorV1::NamespaceChanged {
-                    namespace: self.namespace,
-                }
-            })? != self.manifest
+        {
+            return Err(ReadOnlyAuthoritySnapshotErrorV1::NamespaceChanged {
+                namespace: self.namespace,
+            });
+        }
+        Ok(())
+    }
+
+    fn verify_manifest(&self) -> Result<(), ReadOnlyAuthoritySnapshotErrorV1> {
+        if matches!(
+            self.namespace,
+            "authority-v1/objects/selected" | "authority-v1/objects/edge"
+        ) {
+            let [entry] = self.manifest.as_slice() else {
+                return Err(typed_object_read_error("invalid selected manifest"));
+            };
+            // The held child is checked by the next guard. Here bind its
+            // name to that same inode on each side of the child check.
+            return match self.directory.named_entry(&entry.name) {
+                Ok(Some(named)) if &named == entry => Ok(()),
+                _ => Err(typed_object_read_error("selected object changed")),
+            };
+        }
+        if self.directory.entries().map_err(|_| {
+            ReadOnlyAuthoritySnapshotErrorV1::NamespaceChanged {
+                namespace: self.namespace,
+            }
+        })? != self.manifest
         {
             return Err(ReadOnlyAuthoritySnapshotErrorV1::NamespaceChanged {
                 namespace: self.namespace,
@@ -429,6 +477,7 @@ pub(in crate::execution::agent_runtime::host_session_authority) struct ReadOnlyV
     authority_temporary_files: Vec<ReadOnlyFileGuardV1>,
     root_lock: ReadOnlyFileGuardV1,
     decoded_root: VersionedStateRoot,
+    owners: Vec<OwnerGuard>,
     e2_guard: RefCell<Option<ReadOnlyE2NamespaceGuardV1>>,
     b1_guard: RefCell<Option<ReadOnlyB1NamespaceGuardV1>>,
     typed_object_guards: RefCell<Vec<ReadOnlyTypedObjectGuardV1>>,
@@ -439,11 +488,11 @@ pub(in crate::execution::agent_runtime::host_session_authority) struct ReadOnlyV
 #[cfg(target_os = "linux")]
 #[derive(Default)]
 struct ReadOnlyTypedObjectGuardV1 {
-    objects: Option<ReadOnlyDirectoryGuardV1>,
-    kind: Option<ReadOnlyDirectoryGuardV1>,
-    version: Option<ReadOnlyDirectoryGuardV1>,
+    objects: Option<Arc<ReadOnlyDirectoryGuardV1>>,
+    kind: Option<Arc<ReadOnlyDirectoryGuardV1>>,
+    version: Option<Arc<ReadOnlyDirectoryGuardV1>>,
     object: Option<ReadOnlyFileGuardV1>,
-    keys: Option<ReadOnlyDirectoryGuardV1>,
+    keys: Option<Arc<ReadOnlyDirectoryGuardV1>>,
     key: Option<ReadOnlyFileGuardV1>,
 }
 
@@ -496,30 +545,305 @@ impl ReadOnlyTypedObjectGuardV1 {
     }
 
     fn verify(&self, authority: &TrustedDirectory) -> Result<(), ReadOnlyAuthoritySnapshotErrorV1> {
+        self.verify_with(authority, |dir, parent| dir.verify(parent))
+    }
+
+    fn verify_with<'a>(
+        &'a self,
+        authority: &'a TrustedDirectory,
+        mut verify_directory: impl FnMut(
+            &'a ReadOnlyDirectoryGuardV1,
+            &'a TrustedDirectory,
+        ) -> Result<(), ReadOnlyAuthoritySnapshotErrorV1>,
+    ) -> Result<(), ReadOnlyAuthoritySnapshotErrorV1> {
         if let Some(objects) = &self.objects {
-            objects.verify(authority)?;
+            verify_directory(objects, authority)?;
             if let Some(kind) = &self.kind {
-                kind.verify(&objects.directory)?;
+                verify_directory(kind, &objects.directory)?;
                 if let Some(version) = &self.version {
-                    version.verify(&kind.directory)?;
+                    verify_directory(version, &kind.directory)?;
                     if let Some(object) = &self.object {
                         object.verify(&version.directory)?;
                     }
-                    version.verify(&kind.directory)?;
+                    verify_directory(version, &kind.directory)?;
                 }
-                kind.verify(&objects.directory)?;
+                verify_directory(kind, &objects.directory)?;
             }
-            objects.verify(authority)?;
+            verify_directory(objects, authority)?;
         }
         if let Some(keys) = &self.keys {
-            keys.verify(authority)?;
+            verify_directory(keys, authority)?;
             if let Some(key) = &self.key {
                 key.verify(&keys.directory)?;
             }
-            keys.verify(authority)?;
+            verify_directory(keys, authority)?;
         }
         Ok(())
     }
+}
+
+// One read-only capture or finalization. Keys include the held mount, since bind mounts of
+// the same inode can expose different child entries. Leaves are never cached.
+#[cfg(target_os = "linux")]
+struct WatchedDirectoryListings<T> {
+    changes: std::os::fd::OwnedFd,
+    mounts: std::fs::File,
+    manifests: BTreeMap<(u64, u64), T>,
+}
+
+#[cfg(target_os = "linux")]
+impl<T> WatchedDirectoryListings<T> {
+    fn new() -> Option<Self> {
+        use nix::sys::statfs::{fstatfs, PROC_SUPER_MAGIC};
+        use std::os::fd::{AsFd, FromRawFd};
+        let proc = std::fs::File::open("/proc").ok()?;
+        if fstatfs(&proc).ok()?.filesystem_type() != PROC_SUPER_MAGIC {
+            return None;
+        }
+        let mounts = Self::open_proc(&proc, c"thread-self/mountinfo")?;
+        // The inotify API takes a pathname. Require its fd magic-link directory
+        // to be the kernel's own view, with mount monitoring already active.
+        let fd_dir = Self::open_proc(&proc, c"thread-self/fd")?;
+        let named = std::fs::File::open("/proc/thread-self/fd").ok()?;
+        if Self::mount_inode(fd_dir.as_fd())? != Self::mount_inode(named.as_fd())? {
+            return None;
+        }
+        // SAFETY: returns an owned notification fd or -1.
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if fd < 0 {
+            return None;
+        }
+        Some(Self {
+            // SAFETY: fd was returned above and ownership is transferred once.
+            changes: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
+            mounts,
+            manifests: BTreeMap::new(),
+        })
+    }
+
+    fn open_proc(root: &std::fs::File, path: &std::ffi::CStr) -> Option<std::fs::File> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        // SAFETY: open_how is an integer-only Linux UAPI struct; zero reserved fields.
+        let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+        how.flags = libc::O_CLOEXEC as u64;
+        how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_XDEV | libc::RESOLVE_NO_MAGICLINKS;
+        // SAFETY: root, path and how live across the syscall.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                root.as_raw_fd(),
+                path.as_ptr(),
+                &how,
+                std::mem::size_of_val(&how),
+            )
+        };
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: openat2 returned a new owned descriptor.
+        Some(unsafe { std::fs::File::from_raw_fd(fd as i32) })
+    }
+
+    fn stat(fd: std::os::fd::BorrowedFd<'_>) -> Option<rustix::fs::Statx> {
+        use rustix::fs::{statx, AtFlags, StatxFlags};
+        let mask = StatxFlags::INO | StatxFlags::MNT_ID;
+        let stat = statx(fd, c"", AtFlags::EMPTY_PATH, mask).ok()?;
+        (stat.stx_mask & mask.bits() == mask.bits()).then_some(stat)
+    }
+
+    fn mount_inode(fd: std::os::fd::BorrowedFd<'_>) -> Option<(u64, u64)> {
+        let stat = Self::stat(fd)?;
+        Some((stat.stx_mnt_id, stat.stx_ino))
+    }
+
+    fn quiet(&self) -> bool {
+        use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+        use std::os::fd::AsFd;
+        let mut fds = [
+            PollFd::new(self.changes.as_fd(), PollFlags::POLLIN),
+            PollFd::new(self.mounts.as_fd(), PollFlags::POLLPRI),
+        ];
+        // Overflow, loss of a watch, mount changes and poll errors all select
+        // the full verifier for this observation and the rest of this scope.
+        matches!(poll(&mut fds, PollTimeout::ZERO), Ok(0))
+    }
+
+    fn watch(&self, directory: &TrustedDirectory, key: (u64, u64)) -> Option<()> {
+        use std::os::fd::{AsFd, AsRawFd};
+        let fd = directory.borrow_fd();
+        // Remote and synthetic filesystems may change without local VFS events.
+        use nix::sys::statfs::{fstatfs, EXT4_SUPER_MAGIC};
+        if fstatfs(fd).ok()?.filesystem_type() != EXT4_SUPER_MAGIC {
+            return None;
+        }
+        // fscrypt key changes can alter the names returned by readdir.
+        // Require positive kernel evidence that this directory is unencrypted.
+        let stat = Self::stat(fd)?;
+        let encrypted = rustix::fs::StatxAttributes::ENCRYPTED;
+        if !stat.stx_attributes_mask.contains(encrypted) || stat.stx_attributes.contains(encrypted)
+        {
+            return None;
+        }
+        let path = format!("/proc/thread-self/fd/{}", fd.as_raw_fd());
+        let target = std::fs::File::open(&path).ok()?;
+        if Self::mount_inode(target.as_fd())? != key {
+            return None;
+        }
+        let path = std::ffi::CString::new(path).ok()?;
+        let mask = libc::IN_ONLYDIR
+            | libc::IN_CREATE
+            | libc::IN_DELETE
+            | libc::IN_MOVED_FROM
+            | libc::IN_MOVED_TO
+            | libc::IN_MOVE_SELF
+            | libc::IN_DELETE_SELF
+            | libc::IN_ATTRIB;
+        // SAFETY: path is NUL-terminated; the retained directory fd stays open.
+        let wd = unsafe { libc::inotify_add_watch(self.changes.as_raw_fd(), path.as_ptr(), mask) };
+        (wd >= 0).then_some(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl<'a> WatchedDirectoryListings<(&'a ReadOnlyDirectoryGuardV1, &'a TrustedDirectory)> {
+    fn verify_listing(
+        &mut self,
+        guard: &'a ReadOnlyDirectoryGuardV1,
+        parent: &'a TrustedDirectory,
+    ) -> Option<Result<(), ReadOnlyAuthoritySnapshotErrorV1>> {
+        let key = Self::mount_inode(guard.directory.borrow_fd())?;
+        if let Some((expected, _)) = self.manifests.get(&key) {
+            if !self.quiet() {
+                return None;
+            }
+            if expected.manifest == guard.manifest {
+                return Some(Ok(()));
+            }
+            // Different original captures must each match the current listing.
+            return Some(guard.verify_manifest());
+        }
+        self.watch(&guard.directory, key)?;
+        let checked = guard.verify_manifest();
+        if checked.is_ok() {
+            self.manifests.insert(key, (guard, parent));
+        }
+        Some(checked)
+    }
+
+    fn verify_closing_listings(&self) -> Result<(), ReadOnlyAuthoritySnapshotErrorV1> {
+        for (guard, parent) in self.manifests.values() {
+            guard.verify(parent)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn verify_typed_object_guards(
+    guards: &[ReadOnlyTypedObjectGuardV1],
+    authority: &TrustedDirectory,
+) -> Result<(), ReadOnlyAuthoritySnapshotErrorV1> {
+    // Selected edges are always verified by name. A watch cannot replace
+    // those checks, and the key directory is small enough to list directly.
+    let whole_directories = guards.iter().any(|g| {
+        g.objects
+            .as_ref()
+            .is_some_and(|d| d.namespace == "authority-v1/objects")
+    });
+    let mut listings = (guards.len() > 1 && whole_directories)
+        .then(WatchedDirectoryListings::new)
+        .flatten();
+    for guard in guards {
+        guard.verify_with(authority, |dir, parent| {
+            dir.verify_identity(parent)?;
+            if matches!(
+                dir.namespace,
+                "authority-v1/objects/edge" | "authority-v1/objects/selected"
+            ) {
+                return dir.verify_manifest();
+            }
+            if let Some(watched) = listings.as_mut() {
+                if let Some(checked) = watched.verify_listing(dir, parent) {
+                    return checked;
+                }
+                watched.verify_closing_listings()?;
+                listings = None;
+            }
+            dir.verify_manifest()
+        })?;
+    }
+    if let Some(watched) = listings {
+        watched.verify_closing_listings()?;
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn test_shared_parent_listing_distinguishes_captures_and_invalidates_on_directory_change() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir_in(std::env::var_os("HOME").unwrap()).unwrap();
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let home = TrustedAuthorityRoot::open(temp.path()).unwrap();
+    let parent = home.directory();
+    let objects = parent.create_directory("objects").unwrap();
+    let entry = parent
+        .entries()
+        .unwrap()
+        .into_iter()
+        .find(|e| e.name == "objects")
+        .unwrap();
+    let capture = || ReadOnlyDirectoryGuardV1::capture(parent, &entry, "objects").unwrap();
+    let original = capture();
+    objects.create_file("first").unwrap();
+    let current = capture();
+    let mut listings = WatchedDirectoryListings::new();
+    let mut primed = false;
+    if let Some(watched) = listings.as_mut() {
+        if let Some(result) = watched.verify_listing(&current, parent) {
+            result.unwrap();
+            // Even two observations of the same physically held directory
+            // cannot share a successful result if their expected listings differ.
+            assert!(watched.verify_listing(&original, parent).unwrap().is_err());
+            primed = true;
+        }
+    }
+    objects.create_file("second").unwrap();
+    if primed {
+        assert!(listings.unwrap().verify_listing(&current, parent).is_none());
+    }
+    assert!(original.verify(parent).is_err());
+    assert!(current.verify(parent).is_err());
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn test_history_directory_capture_rechecks_names_and_parent_binding() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir_in(std::env::var_os("HOME").unwrap()).unwrap();
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let home = TrustedAuthorityRoot::open(temp.path()).unwrap();
+    let parent = home.directory();
+    let objects = parent.create_directory("objects").unwrap();
+    let manifest = parent.entries().unwrap();
+    let mut listings = HistoryDirectoryListings {
+        watched: WatchedDirectoryListings::new(),
+        ..Default::default()
+    };
+    let mut capture = || listings.capture(parent, &manifest, "objects", "objects");
+    let first = capture().unwrap();
+    let second = capture().unwrap();
+    assert!(Arc::ptr_eq(&first, &second));
+    objects.create_file("added").unwrap();
+    let third = capture().unwrap();
+    assert!(!Arc::ptr_eq(&first, &third));
+    assert_ne!(first.manifest, third.manifest);
+    assert!(first.verify(parent).is_err());
+    third.verify(parent).unwrap();
+    std::fs::rename(temp.path().join("objects"), temp.path().join("old")).unwrap();
+    parent.create_directory("objects").unwrap();
+    assert!(capture().is_err());
+    assert!(third.verify(parent).is_err());
 }
 
 #[cfg(target_os = "linux")]
@@ -541,20 +865,175 @@ fn capture_typed_object_directory(
     ReadOnlyDirectoryGuardV1::capture(parent, entry, namespace)
 }
 
+// Lifetime is one exact-history walk. A guard still opens each named directory,
+// checks its permissions and binding, and retains its own original manifest.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct HistoryDirectoryListings {
+    watched: Option<WatchedDirectoryListings<Vec<DirectoryEntry>>>,
+    directories: Vec<Arc<ReadOnlyDirectoryGuardV1>>,
+}
+
+#[cfg(target_os = "linux")]
+impl HistoryDirectoryListings {
+    fn capture(
+        &mut self,
+        parent: &TrustedDirectory,
+        manifest: &[DirectoryEntry],
+        name: &str,
+        namespace: &'static str,
+    ) -> Result<Arc<ReadOnlyDirectoryGuardV1>, ReadOnlyAuthoritySnapshotErrorV1> {
+        let entry = manifest
+            .iter()
+            .find(|entry| entry.name == name)
+            .ok_or_else(|| typed_object_read_error("typed object namespace is absent"))?;
+        let captured =
+            ReadOnlyDirectoryGuardV1::capture_with_listing(parent, entry, namespace, |dir| {
+                self.list(dir)
+            })?;
+        // Every read still captures the named directory through its exact
+        // parent. Identical captures in this one history walk share custody.
+        if let Some(previous) = self.directories.iter().find(|previous| {
+            previous.namespace == captured.namespace
+                && previous.entry == captured.entry
+                && previous.metadata == captured.metadata
+                && previous.manifest == captured.manifest
+        }) {
+            return Ok(Arc::clone(previous));
+        }
+        let captured = Arc::new(captured);
+        self.directories.push(Arc::clone(&captured));
+        Ok(captured)
+    }
+
+    fn list(&mut self, dir: &TrustedDirectory) -> Result<Vec<DirectoryEntry>, TrustedFsError> {
+        if let Some(watched) = &mut self.watched {
+            if let Some(key) =
+                WatchedDirectoryListings::<Vec<DirectoryEntry>>::mount_inode(dir.borrow_fd())
+            {
+                if watched.quiet() {
+                    if let Some(entries) = watched.manifests.get(&key) {
+                        return Ok(entries.clone());
+                    }
+                    if watched.watch(dir, key).is_some() {
+                        let entries = dir.entries()?;
+                        watched.manifests.insert(key, entries.clone());
+                        return Ok(entries);
+                    }
+                }
+            }
+            // A namespace event or an unavailable monitor ends reuse for this walk.
+            self.watched = None;
+        }
+        dir.entries()
+    }
+}
+
 #[cfg(target_os = "linux")]
 impl ReadOnlyVersionedAuthorityTransactionV1<'_> {
+    pub(in crate::execution::agent_runtime::host_session_authority) fn with_admission<T>(
+        &self,
+        operation: impl FnOnce(&VersionedStateRoot, Option<&[u8]>, Vec<(String, Vec<u8>)>) -> T,
+    ) -> Result<T, ReadOnlyAuthoritySnapshotErrorV1> {
+        with_existing_retained_worker_admission_read_snapshot(self, operation)
+    }
+
+    /// Dispatch starts with the existing-only admission reader. Complete the
+    /// semantic checks required by the registration lookup against that same
+    /// captured root. Temporary material has already refused the callback.
+    pub(in crate::execution::agent_runtime::host_session_authority) fn verify_dispatch_root(
+        &self,
+    ) -> Result<(), BootstrapError> {
+        #[cfg(test)]
+        SEMANTIC_PREFLIGHT_COUNT.with(|count| count.set(count.get() + 1));
+        let layout = StoreLayoutLockScope::open_existing_activated(self.reopened_root.directory())
+            .and_then(|scope| scope.finish())
+            .map_err(|error| BootstrapError(error.0))?;
+        layout
+            .validate_closed_layout()
+            .map_err(|error| BootstrapError(error.0))?;
+        if LegacyObservation::capture(layout.bootstrap)
+            .map_err(|error| BootstrapError(error.0))?
+            .has_artifact
+        {
+            return Err(BootstrapError(
+                "legacy state conflicts with dispatch authority",
+            ));
+        }
+        layout
+            .validate_checked_versioned_root(&self.decoded_root, self.supplied_root.identity())
+            .map_err(|error| BootstrapError(error.0))?;
+        match &self.decoded_root {
+            VersionedStateRoot::V1(_) => return Err(BootstrapError("dispatch requires V2 or V3")),
+            VersionedStateRoot::V2(root) => layout.validate_matching_marker_if_present_v2(root),
+            VersionedStateRoot::V3(root) => layout.validate_matching_marker_if_present_v3(root),
+        }
+        .map_err(|error| BootstrapError(error.0))
+    }
+
+    /// Recheck live inputs of semantic preflight that are outside the selected
+    /// object guards. The enclosing transaction still finalizes the exact root,
+    /// lock, marker, namespaces and all typed object/key captures.
+    pub(in crate::execution::agent_runtime::host_session_authority) fn verify_selection_store_files(
+        &self,
+    ) -> Result<(), BootstrapError> {
+        let layout = StoreLayoutLockScope::open_existing_activated(self.reopened_root.directory())
+            .and_then(|scope| scope.finish())
+            .map_err(|error| BootstrapError(error.0))?;
+        if LegacyObservation::capture(layout.bootstrap)
+            .map_err(|error| BootstrapError(error.0))?
+            .has_artifact
+        {
+            return Err(BootstrapError(
+                "legacy state is incompatible with versioned authority",
+            ));
+        }
+        layout
+            .validate_versioned_store_files(&self.decoded_root)
+            .map_err(|error| BootstrapError(error.0))
+    }
+
     fn validate_captured_exact_history(&self) -> Result<(), ReadOnlyAuthoritySnapshotErrorV1> {
         let VersionedStateRoot::V3(root) = &self.decoded_root else {
             return Ok(());
         };
+        let mut listings = HistoryDirectoryListings {
+            watched: if self.supplied_root.directory().current_only {
+                None
+            } else {
+                WatchedDirectoryListings::new()
+            },
+            ..Default::default()
+        };
+        if let Some(owner) = &self.supplied_root.directory().current_owner {
+            if !root.current_v31.seal.is_empty() {
+                return super::super::super::facade::exact_v3_authority_history_with_reader(
+                    root,
+                    owner,
+                    |reference| {
+                        self.read_typed_object_with_listings(
+                            &root.authority_store_id,
+                            root.root_revision,
+                            reference,
+                            None,
+                            &mut listings,
+                        )
+                        .map_err(|error| format!("{error:?}"))
+                    },
+                )
+                .map(|_| ())
+                .map_err(|_| ReadOnlyAuthoritySnapshotErrorV1::AuthorityRootEncodingInvalid);
+            }
+        }
         super::super::super::facade::validate_v3_schema_and_exact_history_with_reader(
             root,
             |reference| {
-                self.read_typed_object(
+                self.read_typed_object_with_listings(
                     &root.authority_store_id,
                     root.root_revision,
                     reference,
                     None,
+                    &mut listings,
                 )
                 .map_err(|error| format!("{error:?}"))
             },
@@ -582,6 +1061,23 @@ impl ReadOnlyVersionedAuthorityTransactionV1<'_> {
         reference: &AuthorityObjectRefV1,
         context: Option<&ObjectVerificationContextV1>,
     ) -> Result<Vec<u8>, ReadOnlyAuthoritySnapshotErrorV1> {
+        self.read_typed_object_with_listings(
+            expected_authority_store_id,
+            expected_root_revision,
+            reference,
+            context,
+            &mut HistoryDirectoryListings::default(),
+        )
+    }
+
+    fn read_typed_object_with_listings(
+        &self,
+        expected_authority_store_id: &str,
+        expected_root_revision: u64,
+        reference: &AuthorityObjectRefV1,
+        context: Option<&ObjectVerificationContextV1>,
+        listings: &mut HistoryDirectoryListings,
+    ) -> Result<Vec<u8>, ReadOnlyAuthoritySnapshotErrorV1> {
         if self.decoded_root.authority_store_id() != expected_authority_store_id {
             return Err(typed_object_read_error(
                 "frozen HSA authority store mismatch",
@@ -591,9 +1087,11 @@ impl ReadOnlyVersionedAuthorityTransactionV1<'_> {
             return Err(typed_object_read_error("frozen HSA root revision mismatch"));
         }
         match &self.decoded_root {
-            VersionedStateRoot::V2(root) => self.capture_typed_object(root, reference, context),
+            VersionedStateRoot::V2(root) => {
+                self.capture_typed_object(root, reference, context, listings)
+            }
             VersionedStateRoot::V3(root) => {
-                self.capture_typed_object(root.as_ref(), reference, context)
+                self.capture_typed_object(root.as_ref(), reference, context, listings)
             }
             VersionedStateRoot::V1(_) => Err(typed_object_read_error(
                 "typed object snapshot requires StateRootV2 or StateRootV3",
@@ -606,6 +1104,7 @@ impl ReadOnlyVersionedAuthorityTransactionV1<'_> {
         root: &R,
         reference: &AuthorityObjectRefV1,
         context: Option<&ObjectVerificationContextV1>,
+        listings: &mut HistoryDirectoryListings,
     ) -> Result<Vec<u8>, ReadOnlyAuthoritySnapshotErrorV1> {
         let mut guard = ReadOnlyTypedObjectGuardV1::default();
         let result = (|| {
@@ -624,32 +1123,53 @@ impl ReadOnlyVersionedAuthorityTransactionV1<'_> {
                 .ok_or_else(|| {
                     typed_object_read_error("typed object has no exact present index entry")
                 })?;
-            guard.objects = Some(capture_typed_object_directory(
-                &self.authority.directory,
-                &self.authority.manifest,
-                "objects",
-                "authority-v1/objects",
-            )?);
+            let selected = self.supplied_root.directory().current_only;
+            guard.objects = if selected {
+                Some(capture_selected_edge(
+                    &self.authority,
+                    "objects",
+                    kind_slug(reference.object_kind),
+                )?)
+            } else {
+                Some(listings.capture(
+                    &self.authority.directory,
+                    &self.authority.manifest,
+                    "objects",
+                    "authority-v1/objects",
+                )?)
+            };
             let objects = guard
                 .objects
                 .as_ref()
                 .ok_or_else(|| typed_object_read_error("retain captured objects directory"))?;
-            guard.kind = Some(capture_typed_object_directory(
-                &objects.directory,
-                &objects.manifest,
-                kind_slug(reference.object_kind),
-                "authority-v1/objects/kind",
-            )?);
+            guard.kind = if selected {
+                Some(capture_selected_edge(
+                    objects,
+                    kind_slug(reference.object_kind),
+                    &format!("v{}", reference.schema_version),
+                )?)
+            } else {
+                Some(listings.capture(
+                    &objects.directory,
+                    &objects.manifest,
+                    kind_slug(reference.object_kind),
+                    "authority-v1/objects/kind",
+                )?)
+            };
             let kind = guard
                 .kind
                 .as_ref()
                 .ok_or_else(|| typed_object_read_error("retain captured object kind directory"))?;
-            guard.version = Some(capture_typed_object_directory(
-                &kind.directory,
-                &kind.manifest,
-                &format!("v{}", reference.schema_version),
-                "authority-v1/objects/kind/version",
-            )?);
+            guard.version = if self.supplied_root.directory().current_only {
+                Some(capture_selected_version(kind, reference)?)
+            } else {
+                Some(listings.capture(
+                    &kind.directory,
+                    &kind.manifest,
+                    &format!("v{}", reference.schema_version),
+                    "authority-v1/objects/kind/version",
+                )?)
+            };
             let version = guard.version.as_ref().ok_or_else(|| {
                 typed_object_read_error("retain captured object version directory")
             })?;
@@ -693,7 +1213,7 @@ impl ReadOnlyVersionedAuthorityTransactionV1<'_> {
                     .ok_or_else(|| {
                         typed_object_read_error("sensitive object key is unavailable")
                     })?;
-                guard.keys = Some(capture_typed_object_directory(
+                guard.keys = Some(listings.capture(
                     &self.authority.directory,
                     &self.authority.manifest,
                     "keys",
@@ -785,8 +1305,17 @@ impl ReadOnlyVersionedAuthorityTransactionV1<'_> {
         self.decoded_root.authority_store_id()
     }
 
-    pub(super) fn root_bytes(&self) -> &[u8] {
-        &self.root_file.bytes
+    pub(super) fn root_bytes(&self) -> Result<Vec<u8>, ReadOnlyAuthoritySnapshotErrorV1> {
+        // Snapshot consumers join logical journals and issuer requests.
+        // The independent physical guard always verifies the exact signed
+        // representation. Only consumers exporting a snapshot need encoding.
+        if matches!(self.decoded_root, VersionedStateRoot::V3(_)) {
+            self.decoded_root
+                .to_canonical_bytes()
+                .map_err(|_| ReadOnlyAuthoritySnapshotErrorV1::AuthorityRootEncodingInvalid)
+        } else {
+            Ok(self.root_file.bytes.clone())
+        }
     }
 
     pub(super) fn root_revision(&self) -> u64 {
@@ -916,6 +1445,9 @@ impl ReadOnlyVersionedAuthorityTransactionV1<'_> {
     }
 
     fn verify_scope(&self) -> Result<(), ReadOnlyAuthoritySnapshotErrorV1> {
+        for guard in &self.owners {
+            guard.verify(self.supplied_root.directory())?;
+        }
         self.supplied_root
             .revalidate()
             .map_err(|_| ReadOnlyAuthoritySnapshotErrorV1::AuthorityRootReplaced)?;
@@ -964,20 +1496,19 @@ impl ReadOnlyVersionedAuthorityTransactionV1<'_> {
         if let Some(init_file) = &self.init_file {
             init_file.verify(&self.authority.directory)?;
         }
+        // The initial decode came from exactly these captured bytes. Verify
+        // the live bytes and physical identity against that same capture.
         self.root_file.verify(&self.authority.directory)?;
-        let root = decode_read_only_versioned_root(&self.root_file.bytes)?;
-        if root.root_revision() != self.decoded_root.root_revision() || root != self.decoded_root {
-            return Err(ReadOnlyAuthoritySnapshotErrorV1::AuthorityRootChangedWhileLocked);
-        }
         if let Some(guard) = self.e2_guard.borrow().as_ref() {
             guard.verify(&self.authority.directory)?;
         }
         if let Some(guard) = self.b1_guard.borrow().as_ref() {
             guard.verify(self.reopened_root.directory())?;
         }
-        for guard in self.typed_object_guards.borrow().iter() {
-            guard.verify(&self.authority.directory)?;
-        }
+        verify_typed_object_guards(
+            &self.typed_object_guards.borrow(),
+            &self.authority.directory,
+        )?;
         self.root_file.verify(&self.authority.directory)?;
         self.authority.verify(self.reopened_root.directory())?;
         self.supplied_root
@@ -1008,6 +1539,7 @@ pub(crate) struct HeldAcceptedWorkAuthorityPhysicalSnapshotV1 {
 // completion publisher, that owner must preserve the original Root preimage.
 #[cfg(target_os = "linux")]
 struct HeldAuthorityControlSpineV1 {
+    owners: Vec<OwnerGuard>,
     bootstrap_metadata: TrustedEntryMetadataV1,
     bootstrap_manifest: Vec<DirectoryEntry>,
     authority_children_metadata: BTreeMap<String, TrustedEntryMetadataV1>,
@@ -1025,6 +1557,9 @@ impl HeldAcceptedWorkAuthorityPhysicalSnapshotV1 {
     // other original source, including B1 and supervisor data, remains strict.
     #[cfg(target_os = "linux")]
     fn verify_for_retained_admission_owner(&self) -> Result<(), ReadOnlyAuthoritySnapshotErrorV1> {
+        for guard in &self.control_spine.owners {
+            guard.verify(self.root.directory())?;
+        }
         let spine = &self.control_spine;
         self.root
             .revalidate()
@@ -1126,6 +1661,9 @@ impl HeldAcceptedWorkAuthorityPhysicalSnapshotV1 {
     /// entries. HSA's own typed-object/root publication is outside this scope;
     /// its separate exact-current transaction remains responsible for that join.
     pub(crate) fn verify_sources(&self) -> Result<(), ReadOnlyAuthoritySnapshotErrorV1> {
+        for guard in &self.control_spine.owners {
+            guard.verify(self.root.directory())?;
+        }
         self.root
             .revalidate()
             .map_err(|_| ReadOnlyAuthoritySnapshotErrorV1::AuthorityRootReplaced)?;
@@ -1183,6 +1721,9 @@ impl HeldAcceptedWorkAuthorityPhysicalSnapshotV1 {
     pub(in crate::execution::agent_runtime::host_session_authority) fn verify_for_supervisor_owner(
         &self,
     ) -> Result<(), ReadOnlyAuthoritySnapshotErrorV1> {
+        for guard in &self.control_spine.owners {
+            guard.verify(self.root.directory())?;
+        }
         let spine = &self.control_spine;
         self.root
             .revalidate()
@@ -1332,8 +1873,13 @@ impl HeldRetainedAdmissionAuthorityControlSourcesV1 {
     fn verify_original_sources(
         &self,
         owned_temp: Option<&str>,
+        opening: bool,
     ) -> Result<(), ReadOnlyAuthoritySnapshotErrorV1> {
-        self.source.verify_for_retained_admission_owner()?;
+        // The outer registry check already brackets admission and supervisor
+        // reads. Check the complete source spine at those two boundaries.
+        if opening {
+            self.source.verify_for_retained_admission_owner()?;
+        }
         self.admission
             .verify_admission_owner_sources(&self.source.authority.directory, owned_temp)?;
         let hub = self
@@ -1360,18 +1906,21 @@ impl HeldRetainedAdmissionAuthorityControlSourcesV1 {
             }
             None => {}
         }
-        self.source.verify_for_retained_admission_owner()
+        if !opening {
+            self.source.verify_for_retained_admission_owner()?;
+        }
+        Ok(())
     }
 
     pub(crate) fn verify_before_publication(
         &self,
         owned_temp: Option<&str>,
     ) -> Result<(), ReadOnlyAuthoritySnapshotErrorV1> {
-        self.verify_original_sources(owned_temp)?;
+        self.verify_original_sources(owned_temp, true)?;
         self.admission
             .registry
             .verify(&self.admission.directory.directory)?;
-        self.verify_original_sources(owned_temp)
+        self.verify_original_sources(owned_temp, false)
     }
 
     // The original registry was consumed before the owner's known replacement.
@@ -1380,7 +1929,7 @@ impl HeldRetainedAdmissionAuthorityControlSourcesV1 {
         &self,
         expected_registry: &[u8],
     ) -> Result<(), ReadOnlyAuthoritySnapshotErrorV1> {
-        self.verify_original_sources(None)?;
+        self.verify_original_sources(None, true)?;
         let actual = self
             .admission
             .directory
@@ -1395,7 +1944,7 @@ impl HeldRetainedAdmissionAuthorityControlSourcesV1 {
                 namespace: "authority-v1/retained-worker-admission-v1",
             });
         }
-        self.verify_original_sources(None)
+        self.verify_original_sources(None, false)
     }
 }
 
@@ -1464,7 +2013,9 @@ pub(in crate::execution::agent_runtime::host_session_authority) fn hold_existing
         admission,
         supervisor,
     };
-    held.verify_before_publication(None)?;
+    held.verify_before_publication(None).inspect_err(|_| {
+        tracing::warn!("Retained admission custody changed after releasing the read lock");
+    })?;
     Ok((held, output))
 }
 
@@ -2091,7 +2642,7 @@ pub(in crate::execution::agent_runtime::host_session_authority) fn hold_existing
         let snapshot = AcceptedWorkAuthorityPhysicalSnapshotV1 {
             authority_root_identity: transaction.authority_root_identity().clone(),
             authority_store_id: transaction.authority_store_id().to_owned(),
-            hsa_state_root_bytes: transaction.root_bytes().to_vec(),
+            hsa_state_root_bytes: transaction.root_bytes()?,
             hsa_root_revision_at_read: transaction.root_revision(),
             e2,
             b1,
@@ -2109,6 +2660,7 @@ pub(in crate::execution::agent_runtime::host_session_authority) fn hold_existing
         e2_guard,
         b1_guard,
         typed_object_guards,
+        owners,
         _lock,
         bootstrap_metadata,
         bootstrap_manifest,
@@ -2124,6 +2676,7 @@ pub(in crate::execution::agent_runtime::host_session_authority) fn hold_existing
     let held = HeldAcceptedWorkAuthorityPhysicalSnapshotV1 {
         snapshot,
         control_spine: HeldAuthorityControlSpineV1 {
+            owners,
             bootstrap_metadata,
             bootstrap_manifest,
             authority_children_metadata,
@@ -2266,7 +2819,7 @@ pub(in crate::execution::agent_runtime::host_session_authority) fn with_existing
     let physical = AcceptedWorkAuthorityPhysicalSnapshotV1 {
         authority_root_identity: transaction.authority_root_identity().clone(),
         authority_store_id: transaction.authority_store_id().to_owned(),
-        hsa_state_root_bytes: transaction.root_bytes().to_vec(),
+        hsa_state_root_bytes: transaction.root_bytes()?,
         hsa_root_revision_at_read: transaction.root_revision(),
         e2,
         b1,
@@ -2379,9 +2932,55 @@ fn open_existing_versioned_read_only_transaction(
         })
 }
 
+/// The caller selected this root through full semantic admission. Reacquire
+/// custody and require the entire same cut, including all object commitments.
+/// No result from the prior object reads is used to prove selected ancestry.
+#[cfg(target_os = "linux")]
+pub(in crate::execution::agent_runtime::host_session_authority) fn with_matching_history_root<T>(
+    opened: &TrustedAuthorityRoot,
+    expected: &StateRootV3,
+    operation: impl FnOnce(&ReadOnlyVersionedAuthorityTransactionV1<'_>) -> T,
+) -> Result<T, CurrentAuthoritySnapshotErrorV1> {
+    let (transaction, pending) = open_existing_versioned_captured_transaction(
+        opened,
+        CurrentSnapshotPreflightV1::MatchingHistory,
+    )?;
+    let result = (|| {
+        if let Some(error) = pending {
+            return Err(error);
+        }
+        if !matches!(transaction.captured_root(), VersionedStateRoot::V3(root) if root.as_ref() == expected)
+        {
+            return Err(ReadOnlyAuthoritySnapshotErrorV1::AuthorityRootReplaced);
+        }
+        let layout = StoreLayoutLockScope::open_existing_activated(opened.directory())
+            .and_then(|scope| scope.finish())
+            .map_err(|error| typed_object_read_error(error.0))?;
+        layout
+            .validate_closed_layout()
+            .and_then(|()| layout.validate_matching_marker_if_present_v3(expected))
+            .map_err(|error| typed_object_read_error(error.0))?;
+        let legacy = LegacyObservation::capture(layout.bootstrap)
+            .map_err(|error| typed_object_read_error(error.0))?;
+        if legacy.has_artifact {
+            return Err(typed_object_read_error(
+                "legacy state conflicts with selected history",
+            ));
+        }
+        let output = operation(&transaction);
+        legacy
+            .revalidate(layout.bootstrap)
+            .map_err(|error| typed_object_read_error(error.0))?;
+        Ok(output)
+    })();
+    transaction.verify_scope()?;
+    result.map_err(Into::into)
+}
+
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy)]
 enum CurrentSnapshotPreflightV1 {
+    MatchingHistory,
     Nonreconciling,
     ReconcilingCurrent,
 }
@@ -2408,26 +3007,20 @@ fn open_existing_versioned_captured_transaction(
     if reopened.identity() != opened.identity() {
         return Err(ReadOnlyAuthoritySnapshotErrorV1::AuthorityRootReplaced.into());
     }
-    let initial_bootstrap_manifest = reopened
+    // Before locking, locate only the fixed lock spine. Validate the complete
+    // Authority and bootstrap manifests once the exact lock is held.
+    let initial_authority_entry = reopened
         .directory()
-        .entries()
-        .map_err(|_| ReadOnlyAuthoritySnapshotErrorV1::AuthorityRootAbsentOrUnsafe)?;
-    let initial_authority_entry = initial_bootstrap_manifest
-        .iter()
-        .find(|entry| entry.name == AUTHORITY_DIRECTORY)
-        .cloned()
+        .named_entry(AUTHORITY_DIRECTORY)
+        .map_err(|_| ReadOnlyAuthoritySnapshotErrorV1::AuthorityRootAbsentOrUnsafe)?
         .ok_or(ReadOnlyAuthoritySnapshotErrorV1::AuthorityLayoutAbsentOrUnsafe)?;
     let initial_authority = reopened
         .directory()
         .open_directory(&initial_authority_entry.name)
         .map_err(|_| ReadOnlyAuthoritySnapshotErrorV1::AuthorityLayoutAbsentOrUnsafe)?;
-    let initial_authority_manifest = initial_authority
-        .entries()
-        .map_err(|_| ReadOnlyAuthoritySnapshotErrorV1::AuthorityLayoutAbsentOrUnsafe)?;
-    let initial_lock_entry = initial_authority_manifest
-        .iter()
-        .find(|entry| entry.name == "lock")
-        .cloned()
+    let initial_lock_entry = initial_authority
+        .named_entry("lock")
+        .map_err(|_| ReadOnlyAuthoritySnapshotErrorV1::AuthorityRootLockAbsentOrUnsafe)?
         .ok_or(ReadOnlyAuthoritySnapshotErrorV1::AuthorityRootLockAbsentOrUnsafe)?;
     let initial_lock_directory = initial_authority
         .open_directory(&initial_lock_entry.name)
@@ -2450,7 +3043,8 @@ fn open_existing_versioned_captured_transaction(
         .map_err(|_| ReadOnlyAuthoritySnapshotErrorV1::AuthorityLockFailed)?;
 
     let semantic_root = match preflight {
-        CurrentSnapshotPreflightV1::Nonreconciling => None,
+        CurrentSnapshotPreflightV1::Nonreconciling
+        | CurrentSnapshotPreflightV1::MatchingHistory => None,
         CurrentSnapshotPreflightV1::ReconcilingCurrent => {
             // Join every reopened anchor to the actual inode whose flock we
             // retain before the existing owner performs any reconciliation.
@@ -2486,9 +3080,12 @@ fn open_existing_versioned_captured_transaction(
                 .revalidate_entry(&initial_root_lock_entry)
                 .map_err(|_| ReadOnlyAuthoritySnapshotErrorV1::AuthorityRootLockAbsentOrUnsafe)?;
             Some(
-                with_existing_versioned_semantic_scope(opened, scope, &lock, |transaction| {
-                    Ok(transaction.root.clone())
-                })
+                with_existing_versioned_semantic_scope(
+                    opened,
+                    scope,
+                    &lock,
+                    |transaction, bytes| Ok((transaction.root, bytes)),
+                )
                 .map_err(CurrentAuthoritySnapshotErrorV1::Semantic)?,
             )
         }
@@ -2615,19 +3212,35 @@ fn open_existing_versioned_captured_transaction(
             }
         }
     }
-    let decoded_root = decode_read_only_versioned_root(&root_file.bytes)?;
+    let decode_captured = || -> Result<_, ReadOnlyAuthoritySnapshotErrorV1> {
+        let root = decode_read_only_versioned_root(&root_file.bytes)?;
+        if !matches!(root, VersionedStateRoot::V3(_)) {
+            return Ok(root);
+        }
+        StoreLayoutLockScope::open_existing_activated(reopened.directory())
+            .and_then(|scope| scope.finish())
+            .and_then(|layout| layout.open_current(root))
+            .map_err(|_| ReadOnlyAuthoritySnapshotErrorV1::AuthorityRootEncodingInvalid)
+    };
+    let (decoded_root, root_matches_preflight) = match semantic_root {
+        // The guarded capture is independent of preflight. Only identical bytes
+        // may reuse the root already strictly decoded and validated under this lock.
+        Some((root, bytes)) if bytes == root_file.bytes => (root, true),
+        Some((root, _)) => {
+            let decoded = decode_captured()?;
+            let matches = root == decoded;
+            (decoded, matches)
+        }
+        None => (decode_captured()?, true),
+    };
     if decoded_root.bootstrap_home() != opened.identity() {
         return Err(ReadOnlyAuthoritySnapshotErrorV1::AuthorityRootReplaced.into());
     }
-    if decoded_root
-        .to_canonical_bytes()
-        .map_err(|_| ReadOnlyAuthoritySnapshotErrorV1::AuthorityRootEncodingInvalid)?
-        != root_file.bytes
-    {
-        return Err(ReadOnlyAuthoritySnapshotErrorV1::AuthorityRootEncodingInvalid.into());
-    }
+    // The strict typed decoder already compared its canonical encoding with root_file.bytes.
 
+    let owners = OwnerGuard::capture_all(reopened.directory(), &decoded_root)?;
     let transaction = ReadOnlyVersionedAuthorityTransactionV1 {
+        owners,
         supplied_root: opened,
         reopened_root: reopened,
         bootstrap_metadata,
@@ -2651,11 +3264,20 @@ fn open_existing_versioned_captured_transaction(
     // ancestry. Complete that validation using objects held by this transaction,
     // without reopening the Root or taking a nested lock. Partial object/key
     // captures must pass the same physical finalizer even on semantic refusal.
-    let semantics = if semantic_root
-        .as_ref()
-        .is_some_and(|root| root != &transaction.decoded_root)
-    {
+    let semantics = if !root_matches_preflight {
         Err(ReadOnlyAuthoritySnapshotErrorV1::AuthorityRootReplaced)
+    } else if opened.directory().current_only
+        && matches!(preflight, CurrentSnapshotPreflightV1::ReconcilingCurrent)
+        && matches!(&transaction.decoded_root,VersionedStateRoot::V3(v) if !v.current_v31.seal.is_empty())
+    {
+        // The locked owner authenticated the current cut and checked the
+        // object graph before capture. Only the selected reader is exposed
+        // here. Its typed objects and key guards close over the callback.
+        Ok(())
+    } else if matches!(preflight, CurrentSnapshotPreflightV1::MatchingHistory) {
+        // Only with_matching_history_root can request this mode. It binds
+        // the complete root before exposing a selected object reader.
+        Ok(())
     } else {
         transaction.validate_captured_exact_history()
     };
@@ -2869,6 +3491,19 @@ fn config_projection_hsa_error<T>(_error: T) -> config_projection::ConfigProject
 fn decode_read_only_versioned_root(
     bytes: &[u8],
 ) -> Result<VersionedStateRoot, ReadOnlyAuthoritySnapshotErrorV1> {
+    // The typed decoder already checks exact canonical bytes. Preserve
+    // the distinction between malformed and unsupported versions below.
+    #[derive(serde::Deserialize)]
+    struct Hint {
+        schema_version: u64,
+    }
+    if matches!(
+        serde_json::from_slice::<Hint>(bytes),
+        Ok(Hint { schema_version: 3 })
+    ) {
+        return VersionedStateRoot::decode_for_schema_version(bytes, 3)
+            .map_err(|_| ReadOnlyAuthoritySnapshotErrorV1::AuthorityRootEncodingInvalid);
+    }
     let syntax: serde_json::Value =
         crate::execution::agent_runtime::host_session_authority::canonical_json::from_slice(bytes)
             .map_err(|_| ReadOnlyAuthoritySnapshotErrorV1::AuthorityRootEncodingInvalid)?;
@@ -2880,7 +3515,7 @@ fn decode_read_only_versioned_root(
     if !matches!(version, 1..=3) {
         return Err(ReadOnlyAuthoritySnapshotErrorV1::UnsupportedAuthorityRootSchema);
     }
-    let root = VersionedStateRoot::decode(bytes)
+    let root = VersionedStateRoot::decode_for_schema_version(bytes, version)
         .map_err(|_| ReadOnlyAuthoritySnapshotErrorV1::AuthorityRootEncodingInvalid)?;
     // V3 semantics are authenticated after the transaction owns the object/key
     // reader. No captured Root is exposed until that exact-history check succeeds.
@@ -2977,6 +3612,30 @@ impl WorldWorkReceiptRegistryStorageV1 {
     ) -> Result<Self, BootstrapError> {
         let root = TrustedAuthorityRoot::open(path)
             .map_err(|_| BootstrapError("open trusted B1 receipt authority root"))?;
+        Self::bind_opened(root, expected_root, expected_authority_store_id)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn bind_ordinary(
+        path: &std::path::Path,
+        expected_root: &CanonicalDirectoryV1,
+        expected_authority_store_id: &str,
+        owner: &str,
+    ) -> Result<Self, BootstrapError> {
+        let root = TrustedAuthorityRoot::open(path)
+            .map_err(|_| BootstrapError("open trusted B1 receipt authority root"))?;
+        Self::bind_opened(
+            root.ordinary_owner(owner),
+            expected_root,
+            expected_authority_store_id,
+        )
+    }
+
+    fn bind_opened(
+        root: TrustedAuthorityRoot,
+        expected_root: &CanonicalDirectoryV1,
+        expected_authority_store_id: &str,
+    ) -> Result<Self, BootstrapError> {
         if root.identity() != expected_root {
             return Err(BootstrapError(
                 "B1 receipt authority root differs from expected identity",
@@ -3064,6 +3723,9 @@ impl std::fmt::Debug for WorldWorkExecutionSupervisorStorageV1 {
 pub(crate) struct WorldWorkExecutionSupervisorTransactionV1<'storage> {
     root: &'storage TrustedAuthorityRoot,
     authority_store_id: &'storage str,
+    locked_bytes: Vec<u8>,
+    root_entry: DirectoryEntry,
+    _pinned_root: TrustedFile,
     locked_root: VersionedStateRoot,
     authority_entry: DirectoryEntry,
     authority: TrustedDirectory,
@@ -3086,6 +3748,30 @@ impl WorldWorkExecutionSupervisorStorageV1 {
     ) -> Result<Self, BootstrapError> {
         let root = TrustedAuthorityRoot::open(path)
             .map_err(|_| BootstrapError("open trusted B2.1 supervisor authority root"))?;
+        Self::bind_opened(root, expected_root, expected_authority_store_id)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn bind_ordinary(
+        path: &std::path::Path,
+        expected_root: &CanonicalDirectoryV1,
+        expected_authority_store_id: &str,
+        owner: &str,
+    ) -> Result<Self, BootstrapError> {
+        let root = TrustedAuthorityRoot::open(path)
+            .map_err(|_| BootstrapError("open trusted B2.1 supervisor authority root"))?;
+        Self::bind_opened(
+            root.ordinary_owner(owner),
+            expected_root,
+            expected_authority_store_id,
+        )
+    }
+
+    fn bind_opened(
+        root: TrustedAuthorityRoot,
+        expected_root: &CanonicalDirectoryV1,
+        expected_authority_store_id: &str,
+    ) -> Result<Self, BootstrapError> {
         if root.identity() != expected_root {
             return Err(BootstrapError(
                 "B2.1 supervisor authority root differs from expected identity",
@@ -4816,6 +5502,17 @@ impl WorldWorkExecutionSupervisorTransactionV1<'_> {
             .map_err(|_| BootstrapError("sync B2.1 supervisor temp"))?;
         #[cfg(all(test, target_os = "linux"))]
         run_ordinary_supervisor_before_publication_hook();
+        // A second recognized name survives the rename until every ancestor
+        // barrier has completed. It carries no supervisor state.
+        #[cfg(target_os = "linux")]
+        let (pending_name, pending) = {
+            let name = format!("{WORLD_WORK_EXECUTION_SUPERVISOR_TEMP_PREFIX}{}{WORLD_WORK_EXECUTION_SUPERVISOR_TEMP_SUFFIX}", uuid::Uuid::now_v7().simple());
+            let file = self
+                .agent_hub
+                .create_file(&name)
+                .map_err(|_| BootstrapError("mark pending supervisor publication"))?;
+            (name, file)
+        };
         self.verify_scope()?;
         verify_source()?;
         self.agent_hub
@@ -4831,6 +5528,10 @@ impl WorldWorkExecutionSupervisorTransactionV1<'_> {
             .and_then(|()| self.run.sync())
             .and_then(|()| self.root.directory().sync())
             .map_err(|_| BootstrapError("sync B2.1 supervisor publication path"))?;
+        #[cfg(target_os = "linux")]
+        self.agent_hub
+            .unlink_owned_file(&pending_name, pending)
+            .map_err(|_| BootstrapError("finish supervisor publication"))?;
         let published = read_world_work_execution_supervisor(&self.agent_hub)?
             .ok_or(BootstrapError("published B2.1 supervisor state is absent"))?;
         if published != bytes {
@@ -4842,11 +5543,21 @@ impl WorldWorkExecutionSupervisorTransactionV1<'_> {
     pub(crate) fn finish(self) -> Result<(), BootstrapError> {
         self.verify_scope()?;
         validate_world_work_execution_supervisor_namespace(&self.agent_hub)?;
-        self.agent_hub
-            .sync()
-            .and_then(|()| self.run.sync())
-            .and_then(|()| self.root.directory().sync())
-            .map_err(|_| BootstrapError("sync B2.1 supervisor transaction"))?;
+        // Creation without a published file still needs the complete layout
+        // barrier. A present Linux publication was drained by writer or recovery.
+        if !cfg!(target_os = "linux")
+            || self
+                .agent_hub
+                .entry_kind(WORLD_WORK_EXECUTION_SUPERVISOR_FILE)
+                .map_err(|_| BootstrapError("inspect supervisor publication"))?
+                .is_none()
+        {
+            self.agent_hub
+                .sync()
+                .and_then(|()| self.run.sync())
+                .and_then(|()| self.root.directory().sync())
+                .map_err(|_| BootstrapError("sync B2.1 supervisor transaction"))?;
+        }
         self.verify_scope()
     }
 
@@ -4867,10 +5578,10 @@ impl WorldWorkExecutionSupervisorTransactionV1<'_> {
                 "legacy state appeared during B2.1 supervisor transaction",
             ));
         }
-        let observed = layout
-            .read_existing_versioned_without_reconciliation(self.root.identity())
+        layout
+            .verify_supervisor_root(&self.locked_root, &self.locked_bytes)
             .map_err(|_| BootstrapError("revalidate B2.1 supervisor authority store"))?;
-        match &observed {
+        match &self.locked_root {
             VersionedStateRoot::V1(value) => layout
                 .validate_matching_marker_if_present(value)
                 .map_err(|_| {
@@ -4887,8 +5598,7 @@ impl WorldWorkExecutionSupervisorTransactionV1<'_> {
                 BootstrapError("revalidate B2.1 supervisor V3 initialization marker")
             })?,
         }
-        if observed != self.locked_root
-            || self.locked_root.bootstrap_home() != self.root.identity()
+        if self.locked_root.bootstrap_home() != self.root.identity()
             || self.locked_root.authority_store_id() != self.authority_store_id
         {
             return Err(BootstrapError("B2.1 supervisor authority scope changed"));
@@ -4911,6 +5621,10 @@ impl WorldWorkExecutionSupervisorTransactionV1<'_> {
                     .map(drop)
             })
             .map_err(|_| BootstrapError("B2.1 supervisor agent-hub directory changed identity"))?;
+        layout
+            .authority
+            .revalidate_entry(&self.root_entry)
+            .map_err(|_| BootstrapError("supervisor authority root was replaced"))?;
         self.verify_named_root_lock_scope()
     }
 
@@ -5142,8 +5856,17 @@ fn begin_world_work_execution_supervisor_transaction<'storage>(
             "legacy state is incompatible with B2.1 supervisor authority",
         ));
     }
-    let locked_root = layout
-        .read_existing_versioned_without_reconciliation(root.identity())
+    let root_entry = layout
+        .authority
+        .named_entry(ROOT_FILE)
+        .map_err(|_| BootstrapError("inspect supervisor authority root"))?
+        .ok_or(BootstrapError("missing supervisor authority root"))?;
+    let pinned_root = layout
+        .authority
+        .open_file_entry(&root_entry)
+        .map_err(|_| BootstrapError("pin supervisor authority root"))?;
+    let (locked_root, locked_bytes) = layout
+        .read_checked_versioned_root_and_bytes(root.identity())
         .map_err(|_| BootstrapError("preflight B2.1 supervisor authority store"))?;
     match &locked_root {
         VersionedStateRoot::V1(value) => layout
@@ -5167,14 +5890,9 @@ fn begin_world_work_execution_supervisor_transaction<'storage>(
         VersionedStateRoot::V3(value) => layout.reconcile_after_preflight_v3(value),
     }
     .map_err(|_| BootstrapError("reconcile B2.1 supervisor authority store"))?;
-    let reconciled = layout
-        .read_existing_versioned_without_reconciliation(root.identity())
+    layout
+        .verify_supervisor_root(&locked_root, &locked_bytes)
         .map_err(|_| BootstrapError("revalidate reconciled B2.1 supervisor authority store"))?;
-    if reconciled != locked_root {
-        return Err(BootstrapError(
-            "B2.1 supervisor authority changed during canonical preflight",
-        ));
-    }
     revalidate_world_work_execution_supervisor_root_lock_scope(
         root,
         &authority_entry,
@@ -5187,11 +5905,14 @@ fn begin_world_work_execution_supervisor_transaction<'storage>(
         open_or_create_world_work_execution_supervisor_directory(root.directory(), "run")?;
     let (agent_hub_entry, agent_hub) =
         open_or_create_world_work_execution_supervisor_directory(&run, "agent-hub")?;
-    reconcile_world_work_execution_supervisor_namespace(&agent_hub)?;
+    reconcile_world_work_execution_supervisor_namespace(&agent_hub, &run, root.directory())?;
     let transaction = WorldWorkExecutionSupervisorTransactionV1 {
         root,
         authority_store_id: expected_authority_store_id,
         locked_root,
+        locked_bytes,
+        root_entry,
+        _pinned_root: pinned_root,
         authority_entry,
         authority,
         lock_entry,
@@ -5515,6 +6236,8 @@ fn is_world_work_receipt_registry_temp_name(name: &str) -> bool {
 
 fn reconcile_world_work_execution_supervisor_namespace(
     agent_hub: &TrustedDirectory,
+    run: &TrustedDirectory,
+    home: &TrustedDirectory,
 ) -> Result<(), BootstrapError> {
     let entries = agent_hub
         .entries()
@@ -5562,6 +6285,13 @@ fn reconcile_world_work_execution_supervisor_namespace(
         return Err(BootstrapError(
             "B2.1 supervisor namespace changed before reconciliation",
         ));
+    }
+    if !temps.is_empty() {
+        agent_hub
+            .sync()
+            .and_then(|()| run.sync())
+            .and_then(|()| home.sync())
+            .map_err(|_| BootstrapError("recover supervisor publication path"))?;
     }
     for entry in temps {
         agent_hub
@@ -5802,14 +6532,17 @@ pub(super) fn with_opened_existing_versioned_semantic_preflight<T>(
         .root_lock
         .lock_exclusive_owned()
         .map_err(|_| BootstrapError("lock versioned authority root"))?;
-    with_existing_versioned_semantic_scope(root_handle, lock_scope, &_lock, operation)
+    with_existing_versioned_semantic_scope(root_handle, lock_scope, &_lock, |transaction, bytes| {
+        drop(bytes);
+        operation(&transaction)
+    })
 }
 
 fn with_existing_versioned_semantic_scope<'root, T>(
     root_handle: &'root TrustedAuthorityRoot,
     lock_scope: StoreLayoutLockScope<'root>,
     _held_lock: &TrustedOwnedFileLock,
-    operation: impl FnOnce(&VersionedSemanticTransaction<'_, '_>) -> Result<T, BootstrapError>,
+    operation: impl FnOnce(VersionedSemanticTransaction<'_, '_>, Vec<u8>) -> Result<T, BootstrapError>,
 ) -> Result<T, BootstrapError> {
     #[cfg(all(test, target_os = "linux"))]
     SEMANTIC_PREFLIGHT_COUNT.with(|count| count.set(count.get() + 1));
@@ -5832,9 +6565,14 @@ fn with_existing_versioned_semantic_scope<'root, T>(
             "legacy state is incompatible with versioned authority",
         ));
     }
-    let root = layout
-        .read_existing_versioned_without_reconciliation(root_handle.identity())
-        .map_err(|_| BootstrapError("read existing versioned authority root"))?;
+    let (root, bytes) = layout
+        .read_checked_versioned_root_and_bytes(root_handle.identity())
+        .map_err(|error| match error {
+            StoreError(layout::MISSING_CURRENT_OWNER) => {
+                BootstrapError("exact session namespace record is not current durable authority")
+            }
+            _ => BootstrapError("read existing versioned authority root"),
+        })?;
     match &root {
         VersionedStateRoot::V1(root) => layout
             .validate_matching_marker_if_present(root)
@@ -5846,12 +6584,15 @@ fn with_existing_versioned_semantic_scope<'root, T>(
             .validate_matching_marker_if_present_v3(root)
             .map_err(|_| BootstrapError("validate V3 initialization marker"))?,
     }
-    operation(&VersionedSemanticTransaction {
-        layout: &layout,
-        trusted_root: root_handle,
-        root,
-        legacy,
-    })
+    operation(
+        VersionedSemanticTransaction {
+            layout: &layout,
+            trusted_root: root_handle,
+            root,
+            legacy,
+        },
+        bytes,
+    )
 }
 
 /// Existing-only storage boundary for an independently authorized control
@@ -6147,6 +6888,10 @@ pub(crate) struct DirectHostInboxTransactionV1<'layout, 'root> {
     trusted_root: &'root TrustedAuthorityRoot,
     layout: &'layout StoreLayout<'root>,
     locked_root: Option<VersionedStateRoot>,
+    read_only_root_bytes: Option<Vec<u8>>,
+    // Exact predecessor for internal reads in one locked mutation. Cleared
+    // on replacement. Committed recovery and read-only observations keep full checks.
+    mutation_predecessor: Option<Vec<u8>>,
     legacy: LegacyObservation,
     authority_entry: DirectoryEntry,
     lock_entry: DirectoryEntry,
@@ -6203,7 +6948,7 @@ impl DirectHostInboxTransactionV1<'_, '_> {
         area: DirectHostInboxStorageAreaV1,
         relative: &[&str],
     ) -> Result<Option<Vec<u8>>, BootstrapError> {
-        self.verify()?;
+        self.verify_scope(false)?;
         let path = Self::components(area, relative)?;
         let bytes = self.read_path(&path)?;
         self.files.insert(path, bytes.clone());
@@ -6215,7 +6960,7 @@ impl DirectHostInboxTransactionV1<'_, '_> {
         area: DirectHostInboxStorageAreaV1,
         relative: &[&str],
     ) -> Result<Vec<(String, Vec<u8>)>, BootstrapError> {
-        self.verify()?;
+        self.verify_scope(false)?;
         let path = Self::components(area, relative)?;
         let entries = self
             .directories
@@ -6256,7 +7001,7 @@ impl DirectHostInboxTransactionV1<'_, '_> {
             result.push((entry.name, bytes));
         }
         result.sort_by(|a, b| a.0.cmp(&b.0));
-        self.verify()?;
+        self.verify_scope(false)?;
         Ok(result)
     }
 
@@ -6382,6 +7127,20 @@ impl DirectHostInboxTransactionV1<'_, '_> {
     }
 
     pub(crate) fn verify(&mut self) -> Result<(), BootstrapError> {
+        self.verify_scope(true)
+    }
+
+    /// Check a nested observation or an unreferenced staging object.
+    /// Only an active V3 writer has a pinned mutation predecessor. Read-only
+    /// access, replacement and the transaction finalizer take the full path.
+    pub(crate) fn verify_observation(&mut self) -> Result<(), BootstrapError> {
+        self.verify_scope(false)
+    }
+
+    // Nested reads under the same lock consume the exact predecessor and
+    // their own checked bytes. A file read cannot publish a new authority.
+    // Never carry this shortcut over a write, recovery or finalization.
+    fn verify_scope(&mut self, boundary: bool) -> Result<(), BootstrapError> {
         revalidate_world_work_receipt_root_lock_scope(
             self.trusted_root,
             &self.authority_entry,
@@ -6392,12 +7151,40 @@ impl DirectHostInboxTransactionV1<'_, '_> {
         )?;
         self.directories.revalidate(self.trusted_root.directory())?;
         if let Some(expected) = &self.locked_root {
-            let current = self
+            let current_bytes = self
                 .layout
-                .read_existing_versioned_without_reconciliation(self.trusted_root.identity())
+                .read_versioned_root_bytes()
                 .map_err(|_| BootstrapError("reread direct-host inbox authority root"))?;
-            if &current != expected {
-                return Err(BootstrapError("direct-host inbox authority root changed"));
+            if !boundary && self.mutation_predecessor.is_some() {
+                if self.mutation_predecessor.as_deref() != Some(current_bytes.as_slice()) {
+                    return Err(BootstrapError("direct-host inbox predecessor changed"));
+                }
+            } else {
+                // Only an identical input in this read-only scope can reuse its strict decode.
+                // Writes and changed bytes take the original decode and comparison path.
+                let fresh =
+                    if self.read_only_root_bytes.as_deref() == Some(current_bytes.as_slice()) {
+                        None
+                    } else {
+                        Some(
+                            self.layout
+                                .open_current(VersionedStateRoot::decode(&current_bytes).map_err(
+                                    |_| BootstrapError("reread direct-host inbox authority root"),
+                                )?)
+                                .map_err(|_| {
+                                    BootstrapError("verify direct-host authority partition")
+                                })?,
+                        )
+                    };
+                self.layout
+                    .validate_checked_versioned_root(
+                        fresh.as_ref().unwrap_or(expected),
+                        self.trusted_root.identity(),
+                    )
+                    .map_err(|_| BootstrapError("reread direct-host inbox authority root"))?;
+                if fresh.as_ref().is_some_and(|observed| observed != expected) {
+                    return Err(BootstrapError("direct-host inbox authority root changed"));
+                }
             }
             self.legacy
                 .revalidate(self.layout.bootstrap)
@@ -6453,7 +7240,7 @@ impl DirectHostInboxTransactionV1<'_, '_> {
         &mut self,
         reference: &AuthorityObjectRefV1,
     ) -> Result<Vec<u8>, BootstrapError> {
-        self.verify()?;
+        self.verify_scope(false)?;
         let VersionedStateRoot::V3(root) = self
             .locked_root
             .as_ref()
@@ -6481,7 +7268,7 @@ impl DirectHostInboxTransactionV1<'_, '_> {
                 "direct-host snapshot has no mutation authority",
             ));
         }
-        self.verify()?;
+        self.verify_observation()?;
         let VersionedStateRoot::V3(root) = self
             .locked_root
             .as_ref()
@@ -6520,7 +7307,7 @@ impl DirectHostInboxTransactionV1<'_, '_> {
             None,
             system_material()?.key_nonce,
         )?;
-        self.verify()?;
+        self.verify_observation()?;
         Ok(GeneratedObjectV1 {
             reference,
             byte_length: bytes.len() as u64,
@@ -6534,7 +7321,7 @@ impl DirectHostInboxTransactionV1<'_, '_> {
         session_id: &str,
     ) -> Result<bool, BootstrapError> {
         validate_post_hsa_obligation_ledger_component(session_id)?;
-        self.verify()?;
+        self.verify_observation()?;
         let mut present = false;
         for components in [
             vec!["run", "agent-hub", "sessions", session_id, "obligations"],
@@ -6555,7 +7342,7 @@ impl DirectHostInboxTransactionV1<'_, '_> {
                 )?
                 .is_some();
         }
-        self.verify()?;
+        self.verify_observation()?;
         Ok(present)
     }
 
@@ -6567,7 +7354,7 @@ impl DirectHostInboxTransactionV1<'_, '_> {
         expected_token: &[u8],
         expected_input: &[u8],
     ) -> Result<(), BootstrapError> {
-        self.verify()?;
+        self.verify_scope(false)?;
         let Some(VersionedStateRoot::V3(root)) = self.locked_root.as_ref() else {
             return Err(BootstrapError(
                 "direct-host helper token requires V3 authority",
@@ -6615,7 +7402,7 @@ impl DirectHostInboxTransactionV1<'_, '_> {
                 "direct-host helper prompt differs from accepted input",
             ));
         }
-        self.verify()
+        self.verify_scope(false)
     }
 
     /// The source cut remains retained through the same physical-root commit.
@@ -6662,6 +7449,7 @@ impl DirectHostInboxTransactionV1<'_, '_> {
                 semantic.validate_publication_candidate(exact_current.root_revision, &candidate)
             },
         )?;
+        self.mutation_predecessor = None;
         self.locked_root = Some(candidate);
         self.verify()?;
         Ok(proposed.clone())
@@ -6885,14 +7673,14 @@ fn with_direct_host_inbox_scope<T>(
         .map_err(|_| BootstrapError("validate direct-host inbox authority layout"))?;
     let legacy = LegacyObservation::capture(layout.bootstrap)
         .map_err(|_| BootstrapError("capture direct-host inbox legacy exclusions"))?;
-    let locked_root = if activated {
+    let (locked_root, read_only_root_bytes) = if activated {
         if legacy.has_artifact {
             return Err(BootstrapError(
                 "legacy state is incompatible with activated direct-host inbox ingress",
             ));
         }
-        let current = layout
-            .read_existing_versioned_without_reconciliation(root.identity())
+        let (current, bytes) = layout
+            .read_checked_versioned_root_and_bytes(root.identity())
             .map_err(|_| BootstrapError("read direct-host inbox authority root"))?;
         match &current {
             VersionedStateRoot::V1(value) => layout.validate_matching_marker_if_present(value),
@@ -6900,7 +7688,7 @@ fn with_direct_host_inbox_scope<T>(
             VersionedStateRoot::V3(value) => layout.validate_matching_marker_if_present_v3(value),
         }
         .map_err(|_| BootstrapError("validate direct-host inbox authority marker"))?;
-        Some(current)
+        (Some(current), Some(bytes))
     } else {
         let observed = layout
             .semantic_preflight(root.identity())
@@ -6910,13 +7698,24 @@ fn with_direct_host_inbox_scope<T>(
                 "direct-host inbox authority initialization is incomplete",
             ));
         }
-        None
+        (None, None)
     };
     let mut transaction = DirectHostInboxTransactionV1 {
         read_only,
         trusted_root: root,
         layout: &layout,
+        // Only the active writer reaches this point after a negative
+        // committed-result probe. Its predecessor is freshly opened above
+        // under the same lock. The recovery reader never takes this path.
+        mutation_predecessor: if !read_only
+            && matches!(&locked_root, Some(VersionedStateRoot::V3(_)))
+        {
+            read_only_root_bytes.clone()
+        } else {
+            None
+        },
         locked_root,
+        read_only_root_bytes: read_only.then_some(read_only_root_bytes).flatten(),
         legacy,
         authority_entry,
         lock_entry,
@@ -7417,6 +8216,46 @@ impl<'root> CurrentHostRunReadCustodyV1<'root> {
         })
     }
 
+    // Capture and lock can straddle an atomic root publication. Classify only
+    // the root replacement in the same namespace, with every sibling still
+    // exactly bound. This is refusal evidence, never an authenticated read.
+    fn root_advanced_before_lock(&self, locked: Option<&VersionedStateRoot>) -> bool {
+        let (Ok(VersionedStateRoot::V3(entry)), Some(VersionedStateRoot::V3(locked))) =
+            (VersionedStateRoot::decode(&self.root_file.bytes), locked)
+        else {
+            return false;
+        };
+        if locked.authority_store_id != entry.authority_store_id
+            || locked.root_revision <= entry.root_revision
+        {
+            return false;
+        }
+        let Ok(metadata) = self
+            .supplied_root
+            .directory()
+            .entry_metadata(&self.authority.entry)
+        else {
+            return false;
+        };
+        let Ok(entries) = self.authority.directory.entries() else {
+            return false;
+        };
+        metadata.same_identity_and_security(self.authority.metadata)
+            && entries.iter().any(|entry| {
+                entry.name == ROOT_FILE
+                    && entry.kind == EntryKind::RegularFile
+                    && *entry != self.root_file.entry
+            })
+            && entries
+                .iter()
+                .filter(|entry| entry.name != ROOT_FILE)
+                .eq(self
+                    .authority
+                    .manifest
+                    .iter()
+                    .filter(|entry| entry.name != ROOT_FILE))
+    }
+
     fn verify(&self) -> Result<(), ReadOnlyAuthoritySnapshotErrorV1> {
         self.supplied_root
             .revalidate()
@@ -7438,10 +8277,15 @@ impl<'root> CurrentHostRunReadCustodyV1<'root> {
         }
         self.authority.verify(self.supplied_root.directory())?;
         self.root_file.verify(&self.authority.directory)?;
-        for guard in self.typed_object_guards.borrow().iter() {
-            guard.verify(&self.authority.directory)?;
+        let guards = self.typed_object_guards.borrow();
+        // At entry there are no contextual reads yet. Only a nonempty walk
+        // needs a second root observation to bracket that work.
+        if !guards.is_empty() {
+            for guard in guards.iter() {
+                guard.verify(&self.authority.directory)?;
+            }
+            self.root_file.verify(&self.authority.directory)?;
         }
-        self.root_file.verify(&self.authority.directory)?;
         self.authority.verify(self.supplied_root.directory())?;
         self.supplied_root
             .revalidate()
@@ -7537,32 +8381,45 @@ impl CurrentHostRunReadViewV1<'_, '_> {
                 .ok_or_else(|| {
                     typed_object_read_error("typed object has no exact present index entry")
                 })?;
-            guard.objects = Some(capture_typed_object_directory(
-                &self.custody.authority.directory,
-                &self.custody.authority.manifest,
-                "objects",
-                "authority-v1/objects",
-            )?);
+            guard.objects = Some(
+                capture_typed_object_directory(
+                    &self.custody.authority.directory,
+                    &self.custody.authority.manifest,
+                    "objects",
+                    "authority-v1/objects",
+                )
+                .map(Arc::new)?,
+            );
             let objects = guard
                 .objects
                 .as_ref()
                 .ok_or_else(|| typed_object_read_error("retain captured objects directory"))?;
-            guard.kind = Some(capture_typed_object_directory(
-                &objects.directory,
-                &objects.manifest,
-                kind_slug(reference.object_kind),
-                "authority-v1/objects/kind",
-            )?);
+            guard.kind = Some(
+                capture_typed_object_directory(
+                    &objects.directory,
+                    &objects.manifest,
+                    kind_slug(reference.object_kind),
+                    "authority-v1/objects/kind",
+                )
+                .map(Arc::new)?,
+            );
             let kind = guard
                 .kind
                 .as_ref()
                 .ok_or_else(|| typed_object_read_error("retain captured object kind directory"))?;
-            guard.version = Some(capture_typed_object_directory(
-                &kind.directory,
-                &kind.manifest,
-                &format!("v{}", reference.schema_version),
-                "authority-v1/objects/kind/version",
-            )?);
+            guard.version = if self.custody.supplied_root.directory().current_only {
+                Some(capture_selected_version(kind, reference)?)
+            } else {
+                Some(
+                    capture_typed_object_directory(
+                        &kind.directory,
+                        &kind.manifest,
+                        &format!("v{}", reference.schema_version),
+                        "authority-v1/objects/kind/version",
+                    )
+                    .map(Arc::new)?,
+                )
+            };
             let version = guard.version.as_ref().ok_or_else(|| {
                 typed_object_read_error("retain captured object version directory")
             })?;
@@ -7606,12 +8463,15 @@ impl CurrentHostRunReadViewV1<'_, '_> {
                     .ok_or_else(|| {
                         typed_object_read_error("sensitive object key is unavailable")
                     })?;
-                guard.keys = Some(capture_typed_object_directory(
-                    &self.custody.authority.directory,
-                    &self.custody.authority.manifest,
-                    "keys",
-                    "authority-v1/keys",
-                )?);
+                guard.keys = Some(
+                    capture_typed_object_directory(
+                        &self.custody.authority.directory,
+                        &self.custody.authority.manifest,
+                        "keys",
+                        "authority-v1/keys",
+                    )
+                    .map(Arc::new)?,
+                );
                 let keys = guard
                     .keys
                     .as_ref()
@@ -7680,6 +8540,19 @@ pub(in crate::execution::agent_runtime::host_session_authority) fn with_existing
         &CurrentHostRunReadViewV1<'_, '_>,
     ) -> Result<T, ReadOnlyAuthoritySnapshotErrorV1>,
 ) -> Result<T, BootstrapError> {
+    with_existing_current_host_run_snapshot_classified_opened(opened, operation)?
+        .map_err(|_| BootstrapError("current Host run custody finalization failed"))
+}
+
+#[cfg(target_os = "linux")]
+pub(in crate::execution::agent_runtime::host_session_authority) fn with_existing_current_host_run_snapshot_classified_opened<
+    T,
+>(
+    opened: &TrustedAuthorityRoot,
+    operation: impl FnOnce(
+        &CurrentHostRunReadViewV1<'_, '_>,
+    ) -> Result<T, ReadOnlyAuthoritySnapshotErrorV1>,
+) -> Result<Result<T, CurrentHostRunCutAdvancedV1>, BootstrapError> {
     let custody = CurrentHostRunReadCustodyV1::capture(opened)
         .map_err(|_| BootstrapError("capture current Host run entry custody"))?;
     #[cfg(test)]
@@ -7687,17 +8560,30 @@ pub(in crate::execution::agent_runtime::host_session_authority) fn with_existing
     with_existing_direct_host_inbox_snapshot_opened(opened, |transaction| {
         // Keep setup, authentication and semantic refusal as a value. No early
         // return may bypass custody verification or the outer scope finalizer.
+        let mut entry_advanced = false;
         let semantic = (|| {
-            custody
-                .verify()
-                .map_err(|_| BootstrapError("current Host run entry custody changed"))?;
-            let captured = VersionedStateRoot::decode(&custody.root_file.bytes)
-                .map_err(|_| BootstrapError("decode captured current Host run entry root"))?;
-            if transaction.locked_root.as_ref() != Some(&captured) {
+            custody.verify().map_err(|error| {
+                entry_advanced = matches!(
+                    error,
+                    ReadOnlyAuthoritySnapshotErrorV1::NamespaceChanged {
+                        namespace: "authority-v1",
+                    }
+                ) && custody
+                    .root_advanced_before_lock(transaction.locked_root.as_ref());
+                BootstrapError("current Host run entry custody changed")
+            })?;
+            if transaction.read_only_root_bytes.as_deref()
+                != Some(custody.root_file.bytes.as_slice())
+            {
+                VersionedStateRoot::decode(&custody.root_file.bytes)
+                    .map_err(|_| BootstrapError("decode captured current Host run entry root"))?;
                 return Err(BootstrapError(
                     "current Host run captured entry differs from scope root",
                 ));
             }
+            let captured = transaction
+                .authority_root()
+                .ok_or(BootstrapError("current Host run requires V2 or V3"))?;
             if !matches!(
                 captured,
                 VersionedStateRoot::V2(_) | VersionedStateRoot::V3(_)
@@ -7705,7 +8591,7 @@ pub(in crate::execution::agent_runtime::host_session_authority) fn with_existing
                 return Err(BootstrapError("current Host run requires V2 or V3"));
             }
             let view = CurrentHostRunReadViewV1 {
-                decoded_root: &captured,
+                decoded_root: captured,
                 custody: &custody,
             };
             operation(&view).map_err(|_| BootstrapError("current Host run contextual read refused"))
@@ -7718,7 +8604,16 @@ pub(in crate::execution::agent_runtime::host_session_authority) fn with_existing
         // The unchanged outer inbox scope still runs transaction.verify() on
         // this callback's Ok OR Err, with its lock and our captures retained.
         match integrity {
-            Ok(()) => semantic,
+            Ok(()) => semantic.map(Ok),
+            Err(ReadOnlyAuthoritySnapshotErrorV1::NamespaceChanged {
+                namespace: "authority-v1",
+            }) if entry_advanced
+                && custody.root_advanced_before_lock(transaction.locked_root.as_ref()) =>
+            {
+                // The outer scope also has to pass its finalizer. Neither the
+                // stale snapshot nor its callback can return a proof.
+                Ok(Err(CurrentHostRunCutAdvancedV1))
+            }
             Err(_) => Err(BootstrapError(
                 "current Host run custody finalization failed",
             )),
@@ -7783,7 +8678,7 @@ pub(in crate::execution::agent_runtime::host_session_authority) fn with_existing
     let physical = AcceptedWorkAuthorityPhysicalSnapshotV1 {
         authority_root_identity: transaction.authority_root_identity().clone(),
         authority_store_id: transaction.authority_store_id().to_owned(),
-        hsa_state_root_bytes: transaction.root_bytes().to_vec(),
+        hsa_state_root_bytes: transaction.root_bytes()?,
         hsa_root_revision_at_read: transaction.root_revision(),
         e2,
         b1,
@@ -7837,4 +8732,101 @@ pub(in crate::execution::agent_runtime::host_session_authority) fn with_existing
     );
     verify()?;
     Ok(result)
+}
+
+#[cfg(target_os = "linux")]
+struct OwnerGuard {
+    directory: ReadOnlyDirectoryGuardV1,
+    file: ReadOnlyFileGuardV1,
+}
+
+#[cfg(target_os = "linux")]
+impl OwnerGuard {
+    fn capture_all(
+        home: &TrustedDirectory,
+        version: &VersionedStateRoot,
+    ) -> Result<Vec<Self>, ReadOnlyAuthoritySnapshotErrorV1> {
+        use sha2::{Digest, Sha256};
+        let VersionedStateRoot::V3(root) = version else {
+            return Ok(Vec::new());
+        };
+        let mut guards = Vec::new();
+        for owner in root.current_v31.claims.keys() {
+            let tag = root
+                .current_v31
+                .branches
+                .get(owner)
+                .ok_or_else(|| typed_object_read_error("missing owner binding"))?;
+            let entry = home
+                .named_entry("authority-owners-v31")
+                .map_err(|_| typed_object_read_error("unsafe owner directory"))?
+                .ok_or_else(|| typed_object_read_error("missing owner directory"))?;
+            let directory = ReadOnlyDirectoryGuardV1::capture_with_listing(
+                home,
+                &entry,
+                "authority-v1/objects/edge",
+                |dir| Ok(dir.named_entry(tag)?.into_iter().collect()),
+            )?;
+            let child = directory
+                .manifest
+                .first()
+                .ok_or_else(|| typed_object_read_error("missing current owner"))?;
+            let file =
+                ReadOnlyFileGuardV1::capture(&directory.directory, child, "authority-owners-v31")?;
+            if format!("{:x}", Sha256::digest(&file.bytes)) != *tag {
+                return Err(typed_object_read_error(
+                    "current owner changed during capture",
+                ));
+            }
+            guards.push(Self { directory, file });
+        }
+        Ok(guards)
+    }
+
+    fn verify(&self, home: &TrustedDirectory) -> Result<(), ReadOnlyAuthoritySnapshotErrorV1> {
+        self.directory.verify(home)?;
+        self.file.verify(&self.directory.directory)?;
+        self.directory.verify(home)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn capture_selected_edge(
+    parent: &ReadOnlyDirectoryGuardV1,
+    name: &str,
+    child: &str,
+) -> Result<Arc<ReadOnlyDirectoryGuardV1>, ReadOnlyAuthoritySnapshotErrorV1> {
+    let entry = parent
+        .manifest
+        .iter()
+        .find(|entry| entry.name == name)
+        .ok_or_else(|| typed_object_read_error("selected parent absent"))?;
+    ReadOnlyDirectoryGuardV1::capture_with_listing(
+        &parent.directory,
+        entry,
+        "authority-v1/objects/edge",
+        |dir| Ok(dir.named_entry(child)?.into_iter().collect()),
+    )
+    .map(Arc::new)
+}
+
+#[cfg(target_os = "linux")]
+fn capture_selected_version(
+    kind: &ReadOnlyDirectoryGuardV1,
+    reference: &AuthorityObjectRefV1,
+) -> Result<Arc<ReadOnlyDirectoryGuardV1>, ReadOnlyAuthoritySnapshotErrorV1> {
+    let version = format!("v{}", reference.schema_version);
+    let entry = kind
+        .manifest
+        .iter()
+        .find(|e| e.name == version)
+        .ok_or_else(|| typed_object_read_error("version absent"))?;
+    let name = format!("{}.obj", reference.ref_id);
+    ReadOnlyDirectoryGuardV1::capture_with_listing(
+        &kind.directory,
+        entry,
+        "authority-v1/objects/selected",
+        |dir| Ok(dir.named_entry(&name)?.into_iter().collect()),
+    )
+    .map(Arc::new)
 }

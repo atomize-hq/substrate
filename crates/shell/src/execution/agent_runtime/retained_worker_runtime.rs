@@ -348,6 +348,12 @@ struct RetainedWorkerAdmissionCancelDeliveryRecordV1 {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RetainedWorkerAdmissionRegistryV1 {
+    predecessor_v31: String,
+    claims_mac_v31: String,
+    spawn_transfers_v31: BTreeMap<
+        String,
+        super::dispatch_policy_commitment::DispatchPolicyCommitmentReservationRefV1,
+    >,
     schema_version: u32,
     authority_store_id: String,
     commitment_key: RetainedWorkerAdmissionKeyHeaderV1,
@@ -848,6 +854,9 @@ impl RetainedWorkerRuntime {
                 algorithm: RetainedWorkerAdmissionCommitmentAlgorithmV1::HmacSha256,
             };
             let registry = RetainedWorkerAdmissionRegistryV1 {
+                predecessor_v31: String::new(),
+                claims_mac_v31: String::new(),
+                spawn_transfers_v31: BTreeMap::new(),
                 schema_version: 1,
                 authority_store_id: authority_store_id.clone(),
                 commitment_key: header,
@@ -894,6 +903,13 @@ impl RetainedWorkerRuntime {
                     ),
                 );
             }
+            let published = transaction.read_registry()?.ok_or_else(
+                super::host_session_authority::store::BootstrapError::retained_admission_semantic,
+            )?;
+            let registry: RetainedWorkerAdmissionRegistryV1 = retain_semantic_error(
+                decode_canonical(&published, "decode published admission claims"),
+                &mut semantic_failure,
+            )?;
             let identity = retain_semantic_error(
                 validate_committed_admission_key(
                     &authority_store_id,
@@ -1284,11 +1300,12 @@ impl RetainedWorkerRuntime {
                 decode_canonical(&registry_bytes, "decode canonical admission registry"),
                 &mut semantic_failure,
             )?;
+            let keys=transaction.read_keys()?;
             let (_, envelope) = retain_semantic_error(
                 load_committed_admission_key(
                     &authority_store_id,
                     &registry,
-                    &transaction.read_keys()?,
+                    &keys,
                 ),
                 &mut semantic_failure,
             )?;
@@ -1380,15 +1397,32 @@ impl RetainedWorkerRuntime {
                 &mut semantic_failure,
             )?;
             #[cfg(target_os = "linux")]
-            let unclassified_forks = retain_semantic_error(validate_admission_e2_population(&registry, &population), &mut semantic_failure)?;
+            let (unclassified_issuances, uses_reserved_capacity) = {
+                let forks = retain_semantic_error(validate_admission_e2_population(&registry, &population), &mut semantic_failure)?;
+                let mut uses_reserved_capacity = false;
+                if let Some(proof) = reservation_proof {
+                    if let Some(maximum) = proof.ordinary_reserved_capacity() {
+                        if maximum != current_plan.policy_and_admission_cap.max_live_retained_workers
+                            || !population.spawn_reservations().any(|(session, participant, reference)| {
+                                session == current_plan.spawn_request.orchestration_session_id
+                                    && participant == proof.retained_participant_id()
+                                    && proof.matches_reservation_ref(reference)
+                            })
+                        {
+                            return retain_semantic_error(
+                                Err(RetainedWorkerRuntimeError("exact Spawn capacity reservation is absent or changed".into())),
+                                &mut semantic_failure,
+                            );
+                        }
+                        uses_reserved_capacity = true;
+                    }
+                }
+                // The existing slot crosses from E2 to R0 in the same guarded join.
+                // For a generic request, count other E2 reservations against the cap.
+                (forks + unowned_spawn_reservations(&registry, &population, reservation_proof), uses_reserved_capacity)
+            };
             #[cfg(not(target_os = "linux"))]
-            let unclassified_forks = 0;
-            #[cfg(target_os = "linux")]
-            let superseded = unreleased_physically_superseded_population(
-                transaction.authority_root(), &registry, &population,
-            );
-            #[cfg(not(target_os = "linux"))]
-            let superseded = 0;
+            let (unclassified_issuances, uses_reserved_capacity) = (0, false);
             let slot = retain_semantic_error(
                 reserve_slot_in_registry(
                     &mut registry,
@@ -1401,11 +1435,18 @@ impl RetainedWorkerRuntime {
                     participant_entropy,
                     bootstrap_run_entropy,
                     typed_history.as_ref(),
-                    unclassified_forks,
-                    superseded,
+                    unclassified_issuances,
+                    uses_reserved_capacity,
                 ),
                 &mut semantic_failure,
             )?;
+            #[cfg(target_os = "linux")]
+            if slot.joined {
+                verify_population()?;
+                if transaction.read_registry()?.as_deref()!=Some(registry_bytes.as_slice()) || transaction.read_keys()?!=keys {
+                    return Err(super::host_session_authority::store::BootstrapError::retained_admission_semantic());
+                }
+            }
             if slot.joined {
                 return Ok(slot);
             }
@@ -1498,23 +1539,82 @@ impl RetainedWorkerRuntime {
         super::host_session_authority::store::with_existing_retained_worker_admission_read(
             authority,
             |root, registry_bytes, keys| {
-                let Some(bytes) = registry_bytes else {
-                    return Ok(None);
-                };
-                let registry: RetainedWorkerAdmissionRegistryV1 =
-                    decode_canonical(bytes, "decode canonical admission registry")?;
-                load_committed_admission_key(root.authority_store_id(), &registry, &keys)?;
-                validate_admission_registry(&registry, root)?;
-                Ok(registry
-                    .records_by_session
-                    .get(orchestration_session_id)
-                    .and_then(|records| records.get(retained_participant_id))
-                    .cloned())
+                Self::existing_admission_from_sources(
+                    root,
+                    registry_bytes,
+                    &keys,
+                    orchestration_session_id,
+                    retained_participant_id,
+                )
             },
         )
         .map_err(|error| {
             RetainedWorkerRuntimeError(format!("read existing admission: {error:?}"))
         })?
+    }
+
+    #[cfg(target_os = "linux")]
+    fn existing_admission_from_sources(
+        root: &VersionedStateRoot,
+        registry_bytes: Option<&[u8]>,
+        keys: &[(String, Vec<u8>)],
+        session: &str,
+        participant: &str,
+    ) -> Result<Option<RetainedWorkerAdmissionRecordV1>, RetainedWorkerRuntimeError> {
+        let Some(bytes) = registry_bytes else {
+            return Ok(None);
+        };
+        // from_slice already re-encodes the typed value and requires exact bytes.
+        let registry: RetainedWorkerAdmissionRegistryV1 = canonical_json::from_slice(bytes)
+            .map_err(|_| {
+                RetainedWorkerRuntimeError("decode canonical admission registry".into())
+            })?;
+        load_committed_admission_key(root.authority_store_id(), &registry, keys)?;
+        validate_admission_registry(&registry, root)?;
+        Ok(registry
+            .records_by_session
+            .get(session)
+            .and_then(|records| records.get(participant))
+            .cloned())
+    }
+
+    /// The registration builder is pure. No policy read, writer, nested lock
+    /// or effect may run until the current and admission sources have closed.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn observe_dispatch_target(
+        &self,
+        authority: &HostSessionAuthority,
+        session: &str,
+        participant: &str,
+        build: impl FnOnce(
+            &RetainedWorkerAdmissionRecordV1,
+            &StateRootV2,
+        ) -> anyhow::Result<RetainedWorkerRegistrationResultV1>,
+    ) -> anyhow::Result<Option<(RetainedWorkerAdmissionRecordV1, ResolvedRetainedTargetV1)>> {
+        use super::host_session_authority::facade::RegistrationReadV1;
+        authority.with_current_registration_sources(
+            session,
+            None,
+            RegistrationReadV1::ObserveWithAdmission,
+            |current, root, read, _, history, physical_root, bytes, keys| {
+                let Some(admission) = Self::existing_admission_from_sources(
+                    physical_root,
+                    bytes,
+                    &keys,
+                    session,
+                    participant,
+                )?
+                else {
+                    return Ok(None);
+                };
+                let target = build(&admission, root)?;
+                let resolved =
+                    Self::resolve_target_inputs(&target, current, root, history()?, |reference| {
+                        read(reference).map_err(|e| RetainedWorkerRuntimeError(e.to_string()))
+                    })?;
+                Ok(Some((admission, resolved)))
+            },
+        )?
     }
 
     pub(crate) fn read_admission_record(
@@ -3200,11 +3300,12 @@ impl RetainedWorkerRuntime {
                 decode_canonical(&registry_bytes, "decode canonical admission registry"),
                 &mut semantic_failure,
             )?;
+            let keys = transaction.read_keys()?;
             let (_, envelope) = retain_semantic_error(
                 load_committed_admission_key(
                     &authority_store_id,
                     &registry,
-                    &transaction.read_keys()?,
+                    &keys,
                 ),
                 &mut semantic_failure,
             )?;
@@ -3243,11 +3344,27 @@ impl RetainedWorkerRuntime {
                 ),
                 &mut semantic_failure,
             )?;
+            #[cfg(target_os = "linux")]
+            let verify = || {
+                if transaction.read_registry()?.as_deref() != Some(registry_bytes.as_slice())
+                    || transaction.read_keys()? != keys
+                {
+                    return Err(super::host_session_authority::store::BootstrapError::ordinary_control_source_guard());
+                }
+                Ok(())
+            };
             if changed {
                 let bytes = retain_semantic_error(
                     encode_canonical(&registry, "encode admission registry"),
                     &mut semantic_failure,
                 )?;
+                #[cfg(target_os = "linux")]
+                transaction.replace_registry_with_source_guard(
+                    &format!("admission-registry--{}.tmp", lower_hex(&publication_nonce)),
+                    &bytes,
+                    &verify,
+                )?;
+                #[cfg(not(target_os = "linux"))]
                 transaction.replace_registry(
                     &format!(
                         "admission-registry--{}.tmp",
@@ -3255,6 +3372,10 @@ impl RetainedWorkerRuntime {
                     ),
                     &bytes,
                 )?;
+            }
+            #[cfg(target_os = "linux")]
+            if !changed {
+                verify()?;
             }
             Ok(record)
         });
@@ -3492,14 +3613,104 @@ impl RetainedWorkerRuntime {
         })
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn resolve_admitted_launch(
+        &self,
+        authority: &HostSessionAuthority,
+        session: &str,
+        participant: &str,
+        target: impl FnOnce(
+            &RetainedWorkerAdmissionRecordV1,
+        ) -> Result<RetainedWorkerRegistrationResultV1, ()>,
+    ) -> Result<ResolvedRetainedTargetV1, RetainedWorkerRuntimeError> {
+        authority
+            .with_current_registration_sources(
+                session,
+                None,
+                super::host_session_authority::facade::RegistrationReadV1::LaunchWithAdmission,
+                |current, root, read, _, history, physical_root, bytes, keys| {
+                    let registry: RetainedWorkerAdmissionRegistryV1 = decode_canonical(
+                        bytes.ok_or_else(|| {
+                            RetainedWorkerRuntimeError("missing launch admission".into())
+                        })?,
+                        "decode canonical admission registry",
+                    )?;
+                    load_committed_admission_key(
+                        physical_root.authority_store_id(),
+                        &registry,
+                        &keys,
+                    )?;
+                    validate_admission_registry(&registry, physical_root)?;
+                    let record = registry
+                        .records_by_session
+                        .get(session)
+                        .and_then(|rows| rows.get(participant))
+                        .ok_or_else(|| {
+                            RetainedWorkerRuntimeError("missing launch participant".into())
+                        })?;
+                    let target = target(record).map_err(|()| {
+                        RetainedWorkerRuntimeError(
+                            "ordinary launch registration does not match admission".into(),
+                        )
+                    })?;
+                    let history =
+                        history().map_err(|e| RetainedWorkerRuntimeError(e.to_string()))?;
+                    Self::resolve_target_inputs(&target, current, root, history, |reference| {
+                        read(reference).map_err(|e| RetainedWorkerRuntimeError(e.to_string()))
+                    })
+                },
+            )
+            .map_err(|e| RetainedWorkerRuntimeError(e.to_string()))?
+    }
+
     pub(crate) fn resolve_retained_target(
         &self,
         authority: &HostSessionAuthority,
         target: &RetainedWorkerRegistrationResultV1,
     ) -> Result<ResolvedRetainedTargetV1, RetainedWorkerRuntimeError> {
-        let current = authority
-            .resolve_current_exact(&target.orchestration_session_id, None)
-            .map_err(|error| RetainedWorkerRuntimeError(error.to_string()))?;
+        #[cfg(target_os = "linux")]
+        {
+            authority
+                .with_current_root_sources(
+                    &target.orchestration_session_id,
+                    None,
+                    |current, root, read, _, selected_history| {
+                        let history = selected_history()
+                            .map_err(|error| RetainedWorkerRuntimeError(error.to_string()))?;
+                        Self::resolve_target_inputs(target, current, root, history, |reference| {
+                            read(reference)
+                                .map_err(|error| RetainedWorkerRuntimeError(error.to_string()))
+                        })
+                    },
+                )
+                .map_err(|error| RetainedWorkerRuntimeError(error.to_string()))?
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let current = authority
+                .resolve_current_exact(&target.orchestration_session_id, None)
+                .map_err(|error| RetainedWorkerRuntimeError(error.to_string()))?;
+            let root = authority
+                .read_preserved_start_root_v2()
+                .map_err(|error| RetainedWorkerRuntimeError(error.to_string()))?;
+            let history = authority
+                .resolve_exact_typed_history(&target.orchestration_session_id)
+                .map_err(|error| RetainedWorkerRuntimeError(error.to_string()))?;
+            Self::resolve_target_inputs(target, current, &root, history, |reference| {
+                authority
+                    .read_authority_object_v2_at(root.root_revision, reference)
+                    .map_err(|error| RetainedWorkerRuntimeError(error.to_string()))
+            })
+        }
+    }
+
+    fn resolve_target_inputs(
+        target: &RetainedWorkerRegistrationResultV1,
+        current: ResolvedCurrentAuthorityV1,
+        root: &StateRootV2,
+        typed_history: Option<BTreeMap<u64, ResolvedSessionAuthorityV1>>,
+        read: impl Fn(&AuthorityObjectRefV1) -> Result<Vec<u8>, RetainedWorkerRuntimeError>,
+    ) -> Result<ResolvedRetainedTargetV1, RetainedWorkerRuntimeError> {
         if current.observation.authority_store_id != target.authority_store_id
             || current.observation.orchestration_session_id != target.orchestration_session_id
             || current.observation.authority_revision < target.authority_revision_after
@@ -3508,9 +3719,6 @@ impl RetainedWorkerRuntime {
                 "retained target authority store, session, or revision is inexact".into(),
             ));
         }
-        let root = authority
-            .read_preserved_start_root_v2()
-            .map_err(|error| RetainedWorkerRuntimeError(error.to_string()))?;
         let SessionNamespaceRecordV1::Authority(root_authority) = root
             .session_namespace_map
             .get(&target.orchestration_session_id)
@@ -3591,9 +3799,6 @@ impl RetainedWorkerRuntime {
                 "retained target request, proof, or authority membership is inexact".into(),
             ));
         }
-        let typed_history = authority
-            .resolve_exact_typed_history(&target.orchestration_session_id)
-            .map_err(|error| RetainedWorkerRuntimeError(error.to_string()))?;
         if let Some(typed_history) = typed_history {
             let authority_before = typed_history
                 .get(&registration.authority_revision_before)
@@ -3654,18 +3859,10 @@ impl RetainedWorkerRuntime {
             }
         }
 
-        let descriptor_bytes = authority
-            .read_authority_object_v2_at(root.root_revision, &registration.descriptor_ref)
-            .map_err(|error| RetainedWorkerRuntimeError(error.to_string()))?;
-        let resume_bytes = authority
-            .read_authority_object_v2_at(root.root_revision, &registration.resume_handle_ref)
-            .map_err(|error| RetainedWorkerRuntimeError(error.to_string()))?;
-        let worker_bytes = authority
-            .read_authority_object_v2_at(root.root_revision, &registration.retained_worker_ref)
-            .map_err(|error| RetainedWorkerRuntimeError(error.to_string()))?;
-        let policy_bytes = authority
-            .read_authority_object_v2_at(root.root_revision, &registration.current_policy_ref)
-            .map_err(|error| RetainedWorkerRuntimeError(error.to_string()))?;
+        let descriptor_bytes = read(&registration.descriptor_ref)?;
+        let resume_bytes = read(&registration.resume_handle_ref)?;
+        let worker_bytes = read(&registration.retained_worker_ref)?;
+        let policy_bytes = read(&registration.current_policy_ref)?;
         let descriptor: AgentDescriptorHashInputV1 = canonical_json::from_slice(&descriptor_bytes)
             .map_err(|error| RetainedWorkerRuntimeError(error.to_string()))?;
         let resume_handle: ResumeHandleHashInputV1 = canonical_json::from_slice(&resume_bytes)
@@ -3844,6 +4041,11 @@ fn load_committed_admission_key(
     {
         return Err(RetainedWorkerRuntimeError(
             "committed admission key envelope identity is inexact".into(),
+        ));
+    }
+    if claim_mac(registry, &envelope.secret_key)? != registry.claims_mac_v31 {
+        return Err(RetainedWorkerRuntimeError(
+            "admission claim seal differs".into(),
         ));
     }
     if let Some(lifecycle) = &registry.native_lifecycle_v1 {
@@ -5111,6 +5313,31 @@ fn advance_admission_runtime_truth_in_registry(
     admission_validation: &AdmissionValidationEvidenceV1<'_>,
     typed_history: Option<&BTreeMap<u64, ResolvedSessionAuthorityV1>>,
 ) -> Result<(RetainedWorkerAdmissionRecordV1, bool), RetainedWorkerRuntimeError> {
+    #[cfg(target_os = "linux")]
+    if matches!(truth, AdmissionRuntimeTruthInputV1::Registered { .. }) {
+        // Receiver records are MAC-checked and joined to the unique admission
+        // above. A release can win without changing the authority revision.
+        let session = &current_plan.spawn_request.orchestration_session_id;
+        let released = registry
+            .ordinary_bootstrap_receivers_v1
+            .as_ref()
+            .is_some_and(|receivers| {
+                receivers
+                    .retirement_for(session, retained_participant_id)
+                    .is_some()
+                    || receivers
+                        .closed_before_receiver_activations()
+                        .any(|activation| {
+                            activation.orchestration_session_id == *session
+                                && activation.retained_participant_id == retained_participant_id
+                        })
+            });
+        if released {
+            return Err(RetainedWorkerRuntimeError(
+                "Registered after checked release".into(),
+            ));
+        }
+    }
     let reservation_proof = admission_validation.reservation_proof;
     validate_admission_plan(authority_root, current_plan, admission_validation)?;
     let root = preserved_start_root_view(authority_root)?;
@@ -6148,8 +6375,8 @@ fn reserve_slot_in_registry(
     participant_entropy: [u8; 16],
     bootstrap_run_entropy: [u8; 16],
     typed_history: Option<&BTreeMap<u64, ResolvedSessionAuthorityV1>>,
-    unclassified_forks: u64,
-    superseded: u64,
+    unclassified_issuances: u64,
+    uses_reserved_capacity: bool,
 ) -> Result<RetainedWorkerAdmissionSlotV1, RetainedWorkerRuntimeError> {
     let reservation_proof = admission_validation.reservation_proof;
     validate_admission_plan(authority_root, current_plan, admission_validation)?;
@@ -6165,6 +6392,15 @@ fn reserve_slot_in_registry(
             .ok_or_else(|| {
                 RetainedWorkerRuntimeError("admission issuer index is dangling".into())
             })?;
+        if reservation_proof
+            .map(|p| p.admission_reservation())
+            .as_ref()
+            != registry.spawn_transfers_v31.get(&record.issuer_request_id)
+        {
+            return Err(RetainedWorkerRuntimeError(
+                "admission reservation changed on retry".into(),
+            ));
+        }
         validate_reservation_proof_identities(reservation_proof, record)?;
         validate_supplied_admission_authority(
             root.as_ref(),
@@ -6254,7 +6490,7 @@ fn reserve_slot_in_registry(
         )
         .ok_or_else(|| RetainedWorkerRuntimeError("retained population count overflow".into()))?;
     let live_count = live_count
-        .checked_add(unclassified_forks)
+        .checked_add(unclassified_issuances)
         .and_then(|count| count.checked_sub(closed_forks))
         .ok_or_else(|| {
             RetainedWorkerRuntimeError("complete retained population accounting conflicts".into())
@@ -6266,11 +6502,12 @@ fn reserve_slot_in_registry(
     let live_count = live_count
         .checked_sub(retired_spawns)
         .and_then(|count| count.checked_sub(retired_forks))
-        .and_then(|count| count.checked_sub(superseded))
         .ok_or_else(|| {
             RetainedWorkerRuntimeError("initial retirement population accounting conflicts".into())
         })?;
-    if live_count >= plan.policy_and_admission_cap.max_live_retained_workers {
+    if !uses_reserved_capacity
+        && live_count >= plan.policy_and_admission_cap.max_live_retained_workers
+    {
         return Err(RetainedWorkerRuntimeError(format!(
             "retained_worker_cap_reached: live retained worker count {live_count} reaches configured maximum {}",
             plan.policy_and_admission_cap.max_live_retained_workers
@@ -6357,6 +6594,20 @@ fn reserve_slot_in_registry(
         bootstrap_receiver_protocol: None,
         record_revision: 1,
     };
+    if let Some(proof) = reservation_proof {
+        if registry
+            .spawn_transfers_v31
+            .insert(
+                record.issuer_request_id.clone(),
+                proof.admission_reservation(),
+            )
+            .is_some()
+        {
+            return Err(RetainedWorkerRuntimeError(
+                "duplicate E2 admission transfer".into(),
+            ));
+        }
+    }
     registry.issuer_request_index.insert(
         plan.issuer_request_id.clone(),
         RetainedWorkerAdmissionRecordLocatorV1 {
@@ -7045,6 +7296,7 @@ pub(crate) fn decode_world_controller_admission_records(
 pub(crate) struct WorldControllerRetainedBootstrapSourcesV1 {
     pub(crate) completed_bootstraps: Vec<transport_api_types::E2MemberLaunchActivationCarrierV1>,
     pub(crate) retired_bootstraps: Vec<transport_api_types::E2MemberLaunchActivationCarrierV1>,
+    pub(crate) closed_before_receiver: Vec<transport_api_types::E2MemberLaunchActivationCarrierV1>,
     pub(crate) unresolved_admission_participant_ids: Vec<String>,
     pub(crate) unclassified_hsa_retained_participant_ids: Vec<String>,
 }
@@ -7144,6 +7396,7 @@ fn decode_held_retained_admission_source(
                 WorldControllerRetainedBootstrapSourcesV1 {
                     completed_bootstraps: Vec::new(),
                     retired_bootstraps: Vec::new(),
+                    closed_before_receiver: Vec::new(),
                     unresolved_admission_participant_ids: Vec::new(),
                     unclassified_hsa_retained_participant_ids: Vec::new(),
                 },
@@ -7175,6 +7428,7 @@ fn decode_held_retained_admission_source(
     journals.retain(|id, _| !unclassified_registration_ids.contains(id));
     let mut completed_bootstraps = Vec::new();
     let mut retired_bootstraps = Vec::new();
+    let mut closed_before_receiver = Vec::new();
     let mut unresolved = Vec::new();
     if let Some(registry) = &registry {
         validate_admission_registry(registry, &validation_root)?;
@@ -7214,13 +7468,27 @@ fn decode_held_retained_admission_source(
                     retired_bootstraps.push(activation);
                 }
             }
-            unresolved.retain(|target| receivers.retirement_for(session_id, target).is_none());
+            for activation in receivers
+                .closed_before_receiver_activations()
+                .filter(|activation| activation.orchestration_session_id == session_id)
+            {
+                if in_current_world(&activation_world(activation))? {
+                    closed_before_receiver.push(activation.clone());
+                }
+            }
+            let initial_stop_closed = |target: &str| {
+                receivers.retirement_for(session_id, target).is_some()
+                    || closed_before_receiver
+                        .iter()
+                        .any(|activation| activation.retained_participant_id == target)
+            };
+            unresolved.retain(|target| !initial_stop_closed(target));
             for target in receivers.initial_stop_targets(session_id) {
                 let activation = population.member_for(session_id, target).ok_or_else(fail)?;
                 if !in_current_world(&activation_world(activation))? {
                     continue;
                 }
-                let already_retired = receivers.retirement_for(session_id, target).is_some()
+                let already_retired = initial_stop_closed(target)
                     || registry
                         .ordinary_stops_v1
                         .as_ref()
@@ -7257,11 +7525,50 @@ fn decode_held_retained_admission_source(
         WorldControllerRetainedBootstrapSourcesV1 {
             completed_bootstraps,
             retired_bootstraps,
+            closed_before_receiver,
             unresolved_admission_participant_ids: unresolved,
             unclassified_hsa_retained_participant_ids: unclassified,
         },
         registry,
     ))
+}
+
+/// Authenticate the exact retained roster before its World owner retires custody.
+#[cfg(target_os = "linux")]
+pub(crate) fn authenticate_world_retirement_worker_sources(
+    snapshot: &super::host_session_authority::store::AcceptedWorkAuthorityPhysicalSnapshotV1,
+    registry_bytes: Option<&[u8]>,
+    keys: &[(String, Vec<u8>)],
+    session_id: &str,
+    world: &WorldBindingV1,
+) -> anyhow::Result<Vec<transport_api_types::E2MemberLaunchActivationCarrierV1>> {
+    let (sources, registry) =
+        decode_held_retained_admission_source(snapshot, registry_bytes, keys, session_id, world)?;
+    anyhow::ensure!(
+        sources.unresolved_admission_participant_ids.is_empty()
+            && sources.unclassified_hsa_retained_participant_ids.is_empty(),
+        "World retirement has unresolved retained ownership"
+    );
+    let mut retired = sources.retired_bootstraps;
+    retired.extend(sources.closed_before_receiver);
+    for activation in sources.completed_bootstraps {
+        if retired.contains(&activation) {
+            continue;
+        }
+        anyhow::ensure!(
+            registry
+                .as_ref()
+                .is_some_and(|registry| has_exact_completed_retained_stop(
+                    registry,
+                    session_id,
+                    &activation.retained_participant_id,
+                    world,
+                )),
+            "World retirement requires the retained worker's checked Stop"
+        );
+        retired.push(activation);
+    }
+    Ok(retired)
 }
 
 /// A guarded observation only. A continuation must authenticate its own current
@@ -7879,6 +8186,7 @@ pub(crate) fn read_ordinary_retained_turn_observation_v1(
     supervisor_bytes: Option<&[u8]>,
     request: &super::dispatch_contract::ValidatedWorldDispatchRequestV1,
     caller_backend: &str,
+    caller_lineage: &[String],
     exact_target: &super::dispatch_contract::WorldDispatchControlTargetV1,
 ) -> anyhow::Result<super::world_work_execution_supervisor::WorldWorkExecutionObservationV1> {
     use super::dispatch_contract::WorldDispatchControlTargetV1;
@@ -7902,7 +8210,7 @@ pub(crate) fn read_ordinary_retained_turn_observation_v1(
     .map_err(|error| anyhow::anyhow!("ordinary inspection B1 source refused: {error:?}"))?;
     let record = witness.record();
     if record.orchestration_session_id != request.orchestration_session_id
-        || record.caller_participant_id != request.caller_participant_id
+        || !caller_lineage.contains(&record.caller_participant_id)
         || record.caller_backend_id != caller_backend
         || record.target_backend_id != request.target_backend_id
         || record.world_id != request.world_id
@@ -7913,7 +8221,12 @@ pub(crate) fn read_ordinary_retained_turn_observation_v1(
     {
         anyhow::bail!("ordinary inspection exact retained receipt linkage differs");
     }
-    read_ordinary_world_work_observation_v1(snapshot, supervisor_bytes, record)
+    read_ordinary_inspection_observation_v1(
+        snapshot,
+        supervisor_bytes,
+        record,
+        &request.caller_participant_id,
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -7922,6 +8235,7 @@ pub(crate) fn read_ordinary_ephemeral_task_observation_v1(
     supervisor_bytes: Option<&[u8]>,
     request: &super::dispatch_contract::ValidatedWorldDispatchRequestV1,
     caller_backend: &str,
+    caller_lineage: &[String],
 ) -> anyhow::Result<super::world_work_execution_supervisor::WorldWorkExecutionObservationV1> {
     let world = WorldBindingV1 {
         world_id: request.world_id.clone(),
@@ -7947,13 +8261,40 @@ pub(crate) fn read_ordinary_ephemeral_task_observation_v1(
         anyhow::anyhow!("ordinary ephemeral inspection exact accepted task absent")
     })?;
     if records.next().is_some()
-        || record.caller_participant_id != request.caller_participant_id
+        || !caller_lineage.contains(&record.caller_participant_id)
         || record.caller_backend_id != caller_backend
         || record.target_backend_id != request.target_backend_id
     {
         anyhow::bail!("ordinary ephemeral inspection exact accepted task linkage differs");
     }
-    read_ordinary_world_work_observation_v1(snapshot, supervisor_bytes, record)
+    read_ordinary_inspection_observation_v1(
+        snapshot,
+        supervisor_bytes,
+        record,
+        &request.caller_participant_id,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn read_ordinary_inspection_observation_v1(
+    snapshot: &super::host_session_authority::store::AcceptedWorkAuthorityPhysicalSnapshotV1,
+    supervisor_bytes: Option<&[u8]>,
+    record: &super::state_store::WorldWorkAcceptanceRecordV1,
+    current_caller: &str,
+) -> anyhow::Result<super::world_work_execution_supervisor::WorldWorkExecutionObservationV1> {
+    let observation = read_ordinary_world_work_observation_v1(snapshot, supervisor_bytes, record)?;
+    anyhow::ensure!(
+        record.caller_participant_id == current_caller || observation.terminal.is_some(),
+        "ordinary inspection successor requires checked terminal evidence"
+    );
+    if observation.completed_answer()?.is_some() {
+        return super::world_work_execution_supervisor::decode_ordinary_accepted_observation(
+            snapshot,
+            supervisor_bytes,
+            record,
+        );
+    }
+    Ok(observation)
 }
 
 #[cfg(target_os = "linux")]
@@ -9756,6 +10097,28 @@ mod tests {
         assert_eq!(object_files(&object_root).len(), objects_before.len() + 3);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_retained_resolution_uses_one_locked_preflight() {
+        let (_parent, authority, observation) = started_authority();
+        let runtime = RetainedWorkerRuntime;
+        let target = runtime
+            .register_retained_target(&authority, &plan(observation))
+            .unwrap();
+        let before = HostSessionAuthority::retained_preflight_count_for_test();
+        let resolved = runtime
+            .resolve_retained_target(&authority, &target)
+            .unwrap();
+        assert_eq!(
+            resolved.registration.registration_id,
+            target.registration_id
+        );
+        assert_eq!(
+            HostSessionAuthority::retained_preflight_count_for_test() - before,
+            1
+        );
+    }
+
     #[test]
     fn exact_resolution_rejects_substituted_target_without_mutation() {
         let (_parent, authority, observation) = started_authority();
@@ -10690,6 +11053,20 @@ mod tests {
         (admission_root, key_path)
     }
 
+    // Exercise semantic refusals independently of transport integrity. Only
+    // use the disposable fixture's own envelope, never an external key.
+    fn seal_test_admission(
+        directory: &std::path::Path,
+        registry: &mut RetainedWorkerAdmissionRegistryV1,
+    ) {
+        let key = directory
+            .join("keys")
+            .join(format!("{}.key", registry.commitment_key.key_id));
+        let envelope: RetainedWorkerAdmissionKeyEnvelopeV1 =
+            decode_canonical(&fs::read(key).unwrap(), "decode fixture key").unwrap();
+        registry.claims_mac_v31 = claim_mac(registry, &envelope.secret_key).unwrap();
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn test_world_controller_admission_source_custody() {
@@ -11468,11 +11845,29 @@ mod tests {
                 .expect("encode stale admission registry"),
         )
         .expect("write stale admission registry");
+        let unsigned = translate(&metadata, &participant_id)
+            .expect_err("altered claim bytes must fail before semantic validation");
+        assert!(
+            unsigned
+                .to_string()
+                .contains("admission claim seal differs"),
+            "{unsigned:#}"
+        );
+        let directory = registry_path.parent().unwrap();
+        seal_test_admission(directory, &mut stale_registry);
+        fs::write(
+            &registry_path,
+            encode_canonical(&stale_registry, "encode sealed stale registry").unwrap(),
+        )
+        .unwrap();
         let stale = translate(&metadata, &participant_id)
             .expect_err("stale admission ancestry must fail closed");
-        assert!(stale
-            .to_string()
-            .contains("admission-time authority is not the exact recorded typed ancestor"));
+        assert!(
+            stale
+                .to_string()
+                .contains("admission-time authority is not the exact recorded typed ancestor"),
+            "unexpected stale refusal: {stale:#}"
+        );
         fs::write(&registry_path, &exact_registry_bytes).expect("restore exact admission registry");
 
         let mut backend_registry = exact_registry.clone();
@@ -11483,6 +11878,7 @@ mod tests {
             .get_mut(&participant_id)
             .expect("backend participant record")
             .backend_id = "cli:substituted-worker".into();
+        seal_test_admission(directory, &mut backend_registry);
         fs::write(
             &registry_path,
             encode_canonical(
@@ -11509,6 +11905,7 @@ mod tests {
             .expect("world participant record")
             .world_binding
             .world_generation += 1;
+        seal_test_admission(directory, &mut world_registry);
         fs::write(
             &registry_path,
             encode_canonical(
@@ -11592,10 +11989,99 @@ mod tests {
                 &plan.descriptor_and_runtime_plan.descriptor.backend_id,
             )
         };
-        resolve().expect("exact producer-issued Routable target must resolve");
-        let admission = parent
-            .path()
-            .join("home/authority-v1/retained-worker-admission-v1");
+        // This legacy fixture has no E2 registry. Only the guarded target
+        // read should perform a semantic preflight, once per observation.
+        for _ in 0..2 {
+            let before = HostSessionAuthority::retained_preflight_count_for_test();
+            resolve().expect("exact producer-issued Routable target must resolve");
+            assert_eq!(
+                HostSessionAuthority::retained_preflight_count_for_test() - before,
+                1
+            );
+        }
+        let home = parent.path().join("home");
+        let admission = home.join("authority-v1/retained-worker-admission-v1");
+        let pending = home.join("authority-v1/tmp/root--r2--54545454545454545454545454545454.tmp");
+        write_private_test_file(&pending, b"uncommitted HSA publication");
+        let before = regular_file_contents(&home);
+        assert!(resolve().is_err());
+        assert_eq!(before, regular_file_contents(&home));
+        fs::remove_file(pending).unwrap();
+
+        // After the registry and registration have been captured, substitute
+        // equal bytes on a different inode. Custody overrides semantic refusal.
+        let registry = admission.join("registry-v1.json");
+        let saved = parent.path().join("saved-registry");
+        let failure = runtime
+            .observe_dispatch_target(&authority, "r0-session", participant, |_, _| {
+                fs::rename(&registry, &saved).unwrap();
+                write_private_test_file(&registry, &fs::read(&saved).unwrap());
+                anyhow::bail!("semantic refusal")
+            })
+            .unwrap_err();
+        assert!(
+            failure
+                .to_string()
+                .contains("dispatch observation custody refused"),
+            "{failure}"
+        );
+        fs::rename(saved, &registry).unwrap();
+        resolve().unwrap();
+
+        let original = fs::read(&registry).unwrap();
+        let mut stale: RetainedWorkerAdmissionRegistryV1 =
+            decode_canonical(&original, "decode admission").unwrap();
+        stale
+            .records_by_session
+            .get_mut("r0-session")
+            .unwrap()
+            .get_mut(participant)
+            .unwrap()
+            .admission_authority_record_commitment = AuthorityObjectCommitmentV1::CanonicalSha256 {
+            digest_hex: "f".repeat(64),
+        };
+        fs::write(
+            &registry,
+            encode_canonical(&stale, "encode stale admission").unwrap(),
+        )
+        .unwrap();
+        let unsigned = resolve().expect_err("unsealed admission must refuse");
+        assert!(
+            unsigned
+                .to_string()
+                .contains("admission claim seal differs"),
+            "{unsigned:#}"
+        );
+        seal_test_admission(&admission, &mut stale);
+        fs::write(
+            &registry,
+            encode_canonical(&stale, "encode sealed stale admission").unwrap(),
+        )
+        .unwrap();
+        let refusal = resolve().expect_err("stale admission must refuse");
+        assert!(
+            refusal
+                .to_string()
+                .contains("admission-time authority is not the exact recorded typed ancestor"),
+            "{refusal:#}"
+        );
+        fs::write(&registry, original).unwrap();
+        resolve().unwrap();
+
+        // The outer HSA source closes even after the admission callback.
+        let root = home.join("authority-v1/state-root-v1.json");
+        let saved = parent.path().join("saved-root");
+        let swap = (root.clone(), saved.clone());
+        super::super::host_session_authority::store::set_e2_rm_before_final_verify_hook(
+            move || {
+                fs::rename(&swap.0, &swap.1).unwrap();
+                write_private_test_file(&swap.0, &fs::read(&swap.1).unwrap());
+            },
+        );
+        assert!(resolve().is_err());
+        fs::rename(saved, root).unwrap();
+        resolve().unwrap();
+
         let staged = admission
             .join("tmp")
             .join(format!("admission-registry--{}.tmp", "ce".repeat(16)));
@@ -12535,9 +13021,9 @@ mod tests {
         let identity_error = runtime
             .reserve_admission_slot(&authority, &plan, Some(&changed_identity))
             .unwrap_err();
-        assert!(identity_error
-            .to_string()
-            .contains("reservation identities conflict"));
+        // The signed transfer binds the reserved identities before the
+        // admission record is joined.
+        assert_eq!(identity_error.to_string(), "inexact E2 admission transfer");
         assert_eq!(fs::read(&registry_path).unwrap(), exact_registry);
 
         let mut changed_protocol = plan.clone();
@@ -17243,72 +17729,75 @@ pub(crate) fn count_existing_ordinary_retained_population(
         .ordinary_bootstrap_receivers_v1
         .as_ref()
         .map_or((0, 0), |receivers| receivers.retirement_counts());
-    let superseded = unreleased_physically_superseded_population(root, &registry, population);
     spawn
         .checked_sub(closed_spawns)
         .and_then(|count| count.checked_add(population.fork_count()))
+        .and_then(|count| {
+            count.checked_add(unowned_spawn_reservations(&registry, population, None))
+        })
         .and_then(|count| count.checked_sub(closed_forks))
         .and_then(|count| count.checked_sub(retired_spawns))
         .and_then(|count| count.checked_sub(retired_forks))
-        .and_then(|count| count.checked_sub(superseded))
         .ok_or_else(|| {
             RetainedWorkerRuntimeError("retained population closeout accounting conflicts".into())
         })
 }
 
-/// These old allocations still appear in capacity's gross counts. Release a
-/// slot only once, and only for its exact independently retired World.
 #[cfg(target_os = "linux")]
-fn unreleased_physically_superseded_population(
-    root: &VersionedStateRoot,
+fn unowned_spawn_reservations(
     registry: &RetainedWorkerAdmissionRegistryV1,
     population: &super::dispatch_policy_commitment::OrdinaryBootstrapPopulationV1,
+    transferred: Option<&AuthenticatedFreshSpawnReservationProofV1>,
 ) -> u64 {
-    let VersionedStateRoot::V3(v3) = root else {
-        return 0;
-    };
-    let superseded_and_counted = |session: &str, participant: &str, world: &WorldBindingV1| {
-        root.is_physically_superseded_repl_world(session, world)
-            && !has_exact_completed_retained_stop(registry, session, participant, world)
-            && registry
-                .ordinary_bootstrap_receivers_v1
-                .as_ref()
-                .is_none_or(|receivers| receivers.retirement_for(session, participant).is_none())
-    };
-    let spawns = registry
-        .records_by_session
-        .values()
-        .flat_map(BTreeMap::values)
-        .filter(|record| {
-            admission_state_is_live(&record.state)
-                && superseded_and_counted(
-                    &record.orchestration_session_id,
-                    &record.retained_participant_id,
-                    &record.world_binding,
-                )
+    population
+        .spawn_reservations()
+        .filter(|(session, participant, reference)| {
+            !transferred.is_some_and(|proof| proof.matches_reservation_ref(reference))
+                && !registry
+                    .records_by_session
+                    .get(*session)
+                    .is_some_and(|records| records.contains_key(*participant))
         })
-        .count() as u64;
-    let forks = v3
-        .session_namespace_map
-        .keys()
-        .flat_map(|session| population.world_lane_session_members(session))
-        .filter(|activation| {
-            activation.launch_kind == transport_api_types::E2MemberLaunchKindV1::Fork
-                && superseded_and_counted(
-                    &activation.orchestration_session_id,
-                    &activation.retained_participant_id,
-                    &activation_world(activation),
-                )
-        })
-        .count() as u64;
-    spawns + forks
+        .count() as u64
 }
 
+// Physical supersession is a placement fact. Only checked Stop or
+// receiver retirement discharges a logical claim in either capacity path.
 #[cfg(target_os = "linux")]
 fn validate_admission_e2_population(
     registry: &RetainedWorkerAdmissionRegistryV1,
     population: &super::dispatch_policy_commitment::OrdinaryBootstrapPopulationV1,
 ) -> Result<u64, RetainedWorkerRuntimeError> {
+    let missing = || RetainedWorkerRuntimeError("inexact E2 admission transfer".into());
+    for (issuer, reference) in &registry.spawn_transfers_v31 {
+        let locator = registry
+            .issuer_request_index
+            .get(issuer)
+            .ok_or_else(missing)?;
+        if !population
+            .spawn_reservations()
+            .any(|(session, participant, r)| {
+                session == locator.orchestration_session_id
+                    && participant == locator.retained_participant_id
+                    && r == reference
+            })
+        {
+            return Err(missing());
+        }
+    }
+    for (session, participant, reference) in population.spawn_reservations() {
+        if let Some(record) = registry
+            .records_by_session
+            .get(session)
+            .and_then(|rows| rows.get(participant))
+        {
+            if registry.spawn_transfers_v31.get(&record.issuer_request_id) != Some(reference) {
+                return Err(missing());
+            }
+        } else if population.member_for(session, participant).is_some() {
+            return Err(missing());
+        }
+    }
     if let Some(receivers) = &registry.ordinary_bootstrap_receivers_v1 {
         receivers.validate_population(population)?;
     }
@@ -17331,4 +17820,85 @@ fn validate_admission_e2_population(
                 "Fork population coverage exceeds genuine E2 issuance".into(),
             )
         })
+}
+
+fn claim_mac(
+    registry: &RetainedWorkerAdmissionRegistryV1,
+    key: &[u8; 32],
+) -> Result<String, RetainedWorkerRuntimeError> {
+    let mut unsigned = registry.clone();
+    unsigned.claims_mac_v31.clear();
+    let mut input = b"substrate.retained-worker.claims.v31\0".to_vec();
+    append_len64(
+        &mut input,
+        &encode_canonical(&unsigned, "encode admission claim bindings")?,
+    )?;
+    Ok(lower_hex(&hmac_sha256(key, &input)))
+}
+
+/// All registry mutations, including Fork, cancellation, controls and recovery,
+/// retain the exact predecessor seal until this locked publication boundary.
+pub(crate) fn seal_claim_publication(
+    store: &str,
+    previous: Option<&[u8]>,
+    keys: &[(String, Vec<u8>)],
+    proposal: &[u8],
+) -> Result<Vec<u8>, RetainedWorkerRuntimeError> {
+    let mut next: RetainedWorkerAdmissionRegistryV1 =
+        decode_canonical(proposal, "decode proposed claims")?;
+    let conflict =
+        || RetainedWorkerRuntimeError("admission publication predecessor changed".into());
+    let [(_, bytes)] = keys else {
+        return Err(conflict());
+    };
+    let key: RetainedWorkerAdmissionKeyEnvelopeV1 = decode_canonical(bytes, "decode claim key")?;
+    if let Some(raw) = previous {
+        let base: RetainedWorkerAdmissionRegistryV1 =
+            decode_canonical(raw, "decode predecessor claims")?;
+        load_committed_admission_key(store, &base, keys)?;
+        if next.claims_mac_v31 == base.claims_mac_v31 {
+            next.predecessor_v31.clone_from(&base.claims_mac_v31);
+        } else if next.predecessor_v31 != base.claims_mac_v31
+            || next.claims_mac_v31 != claim_mac(&next, &key.secret_key)?
+        {
+            return Err(conflict());
+        }
+        if next.commitment_key != base.commitment_key
+            || base
+                .spawn_transfers_v31
+                .iter()
+                .any(|(issuer, r)| next.spawn_transfers_v31.get(issuer) != Some(r))
+        {
+            return Err(conflict());
+        }
+    } else if !next.predecessor_v31.is_empty()
+        || !next.claims_mac_v31.is_empty()
+        || !next.records_by_session.is_empty()
+        || !next.spawn_transfers_v31.is_empty()
+    {
+        return Err(conflict());
+    }
+    next.claims_mac_v31 = claim_mac(&next, &key.secret_key)?;
+    load_committed_admission_key(store, &next, keys)?;
+    encode_canonical(&next, "encode authenticated admission claims")
+}
+
+pub(crate) fn recognize_claim_format(bytes: &[u8]) -> bool {
+    decode_canonical::<RetainedWorkerAdmissionRegistryV1>(bytes, "unrecognized claims format")
+        .is_ok_and(|registry| {
+            registry.schema_version == 1 && is_lower_hex(&registry.claims_mac_v31, 64)
+        })
+}
+
+#[cfg(target_os = "linux")]
+fn encode_control_candidate(
+    registry: &RetainedWorkerAdmissionRegistryV1,
+    key: &RetainedWorkerAdmissionKeyEnvelopeV1,
+    reason: &'static str,
+) -> Result<Vec<u8>, RetainedWorkerRuntimeError> {
+    // The physical source guard validates and records the exact staged bytes.
+    let mut next = registry.clone();
+    next.predecessor_v31.clone_from(&registry.claims_mac_v31);
+    next.claims_mac_v31 = claim_mac(&next, &key.secret_key)?;
+    encode_canonical(&next, reason)
 }

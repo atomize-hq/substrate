@@ -587,7 +587,26 @@ fn normalize_item_payload(value: &mut serde_json::Value) {
 
     if !item_object.contains_key("content") {
         let mut content: Option<serde_json::Value> = None;
-        if let Some(text) = item_object.remove("text") {
+        if item_object
+            .get("item_type")
+            .and_then(serde_json::Value::as_str)
+            == Some("mcp_tool_call")
+        {
+            let mut call = serde_json::Map::new();
+            for field in ["server", "tool", "arguments", "result", "error"] {
+                if let Some(value) = item_object.remove(field) {
+                    call.insert(field.to_string(), value);
+                }
+            }
+            if let Some(status) = item_object.get("status") {
+                let status = match status.as_str() {
+                    Some("in_progress") => serde_json::Value::String("running".into()),
+                    _ => status.clone(),
+                };
+                call.insert("status".into(), status);
+            }
+            content = Some(serde_json::Value::Object(call));
+        } else if let Some(text) = item_object.remove("text") {
             if let Some(text_str) = text.as_str() {
                 content = Some(serde_json::json!({ "text": text_str }));
             } else {

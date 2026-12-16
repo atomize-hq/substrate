@@ -19,6 +19,8 @@ pub(crate) mod hash;
 pub(crate) mod repl_attached_turn;
 mod repl_bootstrap_world;
 mod repl_world_replacement;
+#[cfg(target_os = "linux")]
+mod repl_world_retirement;
 pub(crate) use repl_bootstrap_world::terminal_world_input;
 #[cfg(target_os = "linux")]
 pub use repl_world_replacement::OrdinaryReplWorldReplacementSourceV1;

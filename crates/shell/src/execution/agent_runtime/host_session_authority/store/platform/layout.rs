@@ -14,6 +14,10 @@ use crate::execution::agent_runtime::host_session_authority::store_schema::{
 };
 use crate::execution::agent_runtime::host_session_authority::validation::validate_fork_successor_attach_semantics;
 
+// Only the combined V3 check may defer an indexed file's content read.
+// Successful reachability must consume every entry through the original inode.
+type PendingObjectReads = std::collections::BTreeMap<String, DirectoryEntry>;
+
 pub(super) struct StoreLayout<'a> {
     pub(super) bootstrap: &'a TrustedDirectory,
     pub(super) authority: TrustedDirectory,
@@ -24,12 +28,89 @@ pub(super) struct StoreLayout<'a> {
     pub(super) root_lock: TrustedFile,
 }
 
-fn reconcile_temp_directory(tmp: &TrustedDirectory) -> Result<(), StoreError> {
+fn read_inventoried_object(
+    directory: &TrustedDirectory,
+    entry: &DirectoryEntry,
+    ref_id: &str,
+    expected_size: u64,
+) -> Result<Vec<u8>, StoreError> {
+    if entry.name.strip_suffix(".obj") != Some(ref_id) {
+        return Err(StoreError("V3 object name differs from inventory"));
+    }
+    let bytes = directory
+        .open_file_entry(entry)
+        .map_err(|_| StoreError("V3 object changed after inventory"))?
+        .read_all()
+        .map_err(|_| StoreError("read parent-owned object"))?;
+    if bytes.len() as u64 != expected_size {
+        return Err(StoreError("V3 object length changed after inventory"));
+    }
+    Ok(bytes)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn test_inventoried_object_requires_original_file_and_length() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir_in(std::env::var_os("HOME").unwrap()).unwrap();
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let home = TrustedAuthorityRoot::open(temp.path()).unwrap();
+    let dir = home.directory();
+    let mut file = dir.create_file("test.obj").unwrap();
+    file.write_all(b"one").unwrap();
+    let entry = dir.entries().unwrap().pop().unwrap();
+    assert_eq!(file.checked_size().unwrap(), 3);
+    assert_eq!(
+        read_inventoried_object(dir, &entry, "test", 3).unwrap(),
+        b"one"
+    );
+    assert!(read_inventoried_object(dir, &entry, "wrong", 3).is_err());
+    file.write_all(b"x").unwrap();
+    assert!(read_inventoried_object(dir, &entry, "test", 3).is_err());
+    std::fs::rename(temp.path().join("test.obj"), temp.path().join("held")).unwrap();
+    dir.create_file("test.obj")
+        .unwrap()
+        .write_all(b"one")
+        .unwrap();
+    assert!(read_inventoried_object(dir, &entry, "test", 3).is_err());
+}
+
+fn reconcile_temp_directory(
+    tmp: &TrustedDirectory,
+    authority: &TrustedDirectory,
+) -> Result<(), StoreError> {
     validate_temp_directory(tmp)?;
-    for entry in tmp
+    let entries = tmp
         .entries()
-        .map_err(|_| StoreError("enumerate authority temps"))?
+        .map_err(|_| StoreError("enumerate authority temps"))?;
+    if !entries.is_empty()
+        && authority
+            .entry_kind(ROOT_FILE)
+            .map_err(|_| StoreError("inspect temp owner"))?
+            .is_some()
     {
+        let bytes = authority
+            .open_file(ROOT_FILE)
+            .and_then(|f| f.read_all())
+            .map_err(|_| StoreError("read temp owner"))?;
+        #[derive(serde::Deserialize)]
+        struct Version {
+            schema_version: u64,
+        }
+        match serde_json::from_slice::<Version>(&bytes).map(|v| v.schema_version) {
+            Ok(1 | 2) => {}
+            Ok(3) if matches!(VersionedStateRoot::decode(&bytes),Ok(VersionedStateRoot::V3(root)) if root.current_v31.seal.len()==32) =>
+                {}
+            _ => return Err(StoreError("unrecognized authority format before recovery")),
+        }
+    }
+    for entry in entries {
+        if entry.kind != EntryKind::RegularFile
+            || TempNameV1::parse(&entry.name).is_err()
+            || tmp.revalidate_entry(&entry).is_err()
+        {
+            return Err(StoreError("temporary authority file changed"));
+        }
         tmp.unlink_file(&entry.name)
             .map_err(|_| StoreError("remove authority temp"))?;
     }
@@ -158,7 +239,7 @@ impl<'a> StoreLayoutLockScope<'a> {
     }
 
     pub(super) fn reconcile_temps(&self) -> Result<(), StoreError> {
-        reconcile_temp_directory(&self.tmp)
+        reconcile_temp_directory(&self.tmp, &self.authority)
     }
 
     pub(super) fn finish(self) -> Result<StoreLayout<'a>, StoreError> {
@@ -259,11 +340,23 @@ impl<'a> StoreLayout<'a> {
         &self,
         root: &StateRootV3,
     ) -> Result<(), StoreError> {
-        let preserved = root.preserved_v2_view();
         self.reconcile_temps()?;
         self.remove_matching_marker_v3(root)?;
         self.reconcile_key_files_v3(root)?;
-        self.reconcile_released_objects_v2(&preserved)?;
+        // Locked preflight has authenticated the selected graph. Only release
+        // recovery can change the object tree during this reconciliation.
+        if self.bootstrap.current_owner.is_some()
+            && !root.current_v31.seal.is_empty()
+            && !root.object_index.values().any(|index| {
+                matches!(
+                    index.storage_state,
+                    AuthorityObjectStorageStateV1::Released { .. }
+                )
+            })
+        {
+            return Ok(());
+        }
+        self.reconcile_released_objects_v2(&root.preserved_v2_view())?;
         self.validate_existing_objects_v3(root, false)
     }
 
@@ -309,7 +402,7 @@ impl<'a> StoreLayout<'a> {
     }
 
     pub(super) fn reconcile_temps(&self) -> Result<(), StoreError> {
-        reconcile_temp_directory(&self.tmp)
+        reconcile_temp_directory(&self.tmp, &self.authority)
     }
 
     pub(super) fn validate_temps(&self) -> Result<(), StoreError> {
@@ -537,42 +630,92 @@ impl<'a> StoreLayout<'a> {
         &self,
         bootstrap_home: &crate::execution::agent_runtime::host_session_authority::schema::CanonicalDirectoryV1,
     ) -> Result<VersionedStateRoot, StoreError> {
+        self.read_checked_versioned_root_and_bytes(bootstrap_home)
+            .map(|(root, _)| root)
+    }
+
+    pub(super) fn read_checked_versioned_root_and_bytes(
+        &self,
+        bootstrap_home: &crate::execution::agent_runtime::host_session_authority::schema::CanonicalDirectoryV1,
+    ) -> Result<(VersionedStateRoot, Vec<u8>), StoreError> {
+        let bytes = self.read_versioned_root_bytes()?;
+        let root = self.open_checked_wire(&bytes)?;
+        self.validate_checked_versioned_root(&root, bootstrap_home)?;
+        Ok((root, bytes))
+    }
+
+    pub(super) fn read_versioned_root_bytes(&self) -> Result<Vec<u8>, StoreError> {
         let file = self
             .authority
             .open_file(ROOT_FILE)
             .map_err(|_| StoreError("open versioned state root"))?;
-        let root = VersionedStateRoot::decode(
-            &file
-                .read_all()
-                .map_err(|_| StoreError("read versioned state root"))?,
-        )
-        .map_err(|_| StoreError("decode versioned state root"))?;
+        file.read_all()
+            .map_err(|_| StoreError("read versioned state root"))
+    }
+
+    pub(super) fn validate_checked_versioned_root(
+        &self,
+        root: &VersionedStateRoot,
+        bootstrap_home: &crate::execution::agent_runtime::host_session_authority::schema::CanonicalDirectoryV1,
+    ) -> Result<(), StoreError> {
         if root.bootstrap_home() != bootstrap_home {
             return Err(StoreError("versioned state root home mismatch"));
         }
-        match &root {
+        match root {
             VersionedStateRoot::V1(root) => {
                 root.validate()
                     .map_err(|_| StoreError("validate versioned StateRootV1"))?;
+            }
+            VersionedStateRoot::V2(root) => {
+                root.validate()
+                    .map_err(|_| StoreError("validate versioned StateRootV2"))?;
+            }
+            VersionedStateRoot::V3(root) => {
+                // open_current authenticated this exact canonical root.
+                // Its transition owner checked semantic relations before
+                // signing. Physical objects and keys remain mutable.
+                if !self.bootstrap.current_only || root.current_v31.seal.is_empty() {
+                    self.validate_v3_semantics_and_exact_history(root)?;
+                }
+            }
+        }
+        self.validate_versioned_store_files(root)
+    }
+
+    pub(super) fn validate_versioned_store_files(
+        &self,
+        root: &VersionedStateRoot,
+    ) -> Result<(), StoreError> {
+        match root {
+            VersionedStateRoot::V1(root) => {
                 self.validate_existing_keys(root)?;
                 self.validate_existing_objects(root, true)?;
                 self.validate_reachable_objects(root)?;
             }
             VersionedStateRoot::V2(root) => {
-                root.validate()
-                    .map_err(|_| StoreError("validate versioned StateRootV2"))?;
                 self.validate_existing_keys_v2(root)?;
                 self.validate_existing_objects_v2(root, true)?;
                 self.validate_reachable_objects_v2(root)?;
             }
             VersionedStateRoot::V3(root) => {
-                self.validate_v3_semantics_and_exact_history(root)?;
                 self.validate_existing_keys_v3(root)?;
-                self.validate_existing_objects_v3(root, true)?;
-                self.validate_reachable_objects_v3_with_external_start_ancestry(root)?;
+                if let Some(owner) = &self.bootstrap.current_owner {
+                    if !root.current_v31.seal.is_empty() {
+                        return self.check_owner_files(root, owner);
+                    }
+                }
+                if self.bootstrap.current_only {
+                    return self.validate_reachable_objects_v3_with_external_start_ancestry(root);
+                }
+                let mut pending = PendingObjectReads::new();
+                self.check_object_inventory(&root.object_index, true, true, Some(&mut pending))?;
+                self.check_reachable_v3(root, false, Some(&mut pending), None, false)?;
+                if !pending.is_empty() {
+                    return Err(StoreError("indexed V3 object was not authenticated"));
+                }
             }
         }
-        Ok(root)
+        Ok(())
     }
 
     pub(super) fn read_greenfield_upgrade_root(
@@ -586,8 +729,10 @@ impl<'a> StoreLayout<'a> {
         let bytes = file
             .read_all()
             .map_err(|_| StoreError("read greenfield upgrade root"))?;
-        let root = VersionedStateRoot::decode(&bytes)
-            .map_err(|_| StoreError("decode strict greenfield upgrade root"))?;
+        let root = self.open_current(
+            VersionedStateRoot::decode(&bytes)
+                .map_err(|_| StoreError("decode strict greenfield upgrade root"))?,
+        )?;
         match &root {
             VersionedStateRoot::V1(root) => {
                 root.validate()
@@ -712,6 +857,14 @@ impl<'a> StoreLayout<'a> {
     }
 
     pub(super) fn validate_existing_keys_v2(&self, root: &StateRootV2) -> Result<(), StoreError> {
+        self.validate_key_files(&root.authority_store_id, &root.commitment_key_registry)
+    }
+
+    fn validate_key_files(
+        &self,
+        store: &str,
+        registry: &std::collections::BTreeMap<String, AuthorityStoreCommitmentKeyV1>,
+    ) -> Result<(), StoreError> {
         let entries = self
             .keys
             .entries()
@@ -738,24 +891,22 @@ impl<'a> StoreLayout<'a> {
                     .map_err(|_| StoreError("read registered V2 commitment key"))?,
             )
             .map_err(|_| StoreError("decode registered V2 commitment key"))?;
-            if let Some(record) = root.commitment_key_registry.get(key_id) {
+            if let Some(record) = registry.get(key_id) {
                 if record.algorithm != AuthorityStoreCommitmentAlgorithmV1::HmacSha256
-                    || envelope.authority_store_id != root.authority_store_id
+                    || envelope.authority_store_id != store
                     || envelope.authority_store_id != record.authority_store_id
                     || envelope.key_id != record.key_id
                     || envelope.created_at != record.created_at
                 {
                     return Err(StoreError("registered V2 commitment key identity mismatch"));
                 }
-            } else if envelope.authority_store_id != root.authority_store_id
-                || envelope.key_id != key_id
-            {
+            } else if envelope.authority_store_id != store || envelope.key_id != key_id {
                 return Err(StoreError(
                     "unregistered V2 commitment key identity mismatch",
                 ));
             }
         }
-        for record in root.commitment_key_registry.values() {
+        for record in registry.values() {
             let present = entries
                 .iter()
                 .any(|entry| entry.name == format!("{}.key", record.key_id));
@@ -767,7 +918,7 @@ impl<'a> StoreLayout<'a> {
     }
 
     pub(super) fn validate_existing_keys_v3(&self, root: &StateRootV3) -> Result<(), StoreError> {
-        self.validate_existing_keys_v2(&root.preserved_v2_view())
+        self.validate_key_files(&root.authority_store_id, &root.commitment_key_registry)
     }
 
     pub(super) fn validate_root_candidate(&self, root: &StateRootV1) -> Result<(), StoreError> {
@@ -944,6 +1095,9 @@ impl<'a> StoreLayout<'a> {
         root: &StateRootV3,
         allow_released_copy: bool,
     ) -> Result<(), StoreError> {
+        if self.bootstrap.current_only {
+            return self.check_current_files(root, allow_released_copy);
+        }
         self.validate_existing_object_index(&root.object_index, allow_released_copy, true)
     }
 
@@ -952,6 +1106,21 @@ impl<'a> StoreLayout<'a> {
         object_index: &std::collections::BTreeMap<String, AuthorityObjectIndexEntryV1>,
         allow_released_copy: bool,
         allow_v3_schema_versions: bool,
+    ) -> Result<(), StoreError> {
+        self.check_object_inventory(
+            object_index,
+            allow_released_copy,
+            allow_v3_schema_versions,
+            None,
+        )
+    }
+
+    fn check_object_inventory(
+        &self,
+        object_index: &std::collections::BTreeMap<String, AuthorityObjectIndexEntryV1>,
+        allow_released_copy: bool,
+        allow_v3_schema_versions: bool,
+        mut pending: Option<&mut PendingObjectReads>,
     ) -> Result<(), StoreError> {
         let mut present = std::collections::BTreeSet::new();
         for kind_entry in self
@@ -1026,25 +1195,39 @@ impl<'a> StoreLayout<'a> {
                         .ok_or(StoreError("typed object filename is invalid"))?;
                     validate_ref_id(ref_id)
                         .map_err(|_| StoreError("typed object ref ID is invalid"))?;
-                    version_directory
-                        .revalidate_entry(&object_entry)
+                    let file = version_directory
+                        .open_file_entry(&object_entry)
                         .map_err(|_| StoreError("typed object changed during validation"))?;
-                    let bytes = version_directory
-                        .open_file(&object_entry.name)
-                        .map_err(|_| StoreError("open typed object"))?
-                        .read_all()
-                        .map_err(|_| StoreError("read typed object"))?;
+                    let index = object_index.get(ref_id);
+                    let length = match (pending.as_deref_mut(), index) {
+                        (Some(reads), Some(entry))
+                            if !matches!(
+                                entry.storage_state,
+                                AuthorityObjectStorageStateV1::Released { .. }
+                            ) =>
+                        {
+                            let size = file
+                                .checked_size()
+                                .map_err(|_| StoreError("stat typed object"))?;
+                            reads.insert(ref_id.to_owned(), object_entry.clone());
+                            size
+                        }
+                        _ => file
+                            .read_all()
+                            .map_err(|_| StoreError("read typed object"))?
+                            .len() as u64,
+                    };
                     if !present.insert(ref_id.to_string()) {
                         return Err(StoreError("typed object ref is duplicated"));
                     }
-                    if let Some(index) = object_index.get(ref_id) {
+                    if let Some(index) = index {
                         let released = matches!(
                             index.storage_state,
                             AuthorityObjectStorageStateV1::Released { .. }
                         );
                         if index.object_kind != kind
                             || index.object_schema_version != object_schema_version
-                            || (!released && index.byte_length != bytes.len() as u64)
+                            || (!released && index.byte_length != length)
                             || (released && !allow_released_copy)
                         {
                             return Err(StoreError("typed object index does not match file"));
@@ -1504,6 +1687,58 @@ impl<'a> StoreLayout<'a> {
         root: &StateRootV3,
         validate_start_ancestry: bool,
     ) -> Result<(), StoreError> {
+        self.check_reachable_v3(root, validate_start_ancestry, None, None, false)
+    }
+
+    fn check_owner_files(&self, root: &StateRootV3, owner: &str) -> Result<(), StoreError> {
+        let needed = Self::connected_owners(root, owner);
+        if !root.session_namespace_map.contains_key(owner) {
+            return Err(StoreError(MISSING_CURRENT_OWNER));
+        }
+        if root.retained_worker_registration_journal.is_empty()
+            && root
+                .session_namespace_map
+                .keys()
+                .all(|k| needed.contains(k))
+        {
+            return self.validate_reachable_objects_v3_with_external_start_ancestry(root);
+        }
+        // Project only physical dependencies. Registry and capacity readers
+        // still receive the complete signed population and allocation rows.
+        let mut view = root.clone();
+        view.session_namespace_map.retain(|k, _| needed.contains(k));
+        // This is the controller's physical closure. Selected Worker readers
+        // open their exact registered edges with typed guards. Never infer a
+        // release from an omitted physical edge. The signed population and
+        // the complete authority used for admission remain untouched.
+        for record in view.session_namespace_map.values_mut() {
+            if let SessionNamespaceRecordV1::Authority(authority) = record {
+                authority.retained_worker_refs.clear();
+            }
+        }
+        view.transition_intent_map
+            .retain(|_, v| needed.contains(&v.orchestration_session_id));
+        view.application_journal
+            .retain(|k, _| view.transition_intent_map.contains_key(k));
+        view.successor_transition_intent_map
+            .retain(|_, v| needed.contains(&v.orchestration_session_id));
+        view.successor_application_journal
+            .retain(|k, _| view.successor_transition_intent_map.contains_key(k));
+        view.fork_successor_allocation_map.retain(|_, a| {
+            needed.contains(&a.request.source_orchestration_session_id)
+                || needed.contains(&a.request.target_orchestration_session_id)
+        });
+        self.check_reachable_v3(&view, false, None, None, true)
+    }
+
+    fn check_reachable_v3(
+        &self,
+        root: &StateRootV3,
+        validate_start_ancestry: bool,
+        mut inventory: Option<&mut PendingObjectReads>,
+        partition: Option<&mut std::collections::BTreeSet<String>>,
+        selected: bool,
+    ) -> Result<(), StoreError> {
         let mut reachable = super::reachability::collect_reachable_objects_v3(root)?;
         let mut pending = reachable.keys().cloned().collect::<Vec<_>>();
         let mut processed = std::collections::BTreeSet::new();
@@ -1538,7 +1773,23 @@ impl<'a> StoreLayout<'a> {
             ) {
                 continue;
             }
-            let bytes = self.read_object_bytes(&object.reference)?;
+            let bytes = if let Some(reads) = inventory.as_deref_mut() {
+                let entry = reads
+                    .remove(&ref_id)
+                    .ok_or(StoreError("V3 object missing from inventory"))?;
+                let version = self.object_version_directory(&object.reference)?;
+                read_inventoried_object(
+                    &version,
+                    &entry,
+                    &object.reference.ref_id,
+                    index.byte_length,
+                )?
+            } else {
+                self.read_object_bytes(&object.reference)?
+            };
+            if bytes.len() as u64 != index.byte_length {
+                return Err(StoreError("current object size changed"));
+            }
             verify_object_bytes(
                 self,
                 root,
@@ -1766,7 +2017,13 @@ impl<'a> StoreLayout<'a> {
                 );
             }
         }
-        if reachable.len() != root.object_index.len() {
+        if let Some(ids) = partition {
+            ids.extend(reachable.into_keys());
+            return Ok(());
+        }
+        // The signer and complete publication check own global coverage.
+        // Each selected edge above still requires its exact physical index.
+        if !selected && reachable.len() != root.object_index.len() {
             return Err(StoreError("V3 object index and parent reachability differ"));
         }
         self.validate_decoded_object_graphs_v3(
@@ -2168,7 +2425,14 @@ impl<'a> StoreLayout<'a> {
                 _ => None,
             })
         {
-            for reference in &authority.internal_resume_handle_refs {
+            let handles = root
+                .current_v31
+                .claims
+                .get(&authority.orchestration_session_id)
+                .map_or(&authority.internal_resume_handle_refs, |deps| {
+                    &deps.live_handles
+                });
+            for reference in handles {
                 if matches!(reference.schema_version, 2 | 3) {
                     let start = graphs
                         .start_continuation_handles
@@ -2312,17 +2576,23 @@ impl<'a> StoreLayout<'a> {
         Ok(())
     }
 
-    pub(super) fn read_object_bytes(
+    fn object_version_directory(
         &self,
         reference: &AuthorityObjectRefV1,
-    ) -> Result<Vec<u8>, StoreError> {
+    ) -> Result<TrustedDirectory, StoreError> {
         let kind = self
             .objects
             .open_directory(kind_slug(reference.object_kind))
             .map_err(|_| StoreError("open parent-owned object kind"))?;
-        let version = kind
-            .open_directory(&format!("v{}", reference.schema_version))
-            .map_err(|_| StoreError("open parent-owned object version"))?;
+        kind.open_directory(&format!("v{}", reference.schema_version))
+            .map_err(|_| StoreError("open parent-owned object version"))
+    }
+
+    pub(super) fn read_object_bytes(
+        &self,
+        reference: &AuthorityObjectRefV1,
+    ) -> Result<Vec<u8>, StoreError> {
+        let version = self.object_version_directory(reference)?;
         version
             .open_file(&format!("{}.obj", reference.ref_id))
             .map_err(|_| StoreError("open parent-owned object"))?
@@ -2424,6 +2694,14 @@ impl<'a> StoreLayout<'a> {
         &self,
         root: &StateRootV3,
     ) -> Result<(), StoreError> {
+        if self
+            .authority
+            .entry_kind(INIT_FILE)
+            .map_err(|_| StoreError("inspect committed V3 initialization marker"))?
+            .is_none()
+        {
+            return Ok(());
+        }
         self.validate_matching_marker_if_present_v2(&root.preserved_v2_view())
     }
 
@@ -3473,3 +3751,924 @@ mod direct_host_world_version_tests {
         assert!(decode_world_post_turn_event_v1(&disguised, &bytes).is_err());
     }
 }
+
+// V31 writes an authenticated current root. The older transition owners and
+// explicit audits open the disjoint journal partition under the same root lock.
+impl StoreLayout<'_> {
+    fn root_mac(&self, root: &StateRootV3) -> Result<Vec<u8>, StoreError> {
+        let canonical =
+            canonical_json::to_vec(root).map_err(|_| StoreError("encode current facts"))?;
+        self.mac_current_bytes(root, &canonical)
+    }
+
+    fn mac_current_bytes(
+        &self,
+        root: &StateRootV3,
+        canonical: &[u8],
+    ) -> Result<Vec<u8>, StoreError> {
+        let id = &root.active_commitment_key_id;
+        validate_key_id(id).map_err(|_| StoreError("invalid current key ID"))?;
+        let bytes = self
+            .keys
+            .open_file(&format!("{id}.key"))
+            .and_then(|f| f.read_all())
+            .map_err(|_| StoreError("read current key"))?;
+        let key = AuthorityStoreCommitmentKeyFileV1::decode(&bytes)
+            .map_err(|_| StoreError("decode current key"))?;
+        if key.authority_store_id != root.authority_store_id
+            || key.key_id != *id
+            || !root.commitment_key_registry.get(id).is_some_and(|r| {
+                r.state == AuthorityStoreCommitmentKeyStateV1::Active
+                    && r.created_at == key.created_at
+            })
+        {
+            return Err(StoreError("current root key identity"));
+        }
+        Ok(super::super::super::hash::current_root_mac(
+            &key.secret_key,
+            canonical,
+        ))
+    }
+
+    fn check_current_files(
+        &self,
+        root: &StateRootV3,
+        allow_released: bool,
+    ) -> Result<(), StoreError> {
+        for (id, index) in &root.object_index {
+            validate_ref_id(id).map_err(|_| StoreError("invalid current index"))?;
+            let dir = self
+                .objects
+                .open_directory(kind_slug(index.object_kind))
+                .and_then(|d| d.open_directory(&format!("v{}", index.object_schema_version)))
+                .map_err(|_| StoreError("open current object directory"))?;
+            let name = format!("{id}.obj");
+            if matches!(
+                index.storage_state,
+                AuthorityObjectStorageStateV1::Released { .. }
+            ) {
+                if !allow_released
+                    && dir
+                        .entry_kind(&name)
+                        .map_err(|_| StoreError("inspect release"))?
+                        .is_some()
+                {
+                    return Err(StoreError("released copy remains"));
+                }
+                continue;
+            }
+            let size = dir
+                .open_file(&name)
+                .and_then(|f| f.checked_size())
+                .map_err(|_| StoreError("open indexed current object"))?;
+            if size != index.byte_length {
+                return Err(StoreError("current object length"));
+            }
+        }
+        Ok(())
+    }
+
+    fn split_settled(&self, active: &mut StateRootV3) -> Result<Option<StateRootV3>, StoreError> {
+        use super::super::super::store_schema::ContinuationOwnerV31;
+        // Never detach an unresolved transition, worker registration, fork,
+        // stop or attached World ledger from the claims that depend on it.
+        for (session, record) in &active.session_namespace_map {
+            let SessionNamespaceRecordV1::Authority(a) = record else {
+                continue;
+            };
+            if active.attached_repl_turns.contains_key(session)
+                || active.repl_bootstrap_worlds.contains_key(session)
+                || active
+                    .repl_world_replacements
+                    .values()
+                    .any(|r| r.owns_settlement_session(session))
+                || active
+                    .repl_terminal_world_inputs
+                    .values()
+                    .any(|r| r.owns_settlement_session(session))
+                || active
+                    .stop_transaction_map
+                    .values()
+                    .any(|s| s.orchestration_session_id == *session)
+                || active.fork_successor_allocation_map.values().any(|r| {
+                    r.request.source_orchestration_session_id == *session
+                        || r.request.target_orchestration_session_id == *session
+                })
+                || a.lifecycle_posture != HostSessionPostureV1::ParkedResumable
+                || !a.retained_worker_refs.is_empty()
+                || active
+                    .retained_worker_registration_request_index
+                    .values()
+                    .any(|r| r.orchestration_session_id == *session)
+            {
+                continue;
+            }
+            let mut starts = active
+                .transition_intent_map
+                .values()
+                .filter(|t| t.orchestration_session_id == *session);
+            let Some(start) = starts.next() else { continue };
+            if starts.next().is_some() {
+                continue;
+            }
+            let mut producer = None;
+            let mut complete = true;
+            for t in active
+                .successor_transition_intent_map
+                .values()
+                .filter(|t| t.orchestration_session_id == *session)
+            {
+                if !matches!(&t.state,HostSessionTransitionIntentStateV3::Applied{post_turn,..} if matches!(post_turn.as_ref(),HostSessionPostTurnApplicationV2::Applied{..}))
+                {
+                    complete = false;
+                    break;
+                }
+                let row = active
+                    .successor_application_journal
+                    .get(&t.intent_id)
+                    .ok_or(StoreError("missing settled journal"))?;
+                let post = row
+                    .post_turn_application
+                    .as_ref()
+                    .ok_or(StoreError("missing settled result"))?;
+                if post.authority_revision_after == a.authority_revision
+                    && producer.replace((t, row)).is_some()
+                {
+                    return Err(StoreError("ambiguous continuation producer"));
+                }
+            }
+            let Some((t, row)) = producer else { continue };
+            if !complete {
+                continue;
+            }
+            use super::super::super::store_schema::SettlementAttentionV31;
+            let post = row
+                .post_turn_application
+                .as_ref()
+                .ok_or(StoreError("absent completion"))?;
+            let reference = &post.completion_ref;
+            let bytes = self.read_object_bytes(reference)?;
+            verify_object_bytes(self, active, reference, &bytes, None, true)
+                .map_err(|_| StoreError("authenticate settled completion"))?;
+            let (predecessor, consumed, produced, attention) = match reference.schema_version {
+                3 => {
+                    let c: PostTurnCompletionHashInputV3 = canonical_json::from_slice(&bytes)
+                        .map_err(|_| StoreError("decode Direct settlement"))?;
+                    (
+                        c.binding.authority_record_commitment,
+                        c.binding.consumed_resume_handle_ref,
+                        c.produced_resume_handle_ref,
+                        SettlementAttentionV31::Direct(c.attention_cut.map(Box::new)),
+                    )
+                }
+                4 => {
+                    let c: super::super::super::schema::PostTurnCompletionHashInputV4 =
+                        canonical_json::from_slice(&bytes)
+                            .map_err(|_| StoreError("decode World settlement"))?;
+                    (
+                        c.binding.authority_record_commitment,
+                        c.binding.consumed_resume_handle_ref,
+                        c.produced_resume_handle_ref,
+                        SettlementAttentionV31::World(Box::new(c.work_attention_cut)),
+                    )
+                }
+                _ => continue,
+            };
+            let Some(produced) = produced else { continue };
+            if a.internal_resume_handle_refs.last() != Some(&produced)
+                || authority_commitment_for_record_v3(a)? != post.authority_record_commitment
+            {
+                return Err(StoreError("settled continuation head mismatch"));
+            }
+            active.current_v31.owners.insert(
+                session.clone(),
+                ContinuationOwnerV31 {
+                    start_request: start.issuer_request_id.clone(),
+                    session: session.clone(),
+                    participant: t.target_authoritative_participant_id.clone(),
+                    revision: a.authority_revision,
+                    predecessor,
+                    consumed,
+                    produced,
+                    attention,
+                    producer: row.clone(),
+                    run_id: t.run_id.clone(),
+                    input: t.input_handoff.clone(),
+                    start_responses: active
+                        .start_transaction_map
+                        .values()
+                        .filter(|r| r.orchestration_session_id == *session)
+                        .cloned()
+                        .collect(),
+                },
+            );
+        }
+        let mut settled = std::collections::BTreeSet::new();
+        // Full transition owners have already authenticated the complete
+        // successor graph. Keep all unresolved intents and both sides of
+        // every live cross-session edge. Retire only applied completions.
+        for (session, record) in &active.session_namespace_map {
+            let SessionNamespaceRecordV1::Authority(a) = record else {
+                continue;
+            };
+            if active.current_v31.owners.contains_key(session) {
+                continue;
+            }
+            let mut complete = Vec::new();
+            let mut required = std::collections::BTreeSet::from([1, a.authority_revision]);
+            for t in active
+                .successor_transition_intent_map
+                .values()
+                .filter(|t| &t.orchestration_session_id == session)
+            {
+                if let Some(row) = active.successor_application_journal.get(&t.intent_id) {
+                    if let Some(post) = &row.post_turn_application {
+                        if matches!(post.completion_ref.schema_version, 3 | 4)
+                            && matches!(&t.state, HostSessionTransitionIntentStateV3::Applied { post_turn, .. } if matches!(post_turn.as_ref(), HostSessionPostTurnApplicationV2::Applied { .. }))
+                        {
+                            complete.push((post.authority_revision_after, t, row, post));
+                            continue;
+                        }
+                    }
+                }
+                if let super::super::super::schema::HostSessionAuthorityPreconditionV1::ExpectedRevision { authority_revision, .. } = &t.authority_precondition {
+                    required.insert(*authority_revision);
+                }
+            }
+            let Some(&(revision, t, row, post)) = complete.iter().max_by_key(|v| v.0) else {
+                continue;
+            };
+            let history = super::super::super::facade::exact_v3_authority_history_with_reader(
+                active,
+                session,
+                |r| {
+                    let bytes = self.read_object_bytes(r).map_err(|e| e.to_string())?;
+                    verify_object_bytes(self, active, r, &bytes, None, false)
+                        .map_err(|e| e.to_string())?;
+                    Ok(bytes)
+                },
+            )
+            .map_err(|_| StoreError("claim ancestry is not exact"))?;
+            let bytes = self.read_object_bytes(&post.completion_ref)?;
+            verify_object_bytes(self, active, &post.completion_ref, &bytes, None, true)
+                .map_err(|_| StoreError("claim settlement commitment"))?;
+            use super::super::super::store_schema::{ClaimDependenciesV31, SettlementAttentionV31};
+            let (predecessor, consumed, produced, attention, native, world) =
+                if post.completion_ref.schema_version == 3 {
+                    let c: PostTurnCompletionHashInputV3 = canonical_json::from_slice(&bytes)
+                        .map_err(|_| StoreError("claim Direct completion"))?;
+                    let event = self.read_object_bytes(&c.protocol_event_ref)?;
+                    verify_object_bytes(self, active, &c.protocol_event_ref, &event, None, true)
+                        .map_err(|_| StoreError("claim native evidence commitment"))?;
+                    let event: super::super::super::schema::PostTurnProtocolEventHashInputV2 =
+                        canonical_json::from_slice(&event)
+                            .map_err(|_| StoreError("claim native evidence"))?;
+                    (
+                        c.binding.authority_record_commitment,
+                        c.binding.consumed_resume_handle_ref,
+                        c.produced_resume_handle_ref,
+                        SettlementAttentionV31::Direct(c.attention_cut.map(Box::new)),
+                        event
+                            .native_terminal
+                            .ok_or(StoreError("claim missing native terminal"))?,
+                        None,
+                    )
+                } else {
+                    let c: super::super::super::schema::PostTurnCompletionHashInputV4 =
+                        canonical_json::from_slice(&bytes)
+                            .map_err(|_| StoreError("claim World completion"))?;
+                    (
+                        c.binding.authority_record_commitment,
+                        c.binding.consumed_resume_handle_ref,
+                        c.produced_resume_handle_ref,
+                        SettlementAttentionV31::World(Box::new(c.work_attention_cut)),
+                        c.native_terminal,
+                        Some(c.binding.world_binding),
+                    )
+                };
+            let Some(produced) = produced else { continue };
+            let result = history
+                .get(&revision)
+                .ok_or(StoreError("claim producer revision missing"))?;
+            if result.authority_record_commitment != post.authority_record_commitment
+                || result.authority.internal_resume_handle_refs.last() != Some(&produced)
+            {
+                return Err(StoreError("claim producer does not own result"));
+            }
+            required.extend([revision, post.authority_revision_before]);
+            for request in active
+                .retained_worker_registration_request_index
+                .values()
+                .filter(|r| &r.orchestration_session_id == session)
+            {
+                required.insert(request.authority_revision_before);
+                if let super::super::super::store_schema::RetainedWorkerAuthorityRegistrationRequestStateV1::Applied{authority_revision_after,..}=&request.state {required.insert(*authority_revision_after);}
+            }
+            for allocation in active.fork_successor_allocation_map.values() {
+                if &allocation.request.source_orchestration_session_id == session {
+                    required.insert(allocation.source_authority_before.authority_revision);
+                }
+                if &allocation.request.target_orchestration_session_id == session {
+                    required.insert(allocation.target_authority.authority_revision);
+                }
+            }
+            for stop in active
+                .stop_transaction_map
+                .values()
+                .filter(|s| &s.orchestration_session_id == session)
+            {
+                required.insert(stop.authority_before.authority_revision);
+            }
+            // Include Start and the outstanding tail. Neither depends on the
+            // number of completed intervening Resumes.
+            let first = complete
+                .iter()
+                .map(|v| v.2.initial_application.authority_revision_after)
+                .min()
+                .ok_or(StoreError("empty claim interval"))?;
+            let endpoints: Vec<_> = history
+                .into_iter()
+                .filter(|(r, _)| *r < first || *r >= revision || required.contains(r))
+                .map(|(_, v)| v.authority)
+                .collect();
+            let live_handles = a
+                .internal_resume_handle_refs
+                .iter()
+                .filter(|r| {
+                    **r == consumed
+                        || **r == produced
+                        || endpoints
+                            .iter()
+                            .any(|e| e.internal_resume_handle_refs.last() == Some(*r))
+                })
+                .cloned()
+                .collect();
+            active.current_v31.claims.insert(
+                session.clone(),
+                ClaimDependenciesV31 {
+                    actor: t.target_authoritative_participant_id.clone(),
+                    world,
+                    native,
+                    endpoints,
+                    live_handles,
+                    producer: row.clone(),
+                    input: t.input_handoff.clone(),
+                    run_id: t.run_id.clone(),
+                    predecessor,
+                    consumed,
+                    produced,
+                    attention,
+                },
+            );
+            settled.extend(complete.into_iter().map(|v| v.1.intent_id.clone()));
+        }
+        if active.current_v31.owners.is_empty() && settled.is_empty() {
+            return Ok(None);
+        }
+        let mut archive = active.clone();
+        archive.current_v31 = Default::default();
+        let owners = &active.current_v31.owners;
+        macro_rules! divide {
+            ($field:ident,$predicate:expr) => {{
+                archive.$field.retain($predicate);
+                active.$field.retain(|k, _| !archive.$field.contains_key(k));
+            }};
+        }
+        divide!(session_namespace_map, |k, _| owners.contains_key(k));
+        divide!(transition_intent_map, |_, v| owners
+            .contains_key(&v.orchestration_session_id));
+        divide!(issuer_request_index, |_, v| owners
+            .contains_key(&v.orchestration_session_id));
+        divide!(application_journal, |k, _| archive
+            .transition_intent_map
+            .contains_key(k));
+        divide!(successor_transition_intent_map, |k, v| settled.contains(k)
+            || owners.contains_key(&v.orchestration_session_id));
+        divide!(successor_issuer_request_index, |_, v| settled
+            .contains(&v.intent_id)
+            || owners.contains_key(&v.orchestration_session_id));
+        divide!(successor_application_journal, |k, _| archive
+            .successor_transition_intent_map
+            .contains_key(k));
+        divide!(start_transaction_map, |_, v| owners
+            .contains_key(&v.orchestration_session_id));
+        archive.fork_successor_allocation_map.clear();
+        archive.stop_transaction_map.clear();
+        archive.attached_repl_turns.clear();
+        archive.repl_bootstrap_worlds.clear();
+        archive.repl_terminal_world_inputs.clear();
+        archive.repl_world_replacements.clear();
+        archive.retained_worker_registration_request_index.clear();
+        archive.retained_worker_registration_journal.clear();
+        let mut ids = std::collections::BTreeSet::new();
+        self.check_reachable_v3(active, false, None, Some(&mut ids), false)?;
+        divide!(object_index, |k, _| !ids.contains(k));
+        Ok(Some(archive))
+    }
+
+    // Journal rows carry all fields of applied requests. Keep one canonical
+    // representation, and reject any lossy conversion before signing.
+    fn applied_request(
+        row: &super::super::super::store_schema::RetainedWorkerAuthorityRegistrationV1,
+    ) -> super::super::super::store_schema::RetainedWorkerAuthorityRegistrationRequestV1 {
+        use super::super::super::store_schema::{
+            RetainedWorkerAuthorityRegistrationRequestStateV1 as State,
+            RetainedWorkerAuthorityRegistrationRequestV1 as Request,
+        };
+        Request {
+            schema_version: 1,
+            issuer_request_id: row.issuer_request_id.clone(),
+            registration_id: row.registration_id.clone(),
+            orchestration_session_id: row.orchestration_session_id.clone(),
+            authority_revision_before: row.authority_revision_before,
+            authority_record_commitment_before: row.authority_record_commitment_before.clone(),
+            retained_participant_id: row.retained_participant_id.clone(),
+            descriptor_ref_id: row.descriptor_ref.ref_id.clone(),
+            descriptor_commitment: row.descriptor_ref.commitment.clone(),
+            resume_handle_ref_id: row.resume_handle_ref.ref_id.clone(),
+            resume_handle_commitment: row.resume_handle_ref.commitment.clone(),
+            retained_worker_ref_id: row.retained_worker_ref.ref_id.clone(),
+            retained_worker_commitment: row.retained_worker_ref.commitment.clone(),
+            current_policy_ref: row.current_policy_ref.clone(),
+            world_binding: row.world_binding.clone(),
+            registered_at: row.registered_at.clone(),
+            state: State::Applied {
+                authority_revision_after: row.authority_revision_after,
+                authority_record_commitment_after: row.authority_record_commitment_after.clone(),
+            },
+        }
+    }
+
+    fn pack_population(root: &mut StateRootV3) -> Result<(), StoreError> {
+        if !root.current_v31.population.is_empty() {
+            return Err(StoreError("unexpected encoded population"));
+        }
+        for (id, row) in std::mem::take(&mut root.retained_worker_registration_journal) {
+            if id != row.registration_id
+                || root
+                    .retained_worker_registration_request_index
+                    .remove(&row.issuer_request_id)
+                    != Some(Self::applied_request(&row))
+                || root
+                    .current_v31
+                    .population
+                    .insert(row.retained_participant_id.clone(), row)
+                    .is_some()
+            {
+                return Err(StoreError("inexact participant registration"));
+            }
+        }
+        Self::check_reservations(root)
+    }
+
+    fn check_reservations(root: &StateRootV3) -> Result<(), StoreError> {
+        use super::super::super::store_schema::RetainedWorkerAuthorityRegistrationRequestStateV1 as State;
+        let mut participants = std::collections::BTreeSet::new();
+        let mut registrations = std::collections::BTreeSet::new();
+        for (issuer, request) in &root.retained_worker_registration_request_index {
+            if issuer != &request.issuer_request_id
+                || !matches!(request.state, State::Reserved)
+                || root
+                    .current_v31
+                    .population
+                    .contains_key(&request.retained_participant_id)
+                || !participants.insert(&request.retained_participant_id)
+                || !registrations.insert(&request.registration_id)
+            {
+                return Err(StoreError("inexact population reservation"));
+            }
+        }
+        if !registrations.is_empty()
+            && root
+                .current_v31
+                .population
+                .values()
+                .any(|row| registrations.contains(&row.registration_id))
+        {
+            return Err(StoreError("participant reservation already applied"));
+        }
+        Ok(())
+    }
+
+    fn expand_population(root: &mut StateRootV3) -> Result<(), StoreError> {
+        Self::check_reservations(root)?;
+        if !root.retained_worker_registration_journal.is_empty() {
+            return Err(StoreError("multiple population representations"));
+        }
+        for (participant, row) in std::mem::take(&mut root.current_v31.population) {
+            if participant != row.retained_participant_id
+                || root
+                    .retained_worker_registration_request_index
+                    .insert(row.issuer_request_id.clone(), Self::applied_request(&row))
+                    .is_some()
+                || root
+                    .retained_worker_registration_journal
+                    .insert(row.registration_id.clone(), row)
+                    .is_some()
+            {
+                return Err(StoreError("ambiguous participant registration"));
+            }
+        }
+        Ok(())
+    }
+
+    fn read_owner(&self, tag: &str) -> Result<Vec<u8>, StoreError> {
+        use sha2::{Digest, Sha256};
+        if tag.len() != 64 || !tag.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err(StoreError("invalid owner digest"));
+        }
+        let dir = self
+            .bootstrap
+            .open_directory("authority-owners-v31")
+            .map_err(|_| StoreError("open current owner directory"))?;
+        let file = dir
+            .open_file(tag)
+            .map_err(|_| StoreError("open current owner"))?;
+        let size = file
+            .checked_size()
+            .map_err(|_| StoreError("unsafe current owner"))?;
+        let data = file
+            .read_all()
+            .map_err(|_| StoreError("read current owner"))?;
+        if size != data.len() as u64 || format!("{:x}", Sha256::digest(&data)) != tag {
+            return Err(StoreError("current owner commitment mismatch"));
+        }
+        Ok(data)
+    }
+
+    fn publish_owner(&self, data: &[u8], temp: &str) -> Result<String, StoreError> {
+        use sha2::{Digest, Sha256};
+        let tag = format!("{:x}", Sha256::digest(data));
+        let dir = self
+            .bootstrap
+            .create_directory("authority-owners-v31")
+            .map_err(|_| StoreError("create owner directory"))?;
+        if dir
+            .entry_kind(&tag)
+            .map_err(|_| StoreError("inspect current owner"))?
+            .is_none()
+        {
+            let mut f = self
+                .tmp
+                .create_file(temp)
+                .map_err(|_| StoreError("stage owner"))?;
+            f.write_all(data)
+                .map_err(|_| StoreError("write current owner"))?;
+            self.tmp
+                .rename_no_replace(temp, f, &dir, &tag)
+                .map_err(|_| StoreError("publish current owner"))?;
+        }
+        if self.read_owner(&tag)? != data {
+            return Err(StoreError("current owner collision"));
+        }
+        Ok(tag)
+    }
+
+    pub(super) fn load_owner_claims(
+        &self,
+        root: &mut StateRootV3,
+        owner: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let selected = owner.map(|id| Self::connected_owners(root, id));
+        for (session, tag) in &root.current_v31.branches {
+            if selected.as_ref().is_some_and(|set| !set.contains(session)) {
+                continue;
+            }
+            let bytes = self.read_owner(tag)?;
+            let claim: super::super::super::store_schema::ClaimDependenciesV31 =
+                canonical_json::from_slice(&bytes)
+                    .map_err(|_| StoreError("decode current owner"))?;
+            if !root.session_namespace_map.contains_key(session)
+                || claim.endpoints.is_empty()
+                || claim
+                    .endpoints
+                    .iter()
+                    .any(|e| &e.orchestration_session_id != session)
+                || root
+                    .current_v31
+                    .claims
+                    .insert(session.clone(), claim.clone())
+                    .is_some_and(|old| old != claim)
+            {
+                return Err(StoreError("current owner binding differs"));
+            }
+        }
+        Ok(())
+    }
+
+    fn connected_owners(root: &StateRootV3, owner: &str) -> std::collections::BTreeSet<String> {
+        let mut needed = std::collections::BTreeSet::from([owner.to_owned()]);
+        // Descendants need the original source even after that source advances.
+        // A source needs only the allocation's exact target contract.
+        loop {
+            let before = needed.len();
+            for edge in root.fork_successor_allocation_map.values() {
+                if needed.contains(&edge.request.target_orchestration_session_id) {
+                    needed.insert(edge.request.source_orchestration_session_id.clone());
+                }
+            }
+            if needed.len() == before {
+                return needed;
+            }
+        }
+    }
+
+    fn read_archive(&self, tag: &str) -> Result<Vec<u8>, StoreError> {
+        use sha2::{Digest, Sha256};
+        let data = self
+            .bootstrap
+            .open_directory("authority-history-v31")
+            .and_then(|d| d.open_file(tag))
+            .and_then(|f| f.read_all())
+            .map_err(|_| StoreError("open settled history"))?;
+        if format!("{:x}", Sha256::digest(&data)) != tag {
+            return Err(StoreError("settled archive commitment"));
+        }
+        Ok(data)
+    }
+
+    // Only called with the strict decoder's exact input. The wire MAC
+    // covers those canonical bytes with the sole seal array emptied.
+    // If the spelling is ever ambiguous, use the original typed encoder.
+    fn unsigned_wire(bytes: &[u8], seal: &[u8]) -> Option<Vec<u8>> {
+        if seal.len() != 32 {
+            return None;
+        }
+        let text = std::str::from_utf8(bytes).ok()?;
+        let token = format!(r#""seal":{}"#, serde_json::to_string(seal).ok()?);
+        let mut occurrences = text.match_indices(&token);
+        let (at, _) = occurrences.next()?;
+        if occurrences.next().is_some() {
+            return None;
+        }
+        let mut unsigned = Vec::with_capacity(bytes.len());
+        unsigned.extend_from_slice(&bytes[..at]);
+        unsigned.extend_from_slice(br#""seal":[]"#);
+        unsigned.extend_from_slice(&bytes[at + token.len()..]);
+        Some(unsigned)
+    }
+
+    fn open_checked_wire(&self, bytes: &[u8]) -> Result<VersionedStateRoot, StoreError> {
+        let version = VersionedStateRoot::decode(bytes)
+            .map_err(|_| StoreError("decode versioned state root"))?;
+        self.open_current_inner(version, Some(bytes))
+    }
+
+    // A supervisor transaction never publishes the HSA root. Compare
+    // its original wire input under that same lock, but re-read the active
+    // key, every selected claim commitment, object and key on each check.
+    pub(super) fn verify_supervisor_root(
+        &self,
+        expected: &VersionedStateRoot,
+        original: &[u8],
+    ) -> Result<(), StoreError> {
+        if self.bootstrap.current_only {
+            if let VersionedStateRoot::V3(root) = expected {
+                let seal = &root.current_v31.seal;
+                if let Some(unsigned) = Self::unsigned_wire(original, seal) {
+                    if self.read_versioned_root_bytes()? != original
+                        || self.mac_current_bytes(root, &unsigned)? != *seal
+                    {
+                        return Err(StoreError("supervisor root changed"));
+                    }
+                    for session in root.current_v31.claims.keys() {
+                        let tag = root
+                            .current_v31
+                            .branches
+                            .get(session)
+                            .ok_or(StoreError("supervisor owner absent"))?;
+                        self.read_owner(tag)?;
+                    }
+                    return self
+                        .validate_checked_versioned_root(expected, expected.bootstrap_home());
+                }
+            }
+        }
+        if &self.read_existing_versioned_without_reconciliation(expected.bootstrap_home())?
+            != expected
+        {
+            return Err(StoreError("supervisor authority changed"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn open_current(
+        &self,
+        version: VersionedStateRoot,
+    ) -> Result<VersionedStateRoot, StoreError> {
+        self.open_current_inner(version, None)
+    }
+
+    fn open_current_inner(
+        &self,
+        mut version: VersionedStateRoot,
+        canonical: Option<&[u8]>,
+    ) -> Result<VersionedStateRoot, StoreError> {
+        let VersionedStateRoot::V3(root) = &mut version else {
+            return Ok(version);
+        };
+        let seal = std::mem::take(&mut root.current_v31.seal);
+        let expected = match canonical.and_then(|bytes| Self::unsigned_wire(bytes, &seal)) {
+            Some(unsigned) => self.mac_current_bytes(root, &unsigned)?,
+            None => self.root_mac(root)?,
+        };
+        if seal != expected
+            || root.current_v31.archive.is_empty()
+                != (root.current_v31.owners.is_empty() && root.current_v31.branches.is_empty())
+            || !root.current_v31.claims.is_empty()
+        {
+            return Err(StoreError("invalid current authority seal"));
+        }
+        Self::expand_population(root)?;
+        self.load_owner_claims(root, self.bootstrap.current_owner.as_deref())?;
+        let mut handles = std::collections::BTreeSet::new();
+        for (session, head) in &root.current_v31.owners {
+            if session != &head.session
+                || root.session_namespace_map.contains_key(session)
+                || root
+                    .retained_worker_registration_request_index
+                    .contains_key(&head.start_request)
+                || root
+                    .retained_worker_registration_request_index
+                    .values()
+                    .any(|r| r.orchestration_session_id == *session)
+                || !handles.insert(&head.produced.ref_id)
+                || head.produced == head.consumed
+                || root.object_index.contains_key(&head.produced.ref_id)
+                || head
+                    .producer
+                    .post_turn_application
+                    .as_ref()
+                    .is_none_or(|post| post.authority_revision_after != head.revision)
+            {
+                return Err(StoreError("conflicting current ownership"));
+            }
+        }
+        if self.bootstrap.current_only {
+            root.current_v31.seal = seal;
+            return Ok(version);
+        }
+        let partition = std::mem::take(&mut root.current_v31);
+        if !partition.archive.is_empty() {
+            let data = self.read_archive(&partition.archive)?;
+            let archive: StateRootV3 = canonical_json::from_slice(&data)
+                .map_err(|_| StoreError("decode settled history"))?;
+            if root.authority_store_id != archive.authority_store_id
+                || root.bootstrap_home != archive.bootstrap_home
+                || archive.root_revision > root.root_revision
+                || archive.session_namespace_map.len() != partition.owners.len()
+            {
+                return Err(StoreError("settled archive identity"));
+            }
+            for (session, claim) in &partition.claims {
+                if !root.session_namespace_map.contains_key(session)
+                    || archive
+                        .successor_application_journal
+                        .get(&claim.producer.intent_id)
+                        != Some(&claim.producer)
+                    || archive
+                        .successor_transition_intent_map
+                        .get(&claim.producer.intent_id)
+                        .is_none_or(|t| {
+                            &t.orchestration_session_id != session
+                                || t.input_handoff != claim.input
+                                || t.run_id != claim.run_id
+                        })
+                {
+                    return Err(StoreError("archived claim producer mismatch"));
+                }
+            }
+            for (session, head) in partition.owners {
+                let Some(SessionNamespaceRecordV1::Authority(a)) =
+                    archive.session_namespace_map.get(&session)
+                else {
+                    return Err(StoreError("archived owner absent"));
+                };
+                if a.authority_revision != head.revision
+                    || a.internal_resume_handle_refs.last() != Some(&head.produced)
+                    || a.active_authoritative_participant_id.as_ref() != Some(&head.participant)
+                    || archive
+                        .successor_application_journal
+                        .get(&head.producer.intent_id)
+                        != Some(&head.producer)
+                {
+                    return Err(StoreError("archive producer mismatch"));
+                }
+            }
+            macro_rules! join {
+                ($($field:ident),*)=>{$(for (k,v) in archive.$field {if root.$field.insert(k,v).is_some(){return Err(StoreError("settled row collision"));}})*}
+            }
+            join!(
+                session_namespace_map,
+                transition_intent_map,
+                issuer_request_index,
+                application_journal,
+                successor_transition_intent_map,
+                successor_issuer_request_index,
+                successor_application_journal,
+                start_transaction_map,
+                object_index
+            );
+        }
+        Ok(version)
+    }
+
+    pub(super) fn encode_current(
+        &self,
+        version: &VersionedStateRoot,
+        temp: &str,
+    ) -> Result<Vec<u8>, StoreError> {
+        use sha2::{Digest, Sha256};
+        let VersionedStateRoot::V3(base) = version else {
+            return version
+                .to_canonical_bytes()
+                .map_err(|_| StoreError("encode authority"));
+        };
+        let mut root = base.as_ref().clone();
+        if self.bootstrap.current_only {
+            if root.current_v31.seal.is_empty() {
+                return Err(StoreError("current publication lacks predecessor"));
+            }
+            root.current_v31.seal.clear();
+        } else {
+            if root.current_v31 != Default::default() {
+                return Err(StoreError("partial audit publication"));
+            }
+            if let Some(archive) = self.split_settled(&mut root)? {
+                let data = canonical_json::to_vec(&archive)
+                    .map_err(|_| StoreError("encode settled history"))?;
+                let tag = format!("{:x}", Sha256::digest(&data));
+                let dir = self
+                    .bootstrap
+                    .create_directory("authority-history-v31")
+                    .map_err(|_| StoreError("create history directory"))?;
+                if dir
+                    .entry_kind(&tag)
+                    .map_err(|_| StoreError("inspect archive"))?
+                    .is_none()
+                {
+                    let mut f = self
+                        .tmp
+                        .create_file(temp)
+                        .map_err(|_| StoreError("create history temp"))?;
+                    f.write_all(&data)
+                        .map_err(|_| StoreError("write history"))?;
+                    self.tmp
+                        .rename_no_replace(temp, f, &dir, &tag)
+                        .map_err(|_| StoreError("publish immutable history"))?;
+                }
+                if self.read_archive(&tag)? != data {
+                    return Err(StoreError("history publication collision"));
+                }
+                root.current_v31.archive = tag;
+            }
+        }
+        for (session, claim) in std::mem::take(&mut root.current_v31.claims) {
+            let data = canonical_json::to_vec(&claim).map_err(|_| StoreError("encode owner"))?;
+            if self.bootstrap.current_only {
+                let tag = root
+                    .current_v31
+                    .branches
+                    .get(&session)
+                    .ok_or(StoreError("owner absent"))?;
+                if self.read_owner(tag)? != data {
+                    return Err(StoreError("owner changed across registration"));
+                }
+            } else {
+                let tag = self.publish_owner(&data, temp)?;
+                root.current_v31.branches.insert(session, tag);
+            }
+        }
+        Self::pack_population(&mut root)?;
+        root.current_v31.seal = self.root_mac(&root)?;
+        canonical_json::to_vec(&root).map_err(|_| StoreError("encode signed current root"))
+    }
+
+    pub(super) fn verify_encoded_current(
+        &self,
+        bytes: &[u8],
+        expected: &VersionedStateRoot,
+    ) -> Result<(), StoreError> {
+        if !matches!(expected, VersionedStateRoot::V3(_)) {
+            return Ok(());
+        }
+        let mut observed = self.open_current(
+            VersionedStateRoot::decode(bytes)
+                .map_err(|_| StoreError("decode staged current root"))?,
+        )?;
+        if let (VersionedStateRoot::V3(root), VersionedStateRoot::V3(base)) =
+            (&mut observed, expected)
+        {
+            if self.bootstrap.current_only {
+                root.current_v31.seal.clone_from(&base.current_v31.seal);
+            }
+        }
+        if &observed != expected {
+            return Err(StoreError("staged current root differs from proposal"));
+        }
+        Ok(())
+    }
+}
+
+// Only this refusal follows a verified current root with no selected session.
+pub(super) const MISSING_CURRENT_OWNER: &str = "selected current owner missing";

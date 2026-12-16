@@ -119,10 +119,19 @@ The public prompt-taking and control surface is intentionally narrow:
 substrate agent start --backend <backend_id> --prompt "hello" --json
 substrate agent start --backend <backend_id> --scope world --disable-capability event_stream --prompt "hello" --json
 substrate agent turn --session <orchestration_session_id> --backend <backend_id> --prompt "next" --json
+substrate agent inbox --session <orchestration_session_id> --json
 substrate agent reattach --session <orchestration_session_id> --json
 substrate agent fork --session <orchestration_session_id> --json
 substrate agent stop --session <orchestration_session_id> --json
 ```
+
+On Linux, recover an already recorded retained worker Stop using the exact worker and original Stop request IDs.
+
+```bash
+substrate agent stop --session <orchestration_session_id> --worker <worker_id> --pending-stop <stop_request_id> --json
+```
+
+This recovery checks current policy and the original admission. It closes only an interrupted Spawn whose durable receiver claim and transport frames are absent. The command sends zero worker requests and leaves the parent session open.
 
 - `substrate agent start` is the canonical public root prompt-taking surface.
 - Sanctioned non-REPL prompt-taking remains the explicit `substrate agent` namespace; `substrate -c`, `--command`, and piped stdin stay shell-wrap-only.
@@ -130,6 +139,9 @@ substrate agent stop --session <orchestration_session_id> --json
 - `substrate agent start --scope world` is the Linux-first public world-backed start surface in this slice. It still creates a host-rooted durable session, persists authoritative host-attach truth plus world binding before `start` returns, and keeps the public lifecycle host-rooted rather than exposing standalone member-root start/continuity.
 - `--disable-capability <capability>` is the canonical public capability-narrowing flag for `start`; `--disable-cap` is the only alias. The supported narrowing family remains `session_resume`, `session_fork`, `session_stop`, `status_snapshot`, and `event_stream`.
 - `substrate agent turn` is the canonical public follow-up surface and requires the exact pair `(--session <orchestration_session_id>, --backend <backend_id>)`.
+- In a World-backed Codex session, `substrate agent turn --session <id> --backend cli:codex-host --prompt <prompt>` targets the authenticated native Host, including when a retained World worker remains available. The World member backend still targets the retained worker through its existing ownership checks.
+- On Linux, `substrate agent inbox` reads checked World task and retained worker turn completion notices for the exact session. A notice includes the accepted receipt, terminal event, review state, and an answer event when the result inspector can return the answer. An attached Host retrieves answer content with `inspect_world_worker` and the receipt's exact target. The inbox read leaves review state intact. Routine completion notices are passive, and new model turns require a separate prompt-bearing action.
+- A retained Codex worker can use the installed `substrate_worker` tools to request or recommend a child when its messaging policy allows that verb. The exact Host's inbox includes the recorded proposal and its obligation ID. To accept a proposal, the Host invokes `fork_world_worker` with the original worker's `participant_id`, the inbox `fork_obligation_id`, and a child prompt. The current Fork policy, capacity, and native authorization apply to that separate action. A successful Fork closes the accepted review. A recommendation stays passive until the Host acts.
 - `substrate agent reattach` is attached-owner recovery only for the same durable session; it does not submit a prompt and fails closed when durable continuity is absent or stale.
 - `substrate agent fork` allocates a successor durable host session without reinterpreting it as a prompt-taking action; the returned successor starts as `parked_resumable` with no attached owner loop.
 - `substrate agent stop` is the canonical closeout path for attached and parked durable host sessions.

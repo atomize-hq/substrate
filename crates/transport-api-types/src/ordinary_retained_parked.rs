@@ -55,7 +55,7 @@ impl OrdinaryRetainedParkedRequestV1 {
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 pub enum OrdinaryRetainedParkedResponseV1 {
     Parked {
-        request: OrdinaryRetainedParkedRequestV1,
+        request: Box<OrdinaryRetainedParkedRequestV1>,
     },
     Unavailable {},
 }

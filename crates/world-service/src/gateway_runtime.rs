@@ -7518,21 +7518,6 @@ impl GatewayRuntimeManager {
             {
                 return Err(GatewayRuntimeFailure::policy("ordinary lease is closing"));
             }
-            ctx.revalidate_ordinary_effect()?;
-            if lease
-                .owner
-                .closing
-                .load(std::sync::atomic::Ordering::Acquire)
-            {
-                return Err(GatewayRuntimeFailure::policy(
-                    "ordinary lease closed before new gateway effect",
-                ));
-            }
-            if fresh && cancel.is_cancelled() {
-                return Err(GatewayRuntimeFailure::transient(
-                    "ordinary native preparation canceled before gateway start",
-                ));
-            }
             let previous = lifecycle
                 .ordinary
                 .lock()
@@ -7555,6 +7540,21 @@ impl GatewayRuntimeManager {
                 {
                     return Err(GatewayRuntimeFailure::policy(
                         "ordinary gateway instance is owned by another lease",
+                    ));
+                }
+                ctx.revalidate_ordinary_effect()?;
+                if lease
+                    .owner
+                    .closing
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    return Err(GatewayRuntimeFailure::policy(
+                        "ordinary lease closed before new gateway effect",
+                    ));
+                }
+                if fresh && cancel.is_cancelled() {
+                    return Err(GatewayRuntimeFailure::transient(
+                        "ordinary native preparation canceled before gateway start",
                     ));
                 }
                 previous
@@ -8181,7 +8181,8 @@ fn start_runtime_with_ordinary_owner(
         .with_context(|| format!("failed to create {}", stderr_log.display()))
         .map_err(|err| GatewayRuntimeFailure::transient(err.to_string()))?;
 
-    ctx.revalidate_ordinary_effect()?;
+    // The ordinary handoff revalidates the effect before resolving credentials
+    // and again before issuing the bundle pipe.
     let auth_bundle_handoff = match &ctx.ordinary_effect {
         Some(effect) => prepare_ordinary_gateway_auth_bundle_handoff(ctx.binding, effect)?,
         None => prepare_gateway_auth_bundle_handoff(ctx.binding, ctx.integrated_auth.clone())?,
@@ -14506,13 +14507,14 @@ enum HostGatewayTurnStateV1 {
     Reserved,
     Running {
         admission: Arc<substrate_shell::OrdinaryHostGatewayAdmissionV1>,
-        runtime: HostGatewayRuntimeV1,
+        runtime: Box<HostGatewayRuntimeV1>,
     },
     Closed {
         cleanup_known: bool,
     },
 }
 struct HostGatewayRuntimeV1 {
+    last_explicit_proof: Option<tokio::time::Instant>,
     child: tokio::process::Child,
     port: u16,
     // Held until successful terminal wait, including cleanup failures.
@@ -14701,7 +14703,10 @@ impl HostGatewayTurnOwnerV1 {
                             };
                             // Custody enters the table synchronously after actual spawn,
                             // before readiness or any other fallible asynchronous operation.
-                            *state = HostGatewayTurnStateV1::Running { admission, runtime };
+                            *state = HostGatewayTurnStateV1::Running {
+                                admission,
+                                runtime: Box::new(runtime),
+                            };
                             let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
                             loop {
                                 let HostGatewayTurnStateV1::Running { admission, runtime } =
@@ -14774,8 +14779,15 @@ impl HostGatewayTurnOwnerV1 {
                         let mut state = entry.state.lock().await;
                         let permitted = match &mut *state {
                             HostGatewayTurnStateV1::Running { admission, runtime } => {
-                                admission.revalidate_before_effect().is_ok()
-                                    && matches!(runtime.child.try_wait(), Ok(None))
+                                let valid = host_gateway_admission_is_current(
+                                    admission,
+                                    runtime.port,
+                                    "explicit",
+                                ) && matches!(runtime.child.try_wait(), Ok(None));
+                                if valid {
+                                    runtime.last_explicit_proof = Some(tokio::time::Instant::now());
+                                }
+                                valid
                             }
                             _ => false,
                         };
@@ -14828,6 +14840,12 @@ impl HostGatewayTurnOwnerV1 {
                         .closing
                         .store(true, std::sync::atomic::Ordering::Release);
                     let mut state = entry.state.lock().await;
+                    if let HostGatewayTurnStateV1::Running { runtime, .. } = &*state {
+                        tracing::info!(
+                            port = runtime.port,
+                            "managed Host gateway released by owner"
+                        );
+                    }
                     close_host_gateway_state(&mut state).await?;
                     match &*state {
                         HostGatewayTurnStateV1::Closed {
@@ -14911,32 +14929,139 @@ async fn close_host_gateway_state(state: &mut HostGatewayTurnStateV1) -> Result<
     Ok(())
 }
 
+fn host_gateway_admission_is_current(
+    admission: &substrate_shell::OrdinaryHostGatewayAdmissionV1,
+    port: u16,
+    check: &'static str,
+) -> bool {
+    let Err(error) = admission.revalidate_before_effect() else {
+        return true;
+    };
+    // Classify known authority refusals without emitting configuration, identity
+    // claims, filesystem payloads or arbitrary error details into the journal.
+    let detail = error.to_string();
+    let reason = [
+        (
+            "capture current Host run entry custody",
+            "authority_entry_capture",
+        ),
+        (
+            "current Host run entry custody changed",
+            "authority_entry_changed",
+        ),
+        (
+            "captured entry differs from scope root",
+            "authority_entry_scope_mismatch",
+        ),
+        (
+            "current Host run custody finalization failed",
+            "authority_finalization",
+        ),
+        ("authority root advanced", "authority_advanced"),
+        ("PartialPublication", "partial_publication"),
+        (
+            "current Host run root observation changed",
+            "authority_root_changed",
+        ),
+        (
+            "current Host run store observation changed",
+            "authority_store_changed",
+        ),
+        (
+            "current Host gateway changed across observation and verification",
+            "host_run_observation_changed",
+        ),
+        (
+            "current Host run application changed",
+            "host_application_changed",
+        ),
+        (
+            "ordinary Host gateway original or current application changed",
+            "gateway_application_changed",
+        ),
+        (
+            "current native policy no longer joins authenticated authority",
+            "native_policy_changed",
+        ),
+        ("original native history changed", "native_history_changed"),
+        ("current Host run requires", "host_run_refused"),
+    ]
+    .into_iter()
+    .find_map(|(message, reason)| detail.contains(message).then_some(reason))
+    .unwrap_or("other_authority_refusal");
+    tracing::warn!(
+        port,
+        check,
+        reason,
+        "managed Host gateway admission refused"
+    );
+    false
+}
+
+const HOST_GATEWAY_SUPERVISION_INTERVAL: Duration = Duration::from_secs(1);
+
 async fn supervise_host_gateway_turn(entry: Arc<HostGatewayTurnEntryV1>) {
+    let mut due = tokio::time::Instant::now() + HOST_GATEWAY_SUPERVISION_INTERVAL;
     loop {
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::sleep_until(due).await;
+        let waiting_since = tokio::time::Instant::now();
         let mut state = entry.state.lock().await;
-        let revoked = match &mut *state {
-            HostGatewayTurnStateV1::Running { admission, runtime } => {
-                entry.closing.load(std::sync::atomic::Ordering::Acquire)
-                    || admission.revalidate_before_effect().is_err()
-                    || !matches!(runtime.child.try_wait(), Ok(None))
-            }
-            _ => return,
+        let HostGatewayTurnStateV1::Running { admission, runtime } = &mut *state else {
+            return;
         };
-        if revoked {
-            entry
-                .closing
-                .store(true, std::sync::atomic::Ordering::Release);
-            // A failure retains the exact owner, closed. Later authenticated
-            // Release can retry cleanup without reacquiring execution permission.
-            if close_host_gateway_state(&mut state).await.is_ok() {
-                return;
+        if !entry.closing.load(std::sync::atomic::Ordering::Acquire) {
+            let port = runtime.port;
+            if let Some(deadline) = runtime.next_supervision_deadline(waiting_since, || {
+                host_gateway_admission_is_current(admission, port, "periodic")
+            }) {
+                due = deadline;
+                continue;
             }
         }
+        entry
+            .closing
+            .store(true, std::sync::atomic::Ordering::Release);
+        // Retain the exact closed owner if cleanup fails. Release may retry.
+        if close_host_gateway_state(&mut state).await.is_ok() {
+            return;
+        }
+        due = tokio::time::Instant::now() + HOST_GATEWAY_SUPERVISION_INTERVAL;
     }
 }
 
 impl HostGatewayRuntimeV1 {
+    fn next_supervision_deadline(
+        &mut self,
+        waiting_since: tokio::time::Instant,
+        fresh_admission: impl FnOnce() -> bool,
+    ) -> Option<tokio::time::Instant> {
+        // Only share a proof finalized while this supervisor waited for the
+        // same entry. A delayed wakeup cannot make an earlier proof usable.
+        let overlap = self.last_explicit_proof.filter(|end| {
+            *end >= waiting_since
+                && *end + HOST_GATEWAY_SUPERVISION_INTERVAL > tokio::time::Instant::now()
+        });
+        let verified = match overlap {
+            Some(end) => end,
+            None if fresh_admission() => tokio::time::Instant::now(),
+            None => return None,
+        };
+        match self.child.try_wait() {
+            Ok(None) => Some(verified + HOST_GATEWAY_SUPERVISION_INTERVAL),
+            Ok(Some(status)) => {
+                tracing::warn!(port = self.port, %status, "managed Host gateway process exited");
+                None
+            }
+            Err(_) => {
+                tracing::warn!(
+                    port = self.port,
+                    "managed Host gateway process wait refused"
+                );
+                None
+            }
+        }
+    }
+
     fn start(
         admission: &substrate_shell::OrdinaryHostGatewayAdmissionV1,
         exclusion: &Arc<E3PrivilegedChildExclusionV1>,
@@ -15050,6 +15175,7 @@ impl HostGatewayRuntimeV1 {
         admission.revalidate_before_effect()?;
         let child = command.spawn()?;
         Ok(Self {
+            last_explicit_proof: None,
             child,
             port,
             _exclusion: Some(lease),
@@ -15328,6 +15454,74 @@ mod host_turn_owner_tests {
         );
     }
 
+    fn sleeping_child() -> tokio::process::Child {
+        tokio::process::Command::new("/bin/sleep")
+            .arg("60")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_waiting_host_tick_cannot_reuse_proof_after_revocation() {
+        let grant = tempfile::NamedTempFile::new().unwrap();
+        let policy = grant.path().to_owned();
+        fs::write(&policy, b"allow").unwrap();
+        let due = tokio::time::Instant::now();
+        let mut runtime = HostGatewayRuntimeV1 {
+            child: sleeping_child(),
+            port: 1,
+            _exclusion: None,
+            last_explicit_proof: Some(due),
+        };
+        assert_eq!(
+            runtime.next_supervision_deadline(due, || panic!("duplicate proof")),
+            Some(due + HOST_GATEWAY_SUPERVISION_INTERVAL)
+        );
+        let next_tick = due + HOST_GATEWAY_SUPERVISION_INTERVAL;
+        fs::write(&policy, b"deny").unwrap();
+        tokio::time::sleep_until(next_tick).await;
+        assert!(runtime
+            .next_supervision_deadline(next_tick, || fs::read(&policy).unwrap() == b"allow")
+            .is_none());
+        runtime.terminate_and_wait().await.unwrap();
+        assert!(runtime.child.try_wait().unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn test_waiting_host_late_wakeup_cannot_extend_an_expired_proof() {
+        let old = tokio::time::Instant::now() - HOST_GATEWAY_SUPERVISION_INTERVAL * 2;
+        let mut runtime = HostGatewayRuntimeV1 {
+            child: sleeping_child(),
+            port: 1,
+            _exclusion: None,
+            last_explicit_proof: Some(old),
+        };
+        assert!(runtime.next_supervision_deadline(old, || false).is_none());
+        runtime.terminate_and_wait().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_waiting_host_tick_refuses_replacement_even_if_proof_overlaps() {
+        let due = tokio::time::Instant::now();
+        let mut runtime = HostGatewayRuntimeV1 {
+            child: sleeping_child(),
+            port: 1,
+            _exclusion: None,
+            last_explicit_proof: Some(due),
+        };
+        let owned = runtime.child.id().unwrap();
+        let mut replacement = sleeping_child();
+        assert_ne!(replacement.id(), Some(owned));
+        runtime.child.kill().await.unwrap();
+        assert!(runtime
+            .next_supervision_deadline(due, || panic!("duplicate proof"))
+            .is_none());
+        runtime.terminate_and_wait().await.unwrap();
+        assert!(replacement.try_wait().unwrap().is_none());
+        replacement.kill().await.unwrap();
+    }
+
     #[tokio::test]
     async fn test_actual_owned_child_disposal_does_not_wait_for_independent_native_ack() {
         use tokio::io::AsyncReadExt;
@@ -15343,6 +15537,7 @@ mod host_turn_owner_tests {
         output.read_exact(&mut ready).await.unwrap();
         assert_eq!(ready, [b'r']);
         let mut runtime = HostGatewayRuntimeV1 {
+            last_explicit_proof: None,
             child,
             port: 1,
             _exclusion: None,

@@ -3865,7 +3865,24 @@ impl super::GatewayProvider for OpenAIProvider {
         if use_responses_api {
             payload_size(&request_body, PAYLOAD_LIMIT).map_err(codex_transport_drift)?;
         }
-        let response = req_builder.json(&request_body).send().await?;
+        let req_builder = req_builder.json(&request_body);
+        let mark = |phase: &str| {
+            use std::io::Write;
+            let timestamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_micros();
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .append(true)
+                .open("/run/substrate-host-stream-64/markers")
+            {
+                let _ = file
+                    .write_all(format!("{} {phase} {timestamp}\n", std::process::id()).as_bytes());
+            }
+        };
+        mark("send");
+        let response = req_builder.send().await?;
+        mark("headers");
 
         // Check for errors
         if !response.status().is_success() {
@@ -4143,7 +4160,13 @@ impl super::GatewayProvider for OpenAIProvider {
 }
 
 fn completed_transport_item(value: &serde_json::Value) -> Result<ResponseItem, ProviderError> {
-    let omit_assistant_metadata = has_upstream_assistant_metadata(value);
+    let omit_upstream_metadata = has_upstream_assistant_metadata(value)
+        || (matches!(
+            value.get("type").and_then(serde_json::Value::as_str),
+            Some("reasoning" | "function_call")
+        ) && value
+            .get("metadata")
+            .is_some_and(serde_json::Value::is_object));
     let mut value = value.clone();
     let object = value
         .as_object_mut()
@@ -4163,15 +4186,15 @@ fn completed_transport_item(value: &serde_json::Value) -> Result<ResponseItem, P
     }
     // These are explicitly private upstream fields, never part of replay projection.
     object.remove("internal_chat_message_metadata_passthrough");
+    if omit_upstream_metadata {
+        object.remove("metadata");
+    }
     if object.get("type").and_then(|v| v.as_str()) == Some("reasoning") {
         object.remove("content");
         object.remove("reasoning_text");
     }
     if object.get("type").and_then(|v| v.as_str()) == Some("message") {
         object.remove("status");
-        if omit_assistant_metadata {
-            object.remove("metadata");
-        }
         if let Some(parts) = object.get_mut("content").and_then(|v| v.as_array_mut()) {
             for part in parts {
                 if part
@@ -7038,6 +7061,65 @@ data: {"type":"response.completed","response":{"id":"resp_stream","status":"comp
         ] {
             assert!(codex_semantic_item_from_value(&invalid).is_err());
             assert!(completed_transport_item(&invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn test_codex_upstream_reasoning_and_function_metadata_is_not_forwarded() {
+        let reasoning = serde_json::json!({
+            "type":"reasoning","id":"rs_fixture","summary":[],
+            "encrypted_content":"opaque_fixture",
+            "metadata":{"private_fixture":"REASONING_DO_NOT_FORWARD"}
+        });
+        let mut snapshot = reasoning.clone();
+        snapshot["metadata"] = serde_json::json!({"private_fixture":"SNAPSHOT_DO_NOT_FORWARD"});
+        let tool = serde_json::json!({
+            "type":"function_call","id":"fc_fixture","status":"completed",
+            "call_id":"call_fixture","name":"run_task","arguments":"{}",
+            "metadata":{"private_fixture":"FUNCTION_DO_NOT_FORWARD"}
+        });
+        let mut tool_snapshot = tool.clone();
+        tool_snapshot["metadata"] =
+            serde_json::json!({"private_fixture":"LATE_FUNCTION_DO_NOT_FORWARD"});
+        let events = gwa_semantic_events(vec![
+            serde_json::json!({
+                "type":"response.output_item.added","output_index":0,"item":reasoning.clone()
+            }),
+            serde_json::json!({
+                "type":"response.output_item.done","output_index":0,"item":reasoning.clone()
+            }),
+            serde_json::json!({
+                "type":"response.output_item.done","output_index":1,"item":tool.clone()
+            }),
+            serde_json::json!({
+                "type":"response.completed","response":{"status":"completed","output":[snapshot,tool_snapshot]}
+            }),
+        ]);
+        let mut stream = CodexSemanticStreamState {
+            response_transport: true,
+            ..Default::default()
+        };
+        let mut normalized = String::new();
+        for event in &events {
+            normalized.push_str(&stream.consume_event(event, "model").unwrap());
+        }
+
+        assert!(stream.assembly.saw_completed);
+        assert!(normalized.contains("opaque_fixture"));
+        assert!(normalized.contains("call_fixture"));
+        assert!(!normalized.contains("metadata"));
+        assert!(!normalized.contains("DO_NOT_FORWARD"));
+        assert!(serde_json::from_value::<ResponseItem>(reasoning.clone()).is_err());
+
+        for item in [reasoning, tool] {
+            let mut unexpected = item.clone();
+            unexpected["unexpected"] = serde_json::json!({});
+            assert!(completed_transport_item(&unexpected).is_err());
+            let mut invalid = item;
+            for shape in [serde_json::json!([]), serde_json::Value::Null] {
+                invalid["metadata"] = shape;
+                assert!(completed_transport_item(&invalid).is_err());
+            }
         }
     }
 

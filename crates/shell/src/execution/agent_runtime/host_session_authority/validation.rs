@@ -624,7 +624,9 @@ impl ValidatedCanonicalV1 for HostSessionStopPayloadHashInputV1 {
                 .authoritative_lineage
                 .iter()
                 .any(|value| value.is_empty())
-            || self.authoritative_lineage.last() != Some(&self.authoritative_participant_id)
+            || !self
+                .authoritative_lineage
+                .contains(&self.authoritative_participant_id)
             || self
                 .authoritative_lineage
                 .iter()

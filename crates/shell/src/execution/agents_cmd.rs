@@ -202,6 +202,14 @@ pub(crate) fn handle_agent_command(
                 1
             }
         },
+        #[cfg(target_os = "linux")]
+        AgentAction::Inbox(args) => match run_world_completion_inbox(args, install_context) {
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("{error:#}");
+                2
+            }
+        },
         AgentAction::Doctor(args) => match run_doctor(
             args,
             cli,
@@ -247,7 +255,7 @@ pub(crate) fn handle_agent_command(
                 1
             }
         },
-        AgentAction::Stop(args) => match run_stop(args, cli) {
+        AgentAction::Stop(args) => match run_stop_command(args, cli) {
             Ok(()) => 0,
             Err(err) if config_model::is_user_error(&err) => {
                 eprintln!("{err}");
@@ -667,6 +675,88 @@ fn run_status(args: &AgentViewArgs, cli: &Cli) -> Result<()> {
     let context = resolve_command_context(cli)?;
     let report = build_status_report(&context, args)?;
     render_status_report(&report, args.json)?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn run_world_completion_inbox(
+    args: &AgentSessionControlArgs,
+    install_context: &InstallBootstrapContextCarrierV1,
+) -> Result<()> {
+    use crate::execution::agent_runtime::{
+        control::{
+            recover_ordinary_public_selection, revalidate_ordinary_public_source_permission,
+        },
+        dispatch_contract::{
+            WorkerInspectPayloadV1, WorldDispatchActionV1, WorldDispatchModeV1,
+            WorldDispatchPayloadV1, WorldDispatchRequestV1,
+        },
+        obligation_ledger::completion::read_inbox,
+        state_store::AcceptedWorldWorkIdentityV1,
+    };
+    let selected = recover_ordinary_public_selection(install_context, &args.session)?;
+    revalidate_ordinary_public_source_permission(&selected)?;
+    let store = AgentRuntimeStateStore::new()?;
+    let rows = read_inbox(&store, &selected, |receipt, caller| {
+        let (mode, task, worker) = match &receipt.work_identity {
+            AcceptedWorldWorkIdentityV1::EphemeralTask { task_run_id } => (
+                WorldDispatchModeV1::Ephemeral,
+                Some(task_run_id.clone()),
+                None,
+            ),
+            AcceptedWorldWorkIdentityV1::RetainedTurn {
+                target_participant_id,
+                ..
+            } => (
+                WorldDispatchModeV1::Retained,
+                None,
+                Some(target_participant_id.clone()),
+            ),
+        };
+        let request = WorldDispatchRequestV1 {
+            request_id: Some("world-completion-inbox".into()),
+            idempotency_key: Some("world-completion-inbox".into()),
+            orchestration_session_id: Some(receipt.orchestration_session_id.clone()),
+            caller_participant_id: Some(caller.into()),
+            action: WorldDispatchActionV1::InspectWorldWorker,
+            mode,
+            target_backend_id: Some(receipt.target_backend_id.clone()),
+            task_run_id: task,
+            target_participant_id: worker,
+            world_id: Some(receipt.world_id.clone()),
+            world_generation: Some(receipt.world_generation),
+            dispatch_policy_narrowing: None,
+            payload: WorldDispatchPayloadV1::WorkerInspect(WorkerInspectPayloadV1::default()),
+        }
+        .validate()?;
+        let policy = crate::execution::policy_model::resolve_effective_policy_for_bootstrap_home(
+            Path::new(selected.workspace_root()),
+            &selected.held_authority().bootstrap_home(),
+        )?;
+        crate::execution::orchestrator_world_dispatch::enforce_world_dispatch_read_or_effect_policy(
+            &request, &policy,
+        )
+    })?;
+    revalidate_ordinary_public_source_permission(&selected)?;
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string(&serde_json::json!({
+                "schema_version": 1,
+                "orchestration_session_id": args.session,
+                "notices": rows,
+            }))?
+        );
+    } else if rows.is_empty() {
+        println!("No checked World notices");
+    } else {
+        for row in rows {
+            println!(
+                "{} ({}, {})",
+                row.summary, row.obligation_id, row.acceptance_record_id
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1774,8 +1864,15 @@ fn run_turn(args: &AgentTurnArgs, cli: &Cli) -> Result<()> {
     };
 
     #[cfg(target_os = "linux")]
+    let explicit_ordinary_host = {
+        let native = ordinary_source.native_selection();
+        native.placement == AgentSelectionPlacementV1::Host && native.backend_id == args.backend
+    };
+    #[cfg(target_os = "linux")]
     let mut public_successor_guard = {
-        if ordinary_source.requested_selection().backend_id != args.backend {
+        if !explicit_ordinary_host
+            && ordinary_source.requested_selection().backend_id != args.backend
+        {
             return Err(public_turn_backend_not_in_session(args));
         }
         let mut guard = acquire_public_successor_request_guard_with_target(
@@ -1790,10 +1887,20 @@ fn run_turn(args: &AgentTurnArgs, cli: &Cli) -> Result<()> {
                     prompt.prompt_text.as_bytes(),
                 ],
             ),
-            || resolve_public_world_turn_target(args, &ordinary_source),
+            || {
+                if explicit_ordinary_host {
+                    Ok(None)
+                } else {
+                    resolve_public_world_turn_target(args, &ordinary_source)
+                }
+            },
         )
         .map_err(runtime_start_error)?;
         if let Some(target) = guard.state.world_turn_target.clone() {
+            anyhow::ensure!(
+                !explicit_ordinary_host,
+                "Host turn cannot join a World member target"
+            );
             return run_public_world_member_turn(
                 args,
                 &prompt.prompt_text,
@@ -1823,6 +1930,9 @@ fn run_turn(args: &AgentTurnArgs, cli: &Cli) -> Result<()> {
                     .resolve_current_exact(&args.session, None)
                     .map_err(|error| runtime_start_error(anyhow::anyhow!(error.to_string())))?;
                 let backend_id = current.caller.descriptor.backend_id.clone();
+                if explicit_ordinary_host && backend_id != args.backend {
+                    return Err(public_turn_backend_not_in_session(args));
+                }
                 let captured_config = ordinary_source.captured_effective_config();
                 let current_policy =
                     crate::execution::policy_model::resolve_effective_policy_for_bootstrap_home(
@@ -1965,10 +2075,14 @@ fn run_turn(args: &AgentTurnArgs, cli: &Cli) -> Result<()> {
                         startup_listener,
                         args.json,
                         PublicPromptAction::Turn,
-                        &ordinary_source.requested_selection().backend_id,
-                        match ordinary_source.requested_selection().placement {
-                            AgentSelectionPlacementV1::Host => AgentExecutionScope::Host,
-                            AgentSelectionPlacementV1::World => AgentExecutionScope::World,
+                        &args.backend,
+                        match (
+                            explicit_ordinary_host,
+                            ordinary_source.requested_selection().placement,
+                        ) {
+                            (true, _) => AgentExecutionScope::Host,
+                            (false, AgentSelectionPlacementV1::Host) => AgentExecutionScope::Host,
+                            (false, AgentSelectionPlacementV1::World) => AgentExecutionScope::World,
                         },
                     )
                     .map_err(normalize_public_prompt_error)?;
@@ -2697,6 +2811,83 @@ fn run_fork(args: &AgentSessionControlArgs, _cli: &Cli) -> Result<()> {
     )
 }
 
+fn run_stop_command(args: &super::cli::AgentStopArgs, cli: &Cli) -> Result<()> {
+    match (&args.worker, &args.pending_stop) {
+        (None, None) => run_stop(&args.session, cli),
+        #[cfg(target_os = "linux")]
+        (Some(worker), Some(stop)) => reconcile_pending_worker_stop(&args.session, worker, stop)
+            .map_err(|error| config_model::user_error(format!("{error:#}"))),
+        #[cfg(not(target_os = "linux"))]
+        (Some(_), Some(_)) => Err(config_model::user_error(
+            "pending worker Stop recovery requires Linux authority",
+        )),
+        _ => Err(config_model::user_error(
+            "pending worker Stop recovery requires both exact IDs",
+        )),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn reconcile_pending_worker_stop(
+    args: &AgentSessionControlArgs,
+    worker: &str,
+    stop: &str,
+) -> Result<()> {
+    use crate::execution::agent_runtime::dispatch_contract::{
+        WorkerStopPayloadV1, WorldDispatchActionV1, WorldDispatchModeV1, WorldDispatchPayloadV1,
+        WorldDispatchRequestV1,
+    };
+    use crate::execution::agent_runtime::retained_worker_runtime::RetainedWorkerRuntime;
+
+    anyhow::ensure!(
+        !worker.is_empty() && worker.trim() == worker && !stop.is_empty() && stop.trim() == stop,
+        "expected exact retained worker and original Stop IDs"
+    );
+    let carrier =
+        crate::execution::install_bootstrap::checked_install_bootstrap_context_from_projections()?;
+    let selection = crate::execution::agent_runtime::control::recover_ordinary_public_selection(
+        &carrier,
+        &args.session,
+    )?;
+    let current = selection.revalidate_current()?;
+    let world = current
+        .authority
+        .world_binding
+        .as_ref()
+        .context("current World binding absent")?;
+    let backend = &selection.requested_selection().backend_id;
+    let request = WorldDispatchRequestV1 {
+        request_id: Some(stop.into()),
+        idempotency_key: Some(stop.into()),
+        orchestration_session_id: Some(args.session.clone()),
+        caller_participant_id: Some(current.caller.participant_id.clone()),
+        action: WorldDispatchActionV1::StopWorldWorker,
+        mode: WorldDispatchModeV1::Retained,
+        target_backend_id: Some(backend.clone()),
+        task_run_id: None,
+        target_participant_id: Some(worker.into()),
+        world_id: Some(world.world_id.clone()),
+        world_generation: Some(world.world_generation),
+        dispatch_policy_narrowing: None,
+        payload: WorldDispatchPayloadV1::WorkerStop(WorkerStopPayloadV1::default()),
+    }
+    .validate()?;
+    RetainedWorkerRuntime.reconcile_initial_bootstrap_stop_before_receiver(&selection, &request)?;
+    render_agent_control_result(
+        args.json,
+        &AgentControlResultJson {
+            action: "reconcile_worker_stop",
+            orchestration_session_id: &args.session,
+            backend_id: backend,
+            scope: "world",
+            state: "closed_before_receiver",
+            warnings: Vec::new(),
+            participant_id: Some(worker),
+            source_orchestration_session_id: None,
+        },
+    )
+}
+
 fn run_stop(args: &AgentSessionControlArgs, _cli: &Cli) -> Result<()> {
     #[cfg(target_os = "linux")]
     if let Some(authority) = hsa_stop_authority_for_session(&args.session)? {
@@ -2848,7 +3039,7 @@ fn run_hsa_stop(args: &AgentSessionControlArgs, authority: &HostSessionAuthority
     let participant_id = current.caller.participant_id.clone();
 
     if current.authority.lifecycle_posture == HostSessionPostureV1::Terminal {
-        return render_hsa_stop_result(args, &backend_id, &participant_id);
+        return finish_hsa_stop(args, authority, &backend_id, &participant_id);
     }
     let intent = match authority
         .stop_transaction_for_session(&args.session)
@@ -2888,7 +3079,7 @@ fn run_hsa_stop(args: &AgentSessionControlArgs, authority: &HostSessionAuthority
                 HostSessionStopIssueOutcomeV1::Issued(intent)
                 | HostSessionStopIssueOutcomeV1::Joined(intent) => intent,
                 HostSessionStopIssueOutcomeV1::AlreadyTerminal(_) => {
-                    return render_hsa_stop_result(args, &backend_id, &participant_id)
+                    return finish_hsa_stop(args, authority, &backend_id, &participant_id)
                 }
             }
         }
@@ -2896,7 +3087,7 @@ fn run_hsa_stop(args: &AgentSessionControlArgs, authority: &HostSessionAuthority
 
     match &intent.state {
         HostSessionStopIntentStateV1::Completed { .. } => {
-            return render_hsa_stop_result(args, &backend_id, &participant_id);
+            return finish_hsa_stop(args, authority, &backend_id, &participant_id);
         }
         HostSessionStopIntentStateV1::Issued
             if intent.authority_before.lifecycle_posture
@@ -2924,7 +3115,7 @@ fn run_hsa_stop(args: &AgentSessionControlArgs, authority: &HostSessionAuthority
             {
                 HostSessionStopCompletionOutcomeV1::Completed(_)
                 | HostSessionStopCompletionOutcomeV1::Joined(_) => {
-                    return render_hsa_stop_result(args, &backend_id, &participant_id)
+                    return finish_hsa_stop(args, authority, &backend_id, &participant_id)
                 }
             }
         }
@@ -3011,7 +3202,7 @@ fn run_hsa_stop(args: &AgentSessionControlArgs, authority: &HostSessionAuthority
                     "authority_conflict: HSA Stop result does not resolve durable Terminal authority"
                 ));
             }
-            return render_hsa_stop_result(args, &backend_id, &participant_id);
+            return finish_hsa_stop(args, authority, &backend_id, &participant_id);
         }
         if Instant::now() >= deadline {
             anyhow::bail!(config_model::user_error(format!(
@@ -3021,6 +3212,48 @@ fn run_hsa_stop(args: &AgentSessionControlArgs, authority: &HostSessionAuthority
         }
         thread::sleep(Duration::from_millis(50));
     }
+}
+
+#[cfg(target_os = "linux")]
+fn finish_hsa_stop(
+    args: &AgentSessionControlArgs,
+    authority: &HostSessionAuthority,
+    backend_id: &str,
+    participant_id: &str,
+) -> Result<()> {
+    let current = authority
+        .resolve_current_exact(&args.session, None)
+        .map_err(|error| config_model::user_error(error.to_string()))?;
+    if let Some(world) = current.authority.world_binding.as_ref() {
+        use crate::execution::agent_runtime::host_session_authority::schema::DurableSessionAuthorityOriginV1;
+        let DurableSessionAuthorityOriginV1::StartIntent { intent_id, .. } =
+            &current.authority.origin;
+        let root = authority
+            .read_a12b_root()
+            .map_err(|error| config_model::user_error(error.to_string()))?;
+        let public_world = root
+            .direct_public_world_start_transaction(&args.session, intent_id, world)
+            .is_some();
+        if public_world {
+            let rt = TokioRuntimeBuilder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let client = transport_api_client::AgentClient::unix_socket("/run/substrate.sock")?;
+            rt.block_on(client.retire_ordinary_public_world(
+                &transport_api_types::OrdinaryPublicWorldRetirementV1 {
+                    orchestration_session_id: args.session.clone(),
+                    world_id: world.world_id.clone(),
+                    world_generation: world.world_generation,
+                },
+            ))
+            .map_err(|error| {
+                config_model::user_error(format!(
+                    "world_retirement_unresolved: Host is Terminal; {error}"
+                ))
+            })?;
+        }
+    }
+    render_hsa_stop_result(args, backend_id, participant_id)
 }
 
 #[cfg(target_os = "linux")]

@@ -1,5 +1,54 @@
 use super::*;
 
+#[test]
+fn jsonl_decodes_native_mcp_call_items() {
+    let mut context = crate::jsonl::StreamContext::default();
+    for (event_type, native_status, expected_status) in [
+        ("item.started", "in_progress", ToolCallStatus::Running),
+        ("item.completed", "completed", ToolCallStatus::Completed),
+        ("item.completed", "failed", ToolCallStatus::Failed),
+    ] {
+        let arguments = json!({"reason": "review independently"});
+        let result = if expected_status == ToolCallStatus::Completed {
+            json!({"content": [], "structured_content": {"intent": arguments}})
+        } else {
+            serde_json::Value::Null
+        };
+        let event = crate::jsonl::normalize_thread_event(
+            &json!({
+                "type": event_type,
+                "thread_id": "thread-1",
+                "turn_id": "turn-1",
+                "item": {
+                    "id": "item-1",
+                    "type": "mcp_tool_call",
+                    "server": "substrate_worker",
+                    "tool": "request_self_fork",
+                    "status": native_status,
+                    "arguments": arguments,
+                    "result": result,
+                    "error": null
+                }
+            })
+            .to_string(),
+            &mut context,
+        )
+        .unwrap();
+        let item = match event {
+            ThreadEvent::ItemStarted(event) | ThreadEvent::ItemCompleted(event) => event.item,
+            other => panic!("unexpected event: {other:?}"),
+        };
+        let ItemPayload::McpToolCall(call) = item.payload else {
+            panic!("unexpected item payload");
+        };
+        assert_eq!(call.server_name, "substrate_worker");
+        assert_eq!(call.tool_name, "request_self_fork");
+        assert_eq!(call.status, expected_status);
+        assert_eq!(call.arguments, Some(arguments));
+        assert_eq!(call.result, (!result.is_null()).then_some(result));
+    }
+}
+
 #[tokio::test]
 async fn json_stream_preserves_order_and_parses_tool_calls() {
     let lines = [

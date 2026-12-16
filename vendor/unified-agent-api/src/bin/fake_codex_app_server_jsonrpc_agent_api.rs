@@ -354,7 +354,16 @@ fn main() -> io::Result<()> {
                             &mut out,
                             &json!({"jsonrpc":"2.0","method":"turn/started","params": {}}),
                         )?;
-                        write_result(&mut out, &id, json!({"turnId":"turn-1"}))?;
+                        write_result(
+                            &mut out,
+                            &id,
+                            json!({"turn":{"id":"turn-1","status":"inProgress"}}),
+                        )?;
+                        write_json(
+                            &mut out,
+                            &json!({"jsonrpc":"2.0","method":"turn/completed",
+                            "params":{"threadId":expected_thread,"turn":{"id":"turn-1","status":"completed"}}}),
+                        )?;
                     }
                     "approval_required_during_turn_start" => {
                         in_flight_turn_start_id = Some(id.clone());
@@ -365,18 +374,36 @@ fn main() -> io::Result<()> {
                         // Response is sent when we receive $/cancelRequest.
                     }
                     "block_until_cancel" => {
-                        in_flight_turn_start_id = Some(id.clone());
+                        write_result(
+                            &mut out,
+                            &id,
+                            json!({"turn":{"id":"turn-1","status":"inProgress"}}),
+                        )?;
                         write_json(
                             &mut out,
-                            &json!({"jsonrpc":"2.0","method":"turn/started","params": {}}),
+                            &json!({"jsonrpc":"2.0","method":"turn/started",
+                              "params":{"threadId":expected_thread,"turn":{"id":"turn-1","status":"inProgress"}}}),
                         )?;
-                        // Response is sent when we receive $/cancelRequest.
                     }
                     other => {
                         eprintln!("turn/start called in unexpected scenario: {other}");
                         std::process::exit(2);
                     }
                 }
+            }
+            "turn/interrupt" => {
+                assert_eq!(scenario, "block_until_cancel");
+                assert_eq!(
+                    params.get("threadId").and_then(Value::as_str),
+                    forked_thread_id.as_deref()
+                );
+                assert_eq!(params.get("turnId").and_then(Value::as_str), Some("turn-1"));
+                write_result(&mut out, &id, json!({}))?;
+                write_json(
+                    &mut out,
+                    &json!({"jsonrpc":"2.0","method":"turn/completed",
+                      "params":{"threadId":forked_thread_id,"turn":{"id":"turn-1","status":"interrupted"}}}),
+                )?;
             }
             "shutdown" => {
                 write_result(&mut out, &id, json!({"ok": true}))?;

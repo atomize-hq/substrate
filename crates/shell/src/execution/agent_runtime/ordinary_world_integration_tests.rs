@@ -1317,7 +1317,13 @@ fn test_ordinary_repl_b1_enrollment_checks_exact_start_and_preserves_state() {
         .unwrap();
         let home = &context.workspace_binding.authority_store_root;
         let store_id = &context.workspace_binding.authority_store_id;
-        let registry = WorldWorkReceiptRegistry::bind(&fixture.home, home, store_id).unwrap();
+        let registry = WorldWorkReceiptRegistry::bind_ordinary(
+            &fixture.home,
+            home,
+            store_id,
+            &context.orchestration_session_id,
+        )
+        .unwrap();
         let receipt = fixture
             .home
             .join("run/agent-hub/world-work-receipt-registry-v1.json");
@@ -1369,8 +1375,13 @@ fn test_ordinary_repl_b1_enrollment_checks_exact_start_and_preserves_state() {
             )
             .unwrap();
         let barrier_hsa = std::fs::read(&hsa).unwrap();
-        let storage =
-            store::bind_world_work_receipt_registry_storage(&fixture.home, home, store_id).unwrap();
+        let storage = store::WorldWorkReceiptRegistryStorageV1::bind_ordinary(
+            &fixture.home,
+            home,
+            store_id,
+            &context.orchestration_session_id,
+        )
+        .unwrap();
         assert!(storage
             .begin_transaction_with_ordinary_publication(&publication)
             .is_err());
@@ -1912,7 +1923,46 @@ fn test_ordinary_readonly_snapshot_authenticates_interleaved_start_history() {
         before == component_tree_snapshot(&fixture.home),
         "read changed persistent state"
     );
-    assert_eq!(read.unwrap().hsa_state_root_bytes(), bytes);
+    // The snapshot exports the logical journal. The private store instead
+    // carries one signed row per applied participant plus open reservations.
+    let read = read.unwrap();
+    let logical: crate::execution::agent_runtime::host_session_authority::store_schema::StateRootV3 =
+        serde_json::from_slice(read.hsa_state_root_bytes()).unwrap();
+    assert_eq!(std::fs::read(&root_path).unwrap(), bytes);
+    assert!(root.retained_worker_registration_journal.is_empty());
+    assert!(root.retained_worker_registration_request_index.is_empty());
+    assert_eq!(root.current_v31.population.len(), 1);
+    let row = &root.current_v31.population["readonly-interleaved-worker"];
+    assert_eq!(logical.retained_worker_registration_journal.len(), 1);
+    assert_eq!(
+        &logical.retained_worker_registration_journal[&row.registration_id],
+        row
+    );
+    assert_eq!(logical.retained_worker_registration_request_index.len(), 1);
+    let request = &logical.retained_worker_registration_request_index[&row.issuer_request_id];
+    assert_eq!(request.registration_id, row.registration_id);
+    assert_eq!(request.retained_participant_id, row.retained_participant_id);
+    assert_eq!(
+        request.retained_worker_commitment,
+        row.retained_worker_ref.commitment
+    );
+    assert_eq!(logical.root_revision, root.root_revision);
+    assert_eq!(logical.session_namespace_map, root.session_namespace_map);
+    assert_eq!(logical.object_index, root.object_index);
+    let mut substituted = root.clone();
+    substituted.current_v31.population.clear();
+    substituted
+        .current_v31
+        .population
+        .insert("other-worker".into(), row.clone());
+    let changed = crate::execution::agent_runtime::host_session_authority::canonical_json::to_vec(
+        &substituted,
+    )
+    .unwrap();
+    std::fs::write(&root_path, &changed).unwrap();
+    assert!(store::read_existing_accepted_work_authority_snapshot(&fixture.authority).is_err());
+    assert_eq!(std::fs::read(&root_path).unwrap(), changed);
+    std::fs::write(&root_path, &bytes).unwrap();
     let mut orphaned = root.clone();
     let mut orphan = root.start_transaction_map.values().next().unwrap().clone();
     orphan.transaction_id = "zz_orphaned_start_transaction".into();
@@ -2611,10 +2661,13 @@ async fn ordinary_configured_spawn_start_and_two_resumes_with_posture(
         .authority
         .resolve_current_exact(&fixture.context.orchestration_session_id, None)
         .unwrap();
-    let supervisor = WorldWorkExecutionSupervisor::bind(
+    // The independent observer uses the same ordinary storage entry point
+    // as dispatch. It still reopens and validates on every poll.
+    let supervisor = WorldWorkExecutionSupervisor::bind_ordinary(
         &fixture.home,
         &observation.observation.bootstrap_home,
         &observation.observation.authority_store_id,
+        &observation.observation.orchestration_session_id,
     )
     .unwrap();
     let original_selection = selected.requested_selection().clone();
@@ -3070,13 +3123,14 @@ async fn ordinary_configured_spawn_start_and_two_resumes_with_posture(
                 receipt.acceptance_record_id
             );
             assert_eq!(public.receipt.state, ActiveRetainedTurnStateV1::Parked);
-            let recorded = parked_observations.lock().unwrap();
-            assert_eq!(recorded.last().unwrap()["slot_held"], false);
-            assert_eq!(recorded.last().unwrap()["parked"], true);
-            assert_eq!(recorded.last().unwrap()["refused"], false);
-            let exact: transport_api_types::OrdinaryRetainedParkedRequestV1 =
-                serde_json::from_value(recorded.last().unwrap()["request"].clone()).unwrap();
-            drop(recorded);
+            let exact: transport_api_types::OrdinaryRetainedParkedRequestV1 = {
+                let recorded = parked_observations.lock().unwrap();
+                let last = recorded.last().unwrap();
+                assert_eq!(last["slot_held"], false);
+                assert_eq!(last["parked"], true);
+                assert_eq!(last["refused"], false);
+                serde_json::from_value(last["request"].clone()).unwrap()
+            };
             let native_before = observations(&cwd.join("native-observations.jsonl"));
             for mutation in 0..6 {
                 let mut wrong = exact.clone();
@@ -6633,6 +6687,7 @@ fn test_ordinary_fork_unowned_e2_children_keep_population_capacity() {
     }
     .validate()
     .unwrap();
+    let before = component_tree_snapshot(&fixture.home);
     let result = crate::execution::orchestrator_world_dispatch::prepare_ordinary_authority_bound_spawn_world_worker(Arc::clone(&source.selection), request);
     assert!(
         result.is_err(),
@@ -6643,6 +6698,10 @@ fn test_ordinary_fork_unowned_e2_children_keep_population_capacity() {
         .unwrap()
         .to_string()
         .contains("retained_worker_cap_reached"));
+    assert!(
+        before == component_tree_snapshot(&fixture.home),
+        "a capacity-denied Spawn must leave the authority store byte-unchanged"
+    );
 }
 
 #[test]
@@ -9167,7 +9226,7 @@ fn test_ordinary_existing_admission_control_storage_never_reconciles() {
             let original = held.admission_registry_bytes().to_vec();
             // Actual existing-only storage publisher, with deliberately unchanged
             // data in a fixture. This is no Stop grant or retirement producer.
-            storage
+            let expected = storage
                 .transaction_existing_control(
                     &|| {
                         held.verify_before_publication(None)
@@ -9182,6 +9241,12 @@ fn test_ordinary_existing_admission_control_storage_never_reconciles() {
                             transaction.read_registry()?.as_deref(),
                             Some(original.as_slice())
                         );
+                        let sealed = crate::execution::agent_runtime::retained_worker_runtime::seal_claim_publication(
+                            held.snapshot().authority_store_id(),
+                            Some(&original),
+                            &transaction.read_keys()?,
+                            &original,
+                        ).unwrap();
                         transaction.replace_registry_with_source_guard(
                             &temp_name,
                             &original,
@@ -9191,11 +9256,17 @@ fn test_ordinary_existing_admission_control_storage_never_reconciles() {
                                         store::BootstrapError::ordinary_control_source_guard()
                                     })
                             },
-                        )
+                        )?;
+                        Ok(sealed)
                     },
                 )
                 .unwrap();
-            held.verify_after_publication(&original).unwrap();
+            assert_ne!(
+                expected, original,
+                "publication advances the predecessor seal"
+            );
+            held.verify_after_publication(&expected).unwrap();
+            assert!(held.verify_after_publication(&original).is_err());
             assert!(!directory.join("tmp").join(&temp_name).exists());
         } else {
             if let Ok(storage) = storage {
@@ -10100,6 +10171,15 @@ fn test_ordinary_stop_original_grant_survives_world_start_settlement() {
 
 #[test]
 fn test_ordinary_bootstrap_receiver_claim_survives_fresh_admission() {
+    exercise_ordinary_bootstrap_receiver_claim(false);
+}
+
+#[test]
+fn test_ordinary_pending_stop_closes_interrupted_spawn_before_receiver() {
+    exercise_ordinary_bootstrap_receiver_claim(true);
+}
+
+fn exercise_ordinary_bootstrap_receiver_claim(interrupt_before_receiver: bool) {
     use crate::execution::agent_runtime::dispatch_contract::*;
     use crate::execution::build_ordinary_agent_client_and_member_dispatch_request_for_cwd;
     use crate::execution::orchestrator_world_dispatch::prepare_ordinary_authority_bound_spawn_world_worker;
@@ -10306,6 +10386,94 @@ fn test_ordinary_bootstrap_receiver_claim_survives_fresh_admission() {
                 root, bytes.unwrap(), &keys, &prepared.request.orchestration_session_id,
                 &prepared.launch_authority_proof.retained_participant_id).is_err()
         }).unwrap(), "pre-receiver Stop must already fence new work without claiming retirement");
+    if interrupt_before_receiver {
+        let runtime =
+            crate::execution::agent_runtime::retained_worker_runtime::RetainedWorkerRuntime;
+        runtime
+            .mark_admission_interrupted(
+                prepared.selection.held_authority(),
+                &prepared.admission_plan,
+                &prepared.launch_authority_proof.retained_participant_id,
+                Some(&prepared.dispatch_policy_reservation_proof),
+                None,
+                TimestampV1::parse(
+                    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let population_count = || {
+            prepared.selection.with_ordinary_lifecycle_control_sources_v1(
+                &prepared.launch_authority_proof.retained_participant_id,
+                |_, source, verify, _| {
+                    let population = super::super::dispatch_policy_commitment::decode_ordinary_bootstrap_population(
+                        source.snapshot().e2(), prepared.selection.authority_store_id())?;
+                    let root = super::super::host_session_authority::store_schema::VersionedStateRoot::decode(
+                        source.snapshot().hsa_state_root_bytes())?;
+                    let count = super::super::retained_worker_runtime::count_existing_ordinary_retained_population(
+                        &root, source.admission_registry_bytes(), &source.admission_key_files(), &population)?;
+                    verify(None)?;
+                    Ok(count)
+                },
+            ).unwrap()
+        };
+        let before_closeout = population_count();
+        let interrupted = component_tree_snapshot(&fixture.home);
+        let mut substitute = early_stop.clone();
+        substitute.request_id = "substituted-stop".into();
+        let reconcile = |request: &ValidatedWorldDispatchRequestV1| {
+            early_runtime.block_on(crate::execution::orchestrator_world_dispatch::control_ordinary_initial_bootstrap_request_using(
+                &prepared.selection, request, |_| async { panic!("pre-receiver closeout must never deliver") }))
+        };
+        let recover = |request| {
+            runtime.reconcile_initial_bootstrap_stop_before_receiver(&prepared.selection, request)
+        };
+        assert!(recover(&substitute).is_err());
+        assert!(reconcile(&substitute).is_err());
+        assert_eq!(interrupted, component_tree_snapshot(&fixture.home));
+        assert!(admission
+            .claim_initial_bootstrap_receiver("spn_late_before_closeout")
+            .is_err());
+        assert_eq!(interrupted, component_tree_snapshot(&fixture.home));
+
+        let allowed_policy = std::fs::read_to_string(&policy_path).unwrap();
+        std::fs::write(
+            &policy_path,
+            allowed_policy.replace(", stop_world_worker", ""),
+        )
+        .unwrap();
+        let denied = component_tree_snapshot(&fixture.home);
+        assert!(reconcile(&early_stop).is_err());
+        assert_eq!(denied, component_tree_snapshot(&fixture.home));
+        std::fs::write(&policy_path, allowed_policy).unwrap();
+
+        recover(&early_stop).unwrap();
+        assert_eq!(population_count() + 1, before_closeout);
+        recover(&early_stop).unwrap();
+        assert_eq!(population_count() + 1, before_closeout);
+        let result = reconcile(&early_stop).unwrap().unwrap();
+        assert!(matches!(result, WorldDispatchOutcomeV1::StopWorldWorker(_)));
+        let closed = component_tree_snapshot(&fixture.home);
+        assert_ne!(interrupted, closed);
+        let closed_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&registry_path).unwrap()).unwrap();
+        let body = &closed_json["ordinary_bootstrap_receivers_v1"]["body"];
+        assert!(body["by_activation"].as_object().unwrap().is_empty());
+        let stop = body["pending_controls_v1"]
+            .as_object()
+            .unwrap()
+            .values()
+            .flat_map(|value| value.as_array().unwrap())
+            .find(|value| value["control_request_id"] == early_stop.request_id);
+        assert!(stop.is_some_and(|value| value["closed_before_receiver"] == true));
+        assert!(reconcile(&early_stop).unwrap().is_some());
+        assert!(prepared.selection.prepare_world_execute(&execute).is_err());
+        assert!(admission
+            .claim_initial_bootstrap_receiver("spn_late_after_closeout")
+            .is_err());
+        assert_eq!(closed, component_tree_snapshot(&fixture.home));
+        return;
+    }
     let before = component_tree_snapshot(&fixture.home);
     admission
         .claim_initial_bootstrap_receiver("spn_receiver_once")
@@ -10412,6 +10580,9 @@ fn test_ordinary_bootstrap_receiver_claim_survives_fresh_admission() {
         .unwrap()
         .expect("genuine consumed initial owner");
     let admitted = component_tree_snapshot(&fixture.home);
+    assert!(runtime
+        .reconcile_initial_bootstrap_stop_before_receiver(&prepared.selection, &stop_request)
+        .is_err());
     assert_eq!(
         stop,
         runtime
@@ -10868,6 +11039,60 @@ fn test_ordinary_bootstrap_receiver_claim_survives_fresh_admission() {
         .claim_initial_bootstrap_receiver("spn_after_retirement")
         .is_err());
     assert_eq!(retired, component_tree_snapshot(&fixture.home));
+    // A delayed stream can still carry the original Registered after the
+    // control channel has already committed this receiver's retirement.
+    {
+        use substrate_common::agent_events::{
+            AgentEvent, MessageEventKind, RuntimeEventIdentityV1, RuntimeFrameIdentityV1,
+        };
+        assert_eq!(
+            prepared.authority.read_a12b_root().unwrap().schema_version,
+            3
+        );
+        let retired = component_tree_snapshot(&fixture.home);
+        let proof = &prepared.dispatch_policy_reservation_proof;
+        let mut registered = AgentEvent::message(
+            "ambient-telemetry",
+            prepared.selection.original_session_id(),
+            proof.bootstrap_run_id(),
+            MessageEventKind::Registered,
+            "registered",
+        );
+        registered.participant_id = Some(proof.retained_participant_id().into());
+        registered.backend_id = Some(prepared.request.target_backend_id.clone());
+        registered.role = Some("member".into());
+        registered.world_id = Some(prepared.request.world_id.clone());
+        registered.world_generation = Some(prepared.request.world_generation);
+        registered.span_id = Some("spn_receiver_once".into());
+        registered.event_identity = Some(RuntimeEventIdentityV1 {
+            event_id: "late-registered".into(),
+            event_sequence: 1,
+        });
+        let result = runtime.mark_admission_routable(
+            &prepared.authority,
+            &prepared.admission_plan,
+            proof.retained_participant_id(),
+            Some(proof),
+            &RuntimeFrameIdentityV1 {
+                schema_version: 1,
+                stream_id: "rts_receiver_once".into(),
+                frame_sequence: 2,
+            },
+            &registered,
+            super::super::host_session_authority::schema::TimestampV1::parse(
+                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+            )
+            .unwrap(),
+        );
+        let error = result.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Registered after checked release"),
+            "{error}"
+        );
+        assert_eq!(retired, component_tree_snapshot(&fixture.home));
+    }
 }
 
 #[test]
@@ -11271,7 +11496,7 @@ fn test_ordinary_ephemeral_initial_receiver_is_once_and_has_no_retained_dependen
         .replace("allowed_actions: [spawn_world_worker, continue_world_worker, fork_world_worker]",
             "allowed_actions: [spawn_world_worker, continue_world_worker, fork_world_worker, run_world_task]")
         .replace("allowed_modes: [retained]", "allowed_modes: [retained, ephemeral]\n    max_concurrent_ephemeral: 2");
-    std::fs::write(&policy_path, policy).unwrap();
+    std::fs::write(&policy_path, &policy).unwrap();
     let selected = Arc::new(
         OrdinarySelectionAuthorityV1::from_ordinary_configured_accepted_home(Arc::clone(
             &fixture.configured,
@@ -11309,6 +11534,28 @@ fn test_ordinary_ephemeral_initial_receiver_is_once_and_has_no_retained_dependen
         Arc::clone(&selected),
         request,
         |admission, span, registry, proposal| {
+            let parent = admission.current_world_parent_policy()?;
+            assert_eq!(
+                parent.world_spec().project_dir.as_path(),
+                Path::new(selected.workspace_root()),
+            );
+            let revoked_policy = policy.replace(", run_world_task", "");
+            assert_ne!(revoked_policy, policy);
+            std::fs::write(&policy_path, revoked_policy)?;
+            let denied = admission.current_world_parent_policy();
+            let send_denied = admission.revalidate_before_world_effect();
+            std::fs::write(&policy_path, &policy)?;
+            assert!(
+                send_denied.is_err(),
+                "prepared admission must still refuse a revoked send"
+            );
+            admission.revalidate_before_world_effect()?;
+            assert!(
+                denied.is_err(),
+                "parent admission must observe current policy revocation"
+            );
+            admission.current_world_parent_policy()?;
+
             // Genuine B1/template/opaque Execute publishers; synthetic Start
             // afterward is not Root, native, kernel or provider proof.
             admission.claim_initial_bootstrap_receiver(span)?;

@@ -505,7 +505,9 @@ pub(crate) async fn ordinary_member_turn_stream(
                     MemberTurnSubmitErrorResponse::new(StatusCode::FORBIDDEN, "assertion_refused")
                 })?;
             let response = if parked {
-                transport_api_types::OrdinaryRetainedParkedResponseV1::Parked { request: exact }
+                transport_api_types::OrdinaryRetainedParkedResponseV1::Parked {
+                    request: Box::new(exact),
+                }
             } else {
                 transport_api_types::OrdinaryRetainedParkedResponseV1::Unavailable {}
             };
@@ -1201,6 +1203,64 @@ pub(crate) async fn workspace_association_update_v1(
     }
 }
 
+/// Retire a public World only through the authenticated installed UDS.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+pub(crate) async fn ordinary_public_world_retire(
+    State(service): State<WorldService>,
+    request: axum::http::Request<hyper::Body>,
+) -> Response {
+    use crate::e3_local_transport::{
+        E3AuthenticatedLinuxUdsListenerV1, E3AuthenticatedLinuxUdsPeerV1,
+    };
+    use crate::socket_activation::InheritedUnixListener;
+    use hyper::body::HttpBody;
+    use std::sync::Arc;
+    let principal = (|| {
+        let peer = request
+            .extensions()
+            .get::<E3AuthenticatedLinuxUdsPeerV1>()?;
+        let inherited = request.extensions().get::<Arc<InheritedUnixListener>>()?;
+        let configured = service.accepted_home_authority.as_ref()?;
+        let listener =
+            E3AuthenticatedLinuxUdsListenerV1::from_inherited(inherited, 1, Arc::clone(configured))
+                .ok()?;
+        if peer.peer_uid != listener.expected_peer_uid
+            || peer.kernel_boot_id != listener.kernel_boot_id
+            || peer.listener_descriptor_device_id != listener.descriptor_device_id
+            || peer.listener_descriptor_inode != listener.descriptor_inode
+            || peer.peer_pid == 0
+            || peer.peer_pid_start_time_ticks == 0
+            || libc::gid_t::try_from(peer.peer_gid).is_err()
+        {
+            return None;
+        }
+        u32::try_from(peer.peer_uid).ok().filter(|uid| *uid != 0)
+    })();
+    let Some(principal) = principal else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let mut body = request.into_body();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = body.data().await {
+        let Ok(chunk) = chunk else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        if bytes.len().saturating_add(chunk.len()) > 2048 {
+            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let Ok(request) =
+        serde_json::from_slice::<transport_api_types::OrdinaryPublicWorldRetirementV1>(&bytes)
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    match service.retire_public_world(&request, principal) {
+        Ok(()) => ResponseJson(request).into_response(),
+        Err(_) => StatusCode::CONFLICT.into_response(),
+    }
+}
+
 /// Retire only through the original actual member and admitted Stop. The
 /// inherited acceptor authenticated this peer before HTTP/body polling.
 #[cfg(target_os = "linux")]
@@ -1236,6 +1296,10 @@ pub(crate) async fn ordinary_retained_worker_stop(
         u32::try_from(peer.peer_uid).ok().filter(|uid| *uid != 0)
     })();
     let Some(principal) = principal else {
+        tracing::warn!(
+            stage = "authenticated_stop_peer",
+            "Ordinary World Stop refused"
+        );
         return (
             StatusCode::FORBIDDEN,
             ResponseJson(json!({"error":"ordinary_retained_stop_wrong_binding"})),
@@ -1260,11 +1324,19 @@ pub(crate) async fn ordinary_retained_worker_stop(
     };
     match service.retire_ordinary_retained_worker(&request, principal) {
         Ok(response) => ResponseJson(response).into_response(),
-        Err(_) => (
-            StatusCode::CONFLICT,
-            ResponseJson(json!({"error":"ordinary_retained_stop_unresolved"})),
-        )
-            .into_response(),
+        Err(_) => {
+            tracing::warn!(
+                participant_id = request.target_participant_id,
+                stop_request_id = request.stop_request_id,
+                stage = "accepted_stop_owner",
+                "Ordinary World Stop unresolved"
+            );
+            (
+                StatusCode::CONFLICT,
+                ResponseJson(json!({"error":"ordinary_retained_stop_unresolved"})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -1301,6 +1373,10 @@ pub(crate) async fn ordinary_accepted_work_cancel(
         u32::try_from(peer.peer_uid).ok().filter(|uid| *uid != 0)
     })();
     let Some(principal) = principal else {
+        tracing::warn!(
+            stage = "authenticated_cancel_peer",
+            "Ordinary World cancellation refused"
+        );
         return (
             StatusCode::FORBIDDEN,
             ResponseJson(json!({"error":"ordinary_accepted_cancel_wrong_binding"})),
@@ -1329,11 +1405,18 @@ pub(crate) async fn ordinary_accepted_work_cancel(
             delivered,
         })
         .into_response(),
-        Err(_) => (
-            StatusCode::CONFLICT,
-            ResponseJson(json!({"error":"ordinary_accepted_cancel_unresolved"})),
-        )
-            .into_response(),
+        Err(_) => {
+            tracing::warn!(
+                acceptance_record_id = request.acceptance_record_id,
+                stage = "accepted_cancel_owner",
+                "Ordinary World cancellation unresolved"
+            );
+            (
+                StatusCode::CONFLICT,
+                ResponseJson(json!({"error":"ordinary_accepted_cancel_unresolved"})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -1577,10 +1660,21 @@ pub(crate) async fn ordinary_initial_execute_stream(
     {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    match service
+    let record = |phase: &str| {
+        if std::env::var_os("SUBSTRATE_AUTHORITY_AB_LOCK").is_some() {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_micros();
+            eprintln!("authority_ab_execute {phase} {now}");
+        }
+    };
+    record("begin");
+    let result = service
         .execute_ordinary_member(request, Some(peer_uid))
-        .await
-    {
+        .await;
+    record(if result.is_ok() { "ready" } else { "refused" });
+    match result {
         Ok(response) => response,
         Err(_) => (
             StatusCode::CONFLICT,

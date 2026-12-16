@@ -1195,6 +1195,7 @@ async fn handle_persistent_session(
     let mut child_events_rx: Option<tokio::sync::mpsc::Receiver<PersistentChildEvent>> = None;
     let mut repl_tracee_done = None;
     let mut retire_bootstrap = false;
+    let mut retire_terminal = false;
 
     let send_fatal = |ws_write_tx: &tokio::sync::mpsc::UnboundedSender<PersistentServerMessage>,
                       code: &str,
@@ -1257,7 +1258,15 @@ async fn handle_persistent_session(
                                 break;
                             }
                             PersistentClientMessage::Close => {
-                                let _ = ws_write_tx.send(PersistentServerMessage::Exit { code: 0 });
+                                if world.repl_reservation.is_some() {
+                                    retire_terminal = matches!(phase, ExecPhase::Idle) && child_events_rx.is_none();
+                                    if !retire_terminal {
+                                        send_fatal(&ws_write_tx, "terminal_world_retirement_unresolved",
+                                            "The REPL World has not drained its current command".into(), None);
+                                    }
+                                } else {
+                                    let _ = ws_write_tx.send(PersistentServerMessage::Exit { code: 0 });
+                                }
                                 break;
                             }
                             PersistentClientMessage::Resize { cols, rows } => {
@@ -1600,7 +1609,7 @@ async fn handle_persistent_session(
     drop(child_events_rx);
     stop_flag.store(true, Ordering::Relaxed);
     drop(pty_bytes_rx);
-    let pty_reader_stopped = if retire_bootstrap {
+    let pty_reader_stopped = if retire_bootstrap || retire_terminal {
         matches!(
             tokio::time::timeout(std::time::Duration::from_secs(2), pty_reader_stopped).await,
             Ok(Ok(()))
@@ -1656,6 +1665,32 @@ async fn handle_persistent_session(
                     &ws_write_tx,
                     "bootstrap_retirement_failed",
                     error.to_string(),
+                    None,
+                );
+            }
+        }
+    } else if retire_terminal {
+        let result = if pty_reader_stopped && tracee_reaped {
+            world
+                .repl_reservation
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("terminal REPL World lost its original producer"))
+                .and_then(|reservation| reservation.retire_terminal_close(&service))
+        } else {
+            Err(anyhow::anyhow!(
+                "terminal REPL World PTY drain was not confirmed"
+            ))
+        };
+        match result {
+            Ok(()) => {
+                let _ = ws_write_tx.send(PersistentServerMessage::Exit { code: 0 });
+            }
+            Err(error) => {
+                warn!(world_id = %world.world_id, %error, "terminal REPL World retirement unresolved");
+                send_fatal(
+                    &ws_write_tx,
+                    "terminal_world_retirement_unresolved",
+                    "Terminal World retirement is unresolved".into(),
                     None,
                 );
             }
@@ -2116,7 +2151,7 @@ pub(crate) struct ReservedReplCgroup {
 
 #[cfg(target_os = "linux")]
 impl ReservedReplCgroup {
-    fn open(path: &std::path::Path, world_id: &str) -> anyhow::Result<Self> {
+    pub(crate) fn open(path: &std::path::Path, world_id: &str) -> anyhow::Result<Self> {
         use anyhow::Context;
         use std::os::unix::fs::OpenOptionsExt;
 
@@ -2235,7 +2270,7 @@ impl ReservedReplCgroup {
         self.require_removed()
     }
 
-    fn require_removed(&self) -> anyhow::Result<()> {
+    pub(crate) fn require_removed(&self) -> anyhow::Result<()> {
         use anyhow::Context;
 
         match open_repl_cgroup_entry(

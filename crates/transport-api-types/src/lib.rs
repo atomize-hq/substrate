@@ -5820,6 +5820,39 @@ pub struct OrdinaryStartSelectionCarrierV1 {
     pub requested_selection_sha256: String,
 }
 
+/// Locate the exact stopped public World on the authenticated installed socket.
+///
+/// ```
+/// use transport_api_types::OrdinaryPublicWorldRetirementV1;
+/// assert!(serde_json::from_str::<OrdinaryPublicWorldRetirementV1>("{}").is_err());
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrdinaryPublicWorldRetirementV1 {
+    pub orchestration_session_id: String,
+    pub world_id: String,
+    pub world_generation: u64,
+}
+
+impl OrdinaryPublicWorldRetirementV1 {
+    pub fn validate(&self) -> Result<(), String> {
+        if [&self.orchestration_session_id, &self.world_id]
+            .iter()
+            .any(|id| {
+                id.is_empty()
+                    || id.len() > 128
+                    || !id
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+            })
+            || !self.world_id.starts_with("wld_")
+        {
+            return Err("invalid public World retirement identity".into());
+        }
+        Ok(())
+    }
+}
+
 /// Bind the immutable Start carrier to the actual persistent REPL producer.
 ///
 /// ```

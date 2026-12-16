@@ -1,4 +1,6 @@
 #[cfg(target_os = "linux")]
+pub(crate) mod completion;
+#[cfg(target_os = "linux")]
 pub(crate) mod direct_host_inbox;
 #[cfg(target_os = "linux")]
 pub(crate) mod world_bound_controller;
@@ -909,7 +911,18 @@ impl OrchestrationObligationRecord {
         if obligation_revision == 0 {
             anyhow::bail!("C1 materialized obligations must use positive obligation_revision");
         }
-        if self.is_pending() && !self.attention_required {
+        #[cfg(target_os = "linux")]
+        let passive_completion = self.ingress_source_kind.as_deref() == Some(completion::SOURCE);
+        #[cfg(not(target_os = "linux"))]
+        let passive_completion = false;
+        let passive_recommendation = self.kind == OrchestrationObligationKind::ForkRecommendation
+            && self.ingress_source_kind.as_deref() == Some("world_work_execution_supervisor")
+            && self.attach_state == OrchestrationObligationAttachState::NotEligible;
+        if self.is_pending()
+            && !self.attention_required
+            && !passive_completion
+            && !passive_recommendation
+        {
             anyhow::bail!("pending C1 materialized obligations must require attention");
         }
         if !self.is_pending() && self.attention_required {
@@ -941,14 +954,31 @@ impl OrchestrationObligationRecord {
         if &expected_payload_commitment != payload_commitment {
             anyhow::bail!("C1 materialized obligation payload commitment drifted");
         }
-        let expected_record_commitment = obligation_snapshot_record_commitment(
-            authority_store_id,
-            &self.orchestration_session_id,
-            authoritative_participant_id,
-            source_journal_event,
-            &self.obligation_id,
-            obligation_revision,
-        )?;
+        let expected_record_commitment = if passive_completion {
+            #[cfg(target_os = "linux")]
+            {
+                completion::CompletionPayloadV1::decode(self)?;
+                completion::record_commitment(
+                    authority_store_id,
+                    &self.orchestration_session_id,
+                    authoritative_participant_id,
+                    source_journal_event,
+                    &self.obligation_id,
+                    obligation_revision,
+                )?
+            }
+            #[cfg(not(target_os = "linux"))]
+            unreachable!("passive World completion requires the Linux supervisor")
+        } else {
+            obligation_snapshot_record_commitment(
+                authority_store_id,
+                &self.orchestration_session_id,
+                authoritative_participant_id,
+                source_journal_event,
+                &self.obligation_id,
+                obligation_revision,
+            )?
+        };
         if &expected_record_commitment != canonical_record_commitment {
             anyhow::bail!("C1 materialized obligation record commitment drifted");
         }
@@ -2134,6 +2164,38 @@ pub(crate) fn reconcile_retained_event_obligations(
     execution_supervisor: &WorldWorkExecutionSupervisor,
     acceptance_record_id: &str,
 ) -> Result<ObligationLedgerSessionStateV1> {
+    reconcile_accepted_world_obligations(
+        store,
+        receipt_registry,
+        execution_supervisor,
+        acceptance_record_id,
+        true,
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn reconcile_ephemeral_completion_obligation(
+    store: &AgentRuntimeStateStore,
+    receipt_registry: &WorldWorkReceiptRegistry,
+    execution_supervisor: &WorldWorkExecutionSupervisor,
+    acceptance_record_id: &str,
+) -> Result<ObligationLedgerSessionStateV1> {
+    reconcile_accepted_world_obligations(
+        store,
+        receipt_registry,
+        execution_supervisor,
+        acceptance_record_id,
+        false,
+    )
+}
+
+fn reconcile_accepted_world_obligations(
+    store: &AgentRuntimeStateStore,
+    receipt_registry: &WorldWorkReceiptRegistry,
+    execution_supervisor: &WorldWorkExecutionSupervisor,
+    acceptance_record_id: &str,
+    retained: bool,
+) -> Result<ObligationLedgerSessionStateV1> {
     const MAX_RETRIES: usize = 8;
 
     for _attempt in 0..MAX_RETRIES {
@@ -2156,7 +2218,20 @@ pub(crate) fn reconcile_retained_event_obligations(
                     acceptance_record_id
                 )
             })?;
-        validate_retained_acceptance_and_claim(&acceptance, &observation.claim)?;
+        if retained {
+            validate_retained_acceptance_and_claim(&acceptance, &observation.claim)?;
+        } else {
+            acceptance.validate()?;
+            anyhow::ensure!(
+                matches!(
+                    acceptance.work_identity,
+                    AcceptedWorldWorkIdentityV1::EphemeralTask { .. }
+                ) && observation.claim.matches_acceptance(&acceptance)
+                    && observation.terminal.is_some()
+                    && observation.interruption.is_none(),
+                "ephemeral completion materialization requires exact checked terminal work"
+            );
+        }
 
         let current_cursor =
             store.load_obligation_ledger_revision_cursor(&acceptance.orchestration_session_id)?;
@@ -2776,11 +2851,17 @@ fn projected_obligation_from_worker_event(
                 worker_event.source_participant_id
             ),
         )),
+        (WorldWorkerEventClassV1::ForkRecommendation, false) => Some((
+            OrchestrationObligationKind::ForkRecommendation,
+            format!(
+                "retained worker {} recommended a child worker during continue_world_worker",
+                worker_event.source_participant_id
+            ),
+        )),
         (
             WorldWorkerEventClassV1::Reply
             | WorldWorkerEventClassV1::ProgressUpdate
             | WorldWorkerEventClassV1::ControlAck
-            | WorldWorkerEventClassV1::ForkRecommendation
             | WorldWorkerEventClassV1::Result
             | WorldWorkerEventClassV1::Failure,
             false,
@@ -2845,7 +2926,7 @@ fn projected_obligation_from_worker_event(
     );
     obligation.created_at = worker_event.emitted_at;
     obligation.updated_at = worker_event.emitted_at;
-    obligation.attention_required = true;
+    obligation.attention_required = worker_event.attention_required;
     obligation.severity = match kind {
         OrchestrationObligationKind::Blocked => OrchestrationObligationSeverity::Error,
         OrchestrationObligationKind::ApprovalRequired
@@ -2918,17 +2999,27 @@ fn expected_retained_obligation_materialization_from_observation(
                 {
                     anyhow::bail!("C1 obligation materializer observed an event gap or reorder");
                 }
-                let materialized = materialize_retained_worker_event(
-                    acceptance,
-                    &observation.claim,
-                    &frame_identity,
-                    event_identity,
-                    &event,
-                )?;
-                if let Some(obligation) = materialized.projected_obligation {
-                    projected_obligations.push(obligation);
+                if matches!(
+                    acceptance.work_identity,
+                    AcceptedWorldWorkIdentityV1::RetainedTurn { .. }
+                ) {
+                    let materialized = materialize_retained_worker_event(
+                        acceptance,
+                        &observation.claim,
+                        &frame_identity,
+                        event_identity,
+                        &event,
+                    )?;
+                    if let Some(obligation) = materialized.projected_obligation {
+                        projected_obligations.push(obligation);
+                    }
+                    materialized_events.push(materialized.event_record);
+                } else {
+                    anyhow::ensure!(
+                        event.worker_event.is_none(),
+                        "ephemeral work cannot project retained attention"
+                    );
                 }
-                materialized_events.push(materialized.event_record);
                 materialized_through_event_sequence = event_identity.event_sequence;
             }
             ExecuteStreamFrame::Exit { event_identity, .. } => {
@@ -2945,6 +3036,10 @@ fn expected_retained_obligation_materialization_from_observation(
                     event_identity.event_id.clone(),
                     event_identity.event_sequence,
                 ));
+                #[cfg(target_os = "linux")]
+                if let Some(notice) = completion::project(acceptance, observation, entry)? {
+                    projected_obligations.push(notice);
+                }
             }
             ExecuteStreamFrame::Start { .. }
             | ExecuteStreamFrame::Stdout { .. }
@@ -3146,6 +3241,209 @@ fn lower_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn checked_world_terminal_projects_one_passive_completion_for_each_family() {
+        use crate::execution::agent_runtime::{
+            host_session_authority::schema::{AuthorityObjectKindV1, AuthorityObjectRefV1},
+            state_store::{RuntimeAcceptanceAcknowledgementKindV1, RuntimeAcceptanceEvidenceV1},
+            world_work_execution_supervisor::{
+                WorldWorkJournalEntryV1, WorldWorkTerminalObservationV1,
+            },
+        };
+        use substrate_common::agent_events::{
+            RuntimeEventIdentityV1, RuntimeFrameIdentityV1, RuntimeTerminalIdentityV1,
+        };
+        use uuid::Uuid;
+
+        for work in [
+            AcceptedWorldWorkIdentityV1::EphemeralTask {
+                task_run_id: "task".into(),
+            },
+            AcceptedWorldWorkIdentityV1::RetainedTurn {
+                active_run_id: "turn".into(),
+                message_id: format!("wwm_{}", Uuid::now_v7()),
+                target_participant_id: "worker".into(),
+            },
+        ] {
+            let acceptance_id = format!("wwa_{}", Uuid::now_v7());
+            let now = Utc::now();
+            let (task_run_id, active_run_id, message_id, retained_participant_id) = match &work {
+                AcceptedWorldWorkIdentityV1::EphemeralTask { task_run_id } => {
+                    (Some(task_run_id.clone()), None, None, None)
+                }
+                AcceptedWorldWorkIdentityV1::RetainedTurn {
+                    active_run_id,
+                    message_id,
+                    target_participant_id,
+                } => (
+                    None,
+                    Some(active_run_id.clone()),
+                    Some(message_id.clone()),
+                    Some(target_participant_id.clone()),
+                ),
+            };
+            let claim = WorldWorkExecutionClaimV1 {
+                schema_version: 1,
+                authority_store_id: "store".into(),
+                authority_revision_observed: 1,
+                acceptance_record_id: acceptance_id.clone(),
+                acceptance_record_revision: 1,
+                orchestration_session_id: "session".into(),
+                caller_participant_id: "host".into(),
+                caller_backend_id: "cli:codex-host".into(),
+                target_backend_id: "cli:codex-world".into(),
+                work_identity: work,
+                world_id: "world".into(),
+                world_generation: 0,
+                host_transition_correlation: None,
+                stream_id: "stream".into(),
+                acceptance_frame_sequence: 1,
+                runtime_submission_id: "submission".into(),
+                observer_instance_id: "observer".into(),
+                observer_epoch: 1,
+                claim_revision: 1,
+                claimed_at: now,
+            };
+            let acceptance = WorldWorkAcceptanceRecordV1 {
+                schema_version: 1,
+                acceptance_record_id: acceptance_id.clone(),
+                request_id: "request".into(),
+                authority_store_id: claim.authority_store_id.clone(),
+                authority_revision_observed: 1,
+                orchestration_session_id: claim.orchestration_session_id.clone(),
+                caller_participant_id: claim.caller_participant_id.clone(),
+                caller_backend_id: claim.caller_backend_id.clone(),
+                target_backend_id: claim.target_backend_id.clone(),
+                world_id: claim.world_id.clone(),
+                world_generation: 0,
+                work_identity: claim.work_identity.clone(),
+                host_transition_correlation: None,
+                current_policy_snapshot_ref: AuthorityObjectRefV1 {
+                    ref_id: "policy".into(),
+                    object_kind: AuthorityObjectKindV1::Policy,
+                    schema_version: 1,
+                    commitment: AuthorityObjectCommitmentV1::CanonicalSha256 {
+                        digest_hex: "a".repeat(64),
+                    },
+                },
+                current_policy_snapshot_hash: "b".repeat(64),
+                current_policy_revision: "policy-v1".into(),
+                runtime_acceptance: RuntimeAcceptanceEvidenceV1 {
+                    acknowledgement_kind: RuntimeAcceptanceAcknowledgementKindV1::StartFrame,
+                    acceptance_record_id: acceptance_id.clone(),
+                    stream_id: claim.stream_id.clone(),
+                    frame_sequence: 1,
+                    runtime_submission_id: Some(claim.runtime_submission_id.clone()),
+                    task_run_id,
+                    active_run_id,
+                    message_id,
+                    retained_participant_id,
+                    observed_at: now,
+                },
+                accepted_at: now,
+                record_revision: 1,
+            };
+            let identity = RuntimeEventIdentityV1 {
+                event_id: format!("evt_{}", Uuid::now_v7()),
+                event_sequence: 1,
+            };
+            let terminal = WorldWorkTerminalObservationV1 {
+                schema_version: 1,
+                frame_identity: RuntimeFrameIdentityV1 {
+                    schema_version: 1,
+                    stream_id: claim.stream_id.clone(),
+                    frame_sequence: 2,
+                },
+                terminal_identity: RuntimeTerminalIdentityV1::from(&identity),
+                event_identity: identity,
+                exit_code: 0,
+                span_id: claim.runtime_submission_id.clone(),
+            };
+            let frame = ExecuteStreamFrame::Exit {
+                frame_identity: terminal.frame_identity.clone(),
+                event_identity: terminal.event_identity.clone(),
+                terminal_identity: terminal.terminal_identity.clone(),
+                exit: 0,
+                span_id: terminal.span_id.clone(),
+                scopes_used: Vec::new(),
+                fs_diff: None,
+                process_telemetry: Default::default(),
+            };
+            let observation = WorldWorkExecutionObservationV1 {
+                claim,
+                durable_frame_cursor: Some(2),
+                durable_event_cursor: Some(1),
+                journal: vec![WorldWorkJournalEntryV1 {
+                    schema_version: 1,
+                    frame_identity: terminal.frame_identity.clone(),
+                    event_identity: Some(terminal.event_identity.clone()),
+                    terminal_identity: Some(terminal.terminal_identity.clone()),
+                    canonical_ndjson_bytes: frame.canonical_ndjson_bytes().unwrap(),
+                }],
+                terminal: Some(terminal),
+                interruption: None,
+            };
+            let expected = expected_retained_obligation_materialization_from_observation(
+                &acceptance,
+                &observation,
+            )
+            .unwrap();
+            let [notice] = expected.projected_obligations.as_slice() else {
+                panic!("exactly one terminal notice expected");
+            };
+            notice.validate().unwrap();
+            assert_eq!(notice.kind, OrchestrationObligationKind::TaskCompleted);
+            assert!(!notice.attention_required && !notice.is_auto_attach_eligible());
+            let source = notice.source_journal_event.as_ref().unwrap();
+            assert_eq!(source.acceptance_record_id, acceptance_id);
+            assert_eq!(source.accepted_work_identity, acceptance.work_identity);
+            assert_eq!(
+                source.event_id,
+                observation
+                    .terminal
+                    .as_ref()
+                    .unwrap()
+                    .event_identity
+                    .event_id
+            );
+            assert_eq!(
+                expected,
+                expected_retained_obligation_materialization_from_observation(
+                    &acceptance,
+                    &observation
+                )
+                .unwrap()
+            );
+            let mut tampered = notice.clone();
+            tampered.attach_state = OrchestrationObligationAttachState::Eligible;
+            assert!(tampered.validate().is_err());
+            let mut substituted = observation.clone();
+            substituted.claim.world_id = "another-world".into();
+            assert!(
+                expected_retained_obligation_materialization_from_observation(
+                    &acceptance,
+                    &substituted
+                )
+                .is_err()
+            );
+            let mut pending = observation.clone();
+            pending.terminal = None;
+            pending.journal.clear();
+            pending.durable_event_cursor = None;
+            pending.durable_frame_cursor = None;
+            assert!(
+                expected_retained_obligation_materialization_from_observation(
+                    &acceptance,
+                    &pending
+                )
+                .unwrap()
+                .projected_obligations
+                .is_empty()
+            );
+        }
+    }
     use serde_json::json;
 
     #[test]

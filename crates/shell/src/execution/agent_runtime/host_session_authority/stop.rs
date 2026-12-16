@@ -142,6 +142,14 @@ impl HostSessionAuthority {
                 "HSA Stop authority precondition is stale or mismatched",
             ));
         }
+        if !current.stop_lineage_matches_active_host(
+            current_authority,
+            &request.authoritative_participant_id,
+        ) {
+            return Err(error(
+                "HSA Stop lineage has no authenticated retained suffix",
+            ));
+        }
         let payload = stop_payload(&current, current_authority, request);
         let intent = HostSessionStopIntentV1 {
             schema_version: 1,
@@ -407,7 +415,9 @@ fn validate_issue_request(
         || request.orchestration_session_id != resolved.authority.orchestration_session_id
         || request.authoritative_participant_id != resolved.caller.participant_id
         || request.authoritative_lineage != resolved.authority.authoritative_participant_lineage
-        || request.authoritative_lineage.last() != Some(&request.authoritative_participant_id)
+        || (request.authoritative_lineage.last() != Some(&request.authoritative_participant_id)
+            && resolved.caller.descriptor.execution_scope
+                != super::schema::AgentExecutionScopeV1::Host)
         || !resolved.host_attach_contract.capabilities.session_stop
         || matches!(
             resolved.authority.lifecycle_posture,

@@ -112,8 +112,6 @@ const PRIVATE_PROMPT_READY_TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg(unix)]
 const PRIVATE_PROMPT_READY_POLL_INTERVAL: Duration = Duration::from_millis(100);
 #[cfg(unix)]
-const STARTUP_PROMPT_STREAM_ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
-#[cfg(unix)]
 const START_DETACH_NORMALIZATION_TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg(unix)]
 const START_DETACH_NORMALIZATION_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -3634,45 +3632,24 @@ fn durable_start_launch_plan_path(plan: &HiddenOwnerHelperLaunchPlan) -> Result<
         .join(format!("{session_fragment}-{participant_fragment}.json")))
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn durable_start_private_transport_path(
     kind: &str,
     suffix: &str,
     orchestration_session_id: &str,
     participant_id: &str,
 ) -> Result<PathBuf> {
-    #[cfg(target_os = "linux")]
-    {
-        let substrate_home = substrate_paths::substrate_home()?;
-        let (_, binding) = durable_private_transport_episode(
-            orchestration_session_id,
-            participant_id,
-            PrivateTransportAvailabilityV1::Missing,
-        )?;
-        let uid = unsafe { libc::geteuid() };
-        Ok(private_episode_transport_path_for_binding(
-            &substrate_home,
-            uid,
-            &binding,
-            kind,
-            suffix,
-        ))
+    let session_fragment = compact_stop_transport_fragment(orchestration_session_id);
+    let participant_fragment = compact_stop_transport_fragment(participant_id);
+    let socket_name = format!("{session_fragment}-{participant_fragment}.{suffix}.sock");
+    let preferred = durable_start_control_root()?.join(kind).join(&socket_name);
+    if preferred.as_os_str().len() > PRIVATE_STOP_UNIX_PATH_MAX {
+        return Ok(PathBuf::from("/tmp")
+            .join("substrate-durable-start")
+            .join(kind)
+            .join(socket_name));
     }
-
-    #[cfg(not(target_os = "linux"))]
-    {
-        let session_fragment = compact_stop_transport_fragment(orchestration_session_id);
-        let participant_fragment = compact_stop_transport_fragment(participant_id);
-        let socket_name = format!("{session_fragment}-{participant_fragment}.{suffix}.sock");
-        let preferred = durable_start_control_root()?.join(kind).join(&socket_name);
-        if preferred.as_os_str().len() > PRIVATE_STOP_UNIX_PATH_MAX {
-            return Ok(PathBuf::from("/tmp")
-                .join("substrate-durable-start")
-                .join(kind)
-                .join(socket_name));
-        }
-        Ok(preferred)
-    }
+    Ok(preferred)
 }
 
 #[cfg(target_os = "linux")]
@@ -3751,11 +3728,83 @@ fn private_episode_transport_path_for_binding(
         .join(format!("{}.{}.sock", &endpoint_identity[..32], suffix))
 }
 
+#[cfg(target_os = "linux")]
+fn durable_private_stop_episode(
+    orchestration_session_id: &str,
+    participant_id: &str,
+) -> Result<(
+    HostExecutionEpisodeV1,
+    HostExecutionEpisodeBindingV1,
+    PathBuf,
+)> {
+    use super::host_session_authority::{
+        schema::DurableSessionAuthorityOriginV1, store_schema::HostSessionTransitionIntentStateV2,
+    };
+
+    let home = substrate_paths::substrate_home()?;
+    let authority = HostSessionAuthority::from_trusted_root(
+        TrustedAuthorityRoot::open(&home).map_err(|error| anyhow::anyhow!(error.to_string()))?,
+    )?;
+    authority.with_guarded_current_sources(
+        orchestration_session_id,
+        None,
+        |current, root, _, _| -> Result<_> {
+            anyhow::ensure!(
+                current.caller.participant_id == participant_id,
+                "durable private Stop participant is not exact current HSA authority"
+            );
+            let (episode, binding) = host_execution_episode_for_authority(
+                &current,
+                HostExecutionEpisodeKindV1::SyntheticOrRecoveredEpisode,
+                &format!("durable-private-owner:{participant_id}"),
+                Some(ProcessRefV1 {
+                    pid: std::process::id(),
+                }),
+                PrivateTransportAvailabilityV1::Missing,
+            )?;
+            let DurableSessionAuthorityOriginV1::StartIntent { intent_id, .. } =
+                &current.authority.origin;
+            let original = root
+                .transition_intent_map
+                .get(intent_id)
+                .context("durable private Stop lost its original Start")?;
+            let mut address = binding.clone();
+            if original.caller.kind == HostSessionTransitionCallerKindV1::Repl
+                && original.target_authoritative_participant_id == participant_id
+            {
+                let HostSessionTransitionIntentStateV2::Applied {
+                    authority_revision_after,
+                    active_authoritative_participant_id,
+                    ..
+                } = &original.state
+                else {
+                    anyhow::bail!("durable REPL Stop requires its applied Start");
+                };
+                anyhow::ensure!(
+                    active_authoritative_participant_id == participant_id,
+                    "durable REPL Stop Start actor changed"
+                );
+                // The socket belongs to the original live REPL native owner.
+                // Passive registrations advance delivery authority, not its address.
+                address.authority_revision = *authority_revision_after;
+            }
+            let uid = unsafe { libc::geteuid() };
+            let path =
+                private_episode_transport_path_for_binding(&home, uid, &address, "stop", "stop");
+            Ok((episode, binding, path))
+        },
+    )?
+}
+
 #[cfg(unix)]
 pub(crate) fn durable_start_stop_transport_path(
     orchestration_session_id: &str,
     participant_id: &str,
 ) -> Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    return durable_private_stop_episode(orchestration_session_id, participant_id)
+        .map(|(_, _, path)| path);
+    #[cfg(not(target_os = "linux"))]
     durable_start_private_transport_path("stop", "stop", orchestration_session_id, participant_id)
 }
 
@@ -3947,8 +3996,8 @@ where
             path.display()
         )
     })?;
-    let accept =
-        tokio::time::timeout(STARTUP_PROMPT_STREAM_ACCEPT_TIMEOUT, tokio_listener.accept())
+    // The helper authenticates its original selection before connecting.
+    let accept = tokio::time::timeout(OWNER_HELPER_READY_TIMEOUT, tokio_listener.accept())
             .await
             .map_err(|_| {
                 anyhow::anyhow!(
@@ -4938,21 +4987,10 @@ pub(crate) async fn register_durable_start_private_stop_transport(
     stop_tx: PrivateStopRequestSender,
 ) -> Result<PrivateStopTransport> {
     #[cfg(target_os = "linux")]
-    let (episode, binding) = durable_private_transport_episode(
-        orchestration_session_id,
-        participant_id,
-        PrivateTransportAvailabilityV1::Missing,
-    )?;
+    let (episode, binding, path) =
+        durable_private_stop_episode(orchestration_session_id, participant_id)?;
     #[cfg(target_os = "linux")]
     let expected_uid = unsafe { libc::geteuid() };
-    #[cfg(target_os = "linux")]
-    let path = private_episode_transport_path_for_binding(
-        &substrate_paths::substrate_home()?,
-        expected_uid,
-        &binding,
-        "stop",
-        "stop",
-    );
     #[cfg(not(target_os = "linux"))]
     let path = durable_start_private_transport_path(
         "stop",

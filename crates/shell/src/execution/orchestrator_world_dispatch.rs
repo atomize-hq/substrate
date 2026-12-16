@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::PathBuf;
-#[cfg(test)]
+#[cfg(any(test, target_os = "linux"))]
 use std::sync::Arc;
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 use std::sync::{LazyLock, Mutex};
@@ -631,7 +631,8 @@ fn build_inspect_world_worker_outcome_v1(
     pending_admission: Option<PendingAdmissionInspectProjectionV1>,
     summary: String,
 ) -> WorldDispatchOutcomeV1 {
-    WorldDispatchOutcomeV1::InspectWorldWorker(InspectWorldWorkerOutcomeV1 {
+    WorldDispatchOutcomeV1::InspectWorldWorker(Box::new(InspectWorldWorkerOutcomeV1 {
+        result: None,
         bootstrap_snapshot: None,
         stop_snapshot: None,
         request_id: request.request_id.clone(),
@@ -651,7 +652,7 @@ fn build_inspect_world_worker_outcome_v1(
         runtime_submission_id: None,
         pending_admission,
         summary,
-    })
+    }))
 }
 
 #[cfg(target_os = "linux")]
@@ -5058,19 +5059,16 @@ pub(crate) fn ordinary_start_selection_carrier(
         .requested_selection()
         .validate()
         .map_err(anyhow::Error::msg)?;
-    let carrier = transport_api_types::OrdinaryStartSelectionCarrierV1 {
-        schema_version: 1,
-        authority_store_id: selection.authority_store_id().to_string(),
-        original_start_intent_id: selection.original_start_intent_id().to_string(),
-        original_start_issuer_request_id: selection.original_start_issuer_request_id()?,
-        original_session_id: selection.original_session_id().to_string(),
-        context_sha256: selection.context_sha256()?,
-        native_selection_sha256: selection.native_selection().selection_digest.clone(),
-        requested_selection_sha256: selection.requested_selection().selection_digest.clone(),
-    };
+    let carrier = selection.original_start_carrier()?;
     carrier.validate().map_err(anyhow::Error::msg)?;
     Ok(carrier)
 }
+
+#[cfg(target_os = "linux")]
+type OrdinaryDispatchObservation = (
+    Arc<crate::execution::agent_runtime::native_launch_context::AuthenticatedOrdinarySelectionV1>,
+    crate::execution::agent_runtime::host_session_authority::facade::ResolvedCurrentAuthorityV1,
+);
 
 #[cfg(target_os = "linux")]
 fn authenticate_refreshed_ordinary_world_dispatch(
@@ -5082,11 +5080,8 @@ fn authenticate_refreshed_ordinary_world_dispatch(
         crate::execution::agent_runtime::native_launch_context::AuthenticatedOrdinarySelectionV1,
     >,
 > {
-    let refreshed = authenticate_current_ordinary_world_dispatch(previous)?;
-    if previous.current_participant_id() != refreshed.current_participant_id() {
-        anyhow::bail!("ordinary bootstrap refresh changed actual caller");
-    }
-    Ok(refreshed)
+    refresh_ordinary_world_dispatch(previous, Some(previous.current_participant_id()))
+        .map(|(selection, _)| selection)
 }
 
 #[cfg(target_os = "linux")]
@@ -5099,7 +5094,17 @@ fn authenticate_current_ordinary_world_dispatch(
         crate::execution::agent_runtime::native_launch_context::AuthenticatedOrdinarySelectionV1,
     >,
 > {
-    let refreshed = previous.refresh_original_selection()?;
+    refresh_ordinary_world_dispatch(previous, None).map(|(selection, _)| selection)
+}
+
+#[cfg(target_os = "linux")]
+fn refresh_ordinary_world_dispatch(
+    previous: &Arc<
+        crate::execution::agent_runtime::native_launch_context::AuthenticatedOrdinarySelectionV1,
+    >,
+    required_caller: Option<&str>,
+) -> Result<OrdinaryDispatchObservation> {
+    let (refreshed, current) = previous.refresh_original_selection_with_current()?;
     if ordinary_start_selection_carrier(previous)? != ordinary_start_selection_carrier(&refreshed)?
         || previous.native_selection() != refreshed.native_selection()
         || previous.requested_selection() != refreshed.requested_selection()
@@ -5108,14 +5113,26 @@ fn authenticate_current_ordinary_world_dispatch(
     {
         anyhow::bail!("ordinary dispatch refresh changed immutable original selection");
     }
-    // Refresh authenticates the genuine current caller from the same held
-    // authority. Every operation still joins its own current caller and permit.
-    refreshed.revalidate()?;
-    Ok(std::sync::Arc::new(refreshed))
+    // Refresh finished revalidation under the same held authority. The
+    // comparisons above use only captured data. Effect admission still joins
+    // the current caller and permit at its own boundary.
+    if required_caller.is_some_and(|caller| refreshed.current_participant_id() != caller) {
+        anyhow::bail!("ordinary bootstrap refresh changed actual caller");
+    }
+    Ok((Arc::new(refreshed), current))
 }
 
 #[cfg(target_os = "linux")]
 fn resolve_ordinary_world_dispatch_context(
+    selection: &crate::execution::agent_runtime::native_launch_context::AuthenticatedOrdinarySelectionV1,
+) -> Result<InternalDispatchContext> {
+    let context = ordinary_policy_inputs(selection)?;
+    selection.revalidate()?;
+    Ok(context)
+}
+
+#[cfg(target_os = "linux")]
+fn ordinary_policy_inputs(
     selection: &crate::execution::agent_runtime::native_launch_context::AuthenticatedOrdinarySelectionV1,
 ) -> Result<InternalDispatchContext> {
     let home = selection.held_authority().bootstrap_home();
@@ -5123,7 +5140,6 @@ fn resolve_ordinary_world_dispatch_context(
         Path::new(selection.workspace_root()),
         &home,
     )?;
-    selection.revalidate()?;
     Ok(InternalDispatchContext {
         effective_config: selection.captured_effective_config(),
         inventory: selection.captured_inventory().clone(),
@@ -5255,6 +5271,9 @@ struct EvaluatedOrdinaryWorldExecuteV1 {
         crate::execution::agent_runtime::native_launch_context::AuthenticatedOrdinarySelectionV1,
     >,
     policy: Policy,
+    current_policy_snapshot: transport_api_types::PolicySnapshotV3,
+    current_authority:
+        crate::execution::agent_runtime::host_session_authority::facade::ResolvedCurrentAuthorityV1,
     runtime: transport_api_types::OrdinaryGatewayRuntimeIdentityV1,
     terminal_input: Option<crate::ReplTerminalWorldInputProofV1>,
 }
@@ -5433,10 +5452,11 @@ impl OrdinaryWorldExecuteAdmissionV1 {
             let identity = home
                 .identity()
                 .map_err(|error| anyhow::anyhow!("{error}"))?;
-            let registry = WorldWorkReceiptRegistry::bind(
+            let registry = WorldWorkReceiptRegistry::bind_ordinary(
                 Path::new(&identity.physical_path),
                 identity,
                 self.selection.authority_store_id(),
+                self.selection.original_session_id(),
             )?;
             return registry.claim_ordinary_task_receiver_v1(
                 &self.selection,
@@ -5444,9 +5464,19 @@ impl OrdinaryWorldExecuteAdmissionV1 {
                 service_span_id,
             );
         }
+        if self.selection.current_authority_revision()
+            != evaluated.selection.current_authority_revision()
+        {
+            tracing::debug!(
+                service_span_id,
+                intake_revision = self.selection.current_authority_revision(),
+                receiver_revision = evaluated.selection.current_authority_revision(),
+                "Initial retained receiver uses freshly evaluated authority"
+            );
+        }
         crate::execution::agent_runtime::retained_worker_runtime::RetainedWorkerRuntime
             .claim_initial_bootstrap_receiver(
-                &self.selection,
+                &evaluated.selection,
                 &self.request,
                 service_span_id,
                 evaluated.terminal_input.as_ref(),
@@ -5656,16 +5686,43 @@ impl OrdinaryWorldExecuteAdmissionV1 {
         &self,
         allow_already_routable: bool,
     ) -> Result<EvaluatedOrdinaryWorldExecuteV1> {
-        let evaluated = evaluate_ordinary_world_execute(
-            &self.selection,
-            &self.request,
-            allow_already_routable,
-            self.installed_repl_producer.as_deref(),
-        )?;
+        let evaluate = || {
+            evaluate_ordinary_world_execute(
+                &self.selection,
+                &self.request,
+                allow_already_routable,
+                self.installed_repl_producer.as_deref(),
+            )
+        };
+        let evaluated = match evaluate() {
+            Err(error) if self.request.acceptance_context.is_some()
+                && error.is::<crate::execution::agent_runtime::native_launch_context::OrdinaryCurrentCutParkedV1>() =>
+            {
+                self.verify_accepted_ephemeral_park_join()?;
+                // Only the read-only pre-effect check is repeated. The SDK
+                // handoff and provider input still have one owner and one send.
+                let refreshed = evaluate()?;
+                tracing::info!("accepted ephemeral World authority refreshed after Host parking");
+                refreshed
+            }
+            result => result?,
+        };
         if evaluated.runtime != self.runtime {
             anyhow::bail!("ordinary World bootstrap effect subject changed");
         }
         Ok(evaluated)
+    }
+
+    fn verify_accepted_ephemeral_park_join(&self) -> Result<()> {
+        use crate::execution::agent_runtime::state_store::AcceptedWorldWorkIdentityV1;
+        let context = self
+            .request
+            .acceptance_context
+            .as_ref()
+            .context("World park join omitted B1 correlation")?;
+        verify_accepted_world_park_join(&self.selection, &self.runtime, context, |work| {
+            matches!(work, AcceptedWorldWorkIdentityV1::EphemeralTask { .. })
+        })
     }
 
     pub fn revalidate_for_effect(
@@ -5766,14 +5823,121 @@ impl OrdinaryWorldExecuteAdmissionV1 {
 }
 
 #[cfg(target_os = "linux")]
+fn verify_accepted_world_park_join(
+    selection: &crate::execution::agent_runtime::native_launch_context::AuthenticatedOrdinarySelectionV1,
+    runtime: &transport_api_types::OrdinaryGatewayRuntimeIdentityV1,
+    context: &transport_api_types::WorldWorkAcceptanceContextV1,
+    matches_work: impl FnOnce(
+        &crate::execution::agent_runtime::state_store::AcceptedWorldWorkIdentityV1,
+    ) -> bool,
+) -> Result<()> {
+    use crate::execution::agent_runtime::host_session_authority::schema::HostSessionPostureV1;
+    use crate::execution::agent_runtime::state_store::{
+        authenticate_persisted_world_work_acceptance, WorldWorkAcceptanceLookupKeyV1,
+    };
+    let transport_api_types::OrdinaryGatewayRuntimeIdentityV1::WorldWorker {
+        orchestration_session_id,
+        caller_participant_id,
+        backend_id,
+        world_id,
+        world_generation,
+        ..
+    } = runtime
+    else {
+        anyhow::bail!("World park join omitted the held worker identity");
+    };
+    selection.with_ordinary_inspection_sources_v1(|_, facts| {
+        anyhow::ensure!(
+            facts.current.caller.participant_id == *caller_participant_id
+                && matches!(facts.current.authority.lifecycle_posture,
+                    HostSessionPostureV1::AwaitingAttention | HostSessionPostureV1::ParkedResumable),
+            "accepted World park join no longer has the same parked Host"
+        );
+        facts.with_retained_sources(|snapshot, _, _, supervisor| -> Result<()> {
+            let key = WorldWorkAcceptanceLookupKeyV1::new(snapshot.authority_store_id(), &context.proposed_acceptance_record_id);
+            let witness = authenticate_persisted_world_work_acceptance(snapshot, &key)
+                .map_err(|error| anyhow::anyhow!("accepted World park B1 source refused: {error:?}"))?;
+            let receipt = witness.record();
+            anyhow::ensure!(
+                receipt.orchestration_session_id == *orchestration_session_id
+                    && receipt.caller_participant_id == *caller_participant_id
+                    && receipt.caller_backend_id == context.caller_backend_id
+                    && receipt.request_id == context.request_id
+                    && receipt.target_backend_id == *backend_id
+                    && receipt.world_id == *world_id
+                    && receipt.world_generation == *world_generation
+                    && matches_work(&receipt.work_identity),
+                "accepted World park receipt differs from the original effect"
+            );
+            let observed = crate::execution::agent_runtime::world_work_execution_supervisor::require_ordinary_turn_without_cancellation_v1(
+                snapshot, supervisor, receipt,
+            )?;
+            anyhow::ensure!(observed.interruption.is_none() && observed.terminal.is_none(),
+                "accepted World park work no longer owns a live supervisor");
+            Ok(())
+        })?
+    })
+}
+
+#[cfg(target_os = "linux")]
 impl OrdinaryWorldTurnAdmissionV1 {
     fn evaluate_current_turn(&self) -> Result<EvaluatedOrdinaryWorldExecuteV1> {
-        evaluate_ordinary_world_turn(
-            &self.selection,
-            &self.bootstrap,
-            &self.request,
-            self.terminal_producer.as_deref(),
-        )
+        use crate::execution::agent_runtime::{
+            native_launch_context::OrdinaryCurrentCutParkedV1,
+            state_store::AcceptedWorldWorkIdentityV1,
+        };
+        let evaluate = || {
+            evaluate_ordinary_world_turn(
+                &self.selection,
+                &self.bootstrap,
+                &self.request,
+                self.terminal_producer.as_deref(),
+            )
+        };
+        match evaluate() {
+            Err(error) if error.is::<OrdinaryCurrentCutParkedV1>() => {
+                let context = self
+                    .request
+                    .acceptance_context
+                    .as_ref()
+                    .context("retained World park join omitted B1 correlation")?;
+                let message = context
+                    .message_id
+                    .as_deref()
+                    .context("retained World park join omitted its exact message")?;
+                verify_accepted_world_park_join(&self.selection, &self.runtime, context, |work| {
+                    matches!(
+                        work,
+                        AcceptedWorldWorkIdentityV1::RetainedTurn {
+                            active_run_id, message_id, target_participant_id,
+                        } if active_run_id == &self.request.run_id
+                            && message_id == message
+                            && target_participant_id == &self.request.participant_id
+                    )
+                })?;
+                // This reacquires permission before the same native handoff.
+                // It does not submit a new turn or repeat provider execution.
+                let refreshed = evaluate()?;
+                tracing::info!("accepted retained World authority refreshed after Host parking");
+                Ok(refreshed)
+            }
+            result => result,
+        }
+    }
+
+    /// Read the worker's messaging policy for the exact admitted native turn.
+    pub fn worker_fork_intent_permissions(&self) -> Result<(bool, bool)> {
+        let evaluated = self.evaluate_current_turn()?;
+        anyhow::ensure!(
+            evaluated.runtime == self.runtime,
+            "worker messaging turn changed"
+        );
+        Ok((
+            evaluated.policy.world_dispatch_fork_requests_allowed(),
+            evaluated
+                .policy
+                .world_dispatch_fork_recommendations_allowed(),
+        ))
     }
 
     /// Match the complete submitted request and revalidate its genuine configured
@@ -6012,9 +6176,10 @@ fn evaluate_ordinary_dispatch_policy(
     InternalDispatchContext,
     transport_api_types::PolicySnapshotV3,
 )> {
-    let selection = authenticate_refreshed_ordinary_world_dispatch(selection)?;
+    let refreshed =
+        refresh_ordinary_world_dispatch(selection, Some(selection.current_participant_id()))?;
     evaluate_current_ordinary_dispatch_policy(
-        selection,
+        refreshed,
         member,
         &member.orchestrator_participant_id,
         action,
@@ -6025,9 +6190,7 @@ fn evaluate_ordinary_dispatch_policy(
 
 #[cfg(target_os = "linux")]
 fn evaluate_current_ordinary_dispatch_policy(
-    selection: std::sync::Arc<
-        crate::execution::agent_runtime::native_launch_context::AuthenticatedOrdinarySelectionV1,
-    >,
+    (selection, current): OrdinaryDispatchObservation,
     member: &transport_api_types::MemberDispatchRequestV1,
     caller_participant_id: &str,
     action: WorldDispatchActionV1,
@@ -6040,7 +6203,6 @@ fn evaluate_current_ordinary_dispatch_policy(
     InternalDispatchContext,
     transport_api_types::PolicySnapshotV3,
 )> {
-    selection.revalidate()?;
     member.validate().map_err(anyhow::Error::msg)?;
     let native = selection.native_selection();
     let requested = selection.requested_selection();
@@ -6052,18 +6214,13 @@ fn evaluate_current_ordinary_dispatch_policy(
     {
         anyhow::bail!("ordinary World request changed original roles or actual caller");
     }
-    // Existing non-upgrading reader performs temporary-material reconciliation.
-    // Historical/current reads remain separate transactions, not atomic.
-    let current = selection
-        .held_authority()
-        .resolve_current_exact(&member.orchestration_session_id, None)
-        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     let current_world = current
         .authority
         .world_binding
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("ordinary current authority omitted World binding"))?;
     if current.observation.authority_store_id != selection.authority_store_id()
+        || current.authority.orchestration_session_id != member.orchestration_session_id
         || current.caller.participant_id != caller_participant_id
         || current.caller.descriptor.backend_id != native.backend_id
         || current.caller.descriptor.agent_id != native.realized_agent_id
@@ -6083,7 +6240,9 @@ fn evaluate_current_ordinary_dispatch_policy(
     {
         anyhow::bail!("ordinary current caller/workspace/World authority changed");
     }
-    let context = resolve_ordinary_world_dispatch_context(&selection)?;
+    // Refresh already authenticated this selection. The exact closing
+    // check below spans policy resolution and account capture.
+    let context = ordinary_policy_inputs(&selection)?;
     let steering = match terminal_input {
         Some(proof) => crate::execution::repl_terminal_world_policy::terminal_world_steering(
             &context.base_policy,
@@ -6148,8 +6307,9 @@ fn evaluate_current_ordinary_dispatch_policy(
     if snapshot.snapshot_hash != current.current_policy.canonical_policy_snapshot_sha256 {
         anyhow::bail!("ordinary current held policy no longer joins current authority");
     }
-    selection.revalidate_requested_account(&context.base_policy)?;
-    selection.revalidate()?;
+    // Reject account changes before subject maintenance. Both consumers
+    // close the exact selection after their subject reads.
+    selection.check_requested_account_after_refresh(&context.base_policy)?;
     Ok((selection, context, snapshot.snapshot))
 }
 
@@ -6364,7 +6524,7 @@ fn evaluate_ordinary_world_execute(
         }
         _ => anyhow::bail!("ordinary bootstrap cannot admit another dispatch action"),
     }
-    selection.revalidate()?;
+    let current_authority = selection.revalidate_current()?;
     let runtime = transport_api_types::OrdinaryGatewayRuntimeIdentityV1::WorldWorker {
         orchestration_session_id: member.orchestration_session_id.clone(),
         caller_participant_id: member.orchestrator_participant_id.clone(),
@@ -6378,6 +6538,8 @@ fn evaluate_ordinary_world_execute(
     Ok(EvaluatedOrdinaryWorldExecuteV1 {
         selection,
         policy: context.base_policy,
+        current_policy_snapshot: current_snapshot,
+        current_authority,
         runtime,
         terminal_input,
     })
@@ -6412,10 +6574,13 @@ fn evaluate_ordinary_world_turn(
         terminal_request == terminal_producer.is_some(),
         "ordinary turn intake differs from the verified terminal request plane"
     );
-    let current_selection = authenticate_current_ordinary_world_dispatch(selection)?;
-    let snapshot =
-        read_existing_accepted_work_authority_snapshot(current_selection.held_authority())
-            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    // A terminal verifier requires an authenticated selection before its
+    // separate observation. Ordinary B1 lookup only consumes held custody.
+    let terminal_selection = terminal_request
+        .then(|| authenticate_current_ordinary_world_dispatch(selection))
+        .transpose()?;
+    let snapshot = read_existing_accepted_work_authority_snapshot(selection.held_authority())
+        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
     let authenticated = crate::execution::agent_runtime::state_store::authenticate_pending_ordinary_world_work_proposal_v1(
         &snapshot, &request.orchestration_session_id, acceptance,
     )?;
@@ -6435,14 +6600,23 @@ fn evaluate_ordinary_world_turn(
             };
             let lookup = continue_terminal_input_lookup(validated_dispatch_request, &operation)?;
             Some(
-                current_selection
+                terminal_selection
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("missing terminal selection"))?
                     .with_installed_repl_terminal_world_input_v1(lookup, verify_live)?,
             )
         }
         None => None,
     };
+    let (current_selection, current) = match terminal_selection {
+        Some(held) => {
+            let current = held.revalidate_current()?;
+            (held, current)
+        }
+        None => refresh_ordinary_world_dispatch(selection, None)?,
+    };
     let (selection, context, current_snapshot) = evaluate_current_ordinary_dispatch_policy(
-        current_selection,
+        (current_selection, current.clone()),
         bootstrap,
         &request.orchestrator_participant_id,
         WorldDispatchActionV1::ContinueWorldWorker,
@@ -6462,22 +6636,16 @@ fn evaluate_ordinary_world_turn(
     {
         anyhow::bail!("ordinary turn changed authenticated current caller/patch permission");
     }
-    crate::execution::agent_runtime::dispatch_policy_commitment::authenticate_ordinary_member_turn_policy_v1(
-        selection.held_authority(), request, &current_snapshot,
-    ).map_err(|error| anyhow::anyhow!("{error}"))?;
     // Resolve exact retained R0/E2 target under the same held authority. A copied
     // launch binding and bootstrap run are not a fresh turn or backend proof.
-    let current = selection
-        .held_authority()
-        .resolve_current_exact(&request.orchestration_session_id, None)
-        .map_err(|error| anyhow::anyhow!("{error}"))?;
-    crate::execution::agent_runtime::state_store::resolve_canonical_retained_world_dispatch_target(
+    crate::execution::agent_runtime::state_store::resolve_retained_dispatch_target_for_observation(
         selection.held_authority(),
         &current,
         &request.participant_id,
         &request.backend_id,
+        Some((request, &current_snapshot)),
     )?;
-    selection.revalidate()?;
+    let current_authority = selection.revalidate_current()?;
     let runtime = transport_api_types::OrdinaryGatewayRuntimeIdentityV1::WorldWorker {
         orchestration_session_id: request.orchestration_session_id.clone(),
         caller_participant_id: request.orchestrator_participant_id.clone(),
@@ -6491,6 +6659,8 @@ fn evaluate_ordinary_world_turn(
     Ok(EvaluatedOrdinaryWorldExecuteV1 {
         selection,
         policy: context.base_policy,
+        current_policy_snapshot: current_snapshot,
+        current_authority,
         runtime,
         terminal_input,
     })
@@ -6543,7 +6713,8 @@ fn authenticate_ordinary_world_dispatch(
     ) {
         anyhow::bail!("ordinary selection admission requires ordinary Task, Spawn, or Fork");
     }
-    let selection = authenticate_refreshed_ordinary_world_dispatch(selection)?;
+    let (selection, current) =
+        refresh_ordinary_world_dispatch(selection, Some(selection.current_participant_id()))?;
     let native = selection.native_selection();
     let requested = selection.requested_selection();
     if native.placement != transport_api_types::AgentSelectionPlacementV1::Host
@@ -6554,10 +6725,6 @@ fn authenticate_ordinary_world_dispatch(
     {
         anyhow::bail!("ordinary request does not match original roles and actual caller");
     }
-    let current = selection
-        .held_authority()
-        .resolve_current_exact(&request.orchestration_session_id, None)
-        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     let world = current
         .authority
         .world_binding
@@ -6682,15 +6849,17 @@ fn bind_ordinary_world_work_registry_authority(
         })?;
     // This locator is supplied by the held root, never a request or ambient
     // StateStore. Both binders verify its canonical root identity/store.
-    let receipt_registry = WorldWorkReceiptRegistry::bind(
+    let receipt_registry = WorldWorkReceiptRegistry::bind_ordinary(
         Path::new(&identity.physical_path),
         identity,
         &current.observation.authority_store_id,
+        &current.observation.orchestration_session_id,
     )?;
-    let execution_supervisor = WorldWorkExecutionSupervisor::bind(
+    let execution_supervisor = WorldWorkExecutionSupervisor::bind_ordinary(
         Path::new(&identity.physical_path),
         identity,
         &current.observation.authority_store_id,
+        &current.observation.orchestration_session_id,
     )?;
     let retained_target = if matches!(
         request.action,
@@ -6981,10 +7150,10 @@ pub(crate) fn prepare_ordinary_authority_bound_spawn_world_worker(
     let validated_policy_snapshot = e2_policy.validated_policy_snapshot;
     let applied_patch = e2_policy.applied_patch;
     inputs.revalidate()?;
-    let reservation = crate::execution::agent_runtime::dispatch_policy_commitment::reserve_ordinary_fresh_spawn(
-        crate::execution::agent_runtime::dispatch_policy_commitment::AuthenticatedOrdinaryFreshSpawnInputV1::authenticate(
-            std::sync::Arc::clone(&inputs.selection),
-            FreshSpawnReservationInputV1 {
+    use crate::execution::agent_runtime::dispatch_policy_commitment::reserve_ordinary_spawn_for_selection;
+    let reservation = reserve_ordinary_spawn_for_selection(
+        std::sync::Arc::clone(&inputs.selection),
+        FreshSpawnReservationInputV1 {
             spawn_request: canonical_spawn_request.clone(),
             caller_backend_id: exact.caller.descriptor.backend_id.clone(),
             parent_policy_ref: current_policy_ref.clone(),
@@ -6992,8 +7161,7 @@ pub(crate) fn prepare_ordinary_authority_bound_spawn_world_worker(
             applied_patch,
             policy_snapshot: validated_policy_snapshot.clone(),
             reason: dispatch_policy_narrowing_reason(request.dispatch_policy_narrowing.as_ref()),
-            },
-        ).map_err(|error| anyhow::anyhow!(error.to_string()))?,
+        },
     )
     .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     let mut admission_plan = RetainedWorkerAdmissionPlanV1 {
@@ -7361,6 +7529,15 @@ pub(crate) fn prepare_ordinary_fork_world_worker_bootstrap(
         compatibility: None,
     };
     enforce_world_dispatch_steering_policy(&prepared, &inputs.context.base_policy)?;
+    if let Some(id) = request.request_id.strip_prefix(
+        crate::execution::agent_runtime::obligation_ledger::completion::REVIEWED_FORK_REQUEST_PREFIX,
+    ) {
+        anyhow::ensure!(request.idempotency_key == request.request_id, "reviewed Fork issuer changed");
+        crate::execution::agent_runtime::obligation_ledger::completion::require_reviewed_fork_source(
+            store, &inputs.selection, id,
+            request.target_participant_id.as_deref().context("reviewed Fork omitted its source worker")?,
+        )?;
+    }
     let contract =
         resolve_ordinary_world_dispatch_contract(&inputs, &request, "fork_world_worker")?;
     let descriptor = materialize_runtime_descriptor(&contract).map_err(|error| {
@@ -7443,11 +7620,11 @@ impl OrdinaryWorldParentPlacementV1 {
     }
 
     fn from_evaluated(
-        evaluated: &EvaluatedOrdinaryWorldExecuteV1,
+        evaluated: EvaluatedOrdinaryWorldExecuteV1,
         adoption_correlation_id: String,
     ) -> Result<Self> {
         let selection = &evaluated.selection;
-        selection.revalidate()?;
+        let current = &evaluated.current_authority;
         let transport_api_types::OrdinaryGatewayRuntimeIdentityV1::WorldWorker {
             orchestration_session_id,
             caller_participant_id,
@@ -7458,16 +7635,13 @@ impl OrdinaryWorldParentPlacementV1 {
         else {
             anyhow::bail!("ordinary parent placement requires an authenticated World worker");
         };
-        let current = selection
-            .held_authority()
-            .resolve_current_exact(orchestration_session_id, None)
-            .map_err(|error| anyhow::anyhow!("{error}"))?;
         let actual = current
             .authority
             .world_binding
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("ordinary current parent omitted World binding"))?;
         if current.observation.authority_store_id != selection.authority_store_id()
+            || current.authority.orchestration_session_id != *orchestration_session_id
             || current.caller.participant_id != *caller_participant_id
             || current.caller.descriptor.backend_id != selection.native_selection().backend_id
             || current.caller.descriptor.agent_id != selection.native_selection().realized_agent_id
@@ -7501,13 +7675,12 @@ impl OrdinaryWorldParentPlacementV1 {
         {
             anyhow::bail!("ordinary current parent policy reference/revision changed");
         }
-        let home = selection.held_authority().bootstrap_home();
-        let config = selection.captured_effective_config();
+        // Project only the policy authenticated by this evaluation. This
+        // performs no I/O and carries no freshness across a backend effect.
         let network =
-            crate::execution::policy_snapshot::resolve_world_network_policy_for_bootstrap_home(
-                Path::new(selection.workspace_root()),
-                &home,
-                &config,
+            crate::execution::policy_snapshot::resolve_ordinary_world_network_policy_for_snapshot(
+                evaluated.current_policy_snapshot,
+                &selection.captured_effective_config(),
             )?;
         let bytes = serde_json::to_vec(&network.snapshot)
             .context("serialize current ordinary parent PolicySnapshotV3")?;
@@ -7523,7 +7696,6 @@ impl OrdinaryWorldParentPlacementV1 {
             evaluated.policy.world_fs_mode,
             &network,
         );
-        selection.revalidate()?;
         Ok(Self {
             policy_snapshot: network.snapshot,
             world_spec,
@@ -7563,9 +7735,7 @@ impl OrdinaryWorldExecuteAdmissionV1 {
                 .activation_id
                 .clone()
         };
-        let parent = OrdinaryWorldParentPlacementV1::from_evaluated(&evaluated, correlation)?;
-        self.revalidate_before_world_effect()?;
-        Ok(parent)
+        OrdinaryWorldParentPlacementV1::from_evaluated(evaluated, correlation)
     }
 }
 
@@ -7584,9 +7754,7 @@ impl OrdinaryWorldTurnAdmissionV1 {
             })?
             .proposed_acceptance_record_id
             .clone();
-        let parent = OrdinaryWorldParentPlacementV1::from_evaluated(&evaluated, correlation)?;
-        self.revalidate_before_world_effect()?;
-        Ok(parent)
+        OrdinaryWorldParentPlacementV1::from_evaluated(evaluated, correlation)
     }
 }
 
@@ -7697,9 +7865,7 @@ impl OrdinaryWorldBootstrapEffectAdmissionV1 {
                 .activation_id
                 .clone()
         };
-        let parent = OrdinaryWorldParentPlacementV1::from_evaluated(&evaluated, correlation)?;
-        self.revalidate_before_world_effect()?;
-        Ok(parent)
+        OrdinaryWorldParentPlacementV1::from_evaluated(evaluated, correlation)
     }
 
     /// Fresh transient gateway-only account material for this same initial run.
@@ -8130,10 +8296,21 @@ enum PreparedOrdinaryTaskAcceptanceSubmissionV2 {
         execution_supervisor: WorldWorkExecutionSupervisor,
         proposal: WorldWorkAcceptanceProposalV1,
         client: transport_api_client::AgentClient,
-        request: transport_api_types::ExecuteRequest,
+        admission: OrdinaryWorldExecuteAdmissionV1,
         publication: E2AcceptedWorkPublicationContextV1,
         concurrency_guard: Option<WorldDispatchConcurrencyGuard>,
     },
+}
+
+#[cfg(target_os = "linux")]
+fn host_task_dispatch_phase(site: &str) {
+    if std::env::var_os("SUBSTRATE_AUTHORITY_AB_LOCK").is_some() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros();
+        eprintln!("host_authority_phase {site} {now}");
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -8145,8 +8322,10 @@ fn prepare_ordinary_task_acceptance_submission(
     request: ValidatedWorldDispatchRequestV1,
 ) -> Result<PreparedOrdinaryTaskAcceptanceSubmissionV2> {
     use crate::execution::agent_runtime::state_store::OrdinaryTaskExecuteTemplateV2;
+    host_task_dispatch_phase("prepare_enter");
     let configured = selection.require_ordinary_configured_authority()?;
     let inputs = authenticate_ordinary_world_dispatch(&selection, &request)?;
+    host_task_dispatch_phase("dispatch_authenticated");
     let selected = std::sync::Arc::clone(&inputs.selection);
     if request.action != WorldDispatchActionV1::RunWorldTask
         || request.mode != WorldDispatchModeV1::Ephemeral
@@ -8157,6 +8336,7 @@ fn prepare_ordinary_task_acceptance_submission(
     let contract = resolve_ordinary_world_dispatch_contract(&inputs, &request, "run_world_task")?;
     let descriptor = materialize_runtime_descriptor(&contract)
         .map_err(|error| anyhow::anyhow!("{}", error.reason))?;
+    host_task_dispatch_phase("original_contract");
     let prepared = PreparedOrchestratorWorldDispatch {
         store: store.clone(),
         request: request.clone(),
@@ -8216,9 +8396,11 @@ fn prepare_ordinary_task_acceptance_submission(
     } else {
         None
     };
+    host_task_dispatch_phase("template_ready");
     let authority_data = &inputs.registry_authority;
     let current_inputs = authenticate_ordinary_world_dispatch(&selected, &request)?;
     resolve_ordinary_world_dispatch_contract(&current_inputs, &request, "run_world_task")?;
+    host_task_dispatch_phase("before_proposal");
     let (outcome, template) = registry.prepare_authenticated_ordinary_task_acceptance_proposal(
         &current_inputs.selection,
         &request.orchestration_session_id,
@@ -8291,6 +8473,7 @@ fn prepare_ordinary_task_acceptance_submission(
     )?;
     // B1 pins data, not continuing permission. Re-admit current policy,
     // account, placement and contract before even returning an accepted receipt.
+    host_task_dispatch_phase("proposal_recorded");
     let post_inputs = authenticate_ordinary_world_dispatch(&selected, &request)?;
     resolve_ordinary_world_dispatch_contract(&post_inputs, &request, "run_world_task")?;
     let post_prepared = PreparedOrchestratorWorldDispatch {
@@ -8300,6 +8483,7 @@ fn prepare_ordinary_task_acceptance_submission(
         compatibility: None,
     };
     enforce_world_dispatch_steering_policy(&post_prepared, &post_inputs.context.base_policy)?;
+    host_task_dispatch_phase("post_proposal_contract");
     let selected = std::sync::Arc::clone(&post_inputs.selection);
     let proposal = match outcome {
         WorldWorkProposalReservationOutcomeV1::Accepted(record) => {
@@ -8323,13 +8507,12 @@ fn prepare_ordinary_task_acceptance_submission(
     let applied_patch =
         crate::execution::agent_runtime::dispatch_policy_commitment::ordinary_applied_dispatch_policy_patch_identity(request.dispatch_policy_narrowing.as_ref())
             .map_err(|error| anyhow::anyhow!("{error}"))?;
-    // Recheck the pinned Execute policy against current held-root permission
-    // before E2 registry initialization or any later publication.
-    selected
-        .prepare_world_execute(&execute)?
-        .revalidate_before_world_effect()?;
+    // Check the pinned Execute policy before E2 registry initialization.
+    // The observer must revalidate this same admission before network send.
+    let admission = selected.prepare_world_execute(&execute)?;
     // Retain an owned HSA handle obtained only under the positive configured
     // seal and checked against the already-held physical root, for old E2 API.
+    host_task_dispatch_phase("post_proposal_execute_revalidated");
     let held_identity = selected
         .held_authority()
         .bootstrap_home()
@@ -8346,16 +8529,18 @@ fn prepare_ordinary_task_acceptance_submission(
     let publication_authority = HostSessionAuthority::from_trusted_root(root)?;
     initialize_dispatch_policy_commitment_registry(&publication_authority)
         .map_err(|error| anyhow::anyhow!("{error}"))?;
-    let client =
-        OrdinaryTaskExecuteTemplateV2::build_ordinary_task_agent_client(&selected, &execute)?;
+    host_task_dispatch_phase("e2_registry_initialized");
+    let client = transport_api_client::AgentClient::unix_socket("/run/substrate.sock")?;
+    host_task_dispatch_phase("initial_execute_client_created");
     let ordinary_publication = crate::execution::agent_runtime::dispatch_policy_commitment::authenticate_ordinary_accepted_work_publication_v1(std::sync::Arc::clone(&selected), &proposal, &applied_patch, &original_policy).map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    host_task_dispatch_phase("task_post_proposal_ready");
     Ok(PreparedOrdinaryTaskAcceptanceSubmissionV2::Proposed {
         selection: selected,
         receipt_registry: registry.clone(),
         execution_supervisor: authority_data.execution_supervisor.clone(),
         proposal,
         client,
-        request: execute,
+        admission,
         publication: E2AcceptedWorkPublicationContextV1 {
             ordinary: Some(ordinary_publication),
             authority: publication_authority,
@@ -8416,7 +8601,7 @@ pub(crate) fn publish_ordinary_task_source_fixture_with_receiver_for_test(
         receipt_registry,
         execution_supervisor,
         proposal,
-        request,
+        admission,
         publication,
         concurrency_guard: _concurrency_guard,
         ..
@@ -8428,7 +8613,6 @@ pub(crate) fn publish_ordinary_task_source_fixture_with_receiver_for_test(
     else {
         anyhow::bail!("source fixture requires a fresh genuine proposal");
     };
-    let admission = selection.prepare_world_execute(&request)?;
     let start = transport_api_types::ExecuteStreamFrame::Start {
         frame_identity: transport_api_types::RuntimeFrameIdentityV1 {
             schema_version: transport_api_types::RUNTIME_FRAME_IDENTITY_SCHEMA_VERSION_V1,
@@ -8442,19 +8626,25 @@ pub(crate) fn publish_ordinary_task_source_fixture_with_receiver_for_test(
     };
     before_start(&admission, span_id, &receipt_registry, &proposal)?;
     let mut accepted = None;
-    consume_task_acceptance_acknowledgement(&request, &proposal, Some(&start), false, |record| {
-        let persisted =
-            receipt_registry.persist_world_work_acceptance_for_supervision(record.clone())?;
-        let claim = execution_supervisor.claim_persisted_world_work(&persisted)?;
-        execution_supervisor.journal_frame(
-            &claim,
-            &start,
-            &start.canonical_ndjson_bytes().map_err(anyhow::Error::msg)?,
-        )?;
-        publish_e2_accepted_work(&publication, &record, &claim)?;
-        accepted = Some((record, claim));
-        Ok(())
-    })?;
+    consume_task_acceptance_acknowledgement(
+        &admission.request,
+        &proposal,
+        Some(&start),
+        false,
+        |record| {
+            let persisted =
+                receipt_registry.persist_world_work_acceptance_for_supervision(record.clone())?;
+            let claim = execution_supervisor.claim_persisted_world_work(&persisted)?;
+            execution_supervisor.journal_frame(
+                &claim,
+                &start,
+                &start.canonical_ndjson_bytes().map_err(anyhow::Error::msg)?,
+            )?;
+            publish_e2_accepted_work(&publication, &record, &claim)?;
+            accepted = Some((record, claim));
+            Ok(())
+        },
+    )?;
     let (record, claim) =
         accepted.ok_or_else(|| anyhow::anyhow!("source fixture lost acceptance"))?;
     Ok((record, execution_supervisor, claim, admission))
@@ -8469,14 +8659,14 @@ async fn launch_ordinary_task_supervision_and_handoff_receipt(
     receipt_registry: WorldWorkReceiptRegistry,
     execution_supervisor: WorldWorkExecutionSupervisor,
     client: transport_api_client::AgentClient,
-    execute_request: transport_api_types::ExecuteRequest,
+    admission: OrdinaryWorldExecuteAdmissionV1,
     acceptance_proposal: WorldWorkAcceptanceProposalV1,
     started_task_run_id_tx: Option<UnboundedSender<String>>,
     e2_publication: E2AcceptedWorkPublicationContextV1,
     concurrency_guard: Option<WorldDispatchConcurrencyGuard>,
 ) -> Result<ActiveEphemeralTaskReceiptV1> {
-    selection.require_ordinary_configured_authority()?;
-    let admission = selection.prepare_world_execute(&execute_request)?;
+    host_task_dispatch_phase("supervision_enter");
+    host_task_dispatch_phase("supervision_execute_admitted");
     let (receipt_tx, receipt_rx) = oneshot::channel();
     let supervisor_for_failure = execution_supervisor.clone();
     let proposal_for_failure = acceptance_proposal.clone();
@@ -8485,11 +8675,12 @@ async fn launch_ordinary_task_supervision_and_handoff_receipt(
         let _concurrency_guard = concurrency_guard;
         let outcome = match admission.revalidate_before_world_effect() {
             Ok(()) => {
+                host_task_dispatch_phase("supervisor_execute_revalidated");
                 observe_run_world_task_stream(
                     &receipt_registry,
                     &execution_supervisor,
                     client,
-                    execute_request,
+                    admission.request,
                     &acceptance_proposal,
                     started_task_run_id_tx,
                     Some(e2_publication),
@@ -8575,7 +8766,7 @@ async fn run_ordinary_world_task_with_receipt(
             execution_supervisor,
             proposal,
             client,
-            request,
+            admission,
             publication,
             concurrency_guard,
         } => {
@@ -8584,7 +8775,7 @@ async fn run_ordinary_world_task_with_receipt(
                 receipt_registry,
                 execution_supervisor,
                 client,
-                request,
+                admission,
                 proposal,
                 started_task_run_id_tx,
                 publication,
@@ -8607,8 +8798,8 @@ pub(crate) async fn dispatch_ordinary_run_world_task_request(
     request: WorldDispatchRequestV1,
     started_task_run_id_tx: Option<UnboundedSender<String>>,
 ) -> Result<WorldDispatchOutcomeV1> {
+    host_task_dispatch_phase("task_entry");
     let selection = authenticate_refreshed_ordinary_world_dispatch(&selection)?;
-    selection.require_ordinary_configured_authority()?;
     let request = request.validate_ordinary_representation()?;
     if request.action != WorldDispatchActionV1::RunWorldTask
         || request.mode != WorldDispatchModeV1::Ephemeral
@@ -11221,8 +11412,10 @@ async fn world_lane_continue_ordinary_world_worker_inner(
     {
         anyhow::bail!("ordinary retained publication root changed");
     }
-    let publication_authority =
-        HostSessionAuthority::from_trusted_root(trusted).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let publication_authority = HostSessionAuthority::from_trusted_root(
+        trusted.ordinary_owner(inputs.selection.original_session_id()),
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
     initialize_dispatch_policy_commitment_registry(&publication_authority)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let ordinary_publication = crate::execution::agent_runtime::dispatch_policy_commitment::authenticate_ordinary_accepted_work_publication_v1(std::sync::Arc::clone(&inputs.selection), &proposal, &e2.applied_patch, &e2.validated_policy_snapshot).map_err(|error| anyhow::anyhow!(error.to_string()))?;
@@ -11651,6 +11844,20 @@ async fn execute_ordinary_continue_world_worker_stream_for_turn_kind_impl(
                     frame_identity: _,
                     ref event,
                 } => {
+                    let classified_event = classified_event
+                        .expect("event frames must compute retained classification");
+                    if let Some(classified) = &classified_event {
+                        // A later materialization pass can replay every canonical B2
+                        // frame. Refused events must never enter that authority source.
+                        if let Err(error) = enforce_continue_world_worker_event_policy(
+                            policy,
+                            classified.event_class,
+                        ) {
+                            cancel_continue_world_worker_turn(&client, active_span_id.as_deref())
+                                .await;
+                            return Err(error);
+                        }
+                    }
                     if surfaced_thread_id.is_none() {
                         surfaced_thread_id = surfaced_thread_id_from_event(event);
                     }
@@ -11666,28 +11873,12 @@ async fn execute_ordinary_continue_world_worker_stream_for_turn_kind_impl(
                             continue;
                         }
                     }
-                    let classified_event = classified_event
-                        .expect("event frames must compute retained classification");
                     if surfaced_thread_id.is_none() {
                         surfaced_thread_id = classified_event
                             .as_ref()
                             .and_then(|classified_event| classified_event.thread_id.clone());
                     }
                     if let Some(classified_event) = classified_event {
-                        if let Err(err) = enforce_continue_world_worker_event_policy(
-                            policy,
-                            classified_event.event_class,
-                        ) {
-                            cancel_continue_world_worker_turn(&client, active_span_id.as_deref())
-                                .await;
-                            if acceptance.is_some() {
-                                if stream_error.is_none() {
-                                    stream_error = Some(format!("{err:#}"));
-                                }
-                                continue;
-                            }
-                            return Err(err);
-                        }
                         if let (
                             Some((receipt_registry, execution_supervisor, _)),
                             Some(claim),
@@ -13161,7 +13352,24 @@ where
         .prepare_initial_bootstrap_control_before_receiver_v1(selection, request)?
     {
         if request.action == WorldDispatchActionV1::StopWorldWorker {
-            anyhow::bail!("refused_transport: Stop accepted pending closeout; original receiver and checked physical retirement remain unconfirmed");
+            anyhow::ensure!(pending.closed_before_receiver,
+                "refused_transport: Stop accepted pending closeout; original receiver and checked physical retirement remain unconfirmed");
+            return Ok(Some(WorldDispatchOutcomeV1::StopWorldWorker(StopWorldWorkerOutcomeV1 {
+                request_id: request.request_id.clone(),
+                orchestration_session_id: request.orchestration_session_id.clone(),
+                action: request.action,
+                mode: request.mode,
+                orchestrator_participant_id: request.caller_participant_id.clone(),
+                target_participant_id: pending.target_participant_id,
+                target_backend_id: request.target_backend_id.clone(),
+                world_id: request.world_id.clone(),
+                world_generation: request.world_generation,
+                closeout: crate::execution::agent_runtime::dispatch_contract::RetainedWorkerStopCloseoutV1 {
+                    participant_state: AgentRuntimeSessionState::Stopped,
+                    session_state: crate::execution::agent_runtime::orchestration_session::OrchestrationSessionState::Active,
+                },
+                summary: "Initial worker closed before receiver admission.".into(),
+            })));
         }
         let exact = resolve_orchestrator_world_dispatch_exact_target_v1(request)?;
         let target = world_dispatch_outcome_target_identity_v1(request, exact.as_ref());
@@ -13509,13 +13717,14 @@ pub(crate) fn inspect_ordinary_world_worker_request(
                 if current.authority.lifecycle_posture != crate::execution::agent_runtime::host_session_authority::schema::HostSessionPostureV1::ActiveAttached {
                     anyhow::bail!("ordinary ephemeral inspection requires current active-attached authority");
                 }
-                let observation = read_ordinary_ephemeral_task_observation_v1(snapshot, supervisor, &request, &context.selections.native.backend_id)?;
+                let observation = read_ordinary_ephemeral_task_observation_v1(snapshot, supervisor, &request, &context.selections.native.backend_id, &current.authority.authoritative_participant_lineage)?;
                 let task = request.task_run_id.as_deref().ok_or_else(|| anyhow::anyhow!("ordinary ephemeral inspection task missing"))?;
                 let mut outcome = build_inspect_world_worker_outcome_v1(&request, request.orchestration_session_id.clone(),
                     request.caller_participant_id.clone(), task.into(), request.target_backend_id.clone(),
                     world.world_id.clone(), world.world_generation, None, None, None,
                     format!("accepted task {task} has exact durable supervisor evidence; native process liveness requires its own evidence"));
                 if let WorldDispatchOutcomeV1::InspectWorldWorker(inspect) = &mut outcome {
+                    inspect.result = observation.completed_answer()?;
                     inspect.ephemeral_snapshot = Some(ActiveEphemeralTaskInspectSnapshotV1 {
                         // Live means accepted logical work remains nonterminal.
                         // A durable acceptance does not prove a running process.
@@ -13588,7 +13797,10 @@ pub(crate) fn inspect_ordinary_world_worker_request(
             if let Some(exact @ WorldDispatchControlTargetV1::AcceptedRetainedTurn { .. }) = &exact_target {
                 if registration.is_none() { anyhow::bail!("ordinary inspection exact accepted turn has no R0 registration"); }
                 let observation = read_ordinary_retained_turn_observation_v1(snapshot, supervisor, &request,
-                    &context.selections.native.backend_id, exact)?;
+                    &context.selections.native.backend_id, &current.authority.authoritative_participant_lineage, exact)?;
+                if let WorldDispatchOutcomeV1::InspectWorldWorker(inspect) = &mut outcome {
+                    inspect.result = observation.completed_answer()?;
+                }
                 Ok(match &observation.terminal {
                     Some(terminal) => with_inspect_world_work_terminal_evidence_v1(outcome, terminal), None => outcome,
                 })
@@ -15824,6 +16036,7 @@ async fn observe_run_world_task_stream(
 
     validate_task_submission_against_proposal(&execute_request, acceptance_proposal)?;
     let execute_result = if execute_request.ordinary_start_selection.is_some() {
+        host_task_dispatch_phase("send_execute_request");
         client
             .execute_ordinary_member_stream(execute_request.clone())
             .await
@@ -16084,6 +16297,31 @@ async fn observe_run_world_task_stream(
         })?;
     if terminal.exit_code != observed_exit_code {
         anyhow::bail!("run_world_task terminal exit changed after durable journaling");
+    }
+    if let Some(publication) = e2_publication.as_ref() {
+        let notification = (|| -> Result<()> {
+            let record = receipt_registry
+                .inspect_world_work_acceptance_by_id(
+                    &claim.authority_store_id,
+                    &claim.acceptance_record_id,
+                )?
+                .context("World completion acceptance absent")?;
+            publication
+                .authority
+                .observe_existing_ordinary_world_work_v1(&record)?;
+            crate::execution::agent_runtime::obligation_ledger::reconcile_ephemeral_completion_obligation(
+                &AgentRuntimeStateStore::new()?,
+                receipt_registry,
+                execution_supervisor,
+                &claim.acceptance_record_id,
+            )?;
+            Ok(())
+        })();
+        if let Err(_error) = notification {
+            #[cfg(test)]
+            eprintln!("World task completion materialization failed: {_error:#}");
+            tracing::warn!("World task completion notification remains unresolved");
+        }
     }
     if let Some(message) = stream_error {
         anyhow::bail!(message);
@@ -24375,6 +24613,68 @@ config:
     }
 
     #[cfg(target_os = "linux")]
+    async fn wait_for_terminal_ledger(
+        store: &AgentRuntimeStateStore,
+        home: &Path,
+        acceptance: &str,
+        terminal: &WorldWorkTerminalObservationV1,
+    ) {
+        // The observer publishes terminal truth before materializing the obligation ledger.
+        let revision_cursor = home.join("obligation-ledger/sess_dispatch/revision-cursor.json");
+        timeout(Duration::from_secs(3), async {
+            loop {
+                let state = store
+                    .load_obligation_ledger_state("sess_dispatch", acceptance)
+                    .expect("load B2.2 obligation ledger state");
+                if state.is_some_and(|state| {
+                    state.terminal_event_id.as_deref()
+                        == Some(terminal.event_identity.event_id.as_str())
+                        && state.terminal_event_sequence
+                            == Some(terminal.event_identity.event_sequence)
+                }) && revision_cursor.is_file()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("wait for the observer to finish writing the obligation ledger");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_b2_completion_notice(
+        store: &AgentRuntimeStateStore,
+        acceptance: &str,
+        terminal: &WorldWorkTerminalObservationV1,
+    ) {
+        let rows = store
+            .list_materialized_obligation_ledger_obligations("sess_dispatch", acceptance)
+            .expect("read exact completion obligations");
+        let notices: Vec<_> = rows
+            .iter()
+            .filter(|row| {
+                row.source_journal_event
+                    .as_ref()
+                    .is_some_and(|source| source.event_id == terminal.event_identity.event_id)
+            })
+            .collect();
+        let [notice] = notices.as_slice() else {
+            panic!(
+                "expected one durable checked completion, got {}",
+                notices.len()
+            );
+        };
+        assert_eq!(notice.kind, OrchestrationObligationKind::TaskCompleted);
+        assert!(!notice.attention_required && !notice.is_auto_attach_eligible());
+        let source = notice
+            .source_journal_event
+            .as_ref()
+            .expect("checked completion source");
+        assert_eq!(source.acceptance_record_id, acceptance);
+        assert_eq!(source.event_id, terminal.event_identity.event_id);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn b2_2_fresh_task_returns_before_terminal_and_retry_is_byte_immutable() {
@@ -24526,6 +24826,14 @@ config:
         assert_eq!(terminal.exit_code, 0);
 
         let _ = b2_2_wait_for_authority_quiescence(substrate_home.path()).await;
+        wait_for_terminal_ledger(
+            &store,
+            substrate_home.path(),
+            &preterminal.claim.acceptance_record_id,
+            &terminal,
+        )
+        .await;
+        assert_b2_completion_notice(&store, &preterminal.claim.acceptance_record_id, &terminal);
         let trusted_root = TrustedAuthorityRoot::open(substrate_home.path())
             .expect("open B2.2 task HSA for current-state invalidation");
         let hsa = HostSessionAuthority::from_trusted_root(trusted_root)
@@ -24778,32 +25086,14 @@ config:
         .await;
         assert_eq!(terminal.exit_code, 0);
 
-        // The observer publishes terminal truth before materializing the obligation ledger.
-        let revision_cursor = substrate_home
-            .path()
-            .join("obligation-ledger/sess_dispatch/revision-cursor.json");
-        timeout(Duration::from_secs(3), async {
-            loop {
-                let state = store
-                    .load_obligation_ledger_state(
-                        "sess_dispatch",
-                        &preterminal.claim.acceptance_record_id,
-                    )
-                    .expect("load B2.2 retained obligation ledger state");
-                if state.is_some_and(|state| {
-                    state.terminal_event_id.as_deref()
-                        == Some(terminal.event_identity.event_id.as_str())
-                        && state.terminal_event_sequence
-                            == Some(terminal.event_identity.event_sequence)
-                }) && revision_cursor.is_file()
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .expect("wait for the retained observer to finish writing the obligation ledger");
+        wait_for_terminal_ledger(
+            &store,
+            substrate_home.path(),
+            &preterminal.claim.acceptance_record_id,
+            &terminal,
+        )
+        .await;
+        assert_b2_completion_notice(&store, &preterminal.claim.acceptance_record_id, &terminal);
         let _ = b2_2_wait_for_authority_quiescence(substrate_home.path()).await;
         fs::remove_dir_all(
             substrate_home
@@ -25446,11 +25736,26 @@ config:
         let cursor_before = store
             .load_obligation_ledger_revision_cursor("sess_dispatch")
             .expect("load retained C1 revision cursor");
-        let obligation_id = store
+        let before = store
             .list_materialized_obligation_ledger_obligations("sess_dispatch", &acceptance_record_id)
-            .expect("list retained C1 obligations before crash simulation")[0]
-            .obligation_id
-            .clone();
+            .expect("list retained C1 obligations before crash simulation");
+        assert_eq!(before.len(), 2);
+        let approval = before
+            .iter()
+            .find(|row| row.kind == OrchestrationObligationKind::ApprovalRequired)
+            .unwrap();
+        let completion = before
+            .iter()
+            .find(|row| row.kind == OrchestrationObligationKind::TaskCompleted)
+            .unwrap();
+        assert!(!completion.attention_required && !completion.is_auto_attach_eligible());
+        let source = completion.source_journal_event.as_ref().unwrap();
+        assert_eq!(source.event_sequence, 2);
+        assert_eq!(
+            Some(&source.event_id),
+            terminal_state.terminal_event_id.as_ref()
+        );
+        let obligation_id = approval.obligation_id.clone();
         let event_path =
             store.canonical_obligation_ledger_event_path("sess_dispatch", &acceptance_record_id, 1);
         let obligation_path = store.canonical_obligation_ledger_obligation_path(
@@ -25507,9 +25812,8 @@ config:
                     "sess_dispatch",
                     &acceptance_record_id,
                 )
-                .expect("list retained C1 obligations after replay")
-                .len(),
-            1
+                .expect("list retained C1 obligations after replay"),
+            before
         );
         server
             .await
@@ -27424,7 +27728,7 @@ config:
         let WorldDispatchOutcomeV1::InspectWorldWorker(outcome) = outcome else {
             panic!("expected inspect_world_worker outcome envelope");
         };
-        outcome
+        *outcome
     }
 
     #[cfg(target_os = "linux")]
@@ -30690,9 +30994,12 @@ config:
         let fork_allowed = expected_events
             .iter()
             .any(|(class, _, _)| *class == EventClass::ForkRequest);
+        let recommendation_allowed = expected_events
+            .iter()
+            .any(|(class, _, _)| *class == EventClass::ForkRecommendation);
         let mut policy = fs::read_to_string(&policy_path).expect("read Continue policy");
         policy.push_str(&format!(
-            "    obligations:\n      follow_up_allowed: {follow_up_allowed}\n      blocked_allowed: {blocked_allowed}\n    fork:\n      requests_allowed: {fork_allowed}\n"
+            "    obligations:\n      follow_up_allowed: {follow_up_allowed}\n      blocked_allowed: {blocked_allowed}\n    fork:\n      requests_allowed: {fork_allowed}\n      recommendations_allowed: {recommendation_allowed}\n"
         ));
         fs::write(policy_path, policy).expect("write Continue event policy");
         write_pending_admission_world_inventory(substrate_home.path());
@@ -30860,9 +31167,10 @@ config:
         assert_eq!(events.len(), expected_events.len());
         assert_eq!(
             obligations.len(),
-            expected_events.len(),
-            "replay must not duplicate an obligation"
+            expected_events.len() + 1,
+            "replay must preserve one obligation per worker event and one completion"
         );
+        assert_b2_completion_notice(&store, &receipt.acceptance_record_id, &terminal);
         for (index, (class, kind, message)) in expected_events.iter().enumerate() {
             let event = &events[index];
             let identity = test_runtime_event_identity(index as u64 + 1);
@@ -30878,6 +31186,13 @@ config:
                 })
                 .expect("event has exactly one durable obligation");
             assert_eq!(obligation.kind, *kind);
+            assert_eq!(
+                obligation.attention_required,
+                class.attention_required_by_default()
+            );
+            if *class == EventClass::ForkRecommendation {
+                assert!(!obligation.is_auto_attach_eligible());
+            }
             assert_eq!(
                 obligation.source_participant_id.as_deref(),
                 Some(participant_id.as_str())
@@ -30914,7 +31229,7 @@ config:
             assert_eq!(payload["thread_id"], "thread-direct");
             assert_eq!(payload["payload"]["message"], *message);
         }
-        if fork_allowed {
+        if fork_allowed || recommendation_allowed {
             assert_eq!(
                 fs::read(admissions_path).expect("read final worker admissions"),
                 admissions_before,
@@ -30952,6 +31267,27 @@ config:
                 EventClass::Blocked,
                 OrchestrationObligationKind::Blocked,
                 "waiting on host",
+            ),
+        ])
+        .await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn dispatch_contract_continue_world_worker_preserves_fork_request_and_passive_recommendation(
+    ) {
+        use substrate_common::agent_events::WorldWorkerEventClassV1 as EventClass;
+        assert_supervised_continue_obligations(&[
+            (
+                EventClass::ForkRequest,
+                OrchestrationObligationKind::ForkRequest,
+                "request a child",
+            ),
+            (
+                EventClass::ForkRecommendation,
+                OrchestrationObligationKind::ForkRecommendation,
+                "recommend a child",
             ),
         ])
         .await;

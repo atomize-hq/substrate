@@ -289,6 +289,9 @@ struct ReplWorldProducer {
     cgroup: Option<Arc<crate::pty::ReservedReplCgroup>>,
     adopted: bool,
     replacement: Option<PreparedReplReplacement>,
+    // Shared only by clones of this exact producer. Revocation alone is
+    // insufficient because it precedes cgroup removal and durable replacement.
+    retired_by_replacement: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg(target_os = "linux")]
@@ -435,6 +438,57 @@ impl ReservedReplWorld {
         self.require_bootstrap_netns_absent()
     }
 
+    pub(crate) fn retire_terminal_close(&self, service: &WorldService) -> Result<()> {
+        // A committed replacement already retired this producer. Its PTY
+        // still has to drain, but it no longer owns the active World.
+        if self.producer.retired_by_replacement.load(Ordering::Acquire) {
+            return self
+                .producer
+                .cgroup
+                .as_ref()
+                .context("replaced REPL World lost its original cgroup")?
+                .require_removed();
+        }
+        let binding = self.backend.with_live_repl_workspace_world(
+            &self.world_id,
+            &self.producer.incarnation,
+            &self.producer.original_spec,
+            &self.producer.identity.policy_hash,
+            |world| Ok(world.shared_binding()),
+        )?;
+        let Some(binding) = binding else {
+            return Ok(());
+        };
+        let selection = service
+            .ordinary_selection_authority
+            .as_ref()
+            .context("terminal REPL World lost ordinary service authority")?
+            .authenticate(&binding.orchestration_session_id)?;
+        let cgroup = self
+            .producer
+            .cgroup
+            .as_ref()
+            .context("terminal REPL World lost its original cgroup")?;
+        selection.with_terminal_repl_world_retirement(
+            &binding,
+            &self.producer.identity.session_nonce,
+            &self.producer.identity.policy_hash,
+            self.producer.identity.peer_uid,
+            |stop| {
+                cgroup.require_idle_for_replacement()?;
+                self.backend.retire_terminal_repl_world(
+                    &binding,
+                    &self.producer.incarnation,
+                    &self.producer.original_spec,
+                    &self.producer.identity.policy_hash,
+                    stop,
+                    || cgroup.remove_idle_for_replacement(),
+                )
+            },
+        )?;
+        Ok(())
+    }
+
     fn require_bootstrap_netns_absent(&self) -> Result<()> {
         let path = Path::new("/var/run/netns").join(format!("substrate-{}", self.world_id));
         match std::fs::symlink_metadata(path) {
@@ -509,6 +563,13 @@ pub(crate) type InstalledReplTerminalProducerCheckV1 = dyn for<'a> Fn(substrate_
 
 #[cfg(target_os = "linux")]
 impl OrdinaryWorldEffectContextV1 {
+    pub(crate) fn worker_fork_intent_permissions(&self) -> Result<(bool, bool)> {
+        match self.turn.as_ref() {
+            Some(turn) => turn.worker_fork_intent_permissions(),
+            None => Ok((false, false)),
+        }
+    }
+
     pub(crate) fn with_ordinary_parked_assertion(
         &self,
         request: &transport_api_types::OrdinaryRetainedParkedRequestV1,
@@ -558,13 +619,26 @@ impl OrdinaryWorldEffectContextV1 {
     }
 
     pub(crate) fn claim_initial_bootstrap_receiver(&self, span_id: &str) -> Result<()> {
-        self.revalidate_for_effect()?;
+        self.revalidate_for_effect().inspect_err(|_| {
+            tracing::warn!(
+                service_span_id = span_id,
+                stage = "service_receiver_effect",
+                "Ordinary initial receiver refused"
+            );
+        })?;
         anyhow::ensure!(
             self.turn.is_none() && self.live_bootstrap.is_none(),
             "receiver claim requires initial owner"
         );
-        self.bootstrap.claim_initial_bootstrap_receiver(span_id)?;
-        Ok(())
+        self.bootstrap
+            .claim_initial_bootstrap_receiver(span_id)
+            .inspect_err(|_| {
+                tracing::warn!(
+                    service_span_id = span_id,
+                    stage = "shell_receiver_claim",
+                    "Ordinary initial receiver refused"
+                );
+            })
     }
 
     /// Source history use is authorized by the child's current admission. A
@@ -607,7 +681,6 @@ impl OrdinaryWorldEffectContextV1 {
         gateway_runtime: Arc<GatewayRuntimeManager>,
         backend: Arc<world::LinuxLocalBackend>,
     ) -> Result<(Arc<Self>, Arc<world::LinuxLocalBackend>, WorldHandle)> {
-        bootstrap.revalidate_before_world_effect()?;
         let parent = bootstrap.current_world_parent_policy()?;
         let transport_api_types::OrdinaryGatewayRuntimeIdentityV1::WorldWorker {
             orchestration_session_id,
@@ -635,7 +708,8 @@ impl OrdinaryWorldEffectContextV1 {
             parent_spec.allowed_domains.clone(),
             Some(&owner),
         );
-        bootstrap.revalidate_before_world_effect()?;
+        // Both placement recipes are derived from the fresh parent without
+        // touching the backend. Revalidate the returned binding below.
         let (spec, world, cgroup_path, cgroup, custody_binding_ref) = backend
             .with_existing_custody_nonreconciling_v1(
                 &orchestration_session_id,
@@ -652,7 +726,15 @@ impl OrdinaryWorldEffectContextV1 {
             .shared_binding
             .clone()
             .ok_or_else(|| anyhow!("ordinary backend omitted actual shared binding"))?;
-        bootstrap.revalidate_for_effect(&binding)?;
+        anyhow::ensure!(
+            binding.binding_state == SharedWorldBindingState::Active
+                && binding.orchestration_session_id == orchestration_session_id
+                && binding.world_id == world_id
+                && binding.world_generation == world_generation,
+            "ordinary World bootstrap changed actual backend binding"
+        );
+        // The context below checks current parent permission before observing
+        // this backend again, then checks the fresh binding and effect permission.
         let context = Arc::new(Self {
             bootstrap,
             turn: None,
@@ -895,22 +977,13 @@ impl OrdinaryWorldEffectContextV1 {
         if !self.native_open.load(Ordering::Acquire) {
             anyhow::bail!("ordinary native effect owner has closed");
         }
+        // Each parent reader freshly authenticates its selection, policy and
+        // account. The effect path revalidates again after backend observation.
         let parent = match &self.turn {
-            Some(turn) => {
-                // Parent construction validates this exact turn before and
-                // after reading current policy. Reuse that check here; the
-                // effect path still validates again after backend observation.
-                turn.current_world_parent_policy()?
-            }
+            Some(turn) => turn.current_world_parent_policy()?,
             None => match &self.live_bootstrap {
-                Some(live) => {
-                    live.revalidate_before_world_effect()?;
-                    live.current_world_parent_policy()?
-                }
-                None => {
-                    self.bootstrap.revalidate_before_world_effect()?;
-                    self.bootstrap.current_world_parent_policy()?
-                }
+                Some(live) => live.current_world_parent_policy()?,
+                None => self.bootstrap.current_world_parent_policy()?,
             },
         };
         let mut current = parent.world_spec().clone();
@@ -923,21 +996,25 @@ impl OrdinaryWorldEffectContextV1 {
 
     pub(crate) fn revalidate_for_effect(&self) -> Result<()> {
         use std::os::unix::fs::MetadataExt;
-        self.revalidate_before_world_effect()?;
-        let (actual, path, current) = self.backend.with_existing_custody_nonreconciling_v1(
-            &self.binding.orchestration_session_id,
-            &self.binding.world_id,
-            self.binding.world_generation,
-            &self.spec.project_dir,
-            |held| {
-                if held.binding_ref() != self.custody_binding_ref {
-                    anyhow::bail!("ordinary original World producer custody changed");
-                }
-                let (_, world, path, cgroup) =
-                    held.world_placement_for_specs_v1(std::slice::from_ref(&self.spec))?;
-                Ok((world, path, cgroup))
-            },
-        )?;
+        self.revalidate_before_world_effect()
+            .context("native_effect_parent")?;
+        let (actual, path, current) = self
+            .backend
+            .with_existing_custody_nonreconciling_v1(
+                &self.binding.orchestration_session_id,
+                &self.binding.world_id,
+                self.binding.world_generation,
+                &self.spec.project_dir,
+                |held| {
+                    if held.binding_ref() != self.custody_binding_ref {
+                        anyhow::bail!("ordinary original World producer custody changed");
+                    }
+                    let (_, world, path, cgroup) =
+                        held.world_placement_for_specs_v1(std::slice::from_ref(&self.spec))?;
+                    Ok((world, path, cgroup))
+                },
+            )
+            .context("native_effect_custody")?;
         let binding = actual
             .shared_binding
             .as_ref()
@@ -960,6 +1037,7 @@ impl OrdinaryWorldEffectContextV1 {
                 None => self.bootstrap.revalidate_for_effect(binding),
             },
         }
+        .context("native_effect_admission")
     }
 
     pub(crate) fn resolve_current_gateway_handoff(
@@ -982,7 +1060,6 @@ impl OrdinaryWorldEffectContextV1 {
         transport_api_types::GatewayClientWiringV1,
         Arc<crate::gateway_runtime::OrdinaryGatewayRuntimeLeaseV1>,
     )> {
-        self.revalidate_for_effect()?;
         let runtime = self.authenticated_runtime();
         let runtime_id = format!(
             "ordinary_{:x}",
@@ -991,6 +1068,7 @@ impl OrdinaryWorldEffectContextV1 {
         let fresh_preparation = owned.is_none();
         let lease = match owned {
             Some(lease) => {
+                self.revalidate_for_effect()?;
                 if lease.runtime_id != runtime_id {
                     anyhow::bail!("ordinary owned gateway runtime changed");
                 }
@@ -1337,6 +1415,7 @@ impl WorldService {
                 incarnation,
                 cgroup: None,
                 adopted: false,
+                retired_by_replacement: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 replacement: replacement.map(|request| PreparedReplReplacement {
                     session_id: request.start.original_session_id.clone(),
                     operation_id: request.operation_id.clone(),
@@ -1400,7 +1479,8 @@ impl WorldService {
                 .as_ref()
                 .ok_or_else(|| anyhow!("old REPL World has no pinned kernel cgroup"))?;
             cgroup.require_idle_for_replacement()?;
-            self.linux_backend
+            let successor = self
+                .linux_backend
                 .reserve_exact_live_repl_world_replacement(
                     world::ExactLiveReplWorldReplacementV1 {
                         orchestration_session_id: source.session_id,
@@ -1417,7 +1497,9 @@ impl WorldService {
                         producers.remove(&request.previous_world_id);
                         cgroup.remove_idle_for_replacement()
                     },
-                )
+                )?;
+            old.retired_by_replacement.store(true, Ordering::Release);
+            Ok(successor)
         })
     }
 
@@ -3109,6 +3191,45 @@ impl WorldService {
         }))
     }
 
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    pub(crate) fn retire_public_world(
+        &self,
+        request: &transport_api_types::OrdinaryPublicWorldRetirementV1,
+        peer_uid: u32,
+    ) -> Result<()> {
+        request.validate().map_err(anyhow::Error::msg)?;
+        let selection = self
+            .ordinary_selection_authority
+            .as_ref()
+            .context("public World retirement requires installed authority")?
+            .authenticate(&request.orchestration_session_id)?;
+        let binding = SharedWorldBindingSnapshot {
+            orchestration_session_id: request.orchestration_session_id.clone(),
+            world_id: request.world_id.clone(),
+            world_generation: request.world_generation,
+            binding_state: SharedWorldBindingState::Active,
+        };
+        anyhow::ensure!(
+            selection.with_terminal_public_world_retirement(
+                &binding,
+                peer_uid,
+                |stop, workspace| {
+                    self.linux_backend.retire_terminal_public_world(
+                        &binding,
+                        workspace,
+                        stop,
+                        |path| {
+                            crate::pty::ReservedReplCgroup::open(path, &binding.world_id)?
+                                .remove_idle_for_replacement()
+                        },
+                    )
+                }
+            )?,
+            "public World retirement requires exact Terminal authority"
+        );
+        Ok(())
+    }
+
     /// Immutable carrier joins do not grant permission. The executing HSA reader
     /// may reconcile temporary material; its separate reads are not atomic.
     #[cfg(target_os = "linux")]
@@ -3122,18 +3243,13 @@ impl WorldService {
             .as_ref()
             .ok_or_else(|| anyhow!("ordinary installed selection authority is unavailable"))?;
         let selected = authority.authenticate(&carrier.original_session_id)?;
-        if carrier.authority_store_id != selected.authority_store_id()
-            || carrier.original_session_id != selected.original_session_id()
-            || carrier.original_start_intent_id != selected.original_start_intent_id()
-            || carrier.original_start_issuer_request_id
-                != selected.original_start_issuer_request_id()?
-            || carrier.context_sha256 != selected.context_sha256()?
-            || carrier.native_selection_sha256 != selected.native_selection().selection_digest
-            || carrier.requested_selection_sha256 != selected.requested_selection().selection_digest
-        {
+        // Compare the complete closed carrier, including both independently
+        // domain-separated digests from this one authenticated selection.
+        if &selected.original_start_carrier()? != carrier {
             anyhow::bail!("ordinary Start carrier conflicts with authenticated origin");
         }
-        selected.revalidate()?;
+        // authenticate completed a guarded read. The carrier joins above use
+        // only its captured values. Each intake checks its own effect next.
         Ok(selected)
     }
 
@@ -3143,70 +3259,88 @@ impl WorldService {
         request: &transport_api_types::OrdinaryReplWorldAdoptionRequestV1,
         peer_uid: u32,
     ) -> Result<()> {
-        let selection = self.authenticate_ordinary_start_selection(&request.start)?;
+        let selection = self
+            .authenticate_ordinary_start_selection(&request.start)
+            .inspect_err(|_| {
+                tracing::warn!(stage = "original_start", "REPL World adoption refused");
+            })?;
         anyhow::ensure!(
             matches!(selection.native_principal(), transport_api_types::PlatformPrincipalV1::Unix { uid, .. } if *uid == peer_uid),
             "REPL World adoption principal changed"
         );
-        selection.with_ordinary_repl_world_custody(|source| {
-            let mut producers = self
-                .repl_world_producers
-                .lock()
-                .map_err(|_| anyhow!("REPL World producer registry is unavailable"))?;
-            let producer = producers
-                .get_mut(&source.world_id)
-                .ok_or_else(|| anyhow!("REPL World no longer has a live producer"))?;
-            anyhow::ensure!(
-                producer
-                    .identity
-                    .matches(peer_uid, &request.session_nonce, &source.policy_hash)
-                    && producer.replacement.as_ref().is_none_or(|replacement| {
+        let stage = std::cell::Cell::new("applied_repl_custody");
+        selection
+            .with_ordinary_repl_world_custody(|source| {
+                stage.set("live_producer");
+                let mut producers = self
+                    .repl_world_producers
+                    .lock()
+                    .map_err(|_| anyhow!("REPL World producer registry is unavailable"))?;
+                let producer = producers
+                    .get_mut(&source.world_id)
+                    .ok_or_else(|| anyhow!("REPL World no longer has a live producer"))?;
+                anyhow::ensure!(
+                    producer.identity.matches(
+                        peer_uid,
+                        &request.session_nonce,
+                        &source.policy_hash
+                    ) && producer.replacement.as_ref().is_none_or(|replacement| {
                         replacement.session_id == source.session_id
                             && replacement.operation_id == source.operation_id
                             && replacement.generation == source.world_generation
                     }),
-                "REPL World producer identity or policy changed"
-            );
-            let owner = SharedWorldOwnerSpec {
-                orchestration_session_id: source.session_id.clone(),
-                action: world_api::SharedWorldOwnerAction::AttachOrCreate,
-            };
-            let spec = build_world_spec(
-                source.world_spec.project_dir.clone(),
-                true,
-                source.world_spec.fs_mode,
-                source.world_spec.isolate_network,
-                source.world_spec.allowed_domains.clone(),
-                Some(&owner),
-            );
-            let world = self
-                .linux_backend
-                .adopt_cached_exact_bound_world_ownership(
-                    &world::ExactBoundWorldOwnershipAdoptionV1 {
-                        orchestration_session_id: source.session_id.clone(),
-                        world_id: source.world_id.clone(),
-                        world_generation: source.world_generation,
-                        participant_id: source.participant_id.clone(),
-                        policy_ref_id: source.policy_ref_id.clone(),
-                        policy_revision: source.policy_hash.clone(),
-                        policy_snapshot_hash: source.policy_hash.clone(),
-                        target_spec: spec,
-                        adoption_correlation_id: source.operation_id.clone(),
-                    },
-                )?;
-            let binding = world
-                .shared_binding
-                .as_ref()
-                .ok_or_else(|| anyhow!("REPL World adoption omitted the shared binding"))?;
-            anyhow::ensure!(
-                binding.orchestration_session_id == source.session_id
-                    && binding.world_id == source.world_id
-                    && binding.world_generation == source.world_generation,
-                "REPL World adoption returned different custody"
-            );
-            producer.adopted = true;
-            Ok(())
-        })
+                    "REPL World producer identity or policy changed"
+                );
+                stage.set("physical_world");
+                let owner = SharedWorldOwnerSpec {
+                    orchestration_session_id: source.session_id.clone(),
+                    action: world_api::SharedWorldOwnerAction::AttachOrCreate,
+                };
+                let spec = build_world_spec(
+                    source.world_spec.project_dir.clone(),
+                    true,
+                    source.world_spec.fs_mode,
+                    source.world_spec.isolate_network,
+                    source.world_spec.allowed_domains.clone(),
+                    Some(&owner),
+                );
+                let world = self
+                    .linux_backend
+                    .adopt_cached_exact_bound_world_ownership(
+                        &world::ExactBoundWorldOwnershipAdoptionV1 {
+                            orchestration_session_id: source.session_id.clone(),
+                            world_id: source.world_id.clone(),
+                            world_generation: source.world_generation,
+                            participant_id: source.participant_id.clone(),
+                            policy_ref_id: source.policy_ref_id.clone(),
+                            policy_revision: source.policy_hash.clone(),
+                            policy_snapshot_hash: source.policy_hash.clone(),
+                            target_spec: spec,
+                            adoption_correlation_id: source.operation_id.clone(),
+                        },
+                    )?;
+                stage.set("adopted_binding");
+                let binding = world
+                    .shared_binding
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("REPL World adoption omitted the shared binding"))?;
+                anyhow::ensure!(
+                    binding.orchestration_session_id == source.session_id
+                        && binding.world_id == source.world_id
+                        && binding.world_generation == source.world_generation,
+                    "REPL World adoption returned different custody"
+                );
+                producer.adopted = true;
+                stage.set("final_repl_custody");
+                Ok(())
+            })
+            .inspect_err(|_| {
+                tracing::warn!(
+                    orchestration_session_id = request.start.original_session_id,
+                    stage = stage.get(),
+                    "REPL World adoption refused"
+                );
+            })
     }
 
     #[cfg(target_os = "linux")]
@@ -3323,9 +3457,6 @@ impl WorldService {
         } else {
             selected.prepare_world_execute(&req)?
         });
-        // This authenticates the member/run/current policy/account independently
-        // of the still-unimplemented current Host-native-run verifier.
-        admitted.revalidate_before_world_effect()?;
         let (effect, actual_backend, world) = OrdinaryWorldEffectContextV1::bind_bootstrap(
             admitted,
             start.clone(),
@@ -3346,11 +3477,19 @@ impl WorldService {
             &project_dir,
         )?;
         effect.revalidate_for_effect()?;
+        let placement_started = std::time::Instant::now();
         let placement_root = if inputs.isolation_full {
             actual_backend.ensure_overlay_root(&world)?
         } else {
             project_dir.clone()
         };
+        if std::env::var_os("SUBSTRATE_AUTHORITY_AB_LOCK").is_some() {
+            eprintln!(
+                "authority_ab_placement {} {}",
+                inputs.isolation_full,
+                placement_started.elapsed().as_micros()
+            );
+        }
         let effective_cwd =
             resolve_member_runtime_effective_cwd(&project_dir, &placement_root, &project_dir)?;
         let env = build_member_runtime_launch_env(
@@ -3365,7 +3504,7 @@ impl WorldService {
                 enforcement_plan_b64: inputs.enforcement_plan_b64.as_deref(),
             },
         );
-        effect.revalidate_for_effect()?;
+        // Launch revalidates before reserving the member in the registry.
         self.member_runtime
             .launch(
                 req.agent_id,

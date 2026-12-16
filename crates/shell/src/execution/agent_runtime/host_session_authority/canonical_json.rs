@@ -568,8 +568,17 @@ fn encode_value(value: &CanonicalValue, output: &mut Vec<u8>) {
     }
 }
 
+fn needs_string_escape(byte: u8) -> bool {
+    byte < 0x20 || matches!(byte, b'"' | b'\\')
+}
+
 fn encode_string(value: &str, output: &mut Vec<u8>) {
     output.push(b'"');
+    if !value.bytes().any(needs_string_escape) {
+        output.extend_from_slice(value.as_bytes());
+        output.push(b'"');
+        return;
+    }
     for character in value.chars() {
         match character {
             '"' => output.extend_from_slice(br#"\""#),
@@ -665,6 +674,15 @@ impl Parser<'_> {
 
     fn parse_string(&mut self) -> Result<String, CanonicalJsonError> {
         self.expect(b'"')?;
+        // An unescaped UTF-8 literal can be copied in one allocation. The
+        // closing quote is ASCII, so its offset is a character boundary.
+        let rest = &self.input[self.offset..];
+        if let Some(end) = rest.bytes().position(needs_string_escape) {
+            if rest.as_bytes()[end] == b'"' {
+                self.offset += end + 1;
+                return Ok(rest[..end].to_owned());
+            }
+        }
         let mut output = String::new();
         loop {
             match self.peek() {
@@ -978,6 +996,27 @@ mod tests {
             r#"{"a_first":"quote=\" slash=\\ control=\u000a snow=☃","optional":null,"signed":-9223372036854775808,"z_last":18446744073709551615}"#
         );
         assert_eq!(from_slice::<Fixture>(&bytes).unwrap(), fixture);
+    }
+
+    #[test]
+    fn test_literal_strings_and_escape_boundaries_keep_exact_encoding() {
+        for text in [
+            "",
+            "ordinary ASCII",
+            "é雪🦀",
+            "雪\\",
+            "雪\"",
+            "雪\n",
+            "\u{7f}",
+        ] {
+            let bytes = to_vec(&text).unwrap();
+            assert_eq!(from_slice::<String>(&bytes).unwrap(), text);
+        }
+        assert_eq!(to_vec(&"é雪🦀").unwrap(), "\"é雪🦀\"".as_bytes());
+        assert_eq!(to_vec(&"雪\n").unwrap(), r#""雪\u000a""#.as_bytes());
+        for raw in ["\"雪", "\"雪\n\"", r#""雪\n""#, r#""雪\u000A""#] {
+            assert!(from_slice::<String>(raw.as_bytes()).is_err());
+        }
     }
 
     #[test]

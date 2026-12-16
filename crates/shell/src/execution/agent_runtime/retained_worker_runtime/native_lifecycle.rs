@@ -466,11 +466,11 @@ impl RetainedWorkerRuntime {
                     lifecycle.mac_hex = lifecycle.expected_mac(&key)?;
                     registry.native_lifecycle_v1 = Some(lifecycle);
                     validate_admission_registry(&registry, transaction.authority_root())?;
-                    load_committed_admission_key(
-                        transaction.authority_root().authority_store_id(),
-                        &registry,
-                        &keys,
-                    )?;
+                    registry
+                        .native_lifecycle_v1
+                        .as_ref()
+                        .ok_or_else(fail)?
+                        .verify_mac(&key)?;
                     let bytes = encode_canonical(&registry, "encode native bootstrap lifecycle")?;
                     transaction
                         .replace_registry(

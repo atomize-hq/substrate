@@ -282,6 +282,12 @@ fn lower_hex(bytes: &[u8]) -> String {
     output
 }
 
+pub(super) fn current_root_mac(key: &[u8; 32], bytes: &[u8]) -> Vec<u8> {
+    let mut frame = b"substrate/hsa/current-root/v31\0".to_vec();
+    append_len64(&mut frame, bytes);
+    hmac_sha256(key, &frame).to_vec()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

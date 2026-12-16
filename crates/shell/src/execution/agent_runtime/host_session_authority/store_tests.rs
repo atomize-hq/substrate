@@ -1217,16 +1217,23 @@ fn strict_v3_upgrade_preserves_v2_maps_and_joins_exact_retry_only() {
     preserved_expected.root_revision = upgraded.root_revision;
     assert_eq!(upgraded.preserved_v2_view(), preserved_expected);
 
-    let VersionedStateRoot::V3(decoded) = VersionedStateRoot::decode(
+    let VersionedStateRoot::V3(mut decoded) = VersionedStateRoot::decode(
         &fs::read(root.path().join("authority-v1/state-root-v1.json")).unwrap(),
     )
     .unwrap() else {
         panic!("published V3 root must decode through the V3 discriminator")
     };
+    let signed = fs::read(root.path().join("authority-v1/state-root-v1.json")).unwrap();
+    assert_eq!(std::mem::take(&mut decoded.current_v31.seal).len(), 32);
     assert_eq!(decoded.as_ref(), &upgraded);
     assert_eq!(
         platform::upgrade_v2_root_to_v3_test(root.path(), &v2).unwrap(),
         upgraded
+    );
+
+    assert_eq!(
+        fs::read(root.path().join("authority-v1/state-root-v1.json")).unwrap(),
+        signed
     );
 
     let mut stale = v2.clone();
@@ -4601,6 +4608,36 @@ fn execution_supervisor_storage_rejects_post_begin_v2_legacy_and_marker_injectio
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn test_supervisor_pending_rename_and_equal_byte_root_replacement() {
+    let bootstrap = root();
+    let activated = platform::bootstrap_test(bootstrap.path(), material(0xd2), None).unwrap();
+    let opened = TrustedAuthorityRoot::open(bootstrap.path()).unwrap();
+    let storage = WorldWorkExecutionSupervisorStorageV1::bind(
+        bootstrap.path(),
+        opened.identity(),
+        &activated.authority_store_id,
+    )
+    .unwrap();
+    let mut writer = storage.begin_transaction().unwrap();
+    writer.replace_supervisor(b"published").unwrap();
+    writer.finish().unwrap();
+    let hub = bootstrap.path().join("run/agent-hub");
+    let pending =
+        hub.join("world-work-execution-supervisor-v1--22222222222222222222222222222222.tmp");
+    fs::write(&pending, b"").unwrap();
+    fs::set_permissions(&pending, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut reader = storage.begin_transaction().unwrap();
+    assert!(!pending.exists());
+    assert_eq!(reader.read_supervisor().unwrap().unwrap(), b"published");
+    let path = bootstrap.path().join("authority-v1/state-root-v1.json");
+    let other = bootstrap.path().join("new-root");
+    fs::copy(&path, &other).unwrap();
+    fs::rename(other, path).unwrap();
+    assert!(reader.finish().is_err());
+}
+
 #[test]
 fn execution_supervisor_storage_reconciles_only_exact_safe_temps() {
     let bootstrap = root();
@@ -6480,6 +6517,21 @@ mod typed_object_snapshot {
                     root.to_canonical_bytes().unwrap(),
                 )
                 .unwrap();
+                if matches!(root, VersionedStateRoot::V3(_)) {
+                    // An unsigned edit must be rejected before the object is read.
+                    assert_eq!(
+                        fixture.unchanged_error(&wrong, None),
+                        ReadOnlyAuthoritySnapshotErrorV1::AuthorityRootEncodingInvalid
+                    );
+                    // Sign the deliberately mismatched index to exercise the
+                    // independent payload schema check behind the root guard.
+                    let encoded = encode_authority_test_root(&fixture.opened, &root);
+                    fs::write(
+                        fixture.home.path().join("authority-v1/state-root-v1.json"),
+                        encoded,
+                    )
+                    .unwrap();
+                }
                 assert_eq!(
                     fixture.unchanged_error(&wrong, None),
                     io("canonical object schema version mismatch")

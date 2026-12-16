@@ -58,6 +58,25 @@ struct CurrentHostRunFactsV1 {
     workspace_binding: WorkspaceBindingV1,
 }
 
+// Reserving ordinary retained capacity and registering the participant can
+// publish successive roots while the managed Host gateway checks its admission.
+pub(crate) const MANAGED_HOST_GATEWAY_REFRESHES: usize = 2;
+
+/// Restart admission from a fresh cut when a publication invalidates the old
+/// cut. Other refusals remain immediate and the final attempt returns as-is.
+pub(crate) fn with_fresh_host_gateway_cut<T>(
+    refreshes: usize,
+    mut operation: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    for _ in 0..refreshes {
+        match operation() {
+            Err(error) if error.is::<store::CurrentHostRunCutAdvancedV1>() => {}
+            result => return result,
+        }
+    }
+    operation()
+}
+
 impl AuthenticatedCurrentHostRunV1<'_> {
     pub(super) fn observation(&self) -> &AuthorityObservationV1 {
         &self.facts.observation
@@ -299,7 +318,7 @@ impl HostSessionAuthority {
         );
         // Semantic failure remains a callback value: unconditional snapshot exit
         // verification takes precedence on both success and refusal.
-        let (facts, workspace) = store::with_existing_current_host_run_snapshot_opened(
+        let (facts, workspace) = store::with_existing_current_host_run_snapshot_classified_opened(
             self.trusted_root(),
             |snapshot| {
                 Ok(authenticate_current_host_run(
@@ -313,7 +332,7 @@ impl HostSessionAuthority {
                 ))
             },
         )
-        .map_err(|e| anyhow!("current Host run snapshot refused: {e:?}"))??;
+        .map_err(|e| anyhow!("current Host run snapshot refused: {e:?}"))???;
         workspace.revalidate().map_err(|e| anyhow!("{e}"))?;
         self.trusted_root()
             .revalidate()
@@ -1047,9 +1066,16 @@ fn helper_selected_attach_native_session(
     let descriptor: AgentDescriptorHashInputV1 =
         read_run_object(snapshot, &intent.descriptor_ref, None)?;
     let mut selected = None;
-    for reference in &source.internal_resume_handle_refs {
-        // Read every source reference without swallowing integrity failures. Only
-        // the unique handle owned by this exact source may restore continuity.
+    // The full owner proved uniqueness before cutting the graph. A scoped
+    // Attach reads the named producer handle and joins it to source below.
+    let handles = root
+        .current_v31
+        .claims
+        .get(&source.orchestration_session_id)
+        .map_or(source.internal_resume_handle_refs.as_slice(), |c| {
+            std::slice::from_ref(&c.produced)
+        });
+    for reference in handles {
         let (participant, native) = match reference.schema_version {
             1 => {
                 let handle: ResumeHandleHashInputV1 = read_run_object(snapshot, reference, None)?;
@@ -1228,7 +1254,7 @@ impl HostSessionAuthority {
             "current Host gateway claim must be exact and nonempty"
         );
         let (facts, original_start, original_descriptor, current_policy) =
-            store::with_existing_current_host_run_snapshot_opened(
+            store::with_existing_current_host_run_snapshot_classified_opened(
                 self.trusted_root(),
                 |snapshot| {
                     Ok((|| -> Result<_> {
@@ -1303,7 +1329,7 @@ impl HostSessionAuthority {
                     })())
                 },
             )
-            .map_err(|error| anyhow!("current Host gateway snapshot refused: {error:?}"))??;
+            .map_err(|error| anyhow!("current Host gateway snapshot refused: {error:?}"))???;
 
         // This is deliberately the reviewed verifier, supplied with the genuine
         // observation obtained above. No caller-asserted observation is accepted.
@@ -1318,14 +1344,18 @@ impl HostSessionAuthority {
             current_run.facts == facts,
             "current Host gateway changed across observation and verification"
         );
-        let result = CurrentHostGatewayRunObservationV1 {
+        // The mandatory verifier just finalized this exact run. Comparing the
+        // captured facts above neither reads authority nor performs an effect.
+        current_run
+            .workspace
+            .revalidate()
+            .map_err(|e| anyhow!("{e}"))?;
+        Ok(CurrentHostGatewayRunObservationV1 {
             current_run,
             original_start,
             original_descriptor,
             current_policy,
-        };
-        result.revalidate()?;
-        Ok(result)
+        })
     }
 }
 
@@ -1358,9 +1388,15 @@ fn authenticate_current_host_run(
 ) -> Result<(CurrentHostRunFactsV1, TrustedWorkspaceRoot)> {
     let captured = snapshot.captured_root();
     ensure!(
-        captured.authority_store_id() == held.authority_store_id
-            && captured.root_revision() == held.root_revision,
-        "current Host run store or root observation changed"
+        captured.authority_store_id() == held.authority_store_id,
+        "current Host run store observation changed"
+    );
+    if captured.root_revision() > held.root_revision {
+        return Err(store::CurrentHostRunCutAdvancedV1.into());
+    }
+    ensure!(
+        captured.root_revision() == held.root_revision,
+        "current Host run root observation changed"
     );
     let read = |reference: &AuthorityObjectRefV1, context: Option<&ObjectVerificationContextV1>| {
         snapshot
@@ -2108,6 +2144,31 @@ fn verify_consumed_host_handle(
             // its producer/native join. Select that exact source's produced handle;
             // an old lineage member's valid handle cannot authorize this source.
             let mut producers = 0;
+            if let Some(cut) = root
+                .current_v31
+                .claims
+                .get(&source.orchestration_session_id)
+                .filter(|c| &c.produced == reference)
+            {
+                let post = cut
+                    .producer
+                    .post_turn_application
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("source handle settlement absent"))?;
+                ensure!(
+                    post.authority_revision_after <= source.authority_revision
+                        && cut.actor == *owner
+                        && cut
+                            .world
+                            .as_ref()
+                            .is_none_or(|world| source.world_binding.as_ref() == Some(world))
+                        && h.internal_uaa_session_id == cut.native.native_session_id
+                        && h.backend_id == cut.native.backend_id
+                        && h.protocol == cut.native.protocol,
+                    "source handle signed producer changed"
+                );
+                producers += 1;
+            }
             for parent in root
                 .successor_transition_intent_map
                 .values()
@@ -2548,7 +2609,7 @@ mod tests {
         else {
             panic!("Start must remain applied")
         };
-        let root = authority.read_a12a_root().unwrap();
+        let root = authority.read_preserved_start_root_v2().unwrap();
         let registration = EstablishStartContinuationRequestV1 {
             start_transaction_id: "stx_start_1".into(),
             request_key_sha256: "c".repeat(64),
@@ -3293,6 +3354,27 @@ mod tests {
                 handle.schema_version, 1,
                 "Resume2 consumes real current-owner V1 handle"
             );
+            if interleaved_r0 {
+                let scoped = HostSessionAuthority::from_trusted_root(
+                    super::super::trusted_fs::TrustedAuthorityRoot::open(home)?.ordinary_current(),
+                )?;
+                let cut = scoped.read_a12b_root()?;
+                let complete = authority.read_a12b_root()?;
+                let session = &original.orchestration_session_id;
+                ensure!(cut.current_v31.claims.contains_key(session));
+                ensure!(cut.successor_application_journal.is_empty());
+                ensure!(
+                    cut.retained_worker_registration_journal
+                        == complete.retained_worker_registration_journal
+                );
+                let endpoints = scoped.resolve_exact_typed_history(session)?.unwrap();
+                let history = authority.resolve_exact_typed_history(session)?.unwrap();
+                for row in complete.retained_worker_registration_journal.values() {
+                    for revision in [row.authority_revision_before, row.authority_revision_after] {
+                        ensure!(endpoints.get(&revision) == Some(&history[&revision]));
+                    }
+                }
+            }
             let path = listener.path().to_path_buf();
             let inode = std::fs::symlink_metadata(&path)?;
             drop(listener);
@@ -4046,6 +4128,7 @@ mod tests {
             raw_event_sha256: "e".repeat(64),
             terminal_ordinal: 1,
         };
+        let settlement = std::time::Instant::now();
         authority
             .settle_direct_host_resume(
                 &plan,
@@ -4054,6 +4137,10 @@ mod tests {
                 &at(minute, 40),
             )
             .unwrap();
+        eprintln!(
+            "SETTLEMENT minute={minute} ns={}",
+            settlement.elapsed().as_nanos()
+        );
         let root = authority.read_a12b_root().unwrap();
         let intent = &root.successor_transition_intent_map[&applied.intent_id];
         let HostSessionTransitionIntentStateV3::Applied { post_turn, .. } = &intent.state else {
@@ -4070,6 +4157,233 @@ mod tests {
         )
         .unwrap();
         completion.produced_resume_handle_ref.unwrap()
+    }
+
+    fn issue_pending_stop(authority: &HostSessionAuthority) {
+        use super::super::stop::{HostSessionStopIssueOutcomeV1, IssueHostSessionStopRequestV1};
+        let session = "session-start-1";
+        let current = authority.resolve_current_exact(session, None).unwrap();
+        let request = IssueHostSessionStopRequestV1 {
+            intent_id: "pending-benchmark-stop".into(),
+            request_id: "pending-benchmark-stop-request".into(),
+            orchestration_session_id: session.into(),
+            caller: HostSessionTransitionCallerV1 {
+                kind: HostSessionTransitionCallerKindV1::PublicCli,
+                caller_participant_id: None,
+                auto_attach_obligation_id: None,
+                auto_attach_claim_owner: None,
+            },
+            expected_authority: current.observation.clone(),
+            authoritative_participant_id: current.caller.participant_id.clone(),
+            authoritative_lineage: current.authority.authoritative_participant_lineage.clone(),
+            issued_at: at(15, 30),
+        };
+        assert!(matches!(
+            authority.issue_stop(&current, &request).unwrap(),
+            HostSessionStopIssueOutcomeV1::Issued(_)
+        ));
+    }
+
+    fn offline_unrelated_resumes_probe(
+        authority: &HostSessionAuthority,
+        binding: WorkspaceBindingV1,
+        count: u32,
+    ) {
+        let request = start_request(binding);
+        let apply = issue_and_claim_start(authority, &request);
+        let TransitionApplicationOutcomeV1::Applied(original) = authority
+            .apply_start_at(&apply, timestamp("2026-07-14T12:01:10.000000000Z"))
+            .unwrap()
+        else {
+            panic!("unrelated Start must apply")
+        };
+        let mut handle = park_start(authority, &request, &original);
+        for turn in 1..=count {
+            let current = authority
+                .resolve_current_exact(&request.orchestration_session_id, None)
+                .unwrap();
+            let target = if turn == count {
+                "benchmark-unrelated-final".to_string()
+            } else {
+                format!("benchmark-unrelated-{turn}")
+            };
+            let mut successor = resume_successor_request(&current, handle.clone(), &target);
+            successor.intent_id = format!("benchmark-resume-intent-{turn}");
+            successor.issuer_request_id = format!("benchmark-resume-request-{turn}");
+            successor.run_id = if turn == count {
+                "benchmark-resume-final-run".into()
+            } else {
+                format!("benchmark-resume-run-{turn}")
+            };
+            let minute = 2 + turn;
+            let applied = apply_successor(authority, &successor, minute);
+            authority
+                .accept_transition_input(&AcceptTransitionInputRequestV1 {
+                    intent_id: applied.intent_id.clone(),
+                    issuer_request_id: applied.issuer_request_id.clone(),
+                    payload_commitment: applied.payload_commitment.clone(),
+                    accepting_participant_id: applied.target_authoritative_participant_id.clone(),
+                    accepted_at: at(minute, 30),
+                })
+                .unwrap();
+            let next = settle_fixture_resume(authority, &successor, &applied, minute);
+            assert_ne!(next, handle);
+            handle = next;
+            let root = authority.read_a12b_root().unwrap();
+            let intent = &root.successor_transition_intent_map[&applied.intent_id];
+            assert!(
+                matches!(&intent.state, HostSessionTransitionIntentStateV3::Applied { post_turn, .. }
+                if matches!(post_turn.as_ref(), HostSessionPostTurnApplicationV2::Applied { .. }))
+            );
+            if turn == 4 || turn == count {
+                let parked = authority
+                    .resolve_current_exact(&request.orchestration_session_id, None)
+                    .unwrap();
+                assert_eq!(
+                    parked.authority.lifecycle_posture,
+                    HostSessionPostureV1::ParkedResumable
+                );
+            }
+        }
+        let root = authority.read_a12b_root().unwrap();
+        assert_eq!(root.schema_version, 3);
+        let final_authority = authority
+            .resolve_current_exact(&request.orchestration_session_id, None)
+            .unwrap();
+        assert_eq!(
+            final_authority.authority.lifecycle_posture,
+            HostSessionPostureV1::ParkedResumable
+        );
+        assert_eq!(
+            final_authority
+                .authority
+                .active_authoritative_participant_id
+                .as_deref(),
+            Some("benchmark-unrelated-final")
+        );
+        assert_eq!(root.successor_transition_intent_map.len(), count as usize);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_pending_stop_pins_exact_head_without_settled_journals() {
+        let (_parent, full, binding) = authority();
+        let home = PathBuf::from(&binding.authority_store_root.physical_path);
+        offline_unrelated_resumes_probe(&full, binding, 4);
+        issue_pending_stop(&full);
+        let scoped = HostSessionAuthority::from_trusted_root(
+            super::super::trusted_fs::TrustedAuthorityRoot::open(&home)
+                .unwrap()
+                .ordinary_current(),
+        )
+        .unwrap();
+        let id = "session-start-1";
+        let current = scoped.read_a12b_root().unwrap();
+        let complete = full.read_a12b_root().unwrap();
+        assert_eq!(complete.successor_application_journal.len(), 4);
+        assert_eq!(current.stop_transaction_map, complete.stop_transaction_map);
+        assert_eq!(current.stop_transaction_map.len(), 1);
+        assert!(current.successor_application_journal.is_empty());
+        let deps = &current.current_v31.claims[id];
+        assert_eq!(deps.producer.intent_id, "benchmark-resume-intent-4");
+        let tag = &current.current_v31.branches[id];
+        let path = home.join("authority-owners-v31").join(tag);
+        let payload = fs::read(&path).unwrap();
+        let other = HostSessionAuthority::from_trusted_root(
+            super::super::trusted_fs::TrustedAuthorityRoot::open(&home)
+                .unwrap()
+                .ordinary_owner("absent-owner"),
+        )
+        .unwrap();
+        assert!(other.resolve_current_exact("absent-owner", None).is_err());
+        fs::write(&path, b"{}").unwrap();
+        assert!(scoped.resolve_current_exact(id, None).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"{}");
+        fs::write(&path, payload).unwrap();
+        assert!(deps.live_handles.len() < 5);
+        assert_eq!(
+            scoped.resolve_current_exact(id, None).unwrap().observation,
+            full.resolve_current_exact(id, None).unwrap().observation
+        );
+        let path = home.join("authority-v1/state-root-v1.json");
+        let original = fs::read(&path).unwrap();
+        for fault in 0..3 {
+            let mut bad = current.clone();
+            match fault {
+                0 => bad.current_v31.branches.clear(),
+                1 => bad.current_v31.branches.get_mut(id).unwrap().push('0'),
+                _ => bad.stop_transaction_map.clear(),
+            }
+            let bytes = canonical_json::to_vec(&bad).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            assert!(scoped.read_a12b_root().is_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+        fs::write(&path, original).unwrap();
+        assert_eq!(full.read_a12b_root().unwrap(), complete);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_current_partition_requires_complete_authenticated_owner() {
+        let (_parent, full, binding) = authority();
+        let home = PathBuf::from(&binding.authority_store_root.physical_path);
+        offline_unrelated_resumes_probe(&full, binding, 2);
+        let scoped = HostSessionAuthority::from_trusted_root(
+            super::super::trusted_fs::TrustedAuthorityRoot::open(&home)
+                .unwrap()
+                .ordinary_current(),
+        )
+        .unwrap();
+        let whole = full.read_a12b_root().unwrap();
+        let current = scoped.read_a12b_root().unwrap();
+        assert_eq!(whole.successor_application_journal.len(), 2);
+        assert!(current.successor_application_journal.is_empty());
+        assert!(current.object_index.is_empty());
+        let id = "session-start-1";
+        let owner = &current.current_v31.owners[id];
+        let SessionNamespaceRecordV1::Authority(a) = &whole.session_namespace_map[id] else {
+            panic!("owner missing")
+        };
+        assert_eq!(a.internal_resume_handle_refs.last(), Some(&owner.produced));
+        assert_eq!(a.authority_revision, owner.revision);
+        assert_eq!(
+            whole.successor_application_journal[&owner.producer.intent_id],
+            owner.producer
+        );
+        let path = home.join("authority-v1/state-root-v1.json");
+        let original = fs::read(&path).unwrap();
+        assert_eq!(original, canonical_json::to_vec(&current).unwrap());
+        for fault in 0..4 {
+            let mut bad = current.clone();
+            match fault {
+                0 => bad.current_v31.owners.clear(),
+                1 => {
+                    bad.current_v31
+                        .owners
+                        .get_mut(id)
+                        .unwrap()
+                        .producer
+                        .intent_id = "conflict".into()
+                }
+                2 => bad.current_v31.owners.get_mut(id).unwrap().revision -= 1,
+                _ => bad.current_v31.seal.clear(),
+            }
+            let bytes = canonical_json::to_vec(&bad).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            assert!(scoped.read_a12b_root().is_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+        let tmp = home.join("authority-v1/tmp/root--r2--33333333333333333333333333333333.tmp");
+        fs::write(&tmp, b"unpublished").unwrap();
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut unknown: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        unknown.as_object_mut().unwrap().remove("current_v31");
+        fs::write(&path, canonical_json::to_vec(&unknown).unwrap()).unwrap();
+        assert!(scoped.read_a12b_root().is_err());
+        assert_eq!(fs::read(&tmp).unwrap(), b"unpublished");
+        fs::write(&path, original).unwrap();
+        assert_eq!(full.read_a12b_root().unwrap(), whole);
     }
 
     #[test]
@@ -4414,10 +4728,60 @@ mod tests {
         RetainedWorkerRuntime
             .register_retained_target(&authority, &plan)
             .unwrap();
+        let middle = observe(&authority, &request.orchestration_session_id);
+        let middle_proof = unchanged(home, || {
+            authenticate(&authority, &request, &middle).unwrap()
+        });
+        let followup_plan = RetainedWorkerRegistrationPlanV1 {
+            registration_request_id: "verifier-v3-retained-followup-registration".into(),
+            retained_participant_id: "verifier-v3-retained-followup-worker".into(),
+            internal_uaa_session_id: "verifier-v3-retained-followup-native".into(),
+            expected_authority: RetainedWorkerAuthorityPreconditionV1 {
+                authority_store_id: middle.authority_store_id.clone(),
+                authority_revision: middle.authority_revision,
+                authority_record_commitment: middle.authority_record_commitment.clone(),
+            },
+            ..plan
+        };
+        RetainedWorkerRuntime
+            .register_retained_target(&authority, &followup_plan)
+            .unwrap();
         let after = observe(&authority, &request.orchestration_session_id);
-        assert!(after.authority_revision > before.authority_revision);
-        assert!(after.root_revision > before.root_revision);
-        unchanged(home, || assert!(old.revalidate().is_err()));
+        assert!(before.root_revision < middle.root_revision);
+        assert!(middle.root_revision < after.root_revision);
+        assert!(before.authority_revision < middle.authority_revision);
+        assert!(middle.authority_revision < after.authority_revision);
+        unchanged(home, || {
+            for stale in [&old, &middle_proof] {
+                assert!(stale
+                    .revalidate()
+                    .unwrap_err()
+                    .is::<store::CurrentHostRunCutAdvancedV1>());
+            }
+        });
+        let mut attempts = 0;
+        let gateway = unchanged(home, || {
+            with_fresh_host_gateway_cut(MANAGED_HOST_GATEWAY_REFRESHES, || {
+                attempts += 1;
+                if let Some(stale) = [&old, &middle_proof].get(attempts - 1) {
+                    return stale
+                        .revalidate()
+                        .map(|_| unreachable!("stale proof cannot authorize"));
+                }
+                authority.observe_current_host_gateway_run_v1(
+                    &request.orchestration_session_id,
+                    &request.target_authoritative_participant_id,
+                    &request.start_contract.descriptor.backend_id,
+                    &request.run_id,
+                )
+            })
+        })
+        .expect("gateway may obtain a new observation after successive genuine registrations");
+        assert_eq!(attempts, 3);
+        assert_eq!(
+            gateway.current_run().application_result_ref(),
+            old.application_result_ref()
+        );
         let fresh = unchanged(home, || authenticate(&authority, &request, &after).unwrap());
         assert_eq!(fresh.run_id(), request.run_id);
         assert_eq!(fresh.original_start_run_id(), old.original_start_run_id());
@@ -4452,6 +4816,75 @@ mod tests {
             )
             .unwrap()
         });
+    }
+
+    #[test]
+    fn test_gateway_reacquires_after_genuine_start_continuation_commit() {
+        use store::{set_current_host_run_read_hook as hook, CurrentHostRunReadPhaseV1 as Phase};
+        let (_parent, authority, request, original) = started(true, AgentExecutionScopeV1::Host);
+        let registration = prepare_start_continuity_transaction(&authority, &request, &original);
+        let observe_gateway = || {
+            authority.observe_current_host_gateway_run_v1(
+                &request.orchestration_session_id,
+                &request.target_authoritative_participant_id,
+                &request.start_contract.descriptor.backend_id,
+                &request.run_id,
+            )
+        };
+        let old = observe_gateway().unwrap();
+        let home = PathBuf::from(&request.workspace_binding.authority_store_root.physical_path);
+        let writer = HostSessionAuthority::from_trusted_root(
+            super::super::trusted_fs::TrustedAuthorityRoot::open_for_owner(&home, unsafe {
+                libc::geteuid()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        hook(Phase::BeforeScope, move || {
+            assert!(matches!(
+                writer.establish_start_continuation(&registration).unwrap(),
+                StartContinuationOutcomeV1::Applied(_)
+            ));
+        });
+        let mut attempts = 0;
+        let fresh = with_fresh_host_gateway_cut(MANAGED_HOST_GATEWAY_REFRESHES, || {
+            attempts += 1;
+            if attempts == 1 {
+                old.revalidate()
+                    .map(|_| unreachable!("the pre-publication proof is stale"))
+            } else {
+                observe_gateway()
+            }
+        })
+        .unwrap();
+        assert_eq!(attempts, 2);
+        assert_eq!(
+            fresh.current_run().application_result_ref(),
+            old.current_run().application_result_ref()
+        );
+        assert!(
+            fresh.current_run().observation().root_revision
+                > old.current_run().observation().root_revision
+        );
+        unchanged(&home, || assert!(old.revalidate().is_err()));
+        unchanged(&home, || fresh.revalidate().unwrap());
+
+        let root = home.join("authority-v1/state-root-v1.json");
+        hook(Phase::BeforeScope, move || {
+            let bytes = fs::read(&root).unwrap();
+            let replacement = root.with_extension("replacement");
+            fs::write(&replacement, bytes).unwrap();
+            fs::set_permissions(&replacement, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::rename(&replacement, &root).unwrap();
+        });
+        let mut attempts = 0;
+        let error = with_fresh_host_gateway_cut(MANAGED_HOST_GATEWAY_REFRESHES, || {
+            attempts += 1;
+            fresh.revalidate()
+        })
+        .unwrap_err();
+        assert!(!error.is::<store::CurrentHostRunCutAdvancedV1>());
+        assert_eq!(attempts, 1);
     }
 
     #[test]
@@ -4572,6 +5005,30 @@ mod tests {
                 "verifier adds no mutation to fault producer"
             );
         }
+    }
+
+    #[test]
+    fn test_read_only_inbox_finalizer_rechecks_object_with_unchanged_root_bytes() {
+        use store::{set_current_host_run_read_hook as hook, CurrentHostRunReadPhaseV1 as Phase};
+        let (_parent, authority, request, original) = started(false, AgentExecutionScopeV1::Host);
+        let observation = observe(&authority, &request.orchestration_session_id);
+        let home = PathBuf::from(&request.workspace_binding.authority_store_root.physical_path);
+        let root = home.join("authority-v1/state-root-v1.json");
+        let initial_bytes = fs::read(&root).unwrap();
+        let descriptor = home.join(format!(
+            "authority-v1/objects/agent-descriptor/v1/{}.obj",
+            original.descriptor_ref.ref_id
+        ));
+        hook(Phase::AfterCustodyFinalize, move || {
+            fs::write(descriptor, b"{}").unwrap();
+        });
+        let error = authenticate(&authority, &request, &observation)
+            .err()
+            .expect("outer verifier must reread objects even when root bytes match");
+        assert!(error
+            .to_string()
+            .contains("reread direct-host inbox authority root"));
+        assert_eq!(fs::read(root).unwrap(), initial_bytes);
     }
 
     #[test]

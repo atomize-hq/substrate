@@ -514,6 +514,11 @@ PY
 
 publish_installed_home_bootstrap_v1() {
     local authority_root="${FAKE_ROOT:-}/var/lib/substrate/install-bootstrap-authority-v1"
+    if [[ ${DRY_RUN} -eq 1 ]]; then
+        # The publisher takes the bootstrap context as a positional argument.
+        printf '[dry-run] publish installed home bootstrap %s\n' "${authority_root}"
+        return
+    fi
     sudo_cmd python3 - \
         "${authority_root}" \
         "${INSTALL_BOOTSTRAP_CONTEXT_V1}" \

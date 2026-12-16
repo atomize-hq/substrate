@@ -52,7 +52,7 @@ fn authenticate_current_ordinary_world_publication(
     selection: &AuthenticatedOrdinarySelectionV1,
 ) -> Result<AuthenticatedOrdinaryWorldPublicationV1> {
     use transport_api_types::AgentSelectionPlacementV1;
-    selection.revalidate()?;
+    // Both entry points just validated their required home and selection.
     ensure!(
         selection.native_selection().placement == AgentSelectionPlacementV1::Host
             && selection.requested_selection().placement == AgentSelectionPlacementV1::World,
@@ -380,6 +380,29 @@ fn authenticate_repl_custody_receiver(
     result
 }
 
+fn require_repl_adoption_observation(
+    captured: &AuthorityObservationV1,
+    current: &AuthorityObservationV1,
+    world_matches: bool,
+) -> Result<()> {
+    ensure!(
+        world_matches,
+        "REPL World custody authority changed before adoption"
+    );
+    if current.root_revision > captured.root_revision {
+        let mut expected = captured.clone();
+        expected.root_revision = current.root_revision;
+        if *current == expected {
+            return Err(store::CurrentHostRunCutAdvancedV1.into());
+        }
+    }
+    ensure!(
+        current == captured,
+        "REPL World custody authority changed before adoption"
+    );
+    Ok(())
+}
+
 /// Exact policy and identity of an applied World-attached REPL Start.
 pub struct OrdinaryReplWorldCustodyV1 {
     pub session_id: String,
@@ -411,64 +434,149 @@ impl AuthenticatedOrdinarySelectionV1 {
     ) -> Result<T> {
         use crate::execution::{policy_model, policy_snapshot};
 
-        let (publication, world, operation_id) = authenticate_repl_custody_receiver(self)?;
         let authority = self.held_authority();
-        let current = authority.resolve_current_exact(self.original_session_id(), None)?;
-        ensure!(
-            current.observation == publication.observation
-                && current.authority.world_binding.as_ref() == Some(&world),
-            "REPL World custody authority changed before adoption"
-        );
-        let policy_ref = current
-            .authority
-            .current_policy_ref
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("REPL World custody omitted current policy"))?;
-        let home = authority.bootstrap_home();
-        let workspace = Path::new(self.workspace_root());
-        let effective =
-            policy_model::resolve_effective_policy_for_bootstrap_home(workspace, &home)?;
-        let network = policy_snapshot::resolve_world_network_policy_for_bootstrap_home(
-            workspace,
-            &home,
-            &self.captured_effective_config(),
-        )?;
-        let policy_hash = format!(
-            "{:x}",
-            Sha256::digest(serde_json::to_vec(&network.snapshot)?)
-        );
-        ensure!(
-            policy_hash == current.current_policy.canonical_policy_snapshot_sha256
-                && current.authority.current_policy_revision.as_ref()
-                    == Some(&current.current_policy.policy_revision),
-            "REPL World custody policy changed before adoption"
-        );
-        let source = OrdinaryReplWorldCustodyV1 {
-            session_id: current.authority.orchestration_session_id,
-            participant_id: current.caller.participant_id,
-            world_id: world.world_id,
-            world_generation: world.world_generation,
-            policy_ref_id: policy_ref.ref_id.clone(),
-            policy_hash,
-            operation_id,
-            world_spec: policy_snapshot::world_spec_for_network_policy(
-                workspace.to_path_buf(),
-                effective.world_fs_mode,
-                &network,
-            ),
-        };
-        self.revalidate()?;
-        let outcome = store::with_existing_ordinary_selection_snapshot_opened(
-            authority.trusted_root(),
-            |transaction| {
-                Ok(publication
-                    .verify_locked_ordinary_world_publication(transaction.captured_root())
-                    .map_err(anyhow::Error::from)
-                    .and_then(|()| adopt(&source)))
-            },
-        )
-        .map_err(|error| anyhow::anyhow!("REPL World custody HSA snapshot failed: {error:?}"))?;
+        let mut adopt = Some(adopt);
+        // An inaugural Host terminal can publish while we acquire the lock.
+        // Reacquire the complete proof once for that pre-effect race only.
+        let outcome = super::super::current_host_run::with_fresh_host_gateway_cut(1, || {
+            let (publication, world, operation_id) = authenticate_repl_custody_receiver(self)?;
+            let current = authority.resolve_current_exact(self.original_session_id(), None)?;
+            require_repl_adoption_observation(
+                &publication.observation,
+                &current.observation,
+                current.authority.world_binding.as_ref() == Some(&world),
+            )?;
+            let policy_ref = current
+                .authority
+                .current_policy_ref
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("REPL World custody omitted current policy"))?;
+            let home = authority.bootstrap_home();
+            let workspace = Path::new(self.workspace_root());
+            let effective =
+                policy_model::resolve_effective_policy_for_bootstrap_home(workspace, &home)?;
+            let network = policy_snapshot::resolve_world_network_policy_for_bootstrap_home(
+                workspace,
+                &home,
+                &self.captured_effective_config(),
+            )?;
+            let policy_hash = format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(&network.snapshot)?)
+            );
+            ensure!(
+                policy_hash == current.current_policy.canonical_policy_snapshot_sha256
+                    && current.authority.current_policy_revision.as_ref()
+                        == Some(&current.current_policy.policy_revision),
+                "REPL World custody policy changed before adoption"
+            );
+            let source = OrdinaryReplWorldCustodyV1 {
+                session_id: current.authority.orchestration_session_id,
+                participant_id: current.caller.participant_id,
+                world_id: world.world_id,
+                world_generation: world.world_generation,
+                policy_ref_id: policy_ref.ref_id.clone(),
+                policy_hash,
+                operation_id,
+                world_spec: policy_snapshot::world_spec_for_network_policy(
+                    workspace.to_path_buf(),
+                    effective.world_fs_mode,
+                    &network,
+                ),
+            };
+            self.revalidate()?;
+            store::with_existing_ordinary_selection_snapshot_opened(
+                authority.trusted_root(),
+                |transaction| {
+                    let locked = transaction.captured_root();
+                    Ok((|| -> Result<Result<T>> {
+                        if let Err(refusal) =
+                            publication.verify_locked_ordinary_world_publication(locked)
+                        {
+                            let mut latest = publication.observation.clone();
+                            latest.root_revision = locked.root_revision();
+                            if latest.root_revision > publication.observation.root_revision
+                                && validate_locked_post_hsa_authority_binding(locked, &latest, None)
+                                    .is_ok()
+                            {
+                                tracing::debug!(
+                                    stage = "locked_world_publication",
+                                    "REPL World authority advanced before adoption"
+                                );
+                                return Err(store::CurrentHostRunCutAdvancedV1.into());
+                            }
+                            return Err(refusal.into());
+                        }
+                        let adopt = adopt.take().ok_or_else(|| {
+                            anyhow::anyhow!("REPL World adoption callback was already consumed")
+                        })?;
+                        // Keep the effect outcome outside the retry decision.
+                        Ok(adopt(&source))
+                    })())
+                },
+            )
+            .map_err(|error| anyhow::anyhow!("REPL World custody HSA snapshot failed: {error:?}"))?
+        })
+        .inspect_err(|error| {
+            tracing::warn!(
+                root_cut_advanced = error.is::<store::CurrentHostRunCutAdvancedV1>(),
+                "REPL World custody admission refused"
+            );
+        })?;
         self.revalidate()?;
         outcome
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::execution::agent_runtime::host_session_authority::schema::{
+        AuthorityObjectCommitmentV1, CanonicalDirectoryV1, DirectoryPhysicalIdentityV1,
+    };
+
+    #[test]
+    fn test_repl_adoption_retries_only_root_advance_before_effect() {
+        use crate::execution::agent_runtime::host_session_authority::current_host_run::with_fresh_host_gateway_cut;
+
+        let captured = AuthorityObservationV1 {
+            authority_store_id: "store".into(),
+            bootstrap_home: CanonicalDirectoryV1 {
+                physical_path: "/test".into(),
+                physical_identity: DirectoryPhysicalIdentityV1::Linux {
+                    device_id: 1,
+                    inode: 2,
+                },
+            },
+            orchestration_session_id: "session".into(),
+            root_revision: 4,
+            authority_revision: 1,
+            authority_record_commitment: AuthorityObjectCommitmentV1::CanonicalSha256 {
+                digest_hex: "a".repeat(64),
+            },
+            authoritative_lineage_commitment: AuthorityObjectCommitmentV1::CanonicalSha256 {
+                digest_hex: "b".repeat(64),
+            },
+        };
+        let mut advanced = captured.clone();
+        advanced.root_revision += 1;
+        let mut attempts = 0;
+        with_fresh_host_gateway_cut(1, || {
+            attempts += 1;
+            let proof = if attempts == 1 { &captured } else { &advanced };
+            require_repl_adoption_observation(proof, &advanced, true)
+        })
+        .unwrap();
+        assert_eq!(attempts, 2);
+
+        let wrong_world =
+            require_repl_adoption_observation(&captured, &advanced, false).unwrap_err();
+        assert!(!wrong_world.is::<store::CurrentHostRunCutAdvancedV1>());
+
+        let mut different_lineage = advanced;
+        different_lineage.authority_revision += 1;
+        let refusal =
+            require_repl_adoption_observation(&captured, &different_lineage, true).unwrap_err();
+        assert!(!refusal.is::<store::CurrentHostRunCutAdvancedV1>());
     }
 }

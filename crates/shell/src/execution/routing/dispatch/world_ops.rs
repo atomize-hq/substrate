@@ -3142,20 +3142,6 @@ impl crate::execution::agent_runtime::state_store::OrdinaryTaskExecuteTemplateV2
         home.revalidate()?;
         Ok(template)
     }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn build_ordinary_task_agent_client(
-        selection: &std::sync::Arc<
-        crate::execution::agent_runtime::native_launch_context::AuthenticatedOrdinarySelectionV1,
-    >,
-        request: &transport_api_types::ExecuteRequest,
-    ) -> anyhow::Result<transport_api_client::AgentClient> {
-        selection.require_ordinary_configured_authority()?;
-        selection
-            .prepare_world_execute(request)?
-            .revalidate_before_world_effect()?;
-        transport_api_client::AgentClient::unix_socket("/run/substrate.sock")
-    }
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]

@@ -119,6 +119,10 @@ pub(crate) enum ReadOnlyAuthoritySnapshotErrorV1 {
     NamespaceChanged {
         namespace: &'static str,
     },
+    #[allow(
+        dead_code,
+        reason = "retain the existing internal error mapping in the timing experiment"
+    )]
     AuthorityRootChangedWhileLocked,
     AuthorityRootReplaced,
     Io {
@@ -514,6 +518,8 @@ pub(crate) struct AuthenticatedFreshSpawnReservationProofV1 {
     bootstrap_run_id: String,
     narrowing_attestation: Option<OpaqueFreshSpawnNarrowingAttestationV1>,
     #[cfg(target_os = "linux")]
+    ordinary_reserved_capacity: Option<u64>,
+    #[cfg(target_os = "linux")]
     ordinary_unchanged_parent: Option<AuthenticatedOrdinaryUnchangedParentAdmissionV1>,
     #[cfg(target_os = "linux")]
     repl_terminal_input: Option<super::host_session_authority::ReplTerminalWorldInputProofV1>,
@@ -547,6 +553,23 @@ impl AuthenticatedOrdinaryAdmissionPlanCheckV1 {
 }
 
 impl AuthenticatedFreshSpawnReservationProofV1 {
+    pub(crate) fn admission_reservation(&self) -> DispatchPolicyCommitmentReservationRefV1 {
+        self.reservation_ref.clone()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn ordinary_reserved_capacity(&self) -> Option<u64> {
+        self.ordinary_reserved_capacity
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn matches_reservation_ref(
+        &self,
+        reference: &DispatchPolicyCommitmentReservationRefV1,
+    ) -> bool {
+        &self.reservation_ref == reference
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn repl_terminal_input(
         &self,
@@ -1300,6 +1323,7 @@ impl AuthenticatedOrdinaryFreshSpawnReservationV1 {
             plan,
             &input.input.policy_snapshot,
         )?;
+        proof.ordinary_reserved_capacity = Some(u64::from(actual.max_live_retained_workers));
         proof.repl_terminal_input = input.terminal_input;
         if input.input.applied_patch == AppliedDispatchPolicyPatchIdentityV1::UnchangedParent
             && plan.policy_and_admission_cap.allow_capability_narrowing
@@ -1829,22 +1853,37 @@ pub(crate) fn reserve_fresh_spawn(
     reserve_validated_fresh_spawn(authority, input)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn reserve_ordinary_fresh_spawn(
     input: AuthenticatedOrdinaryFreshSpawnInputV1,
 ) -> Result<AuthenticatedOrdinaryFreshSpawnReservationV1, DispatchPolicyCommitmentError> {
-    // Reauthenticate immediately before the first E2 effect, retaining custody.
-    let input = AuthenticatedOrdinaryFreshSpawnInputV1::authenticate(input.selection, input.input)?;
+    reserve_ordinary_spawn_for_selection(input.selection, input.input)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn reserve_ordinary_spawn_for_selection(
+    selection: std::sync::Arc<super::native_launch_context::AuthenticatedOrdinarySelectionV1>,
+    request: FreshSpawnReservationInputV1,
+) -> Result<AuthenticatedOrdinaryFreshSpawnReservationV1, DispatchPolicyCommitmentError> {
+    // Bind the raw request to the live selection at the first E2 effect.
+    let input = AuthenticatedOrdinaryFreshSpawnInputV1::authenticate(selection, request)?;
     let authority = input.selection.held_authority();
     if let Some(reservation) = join_existing_ordinary_spawn_reservation(&input)? {
         return Ok(AuthenticatedOrdinaryFreshSpawnReservationV1 { input, reservation });
     }
+    super::retained_worker_runtime::RetainedWorkerRuntime
+        .initialize_admission_registry(authority)
+        .map_err(|error| DispatchPolicyCommitmentError::new(error.to_string()))?;
     let publication = super::host_session_authority::world_bound_controller::authenticate_ordinary_world_publication(&input.selection)
         .map_err(|error| DispatchPolicyCommitmentError::new(error.to_string()))?;
     let storage = super::host_session_authority::store::dispatch_policy_commitment_storage_for_ordinary_publication(authority, publication)
         .map_err(storage_error)?;
     initialize_dispatch_policy_commitment_registry_in_storage(&storage)?;
-    let reservation = reserve_validated_fresh_spawn_in_storage(&storage, input.input.clone())?;
+    let reservation = reserve_validated_fresh_spawn_in_storage(
+        &storage,
+        input.input.clone(),
+        Some(u64::from(input.steering.max_live_retained_workers)),
+    )?;
     Ok(AuthenticatedOrdinaryFreshSpawnReservationV1 { input, reservation })
 }
 
@@ -1933,12 +1972,13 @@ fn reserve_validated_fresh_spawn(
 ) -> Result<FreshSpawnReservationOutcomeV1, DispatchPolicyCommitmentError> {
     let storage =
         dispatch_policy_commitment_storage_for_authority(authority).map_err(storage_error)?;
-    reserve_validated_fresh_spawn_in_storage(&storage, input)
+    reserve_validated_fresh_spawn_in_storage(&storage, input, None)
 }
 
 fn reserve_validated_fresh_spawn_in_storage(
     storage: &super::host_session_authority::store::DispatchPolicyCommitmentStorageV1,
     input: FreshSpawnReservationInputV1,
+    ordinary_maximum: Option<u64>,
 ) -> Result<FreshSpawnReservationOutcomeV1, DispatchPolicyCommitmentError> {
     let mut semantic_failure = None;
     #[cfg(test)]
@@ -2015,6 +2055,9 @@ fn reserve_validated_fresh_spawn_in_storage(
             return Ok(reservation.clone());
         }
 
+        let publish = |registry: &mut DispatchPolicyCommitmentRegistryV1,
+                       semantic_failure: &mut Option<DispatchPolicyCommitmentError>,
+                       verify_population: &dyn Fn() -> Result<(), BootstrapError>| {
         let mut participant_entropy = [0_u8; 16];
         let mut bootstrap_entropy = [0_u8; 16];
         rand::rngs::OsRng.fill_bytes(&mut participant_entropy);
@@ -2061,11 +2104,11 @@ fn reserve_validated_fresh_spawn_in_storage(
                 retained_worker_cap_link: RetainedWorkerCapLinkV1::ThisCommitment,
             },
             created_revision: 1,
-            created_at: retain_semantic(current_timestamp(), &mut semantic_failure)?,
+            created_at: retain_semantic(current_timestamp(), semantic_failure)?,
             reservation_hash: String::new(),
         };
         reservation.reservation_hash =
-            retain_semantic(reservation_hash(&reservation), &mut semantic_failure)?;
+            retain_semantic(reservation_hash(&reservation), semantic_failure)?;
         let reservation_ref = reservation_ref(&reservation);
         registry
             .reservations_by_id
@@ -2077,16 +2120,35 @@ fn reserve_validated_fresh_spawn_in_storage(
                 entry: DispatchPolicyCommitmentIndexEntryV1::FreshSpawnReserved { reservation_ref },
             },
         );
-        let bytes = retain_semantic(encode_canonical(&registry), &mut semantic_failure)?;
+        let bytes = retain_semantic(encode_canonical(registry), semantic_failure)?;
         let nonce = random_nonce();
+        verify_population()?;
         transaction.replace_registry(&format!("dispatch-policy-registry--{nonce}.tmp"), &bytes)?;
         if transaction.read_registry()?.as_deref() != Some(bytes.as_slice()) {
-            semantic_failure = Some(DispatchPolicyCommitmentError::new(
+            *semantic_failure = Some(DispatchPolicyCommitmentError::new(
                 "fresh-spawn reservation readback mismatch",
             ));
             return Err(BootstrapError::dispatch_policy_commitment_semantic());
         }
         Ok(reservation)
+        };
+        #[cfg(target_os = "linux")]
+        if let Some(maximum) = ordinary_maximum {
+            return transaction.with_existing_retained_admission_source(|root, bytes, keys, verify_population| {
+                let population = retain_semantic(ordinary_bootstrap_population_from_registry(&registry), &mut semantic_failure)?;
+                let live = retain_semantic(super::retained_worker_runtime::count_existing_ordinary_retained_population(root, bytes, &keys, &population)
+                    .map_err(|error| DispatchPolicyCommitmentError::new(error.to_string())), &mut semantic_failure)?;
+                if live >= maximum {
+                    semantic_failure = Some(DispatchPolicyCommitmentError::new(format!(
+                        "retained_worker_cap_reached: complete retained population {live} reaches configured maximum {maximum}")));
+                    return Err(BootstrapError::dispatch_policy_commitment_semantic());
+                }
+                publish(&mut registry, &mut semantic_failure, verify_population)
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        debug_assert!(ordinary_maximum.is_none());
+        publish(&mut registry, &mut semantic_failure, &|| Ok(()))
     });
     if let Some(error) = semantic_failure {
         return Err(error);
@@ -3135,10 +3197,21 @@ fn decode_and_authenticate_e2_registry(
 #[cfg(target_os = "linux")]
 pub(crate) struct OrdinaryBootstrapPopulationV1 {
     members: BTreeMap<(String, String), E2MemberLaunchActivationCarrierV1>,
+    spawn_reservations: BTreeMap<(String, String), DispatchPolicyCommitmentReservationRefV1>,
 }
 
 #[cfg(target_os = "linux")]
 impl OrdinaryBootstrapPopulationV1 {
+    pub(crate) fn spawn_reservations(
+        &self,
+    ) -> impl Iterator<Item = (&str, &str, &DispatchPolicyCommitmentReservationRefV1)> {
+        self.spawn_reservations
+            .iter()
+            .map(|((session, participant), reference)| {
+                (session.as_str(), participant.as_str(), reference)
+            })
+    }
+
     /// Enumerate validated E2 facts for one session; these facts alone confer no authority.
     pub(crate) fn world_lane_session_members<'a>(
         &'a self,
@@ -3188,6 +3261,7 @@ pub(crate) fn decode_ordinary_bootstrap_population(
     let DispatchPolicyCommitmentPhysicalReadV1::Present(physical) = physical else {
         return Ok(OrdinaryBootstrapPopulationV1 {
             members: BTreeMap::new(),
+            spawn_reservations: BTreeMap::new(),
         });
     };
     let syntax: Value = decode_canonical(physical.registry_bytes())?;
@@ -3240,7 +3314,27 @@ fn ordinary_bootstrap_population_from_registry(
             ));
         }
     }
-    Ok(OrdinaryBootstrapPopulationV1 { members })
+    let mut spawn_reservations = BTreeMap::new();
+    for reservation in registry.reservations_by_id.values() {
+        if spawn_reservations
+            .insert(
+                (
+                    reservation.orchestration_session_id.clone(),
+                    reservation.retained_participant_id.clone(),
+                ),
+                reservation_ref(reservation),
+            )
+            .is_some()
+        {
+            return Err(DispatchPolicyCommitmentError::new(
+                "E2 Spawn reservation identity duplicated",
+            ));
+        }
+    }
+    Ok(OrdinaryBootstrapPopulationV1 {
+        members,
+        spawn_reservations,
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -5056,6 +5150,106 @@ pub(crate) fn authenticate_dispatch_policy_commitment(
     }
     result.map_err(storage_error)
 }
+// A live effect requires a committed cap. Resolve the participant index,
+// commitment, subject and canonical snapshot in one locked registry read.
+// Legacy discovery still uses the compatibility classifier.
+#[cfg(target_os = "linux")]
+fn authenticate_effect_cap(
+    authority: &HostSessionAuthority,
+    session: &str,
+    participant: &str,
+    turn: bool,
+) -> Result<AuthenticatedDispatchPolicyCommitmentV1, DispatchPolicyCommitmentError> {
+    validate_component("orchestration_session_id", session)?;
+    validate_component("retained_participant_id", participant)?;
+    let mut semantic_failure = None;
+    let result = super::host_session_authority::store::with_effect_cap(
+        authority,
+        turn.then_some((session, participant)),
+        |store_id, physical| {
+            let registry: DispatchPolicyCommitmentRegistryV1 = retain_semantic(
+                decode_canonical(physical.registry_bytes()),
+                &mut semantic_failure,
+            )?;
+            let keys = physical
+                .key_files()
+                .iter()
+                .map(|(name, bytes)| (name.clone(), bytes.clone()))
+                .collect::<Vec<_>>();
+            retain_semantic(
+                validate_registry_and_key(&registry, store_id, &keys).map(drop),
+                &mut semantic_failure,
+            )?;
+            let reference = registry
+                .retained_worker_caps_by_participant_id
+                .get(participant)
+                .ok_or_else(BootstrapError::dispatch_policy_commitment_semantic)?;
+            if reference.authority_store_id != store_id {
+                return Err(BootstrapError::dispatch_policy_commitment_semantic());
+            }
+            let record = registry
+                .commitments_by_id
+                .get(&reference.commitment_id)
+                .ok_or_else(BootstrapError::dispatch_policy_commitment_semantic)?;
+            retain_semantic(
+                validate_commitment(record, Some(reference)),
+                &mut semantic_failure,
+            )?;
+            let subject = match &record.subject {
+                DispatchPolicyCommitmentSubjectV1::RetainedWorkerLaunch {
+                    retained_participant_id,
+                    ..
+                } => retained_participant_id,
+                DispatchPolicyCommitmentSubjectV1::RetainedWorkerFork {
+                    child_participant_id,
+                    ..
+                } => child_participant_id,
+                _ => return Err(BootstrapError::dispatch_policy_commitment_semantic()),
+            };
+            if record.schema_version != 1
+                || subject != participant
+                || record.orchestration_session_id != session
+                || record.retained_worker_cap_link != Some(RetainedWorkerCapLinkV1::ThisCommitment)
+                || !matches!(record.policy_snapshot_bytes,ImmutableBytesMaterialV1::Inline{byte_length,..} if byte_length>0)
+            {
+                return Err(BootstrapError::dispatch_policy_commitment_semantic());
+            }
+            let snapshot_bytes = retain_semantic(
+                record.policy_snapshot_bytes.resolve_inline(),
+                &mut semantic_failure,
+            )?;
+            let snapshot: PolicySnapshotV3 = retain_semantic(
+                serde_json::from_slice(&snapshot_bytes).map_err(|_| {
+                    DispatchPolicyCommitmentError::new("decode committed PolicySnapshotV3")
+                }),
+                &mut semantic_failure,
+            )?;
+            let reserialized = retain_semantic(
+                serde_json::to_vec(&snapshot).map_err(|_| {
+                    DispatchPolicyCommitmentError::new("reserialize committed PolicySnapshotV3")
+                }),
+                &mut semantic_failure,
+            )?;
+            if reserialized != snapshot_bytes
+                || sha256_hex(&snapshot_bytes) != record.policy_snapshot_hash
+            {
+                semantic_failure = Some(DispatchPolicyCommitmentError::new(
+                    "committed policy snapshot byte identity mismatch",
+                ));
+                return Err(BootstrapError::dispatch_policy_commitment_semantic());
+            }
+            Ok(AuthenticatedDispatchPolicyCommitmentV1 {
+                record: record.clone(),
+                snapshot,
+                snapshot_bytes,
+            })
+        },
+    );
+    if let Some(error) = semantic_failure {
+        return Err(error);
+    }
+    result.map_err(storage_error)
+}
 
 pub(crate) fn resolve_retained_turn_policy_material(
     authority: &HostSessionAuthority,
@@ -5544,15 +5738,13 @@ pub(crate) fn authenticate_ordinary_member_launch_source_v1(
     member
         .validate()
         .map_err(DispatchPolicyCommitmentError::new)?;
-    let ResolvedPolicyCommitmentCompatibilityV1::Compatible { cap } = resolve_retained_worker_cap(
+    let authenticated = authenticate_effect_cap(
         authority,
         &member.orchestration_session_id,
         &member.participant_id,
-    )?
-    else {
-        return Err(fail());
-    };
-    let authenticated = authenticate_dispatch_policy_commitment(authority, cap.commitment_ref())?;
+        false,
+    )
+    .map_err(|_| fail())?;
     let activation = authenticated.member_launch_activation_carrier()?;
     if member.e2_launch_activation.as_ref() != Some(&activation)
         || activation.orchestration_session_id != member.orchestration_session_id
@@ -5585,83 +5777,86 @@ pub(crate) fn authenticate_ordinary_member_launch_source_v1(
                 return Err(fail());
             };
             let source = &stable_admission_identity.stable_source_fields;
-            let durable = RetainedWorkerRuntime
-                .read_existing_admission_record(
+            let resolved = RetainedWorkerRuntime
+                .resolve_admitted_launch(
                     authority,
                     &member.orchestration_session_id,
                     &member.participant_id,
+                    |durable| {
+                        let (registration, transport_claim_id) = match &durable.state {
+                            RetainedWorkerAdmissionStateV1::TransportClaimedNonterminal {
+                                registration,
+                                transport_claim_id,
+                                ..
+                            } => (registration, transport_claim_id),
+                            RetainedWorkerAdmissionStateV1::Routable {
+                                registration,
+                                transport_claim_id: Some(transport_claim_id),
+                                ..
+                            } if allow_already_routable => (registration, transport_claim_id),
+                            _ => return Err(()),
+                        };
+                        if registration != &stable_admission_identity.registration
+                            || durable.authority_store_id != source.authority_store_id
+                            || durable.issuer_request_id != source.issuer_request_id
+                            || durable.canonical_spawn_fingerprint
+                                != source.canonical_spawn_fingerprint
+                            || durable.orchestration_session_id != source.orchestration_session_id
+                            || durable.retained_participant_id != source.retained_participant_id
+                            || durable.bootstrap_run_id != source.bootstrap_run_id
+                            || durable.backend_id != source.backend_id
+                            || durable.protocol != source.protocol
+                            || durable.world_binding != source.world_binding
+                            || durable.current_policy_ref != source.current_policy_ref
+                            || durable.current_policy_revision != source.current_policy_revision
+                            || proof.authority_store_id != durable.authority_store_id
+                            || proof.issuer_request_id != durable.issuer_request_id
+                            || proof.canonical_spawn_fingerprint.key_id
+                                != durable.canonical_spawn_fingerprint.key_id
+                            || proof.canonical_spawn_fingerprint.digest_hex
+                                != durable.canonical_spawn_fingerprint.digest_hex
+                            || proof.registration_id != registration.registration_id
+                            || proof.retained_worker_ref_id
+                                != registration.retained_worker_ref.ref_id
+                            || proof.transport_claim_id != *transport_claim_id
+                            || proof.orchestration_session_id != member.orchestration_session_id
+                            || proof.caller_participant_id != member.orchestrator_participant_id
+                            || proof.retained_participant_id != member.participant_id
+                            || proof.bootstrap_run_id != member.run_id
+                            || proof.backend_id != member.backend_id
+                            || proof.protocol != member.protocol
+                            || proof.world_binding.world_id != member.world_id
+                            || proof.world_binding.world_generation != member.world_generation
+                            || proof.current_policy_ref_id != durable.current_policy_ref.ref_id
+                            || proof.current_policy_revision != durable.current_policy_revision
+                            || member.parent_participant_id.is_some()
+                        {
+                            return Err(());
+                        }
+                        // The supplied proof is only a locator: the existing resolver
+                        // authenticates registration/typed ancestry and exact R0 membership.
+                        let target =
+                            super::retained_worker_runtime::RetainedWorkerRegistrationResultV1 {
+                                authority_store_id: proof.authority_store_id.clone(),
+                                registration_id: proof.registration_id.clone(),
+                                registration_commitment: serde_json::from_value(
+                                    serde_json::to_value(&proof.registration_commitment)
+                                        .map_err(|_| ())?,
+                                )
+                                .map_err(|_| ())?,
+                                orchestration_session_id: proof.orchestration_session_id.clone(),
+                                retained_participant_id: proof.retained_participant_id.clone(),
+                                retained_worker_ref: registration.retained_worker_ref.clone(),
+                                authority_revision_after: proof.authority_revision_after,
+                                authority_record_commitment_after: serde_json::from_value(
+                                    serde_json::to_value(&proof.authority_record_commitment_after)
+                                        .map_err(|_| ())?,
+                                )
+                                .map_err(|_| ())?,
+                            };
+                        Ok(target)
+                    },
                 )
-                .map_err(|_| fail())?
-                .ok_or_else(fail)?;
-            let (registration, transport_claim_id) = match &durable.state {
-                RetainedWorkerAdmissionStateV1::TransportClaimedNonterminal {
-                    registration,
-                    transport_claim_id,
-                    ..
-                } => (registration, transport_claim_id),
-                RetainedWorkerAdmissionStateV1::Routable {
-                    registration,
-                    transport_claim_id: Some(transport_claim_id),
-                    ..
-                } if allow_already_routable => (registration, transport_claim_id),
-                _ => return Err(fail()),
-            };
-            if registration != &stable_admission_identity.registration
-                || durable.authority_store_id != source.authority_store_id
-                || durable.issuer_request_id != source.issuer_request_id
-                || durable.canonical_spawn_fingerprint != source.canonical_spawn_fingerprint
-                || durable.orchestration_session_id != source.orchestration_session_id
-                || durable.retained_participant_id != source.retained_participant_id
-                || durable.bootstrap_run_id != source.bootstrap_run_id
-                || durable.backend_id != source.backend_id
-                || durable.protocol != source.protocol
-                || durable.world_binding != source.world_binding
-                || durable.current_policy_ref != source.current_policy_ref
-                || durable.current_policy_revision != source.current_policy_revision
-                || proof.authority_store_id != durable.authority_store_id
-                || proof.issuer_request_id != durable.issuer_request_id
-                || proof.canonical_spawn_fingerprint.key_id
-                    != durable.canonical_spawn_fingerprint.key_id
-                || proof.canonical_spawn_fingerprint.digest_hex
-                    != durable.canonical_spawn_fingerprint.digest_hex
-                || proof.registration_id != registration.registration_id
-                || proof.retained_worker_ref_id != registration.retained_worker_ref.ref_id
-                || proof.transport_claim_id != *transport_claim_id
-                || proof.orchestration_session_id != member.orchestration_session_id
-                || proof.caller_participant_id != member.orchestrator_participant_id
-                || proof.retained_participant_id != member.participant_id
-                || proof.bootstrap_run_id != member.run_id
-                || proof.backend_id != member.backend_id
-                || proof.protocol != member.protocol
-                || proof.world_binding.world_id != member.world_id
-                || proof.world_binding.world_generation != member.world_generation
-                || proof.current_policy_ref_id != durable.current_policy_ref.ref_id
-                || proof.current_policy_revision != durable.current_policy_revision
-                || member.parent_participant_id.is_some()
-            {
-                return Err(fail());
-            }
-            // The supplied proof is only a locator: the existing resolver
-            // authenticates registration/typed ancestry and exact R0 membership.
-            let target = super::retained_worker_runtime::RetainedWorkerRegistrationResultV1 {
-                authority_store_id: proof.authority_store_id.clone(),
-                registration_id: proof.registration_id.clone(),
-                registration_commitment: serde_json::from_value(
-                    serde_json::to_value(&proof.registration_commitment).map_err(|_| fail())?,
-                )
-                .map_err(|_| fail())?,
-                orchestration_session_id: proof.orchestration_session_id.clone(),
-                retained_participant_id: proof.retained_participant_id.clone(),
-                retained_worker_ref: registration.retained_worker_ref.clone(),
-                authority_revision_after: proof.authority_revision_after,
-                authority_record_commitment_after: serde_json::from_value(
-                    serde_json::to_value(&proof.authority_record_commitment_after)
-                        .map_err(|_| fail())?,
-                )
-                .map_err(|_| fail())?,
-            };
-            let resolved = RetainedWorkerRuntime
-                .resolve_retained_target(authority, &target)
                 .map_err(|_| fail())?;
             if serde_json::to_value(&resolved.registration.retained_worker_ref.commitment)
                 .map_err(|_| fail())?
@@ -5691,21 +5886,19 @@ pub(crate) fn authenticate_ordinary_member_turn_policy_v1(
     authority: &HostSessionAuthority,
     request: &transport_api_types::MemberTurnSubmitRequestV1,
     current: &PolicySnapshotV3,
-) -> Result<(), DispatchPolicyCommitmentError> {
+) -> Result<DurablePolicyCommitmentDescriptorV1, DispatchPolicyCommitmentError> {
     let fail = || DispatchPolicyCommitmentError::new("ordinary turn cap or effect subject changed");
     request
         .validate_ordinary_representation()
         .map_err(DispatchPolicyCommitmentError::new)?;
     let supplied = request.policy_snapshot_carrier.as_ref().ok_or_else(fail)?;
-    let ResolvedPolicyCommitmentCompatibilityV1::Compatible { cap } = resolve_retained_worker_cap(
+    let authenticated = authenticate_effect_cap(
         authority,
         &request.orchestration_session_id,
         &request.participant_id,
-    )?
-    else {
-        return Err(fail());
-    };
-    let authenticated = authenticate_dispatch_policy_commitment(authority, cap.commitment_ref())?;
+        true,
+    )
+    .map_err(|_| fail())?;
     let record = &authenticated.record;
     if supplied.immutable_worker_cap_ref
         != (DispatchPolicyCommitmentRefCarrierV1 {
@@ -5728,7 +5921,13 @@ pub(crate) fn authenticate_ordinary_member_turn_policy_v1(
         .map_err(DispatchPolicyCommitmentError::new)?;
     ordinary_policy_snapshot_within_current_v1(authenticated.policy_snapshot(), &enforced)?;
     ordinary_policy_snapshot_within_current_v1(current, &enforced)?;
-    Ok(())
+    Ok(DurablePolicyCommitmentDescriptorV1 {
+        commitment_ref: authenticated.commitment_ref(),
+        orchestration_session_id: record.orchestration_session_id.clone(),
+        retained_participant_id: request.participant_id.clone(),
+        launch_parent_policy_ref: record.parent_policy_ref.clone(),
+        launch_parent_policy_revision: record.parent_policy_revision.clone(),
+    })
 }
 
 fn conjoin_policy_snapshots(
@@ -6623,6 +6822,8 @@ fn proof_from_reservation(
         narrowing_attestation: permits_capability_narrowing
             .then_some(OpaqueFreshSpawnNarrowingAttestationV1),
         #[cfg(target_os = "linux")]
+        ordinary_reserved_capacity: None,
+        #[cfg(target_os = "linux")]
         ordinary_unchanged_parent: None,
         #[cfg(target_os = "linux")]
         repl_terminal_input: None,
@@ -6724,6 +6925,8 @@ pub(crate) fn test_authenticated_fresh_spawn_reservation_proof(
         bootstrap_run_id: bootstrap_run_id.into(),
         narrowing_attestation: permits_capability_narrowing
             .then_some(OpaqueFreshSpawnNarrowingAttestationV1),
+        #[cfg(target_os = "linux")]
+        ordinary_reserved_capacity: None,
         #[cfg(target_os = "linux")]
         ordinary_unchanged_parent: None,
         #[cfg(target_os = "linux")]
@@ -6834,7 +7037,6 @@ pub(crate) fn authenticate_ordinary_accepted_work_publication_v1(
     selection
         .require_ordinary_configured_authority()
         .map_err(|_| fail())?;
-    selection.revalidate().map_err(|_| fail())?;
     let physical =
         super::host_session_authority::store::read_existing_accepted_work_authority_snapshot(
             selection.held_authority(),
@@ -9769,6 +9971,44 @@ mod tests {
             keys[0].file_name().to_string_lossy(),
             "dpk_33333333333333333333333333333333.key"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_effect_cap_clean_recovery_and_revocation() {
+        let (parent, authority) = started_authority();
+        let (worker, _) = publish_test_source_worker_cap(&authority);
+        let check = || authenticate_effect_cap(&authority, "e2-session", &worker, false);
+        check().unwrap();
+        let dir = parent
+            .path()
+            .join("home/authority-v1/dispatch-policy-commitment-v1");
+        let path = dir.join("registry-v1.json");
+        let original = fs::read(&path).unwrap();
+        let pending =
+            dir.join("tmp/dispatch-policy-registry--aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.tmp");
+        fs::write(&pending, b"").unwrap();
+        fs::set_permissions(&pending, fs::Permissions::from_mode(0o600)).unwrap();
+        check().unwrap();
+        assert!(!pending.exists());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        let unsafe_temp = dir.join("tmp/unknown");
+        fs::write(&unsafe_temp, b"unknown").unwrap();
+        assert!(check().is_err());
+        assert!(unsafe_temp.exists());
+        fs::remove_file(unsafe_temp).unwrap();
+        test_corrupt_retained_worker_cap_hash(&authority, &worker).unwrap();
+        assert!(check().is_err());
+        fs::write(&path, &original).unwrap();
+        check().unwrap();
+        let key = fs::read_dir(dir.join("keys"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        fs::rename(&key, parent.path().join("removed.key")).unwrap();
+        assert!(check().is_err());
     }
 
     #[test]

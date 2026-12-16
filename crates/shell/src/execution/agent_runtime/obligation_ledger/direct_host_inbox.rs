@@ -235,7 +235,7 @@ pub(crate) fn read_direct_host_inbox_source(
         }
         receipts.push((reference, receipt));
     }
-    tx.verify()?;
+    tx.verify_observation()?;
     Ok(DirectHostInboxSourceReadV1 {
         head_commitment: Some(pointer.head),
         receipts,
@@ -1581,7 +1581,7 @@ fn direct_host_source_inventory_complete(
             "orphan or incomplete direct-host source head inventory",
         ));
     }
-    tx.verify()
+    tx.verify_observation()
 }
 
 pub(crate) fn enroll_direct_host_inbox_session(
@@ -2357,7 +2357,7 @@ fn read_direct_host_enrolled_ledger_locked(
             ));
         }
     }
-    tx.verify()?;
+    tx.verify_observation()?;
     let (head_commitment, head) = chain.pop().ok_or(BootstrapError::direct_host_inbox(
         "canonical head disappeared",
     ))?;
@@ -2584,7 +2584,7 @@ pub(crate) fn read_direct_host_attention_cut_locked(
         unresolved_attention:direct_host_attention_entries(&enrolled.head.records),
     };
     producer.verify_active(tx)?;
-    tx.verify()?;
+    tx.verify_observation()?;
     Ok(cut)
 }
 
@@ -2619,7 +2619,7 @@ fn verify_direct_host_genesis_inventory(
             ))
         }
     }
-    tx.verify()
+    tx.verify_observation()
 }
 
 #[cfg(test)]

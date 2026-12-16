@@ -501,11 +501,18 @@ impl DispatchPolicyCommitmentStorageTransactionV1 {
             .tmp
             .open_file(temp_name)
             .map_err(|_| BootstrapError("open dispatch policy commitment registry temp"))?;
+        #[cfg(target_os = "linux")]
+        let pending = self.begin_publication()?;
         verify()?;
         self.tmp
             .rename_replace(temp_name, file, &self.directory, REGISTRY_FILE)
             .map_err(|_| BootstrapError("replace dispatch policy commitment registry"))?;
-        sync_publication(&self.tmp, &self.directory, &self.authority)
+        sync_publication(&self.tmp, &self.directory, &self.authority)?;
+        #[cfg(target_os = "linux")]
+        self.tmp
+            .unlink_owned_file(&pending.0, pending.1)
+            .map_err(|_| BootstrapError("finish dispatch registry publication"))?;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -528,6 +535,8 @@ impl DispatchPolicyCommitmentStorageTransactionV1 {
             .tmp
             .open_file(temp_name)
             .map_err(|_| BootstrapError("open dispatch policy commitment registry temp"))?;
+        #[cfg(target_os = "linux")]
+        let pending = self.begin_publication()?;
         if replace {
             self.tmp
                 .rename_replace(temp_name, file, &self.directory, REGISTRY_FILE)
@@ -537,7 +546,28 @@ impl DispatchPolicyCommitmentStorageTransactionV1 {
                 .rename_no_replace(temp_name, file, &self.directory, REGISTRY_FILE)
                 .map_err(|_| BootstrapError("publish dispatch policy commitment registry"))?;
         }
-        sync_publication(&self.tmp, &self.directory, &self.authority)
+        sync_publication(&self.tmp, &self.directory, &self.authority)?;
+        #[cfg(target_os = "linux")]
+        self.tmp
+            .unlink_owned_file(&pending.0, pending.1)
+            .map_err(|_| BootstrapError("finish dispatch registry publication"))?;
+        Ok(())
+    }
+
+    // The staged name disappears at rename, before the directory barriers.
+    // Keep an independent recognized temp until all barriers succeed. No
+    // reader uses its contents. An interrupted writer forces reconciliation.
+    #[cfg(target_os = "linux")]
+    fn begin_publication(&self) -> Result<(String, TrustedFile), BootstrapError> {
+        let name = format!(
+            "dispatch-policy-registry--{}.tmp",
+            uuid::Uuid::now_v7().simple()
+        );
+        let file = self
+            .tmp
+            .create_file(&name)
+            .map_err(|_| BootstrapError("mark pending dispatch registry publication"))?;
+        Ok((name, file))
     }
 
     fn stage_registry_temp(&self, name: &str, bytes: &[u8]) -> Result<(), BootstrapError> {
@@ -722,6 +752,15 @@ fn open_transaction(
     let keys = open_component(KEYS_DIRECTORY)?;
     let tmp = open_component(TEMP_DIRECTORY)?;
     reconcile_keys(&keys)?;
+    // Never erase the last recovery signal before completing a possibly
+    // interrupted rename, including a retry after a failed directory sync.
+    if !tmp
+        .entries()
+        .map_err(|_| BootstrapError("inspect policy staging"))?
+        .is_empty()
+    {
+        sync_publication(&tmp, &directory, &layout.authority)?;
+    }
     reconcile_temps(&tmp)?;
     directory
         .sync()
@@ -838,4 +877,105 @@ fn lower_hex_nonce(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+#[cfg(target_os = "linux")]
+pub(in crate::execution::agent_runtime::host_session_authority::store) fn with_effect_cap<T>(
+    opened: &TrustedAuthorityRoot,
+    turn_target: Option<(&str, &str)>,
+    operation: impl FnOnce(
+        &str,
+        &DispatchPolicyCommitmentPhysicalSnapshotV1,
+    ) -> Result<T, BootstrapError>,
+) -> Result<T, BootstrapError> {
+    opened
+        .revalidate()
+        .map_err(|_| BootstrapError("revalidate cap custody"))?;
+    let rebound = opened
+        .reopen_for_dispatch_policy_commitment_storage()
+        .map_err(|_| BootstrapError("reopen cap custody"))?;
+    if rebound.identity() != opened.identity()
+        || !dispatch_policy_commitment_registry_exists_opened(&rebound)?
+    {
+        return Err(BootstrapError("missing effect cap owner"));
+    }
+    with_opened_existing_versioned_semantic_preflight(&rebound, |tx| {
+        tx.reconcile()?;
+        // Launch resolves its R0 graph separately. On a turn the cap is
+        // also the physical check for this specific registered participant.
+        if let (Some((session, participant)), VersionedStateRoot::V3(root)) =
+            (turn_target, &tx.root)
+        {
+            if !root.current_v31.seal.is_empty() {
+                let mut rows = root
+                    .retained_worker_registration_journal
+                    .values()
+                    .filter(|row| {
+                        row.retained_participant_id == participant
+                            && row.orchestration_session_id == session
+                    });
+                let row = rows
+                    .next()
+                    .ok_or(BootstrapError("turn registration absent"))?;
+                if rows.next().is_some() {
+                    return Err(BootstrapError("ambiguous turn registration"));
+                }
+                for reference in [
+                    &row.retained_worker_ref,
+                    &row.resume_handle_ref,
+                    &row.descriptor_ref,
+                    &row.current_policy_ref,
+                ] {
+                    let entry = root
+                        .object_index
+                        .get(&reference.ref_id)
+                        .ok_or(BootstrapError("turn object absent"))?;
+                    let bytes = tx
+                        .layout
+                        .read_object_bytes(reference)
+                        .map_err(|_| BootstrapError("turn object unreadable"))?;
+                    if entry.object_kind != reference.object_kind
+                        || entry.object_schema_version != reference.schema_version
+                        || entry.byte_length != bytes.len() as u64
+                        || matches!(
+                            entry.storage_state,
+                            AuthorityObjectStorageStateV1::Released { .. }
+                        )
+                    {
+                        return Err(BootstrapError("turn object index differs"));
+                    }
+                    verify_object_bytes(tx.layout, root.as_ref(), reference, &bytes, None, false)?;
+                }
+            }
+        }
+        // Recover recognized incomplete staging under the same writer lock.
+        // An absent registry is never an implicit grant.
+        // Read-only capture below checks the complete namespace and pins all
+        // sources through the callback. Only recognized staging needs a writer
+        // open (including its layout barriers and cloned admission root).
+        let directory = tx
+            .layout
+            .authority
+            .open_directory(DIRECTORY)
+            .map_err(|_| BootstrapError("open effect cap directory"))?;
+        let entries = |name| {
+            directory
+                .open_directory(name)
+                .and_then(|dir| dir.entries())
+                .map_err(|_| BootstrapError("inspect effect cap staging"))
+        };
+        if !entries(TEMP_DIRECTORY)?.is_empty()
+            || entries(KEYS_DIRECTORY)?
+                .iter()
+                .any(|entry| key_temp_name(&entry.name))
+        {
+            open_transaction(tx.layout, &tx.root)?;
+        }
+        with_existing_e2_source_in_locked_authority(&tx.layout.authority, |source, _| {
+            let DispatchPolicyCommitmentPhysicalReadV1::Present(physical) = source else {
+                return Err(BootstrapError("missing effect cap registry"));
+            };
+            operation(tx.root.authority_store_id(), physical)
+        })
+    })
 }

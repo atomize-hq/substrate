@@ -104,6 +104,7 @@ pub(crate) struct StateRootV2 {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct StateRootV3 {
+    pub(crate) current_v31: CurrentAuthorityV31,
     pub(crate) schema_version: u32,
     pub(crate) authority_store_id: String,
     pub(crate) bootstrap_home: CanonicalDirectoryV1,
@@ -287,8 +288,30 @@ impl VersionedStateRoot {
     }
 
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, StoreSchemaError> {
-        let syntax: serde_json::Value = super::canonical_json::from_slice(bytes)
-            .map_err(|_| StoreSchemaError("invalid canonical authority root"))?;
+        #[derive(Deserialize)]
+        struct VersionHint {
+            schema_version: u64,
+        }
+
+        let strict_syntax = || {
+            super::canonical_json::from_slice::<serde_json::Value>(bytes)
+                .map_err(|_| StoreSchemaError("invalid canonical authority root"))
+        };
+        // The hint selects a decoder only. That decoder checks the entire
+        // canonical input and its exact typed encoding before returning a root.
+        if let Ok(hint) = serde_json::from_slice::<VersionHint>(bytes) {
+            if matches!(hint.schema_version, 1..=3) {
+                return Self::decode_for_schema_version(bytes, hint.schema_version).or_else(
+                    |typed_error| {
+                        strict_syntax()?;
+                        Err(typed_error)
+                    },
+                );
+            }
+        }
+
+        // Keep the strict syntax/discriminator errors for malformed or unknown versions.
+        let syntax = strict_syntax()?;
         let version = syntax
             .as_object()
             .and_then(|object| object.get("schema_version"))
@@ -296,6 +319,13 @@ impl VersionedStateRoot {
             .ok_or(StoreSchemaError(
                 "authority root schema discriminator is missing or invalid",
             ))?;
+        Self::decode_for_schema_version(bytes, version)
+    }
+
+    pub(super) fn decode_for_schema_version(
+        bytes: &[u8],
+        version: u64,
+    ) -> Result<Self, StoreSchemaError> {
         match version {
             1 => super::canonical_json::from_slice(bytes)
                 .map(Self::V1)
@@ -303,9 +333,20 @@ impl VersionedStateRoot {
             2 => super::canonical_json::from_slice(bytes)
                 .map(Self::V2)
                 .map_err(|_| StoreSchemaError("invalid strict StateRootV2")),
-            3 => super::canonical_json::from_slice(bytes)
-                .map(Self::V3)
-                .map_err(|_| StoreSchemaError("invalid strict StateRootV3")),
+            3 => {
+                // The declared type and its canonical encoder define the only
+                // accepted bytes. Avoid a second, untyped tree on the hot path.
+                // Fall back to the strict decoder for shapes serde_json cannot
+                // deserialize directly (including its nesting limit).
+                if let Ok(root) = serde_json::from_slice::<Box<StateRootV3>>(bytes) {
+                    if super::canonical_json::to_vec(&root).is_ok_and(|exact| exact == bytes) {
+                        return Ok(Self::V3(root));
+                    }
+                }
+                super::canonical_json::from_slice(bytes)
+                    .map(Self::V3)
+                    .map_err(|_| StoreSchemaError("invalid strict StateRootV3"))
+            }
             _ => Err(StoreSchemaError(
                 "unsupported authority root schema version",
             )),
@@ -1771,6 +1812,7 @@ impl StateRootV3 {
     pub(crate) fn try_from_v2(root: &StateRootV2) -> Result<Self, StoreSchemaError> {
         root.validate()?;
         let upgraded = Self {
+            current_v31: CurrentAuthorityV31::default(),
             schema_version: 3,
             authority_store_id: root.authority_store_id.clone(),
             bootstrap_home: root.bootstrap_home.clone(),
@@ -2290,16 +2332,10 @@ impl StateRootV3 {
                 || stop.authority_before.schema_version != 1
                 || stop.authority_before.orchestration_session_id != stop.orchestration_session_id
                 || stop.authority_before.shell_trace_session_id != stop.shell_trace_session_id
-                || stop
-                    .authority_before
-                    .active_authoritative_participant_id
-                    .as_deref()
-                    != Some(stop.authoritative_participant_id.as_str())
-                || stop
-                    .authority_before
-                    .authoritative_participant_lineage
-                    .last()
-                    != Some(&stop.authoritative_participant_id)
+                || !self.stop_lineage_matches_active_host(
+                    &stop.authority_before,
+                    &stop.authoritative_participant_id,
+                )
                 || stop.authority_before.lifecycle_posture == HostSessionPostureV1::Terminal
                 || stop.authority_before.lifecycle_posture == HostSessionPostureV1::Invalid
                 || stop.updated_at.as_str() < stop.issued_at.as_str()
@@ -3520,6 +3556,54 @@ impl StateRootV3 {
         self.successor_transition_intent_map
             .values()
             .any(|intent| intent.orchestration_session_id == orchestration_session_id)
+    }
+
+    /// Stop targets the active Host. Any entries after it must be exact,
+    /// passive retained registrations in its already authenticated lineage.
+    pub(super) fn stop_lineage_matches_active_host(
+        &self,
+        authority: &DurableSessionAuthorityV1,
+        participant: &str,
+    ) -> bool {
+        if authority.active_authoritative_participant_id.as_deref() != Some(participant) {
+            return false;
+        }
+        let lineage = &authority.authoritative_participant_lineage;
+        let Some(host) = lineage.iter().position(|id| id == participant) else {
+            return false;
+        };
+        let suffix = &lineage[host + 1..];
+        if suffix.is_empty() {
+            return true;
+        }
+        let Some(world) = &authority.world_binding else {
+            return false;
+        };
+        let mut previous_revision = 0;
+        for retained in suffix {
+            let mut matches =
+                self.retained_worker_registration_journal
+                    .values()
+                    .filter(|registration| {
+                        registration.orchestration_session_id == authority.orchestration_session_id
+                            && &registration.retained_participant_id == retained
+                    });
+            let Some(registration) = matches.next() else {
+                return false;
+            };
+            if matches.next().is_some()
+                || &registration.world_binding != world
+                || registration.authority_revision_after > authority.authority_revision
+                || registration.authority_revision_after <= previous_revision
+                || !authority
+                    .retained_worker_refs
+                    .contains(&registration.retained_worker_ref)
+            {
+                return false;
+            }
+            previous_revision = registration.authority_revision_after;
+        }
+        true
     }
 
     fn retained_registration_count(&self, orchestration_session_id: &str) -> usize {
@@ -5613,6 +5697,54 @@ mod tests {
     }
 
     #[test]
+    fn test_version_hint_preserves_strict_root_decoding_and_errors() {
+        let v1 = root();
+        let v2 = StateRootV2::try_from_greenfield_v1(&v1).unwrap();
+        let v3 = StateRootV3::try_from_v2(&v2).unwrap();
+        for expected in [
+            VersionedStateRoot::V1(v1),
+            VersionedStateRoot::V2(v2),
+            VersionedStateRoot::V3(Box::new(v3)),
+        ] {
+            let bytes = expected.to_canonical_bytes().unwrap();
+            assert_eq!(VersionedStateRoot::decode(&bytes).unwrap(), expected);
+            let mut padded = bytes.clone();
+            padded.push(b' ');
+            assert_eq!(
+                VersionedStateRoot::decode(&padded).unwrap_err().0,
+                "invalid canonical authority root"
+            );
+        }
+        for (bytes, expected) in [
+            (
+                r#"{"schema_version":3,"schema_version":3}"#,
+                "invalid canonical authority root",
+            ),
+            (
+                r#"{"schema_version":3,"unknown":null}"#,
+                "invalid strict StateRootV3",
+            ),
+            (
+                r#"{"schema_version":4}"#,
+                "unsupported authority root schema version",
+            ),
+            (
+                r#"{"schema_version":4} "#,
+                "invalid canonical authority root",
+            ),
+            (
+                r#"{"nested":{"schema_version":3}}"#,
+                "authority root schema discriminator is missing or invalid",
+            ),
+        ] {
+            assert_eq!(
+                VersionedStateRoot::decode(bytes.as_bytes()).unwrap_err().0,
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn test_completion_v3_reconstruction_preserves_committed_handle() {
         let mut root =
             StateRootV3::try_from_v2(&StateRootV2::try_from_greenfield_v1(&root()).unwrap())
@@ -5825,4 +5957,66 @@ mod tests {
             },
         ));
     }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CurrentAuthorityV31 {
+    // The signed wire index has exactly one row per applied participant.
+    // Its refs name the separately stored Worker, descriptor and handle.
+    // Unapplied reservations remain in the issuer index until application.
+    pub(crate) population: BTreeMap<String, RetainedWorkerAuthorityRegistrationV1>,
+    // Written only during a checked full transition. The claim owner pins
+    // exact endpoints needed for outstanding effects and later R0 joins.
+    // On disk the signed directory owns immutable per-session dependencies.
+    // Only the matching owner and its cross-session sources are expanded.
+    pub(crate) branches: BTreeMap<String, String>,
+    // Expanded values are local to a checked transaction. The signed
+    // directory is the sole canonical wire representation across views.
+    #[serde(skip)]
+    pub(crate) claims: BTreeMap<String, ClaimDependenciesV31>,
+    pub(crate) archive: String,
+    pub(crate) owners: BTreeMap<String, ContinuationOwnerV31>,
+    pub(crate) seal: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ContinuationOwnerV31 {
+    pub(crate) start_responses: Vec<StartTransactionRecordV1>,
+    pub(crate) start_request: String,
+    pub(crate) session: String,
+    pub(crate) participant: String,
+    pub(crate) revision: u64,
+    pub(crate) predecessor: AuthorityObjectCommitmentV1,
+    pub(crate) consumed: AuthorityObjectRefV1,
+    pub(crate) produced: AuthorityObjectRefV1,
+    pub(crate) attention: SettlementAttentionV31,
+    pub(crate) producer: HostSessionTransitionApplicationJournalV3,
+    pub(crate) run_id: String,
+    pub(crate) input: HostSessionTransitionInputHandoffV1,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", content = "value", deny_unknown_fields)]
+pub(crate) enum SettlementAttentionV31 {
+    Direct(Option<Box<super::schema::DirectHostCanonicalAttentionCutV1>>),
+    World(Box<super::schema::WorldControllerWorkAttentionCutV1>),
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ClaimDependenciesV31 {
+    pub(crate) actor: String,
+    pub(crate) world: Option<WorldBindingV1>,
+    pub(crate) native: super::schema::DirectHostNativeTerminalEvidenceV1,
+    pub(crate) endpoints: Vec<DurableSessionAuthorityV1>,
+    pub(crate) live_handles: Vec<AuthorityObjectRefV1>,
+    pub(crate) producer: HostSessionTransitionApplicationJournalV3,
+    pub(crate) input: HostSessionTransitionInputHandoffV1,
+    pub(crate) run_id: String,
+    pub(crate) predecessor: AuthorityObjectCommitmentV1,
+    pub(crate) consumed: AuthorityObjectRefV1,
+    pub(crate) produced: AuthorityObjectRefV1,
+    pub(crate) attention: SettlementAttentionV31,
 }
