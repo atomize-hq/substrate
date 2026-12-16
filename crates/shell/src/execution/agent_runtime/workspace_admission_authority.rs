@@ -151,7 +151,7 @@ struct StatV1 {
     mode: u32,
     uid: u32,
     gid: u32,
-    links: u64,
+    links: libc::nlink_t,
     size: i64,
     modified: (i64, i64),
     changed: (i64, i64),

@@ -125,7 +125,7 @@ struct EntryIdentity {
     group: u32,
     // Ignore directory content metadata: unrelated entries may change. Control-entry
     // presence and named physical identity are separately observed and revalidated.
-    content: Option<(u64, i64, i64, i64, i64, i64)>,
+    content: Option<(libc::nlink_t, i64, i64, i64, i64, i64)>,
 }
 
 impl EntryIdentity {

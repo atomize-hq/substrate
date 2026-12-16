@@ -654,7 +654,7 @@ enum E3ConfigEntryObservationV1 {
         owner: u32,
         group: u32,
         // Directory contents unrelated to selection may change. File metadata may not.
-        content: Option<(u64, u64, i64, i64, i64, i64)>,
+        content: Option<(libc::nlink_t, u64, i64, i64, i64, i64)>,
     },
 }
 

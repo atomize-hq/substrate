@@ -1156,7 +1156,7 @@ mod linux {
         uid: u32,
         gid: u32,
         mode: u32,
-        links: u64,
+        links: libc::nlink_t,
         size: i64,
         changed: (i64, i64),
         modified: (i64, i64),
@@ -7525,6 +7525,11 @@ mod linux {
             owner_uid,
             owner_gid,
         )?;
+        #[allow(
+            clippy::useless_conversion,
+            reason = "Linux nlink_t is u32 on ARM64 and u64 on x86-64"
+        )]
+        let link_count = u64::from(first.st_nlink);
         Ok(Codex0125NativeSourceObservationV1::new(
             CanonicalDirectoryV1 {
                 physical_path: final_physical_path.to_string(),
@@ -7552,7 +7557,7 @@ mod linux {
             first.st_mode & 0o7777,
             first.st_uid as u64,
             first.st_gid as u64,
-            first.st_nlink,
+            link_count,
             first.st_size as u64,
             ordinary_sha256(&bytes),
         ))

@@ -7548,12 +7548,17 @@ fn direct_host_inbox_read_bounded_file(
     }
     // SAFETY: successful fstatat initialized this value.
     let named = unsafe { named.assume_init() };
+    #[allow(
+        clippy::useless_conversion,
+        reason = "Linux nlink_t is u32 on ARM64 and u64 on x86-64"
+    )]
+    let named_links = u64::from(named.st_nlink);
     if identity(&before) != identity(&after)
         || bytes.len() > 32 * 1024 * 1024
         || after.dev() != named.st_dev
         || after.ino() != named.st_ino
         || after.len() != named.st_size as u64
-        || after.nlink() != named.st_nlink
+        || after.nlink() != named_links
         || after.uid() != named.st_uid
         || after.mode() != named.st_mode
         || after.mtime() != named.st_mtime
