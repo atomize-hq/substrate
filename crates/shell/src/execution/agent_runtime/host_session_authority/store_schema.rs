@@ -268,6 +268,63 @@ pub(crate) enum VersionedStateRoot {
     V3(Box<StateRootV3>),
 }
 
+// Keep only the last canonical, unexpanded V3 parse on each Linux thread.
+// The limit applies to the input bytes, not the decoded allocation. A seal
+// of the expected length makes a root eligible, never authenticated. The
+// caller still opens the current sources and verifies the MAC and custody.
+#[cfg(target_os = "linux")]
+const MAX_CACHED_ROOT_BYTES: usize = 128 * 1024;
+
+#[cfg(target_os = "linux")]
+std::thread_local! {
+    static LAST_WIRE: std::cell::RefCell<Option<(Vec<u8>, Box<StateRootV3>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn strict_current_wire(bytes: &[u8]) -> Result<Box<StateRootV3>, StoreSchemaError> {
+    // The typed fast path must reproduce the entire canonical input. The
+    // strict decoder also handles shapes beyond serde_json's nesting limit.
+    if let Ok(root) = serde_json::from_slice::<Box<StateRootV3>>(bytes) {
+        if super::canonical_json::to_vec(&root).is_ok_and(|exact| exact == bytes) {
+            return Ok(root);
+        }
+    }
+    super::canonical_json::from_slice(bytes)
+        .map_err(|_| StoreSchemaError("invalid strict StateRootV3"))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn parse_current_wire(bytes: &[u8]) -> Result<Box<StateRootV3>, StoreSchemaError> {
+    strict_current_wire(bytes)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_current_wire(bytes: &[u8]) -> Result<Box<StateRootV3>, StoreSchemaError> {
+    LAST_WIRE
+        .try_with(|slot| {
+            let Ok(mut entry) = slot.try_borrow_mut() else {
+                return strict_current_wire(bytes);
+            };
+            if let Some((wire, parsed)) = entry.as_ref() {
+                if bytes == wire.as_slice() {
+                    // Callers expand and mutate their private copy.
+                    return Ok(parsed.clone());
+                }
+            }
+            // A changed input evicts the previous parse even on failure.
+            *entry = None;
+            let root = strict_current_wire(bytes)?;
+            if bytes.len() <= MAX_CACHED_ROOT_BYTES
+                && root.schema_version == 3
+                && root.current_v31.seal.len() == 32
+            {
+                *entry = Some((bytes.to_vec(), root.clone()));
+            }
+            Ok(root)
+        })
+        .unwrap_or_else(|_| strict_current_wire(bytes))
+}
+
 impl VersionedStateRoot {
     /// Requires a captured root whose exact history has already been validated.
     #[cfg(target_os = "linux")]
@@ -333,20 +390,7 @@ impl VersionedStateRoot {
             2 => super::canonical_json::from_slice(bytes)
                 .map(Self::V2)
                 .map_err(|_| StoreSchemaError("invalid strict StateRootV2")),
-            3 => {
-                // The declared type and its canonical encoder define the only
-                // accepted bytes. Avoid a second, untyped tree on the hot path.
-                // Fall back to the strict decoder for shapes serde_json cannot
-                // deserialize directly (including its nesting limit).
-                if let Ok(root) = serde_json::from_slice::<Box<StateRootV3>>(bytes) {
-                    if super::canonical_json::to_vec(&root).is_ok_and(|exact| exact == bytes) {
-                        return Ok(Self::V3(root));
-                    }
-                }
-                super::canonical_json::from_slice(bytes)
-                    .map(Self::V3)
-                    .map_err(|_| StoreSchemaError("invalid strict StateRootV3"))
-            }
+            3 => parse_current_wire(bytes).map(Self::V3),
             _ => Err(StoreSchemaError(
                 "unsupported authority root schema version",
             )),
@@ -5694,6 +5738,56 @@ mod tests {
             application_journal: BTreeMap::new(),
             object_index: BTreeMap::new(),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_wire_cache_exact_bytes_copy_isolation_and_misses() {
+        let v2 = StateRootV2::try_from_greenfield_v1(&root()).unwrap();
+        let mut v3 = StateRootV3::try_from_v2(&v2).unwrap();
+        v3.current_v31.seal = vec![9; 32];
+        let bytes = canonical_json::to_vec(&v3).unwrap();
+        LAST_WIRE.with(|entry| *entry.borrow_mut() = None);
+        let mut copy = parse_current_wire(&bytes).unwrap();
+        copy.current_v31.seal.clear();
+        copy.root_revision += 1;
+        assert_eq!(*parse_current_wire(&bytes).unwrap(), v3);
+        LAST_WIRE.with(|entry| assert!(entry.borrow().is_some()));
+        v3.root_revision += 1;
+        let changed = canonical_json::to_vec(&v3).unwrap();
+        assert_eq!(bytes.len(), changed.len());
+        assert_eq!(*parse_current_wire(&changed).unwrap(), v3);
+        assert_eq!(
+            parse_current_wire(&bytes).unwrap(),
+            strict_current_wire(&bytes).unwrap()
+        );
+        for bad in [&bytes[..bytes.len() - 1], &[&bytes[..], b" "].concat()[..]] {
+            assert!(parse_current_wire(bad).is_err());
+            LAST_WIRE.with(|entry| assert!(entry.borrow().is_none()));
+        }
+        v3.current_v31.seal.clear();
+        let unsealed = canonical_json::to_vec(&v3).unwrap();
+        assert_eq!(*parse_current_wire(&unsealed).unwrap(), v3);
+        LAST_WIRE.with(|entry| assert!(entry.borrow().is_none()));
+
+        v3.current_v31.seal = vec![9; 32];
+        v3.authority_store_id = "z".repeat(MAX_CACHED_ROOT_BYTES);
+        assert_eq!(
+            *parse_current_wire(&canonical_json::to_vec(&v3).unwrap()).unwrap(),
+            v3
+        );
+        LAST_WIRE.with(|entry| assert!(entry.borrow().is_none()));
+        parse_current_wire(&bytes).unwrap();
+        LAST_WIRE.with(|slot| {
+            let _borrowed = slot.borrow_mut();
+            assert_eq!(
+                parse_current_wire(&bytes).unwrap(),
+                strict_current_wire(&bytes).unwrap()
+            );
+        });
+        std::thread::spawn(|| LAST_WIRE.with(|entry| assert!(entry.borrow().is_none())))
+            .join()
+            .unwrap();
     }
 
     #[test]

@@ -4323,6 +4323,51 @@ mod tests {
         assert_eq!(full.read_a12b_root().unwrap(), complete);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::serial]
+    fn test_wire_cache_fresh_mac_and_owner_after_warm_parse() {
+        let (_parent, full, binding) = authority();
+        let home = PathBuf::from(&binding.authority_store_root.physical_path);
+        offline_unrelated_resumes_probe(&full, binding, 1);
+        issue_pending_stop(&full);
+        let scoped = HostSessionAuthority::from_trusted_root(
+            super::super::trusted_fs::TrustedAuthorityRoot::open(&home)
+                .unwrap()
+                .ordinary_current(),
+        )
+        .unwrap();
+        let current = scoped.read_a12b_root().unwrap();
+        let root_path = home.join("authority-v1/state-root-v1.json");
+        let wire = fs::read(&root_path).unwrap();
+        assert_eq!(scoped.read_a12b_root().unwrap(), current);
+        let key = home
+            .join("authority-v1/keys")
+            .join(format!("{}.key", current.active_commitment_key_id));
+        let secret = fs::read(&key).unwrap();
+        let mut other = secret.clone();
+        *other.last_mut().unwrap() ^= 1;
+        fs::write(&key, other).unwrap();
+        assert!(scoped.read_a12b_root().is_err());
+        fs::write(&key, secret).unwrap();
+        assert_eq!(scoped.read_a12b_root().unwrap(), current);
+        let branch = &current.current_v31.branches["session-start-1"];
+        let owner = home.join("authority-owners-v31").join(branch);
+        let original = fs::read(&owner).unwrap();
+        fs::write(&owner, b"{}").unwrap();
+        assert!(scoped.read_a12b_root().is_err());
+        fs::write(&owner, original).unwrap();
+        assert_eq!(scoped.read_a12b_root().unwrap(), current);
+        let moved = home.join("saved-wire");
+        fs::rename(&root_path, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &root_path).unwrap();
+        assert!(scoped.read_a12b_root().is_err());
+        fs::remove_file(&root_path).unwrap();
+        fs::rename(&moved, &root_path).unwrap();
+        assert_eq!(scoped.read_a12b_root().unwrap(), current);
+        assert_eq!(fs::read(root_path).unwrap(), wire);
+    }
+
     #[test]
     #[serial_test::serial]
     fn test_current_partition_requires_complete_authenticated_owner() {
