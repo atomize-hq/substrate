@@ -13,6 +13,7 @@
 - **L3 accepted on November 30.** All six installed-product tasks closed at `1083a998b` for the [ordinary scope](VERIFICATION-20261215.md#l3-installed-product).
 - **[L4 accepted locally on December 16](L4-CLOSEOUT.md).** The [installed subscription route](VERIFICATION-20261215.md#l4-live-account) succeeded on December 1 at `c128952e9`. The [full canonical install](VERIFICATION-20261215.md#installation-and-cleanup) at `5f353d279` ran another 40 real turns across four sessions on December 15.
 - **[L5.1 verified locally](L5-LOCAL.md#l51-ownership-handoff).** The repaired source passed focused handoff and recovery checks. [Automatic Host continuation](#automatic-host-continuation) and delivered-build revalidation remain required before sign-off. Worker-requested child creation remains unqualified. Protected E3 positives remain deferred. External publication and hosted CI remain outstanding.
+- **[L5.2c runtime comparison blocked](L5-LOCAL.md#l52c-codex-runtime-comparison).** Keep 0.156.1 pinned. Investigate the 0.167.1 live transport failure before changing the runtime.
 
 ### Earlier planning and observations
 
@@ -65,6 +66,8 @@ in order for ordinary Linux. External publication remains separate.
 | L5.2 | Implement [automatic Host continuation](#automatic-host-continuation) and verify the policy, safeguards and batching on the installed path. | [Fresh live Worker settlement and cleanup passed](L5-LOCAL.md#fresh-worker-verification). Local qualification remains open. |
 | L5.2a | Discover Codex subscription and third-party offerings by exact provider and model while preserving manual selections. | [Local catalog checks](L5-LOCAL.md#l52a-provider-aware-discovery). Public catalog discovery only. |
 | L5.2b | Inspect the versioned native Codex bundle offline and distinguish public membership, missing metadata and unknown compatibility. | [Local diagnostics](L5-LOCAL.md#l52b-native-codex-catalog-inspection). Runtime upgrade qualification and startup warning handling remain separate. |
+| L5.2c | Qualify Codex 0.167.1 with its matching helper, retained Worker and automatic Host follow-up. | [Blocked before live Worker dispatch](L5-LOCAL.md#l52c-codex-runtime-comparison). The 0.156.1 baseline completed. |
+| L5.2d | Handle startup diagnostics separately while preserving real inference failures. | Pending L5.2c. |
 | L5.3 | Revalidate changed behavior on the delivered build, reconcile documentation and obtain final review. | Pending L5.2. Include installed and real-provider rechecks of L5.1 |
 
 #### Automatic Host continuation

@@ -66,11 +66,103 @@ The production probe uses a private home and a cleared environment. It does
 not create a network namespace. Repeat the connected and disconnected checks
 when qualifying a new binary.
 
-The diagnostic does not silence the fallback warning or qualify the newer
-runtime. The next step is to qualify 0.167.1 including tool behavior, followed
-by independent startup diagnostic handling. L5.3 remains pending. There were
-no account or inference calls. The installed Worker evidence below applies
-to the earlier candidate.
+The L5.2b diagnostic made no account or inference calls. It leaves the
+fallback warning visible. The [runtime comparison](#l52c-codex-runtime-comparison)
+below tests the candidate separately.
+
+### L5.2c Codex runtime comparison
+
+**Blocked on December 16, 2026. Keep the 0.156.1 pin.** On Substrate
+`0731c8e98`, the installed 0.156.1 workload completed. The 0.167.1 Host
+turn was interrupted after repeated transport failures before Worker dispatch.
+There is no candidate end-to-end latency or speedup estimate. L5.2d and L5.3
+have not started.
+
+#### Live comparison
+
+Two isolated Linux installations used identical debug builds of Substrate,
+shim, Gateway and World service, separate homes and temporary services, and
+the same REPL prompt through `substrate --world` and `::cli:codex-host`.
+Both used `built_in:codex-subscription`, `gpt-6.1-terra`, the same dispatch
+helper and a one-turn automatic continuation limit. The Host was to use
+the toolbox to start a retained Worker, wait for bootstrap, then ask that
+Worker to recall a random code with `on_completion` enabled.
+
+| First observation | 0.156.1 | 0.167.1 |
+| --- | ---: | ---: |
+| Launch to REPL prompt | 2.92 s | 2.84 s |
+| Prompt submission to Host ready | 2.03 s | 2.10 s |
+| Prompt submission to Worker `READY` | 9.40 s | No Worker |
+| Prompt submission to Host `ACCEPTED` | 13.94 s | No acceptance |
+| Receipt capture to automatic Host answer | 18.81 s | No receipt |
+| Receipt capture to durable `Completed` | 19.58 s | No receipt |
+
+One run per version. Both REPLs fell back to the plain reader after the
+terminal cursor query timed out. Host readiness measures control attachment.
+The last two timings use a roughly 70 ms observer and include the requested
+nine-second wait. They overlap the initial Host turn. The [earlier Worker
+check](#fresh-worker-verification) measured 21.27 s and 22.12 s at a different
+revision. These samples cannot establish a performance trend.
+
+**0.156.1** emitted the Terra metadata and event-context warnings. The Host
+parked, resumed automatically and returned the exact code once. One inbox
+notice matched the retained Worker and receipt
+`wwa_01a280f7-701a-7520-a449-f8e438d333b2`. The Worker exited its turn with
+code zero, the Host report ended in success and the journal recorded one
+completed turn. Control-only reattach took 18.63 s, Worker Stop 1.05 s and
+Host Stop 2.85 s, including the test launcher. The report and journal hashes
+stayed unchanged across those operations.
+
+**0.167.1** showed no metadata warning in the observed REPL output. Codex
+reported two HTTP 502 responses from the local Gateway at 16.12 s and
+36.67 s after submission, with a stream decode error at 22.17 s. The operator
+interrupted native reconnects at 42.39 s. The control stream ended without
+completion and the native turn was aborted. There was no observed Worker,
+receipt, inbox notice or automatic continuation. A clean REPL exit does
+not count as inference success.
+
+The authorized maximum was four model turns per version. The baseline used
+two Host and two Worker turns. The candidate started one Host turn. No
+manual resubmission or fallback followed. Upstream request counts and charges
+are unknown. Both Hosts reached terminal state, both World bindings retired,
+and neither run left a live session, tracked process, World cgroup or toolbox
+socket. Both temporary service units stopped and their runtime directories
+were removed. The default socket remained active, the installed pair matched
+its original hashes and four earlier continuation journals were unchanged.
+
+#### Offline evidence and next action
+
+- The stock [0.167.1 release](https://github.com/openai/codex/releases/tag/rust-v0.167.1)
+  Linux x86-64 musl CLI and code-mode helper archives matched the published
+  SHA-256 digests. The executables matched the local npm pair. Both versions
+  passed static ELF checks and client and service hash comparisons. World and
+  agent doctors were healthy. This used private mounts over existing developer
+  install resources. Candidate provisioning through the release installer
+  remains unverified.
+- A fresh disconnected catalog check confirmed Terra is absent in 0.156.1
+  and present with Responses Lite and `code_mode_only` in 0.167.1. Both
+  versions passed three turns with real local tools and history verification
+  through the Gateway's loopback-only synthetic `gpt-6-astra` fixture.
+  A private copy changing only the fixture model literals to Terra passed
+  the same three turns with 0.167.1. The Lite-only fixture rejected 0.156.1's
+  fallback request, which advertised nine top-level tools instead of using
+  `additional_tools`. These fixtures use synthetic responses and credentials.
+- Focused checks passed for 12 release-manifest cases, 41 shell cases, the
+  separate native catalog capture, 47 Gateway unit cases and 51 Responses
+  conformance and Codex round-trip cases. These were targeted checks.
+
+The Gateway's `TransportDrift` category covers multiple provider and protocol
+failures. The live evidence cannot distinguish an upstream rejection from a
+transport or translation failure. Next, capture a bounded failure stage and
+safe status or event category without bodies, credentials or prompts. Reproduce
+the failing case offline before changing transport behavior. A fresh live
+comparison needs separate authorization. Keep startup warning handling separate.
+
+Private evidence under `W/.codex/l52c/` includes `scope`, `acquire2.log`,
+`elf.log`, `catalog/`, `offline*.log`, `terra/delta`, `terra/test*/`,
+`compare.log`, `recheck.log` and `156/verified.json`. Each version directory
+holds the manifests, `worker.times`, `worker.observed`, `worker.inbox`,
+`worker.retirement`, `worker.status` and `cleanup.log`.
 
 ### Fresh Worker verification
 
