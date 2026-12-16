@@ -667,6 +667,20 @@ pub enum AgentCatalogAction {
     Refresh(AgentCatalogOutputArgs),
     /// Read cached metadata freshness without refreshing or creating files
     Status(AgentCatalogOutputArgs),
+    /// List cached providers, or offerings for one exact provider, without network access
+    List(AgentCatalogListArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct AgentCatalogListArgs {
+    /// Exact models.dev provider ID (for example, openai-codex)
+    #[arg(long)]
+    pub provider: Option<String>,
+    /// Look up this exact offering ID within the selected provider
+    #[arg(long, requires = "provider")]
+    pub model: Option<String>,
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Args, Debug)]

@@ -20,7 +20,8 @@ use std::fs::{File, Metadata};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::MetadataExt;
 
-const ORIGIN: &str = "https://models.dev/experimental/v2.0/api.json?type=chat";
+const ORIGIN: &str = "https://models.dev/experimental/v2.0/api.json?include=openai-codex&type=chat";
+const PREVIOUS_V2_ORIGIN: &str = "https://models.dev/experimental/v2.0/api.json?type=chat";
 const LEGACY_ORIGIN: &str = "https://models.dev/catalog.json?type=chat";
 const BODY_LIMIT: usize = 32 * 1024 * 1024;
 const TEXT_LIMIT: usize = 4096;
@@ -531,7 +532,7 @@ impl Snapshot {
                     && self.normalizer == "substrate-models-dev-v1"
                     && self.upstream_schema == "models.dev/catalog-v1")
                     || (self.version == 2
-                        && self.origin == ORIGIN
+                        && matches!(self.origin.as_str(), ORIGIN | PREVIOUS_V2_ORIGIN)
                         && self.normalizer == "substrate-models-dev-v2"
                         && self.upstream_schema == "models.dev/experimental-v2.0-chat")),
             "unknown catalog provenance"
@@ -944,6 +945,11 @@ impl Cache {
     }
 
     fn status(&self, now: DateTime<Utc>) -> Result<Value> {
+        Ok(self.read_status(now)?.0)
+    }
+
+    // A listing and its freshness, origin and digests must describe the same snapshot.
+    fn read_status(&self, now: DateTime<Utc>) -> Result<(Value, Option<Catalog>)> {
         self.revalidate()?;
         let current = self.read(SNAPSHOT, BODY_LIMIT)?;
         let snapshot = current
@@ -1014,13 +1020,87 @@ impl Cache {
                     .map(|provider| provider.models.len())
                     .sum::<usize>(),
             );
+            return Ok((status, Some(snapshot.catalog)));
         }
-        Ok(status)
+        Ok((status, None))
     }
 }
 
 fn empty_status() -> Value {
     serde_json::json!({"version":1,"origin":ORIGIN,"type_filter":"chat","available":false,"stale":true,"age_seconds":null,"clock_uncertain":false,"offline":false,"refresh_failure":null,"authority":"descriptive_metadata_only"})
+}
+
+fn catalog_listing(
+    cache: Option<&Cache>,
+    args: &super::cli::AgentCatalogListArgs,
+) -> Result<Value> {
+    for id in args.provider.iter().chain(&args.model) {
+        v2_identity(id)?;
+    }
+    let (mut result, catalog) = match cache {
+        Some(cache) => cache.read_status(Utc::now())?,
+        None => (empty_status(), None),
+    };
+    if let Some(id) = &args.provider {
+        // Provider and offering IDs are opaque. Never join on a canonical claim,
+        // search another provider, or interpret a miss as an admission decision.
+        let provider = catalog.as_ref().and_then(|c| c.providers.get(id));
+        result["provider_id"] = Value::String(id.clone());
+        result["provider_listed"] = serde_json::json!(catalog.as_ref().map(|_| provider.is_some()));
+        let offerings: Vec<_> = if let Some(model) = &args.model {
+            let found = provider.and_then(|p| p.models.get(model));
+            result["model_id"] = Value::String(model.clone());
+            result["model_listed"] = serde_json::json!(catalog.as_ref().map(|_| found.is_some()));
+            found.into_iter().collect()
+        } else {
+            provider
+                .into_iter()
+                .flat_map(|p| p.models.values())
+                .collect()
+        };
+        result["offerings"] = serde_json::to_value(offerings)?;
+    } else {
+        let providers = catalog.iter().flat_map(|c| c.providers.values()).map(|p| {
+            serde_json::json!({
+                "id": p.id,
+                "name": p.name,
+                "offering_count": p.models.len(),
+            })
+        });
+        result["providers"] = Value::Array(providers.collect());
+    }
+    Ok(result)
+}
+
+fn render_listing(status: &Value) {
+    if status["available"] != true {
+        println!("No cached catalog. Run substrate agents catalog refresh to fetch one.");
+        return;
+    }
+    // Keep opaque whitespace visible and escape terminal and direction controls in labels.
+    let quoted = |value: &Value| format!("{:?}", value.as_str().unwrap_or_default());
+    if let Some(providers) = status["providers"].as_array() {
+        for p in providers {
+            println!(
+                "{}  {}  ({} offerings)",
+                quoted(&p["id"]),
+                quoted(&p["name"]),
+                p["offering_count"]
+            );
+        }
+    } else if let Some(offerings) = status["offerings"].as_array() {
+        if offerings.is_empty() {
+            println!("No matching entry in the cached catalog. Manual selections are independent.");
+        }
+        for model in offerings {
+            println!(
+                "{}  {}  {}",
+                quoted(&status["provider_id"]),
+                quoted(&model["id"]),
+                quoted(&model["name"])
+            );
+        }
+    }
 }
 
 fn no_acl(fd: i32) -> Result<()> {
@@ -1059,6 +1139,9 @@ pub(crate) fn try_handle_catalog_command(
             uid,
             refresh,
         )?;
+        if let AgentCatalogAction::List(args) = &command.action {
+            return catalog_listing(cache.as_ref(), args);
+        }
         match (cache, refresh) {
             (Some(cache), true) => {
                 #[cfg(not(substrate_catalog_test_support))]
@@ -1075,6 +1158,7 @@ pub(crate) fn try_handle_catalog_command(
     })();
     let json = match &command.action {
         AgentCatalogAction::Refresh(args) | AgentCatalogAction::Status(args) => args.json,
+        AgentCatalogAction::List(args) => args.json,
     };
     Some(match result {
         Ok(status) => {
@@ -1085,6 +1169,9 @@ pub(crate) fn try_handle_catalog_command(
                     "Catalog: available={} stale={} offline={}",
                     status["available"], status["stale"], status["offline"]
                 );
+                if matches!(command.action, AgentCatalogAction::List(_)) {
+                    render_listing(&status);
+                }
             }
             0
         }
@@ -1358,6 +1445,39 @@ mod tests {
         changed["normalizer"] = "substrate-models-dev-v2".into();
         changed["upstream_schema"] = "models.dev/experimental-v2.0-chat".into();
         assert!(Snapshot::decode(&serde_json::to_vec(&changed).unwrap()).is_err());
+    }
+
+    #[test]
+    fn test_model_catalog_v2_origin_compatibility() {
+        let original = "https://models.dev/experimental/v2.0/api.json?type=chat";
+        let expanded =
+            "https://models.dev/experimental/v2.0/api.json?include=openai-codex&type=chat";
+        assert_eq!(ORIGIN, expanded);
+        let mut snap = snapshot();
+        snap.version = 2;
+        snap.normalizer = "substrate-models-dev-v2".into();
+        snap.upstream_schema = "models.dev/experimental-v2.0-chat".into();
+        snap.catalog = Catalog::parse_v2(&serde_json::to_vec(&v2_fixture()).unwrap()).unwrap();
+        snap.normalized_sha256 = digest(&serde_json::to_vec(&snap.catalog).unwrap());
+        for origin in [original, expanded] {
+            snap.origin = origin.into();
+            let bytes = serde_json::to_vec(&snap).unwrap();
+            assert_eq!(Snapshot::decode(&bytes).unwrap().origin, origin);
+            let home = home();
+            let cache = cache(home.path());
+            cache.publish(SNAPSHOT, &bytes, None, BODY_LIMIT).unwrap();
+            let args = super::super::cli::AgentCatalogListArgs {
+                provider: Some("provider name".into()),
+                model: Some("Claude Haiku 5.5".into()),
+                json: true,
+            };
+            let listed = catalog_listing(Some(&cache), &args).unwrap();
+            assert_eq!(listed["origin"], origin);
+            assert_eq!(listed["model_listed"], true);
+            assert_eq!(cache.read(SNAPSHOT, BODY_LIMIT).unwrap().unwrap().0, bytes);
+        }
+        snap.origin = format!("{expanded}&include=other");
+        assert!(Snapshot::decode(&serde_json::to_vec(&snap).unwrap()).is_err());
     }
 
     #[test]
@@ -1846,6 +1966,7 @@ mod tests {
 
     #[test]
     fn model_catalog_preserves_actual_baseline_config_and_state_store_producers() {
+        use crate::execution::agent_inventory::load_agent_inventory_snapshot_for_bootstrap_home_v3;
         use crate::execution::agent_runtime::{
             host_session_authority::facade::HostSessionAuthority,
             mapping::AgentRuntimeBackendKind,
@@ -1859,7 +1980,14 @@ mod tests {
         };
         use std::io::Write;
         let home = home();
-        let config = SubstrateConfig::default();
+        let model = "private/acme-v2";
+        let mut config = SubstrateConfig::default();
+        config.agents.defaults.selection = transport_api_types::AgentSelectionTupleV1 {
+            harness: transport_api_types::AgentHarnessFamilyV1::Codex,
+            provider: "openai".into(),
+            connection_profile: "built_in:codex-subscription".into(),
+            model: model.into(),
+        };
         std::fs::write(
             home.path().join("config.yaml"),
             serde_yaml::to_string(&config).unwrap(),
@@ -1871,6 +1999,25 @@ mod tests {
             std::fs::Permissions::from_mode(0o600),
         )
         .unwrap();
+        let agents = home.path().join("agents");
+        std::fs::create_dir(&agents).unwrap();
+        std::fs::set_permissions(&agents, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut inventory: serde_yaml::Value =
+            serde_yaml::from_str(include_str!("../../../../config/agents/codex.yaml")).unwrap();
+        for placement in ["host", "world"] {
+            inventory["config"]["placements"][placement]["selection"] =
+                serde_yaml::to_value(&config.agents.defaults.selection).unwrap();
+        }
+        std::fs::write(
+            agents.join("codex.yaml"),
+            serde_yaml::to_string(&inventory).unwrap(),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            agents.join("codex.yaml"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
         let authority = HostSessionAuthority::open(home.path()).unwrap();
         let bootstrap = authority.bootstrap_home();
         let actual_config = config_model::resolve_effective_config_for_bootstrap_home(
@@ -1879,6 +2026,25 @@ mod tests {
             &bootstrap,
         )
         .unwrap();
+        let selections = |effective: &SubstrateConfig| {
+            let inventory = load_agent_inventory_snapshot_for_bootstrap_home_v3(
+                home.path(),
+                &substrate_broker::Policy::default(),
+                &bootstrap,
+            )
+            .unwrap();
+            [AgentExecutionScope::Host, AgentExecutionScope::World].map(|scope| {
+                let selected = inventory
+                    .resolve_selection(effective, None, None, scope)
+                    .unwrap();
+                selected.validate().unwrap();
+                assert_eq!(selected.selection, config.agents.defaults.selection);
+                assert_eq!(selected.routed_model_id, model);
+                assert_eq!(selected.upstream_model_id, model);
+                selected
+            })
+        };
+        let before_refresh = selections(&actual_config);
         let store = AgentRuntimeStateStore::for_bootstrap_home(&bootstrap).unwrap();
         let descriptor = RuntimeSelectionDescriptor {
             agent_id: "catalog_retention".into(),
@@ -1952,16 +2118,15 @@ mod tests {
             );
             server.join().unwrap();
             assert_eq!(retained(home.path()), before);
+            let reloaded = config_model::resolve_effective_config_for_bootstrap_home(
+                home.path(),
+                &CliConfigOverrides::default(),
+                &bootstrap,
+            )
+            .unwrap();
+            assert_eq!(selections(&reloaded), before_refresh);
             assert_eq!(
-                serde_json::to_value(
-                    config_model::resolve_effective_config_for_bootstrap_home(
-                        home.path(),
-                        &CliConfigOverrides::default(),
-                        &bootstrap
-                    )
-                    .unwrap()
-                )
-                .unwrap(),
+                serde_json::to_value(&reloaded).unwrap(),
                 serde_json::to_value(&actual_config).unwrap()
             );
             assert_eq!(
@@ -1980,7 +2145,6 @@ mod tests {
                 session
             );
         }
-        // This proves real baseline parsers/record producers, not Start/Resume or
-        // V3 selection. Baseline RuntimeSelectionDescriptor has no model tuple.
+        // Selection and persisted records are checked independently of Start/Resume.
     }
 }

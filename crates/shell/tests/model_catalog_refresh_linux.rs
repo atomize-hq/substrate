@@ -528,6 +528,97 @@ mod http {
         }
 
         #[test]
+        fn test_full_cli_provider_specific_discovery() {
+            let home = fixture();
+            let list = |args: &[&str]| {
+                output(
+                    command(home.path(), "list", "invalid-unused-origin").args(args),
+                    0,
+                )
+            };
+            let before = tree(home.path());
+            let lookup = ["--provider", "openai-codex", "--model", "shared"];
+            let missing = list(&lookup);
+            assert_eq!(missing["available"], false);
+            assert_eq!(missing.get("model_listed"), Some(&Value::Null));
+            assert_eq!(tree(home.path()), before);
+
+            // Identical public model IDs and canonical claims must never merge routes.
+            let mut payload = serde_json::json!({});
+            for provider in ["openai", "openai-codex", "third party"] {
+                payload[provider] = serde_json::json!({
+                    "id": provider, "name": provider, "env": ["DO_NOT_READ"],
+                    "models": {
+                        "shared": {"id":"shared", "name":provider, "description":"untrusted",
+                                   "type":"chat","canonical_id":"same/claim",
+                                   "api":{"responses":{"base_url":"https://never.invalid"}}}
+                    }
+                });
+            }
+            payload["third party"]["models"][" private/id "] = serde_json::json!({
+                "id":" private/id ", "name":"other\u{1b}[31m\u{202e}", "description":"info", "type":"chat"
+            });
+            let server = Server::ok(serde_json::to_vec(&payload).unwrap());
+            let refreshed = output(&mut command(home.path(), "refresh", &server.origin), 0);
+            server.finish();
+            assert_eq!(
+                refreshed["origin"],
+                "https://models.dev/experimental/v2.0/api.json?include=openai-codex&type=chat"
+            );
+            assert_eq!(outside_catalog(tree(home.path())), before);
+
+            let published = tree(home.path());
+            let all = list(&[]);
+            assert_eq!(all["provider_count"], 3);
+            assert_eq!(all["offering_count"], 4);
+            assert_eq!(all["providers"][2]["id"], "third party");
+            assert_eq!(all["providers"][2]["offering_count"], 2);
+            for provider in ["openai", "openai-codex", "third party"] {
+                let scoped = list(&["--provider", provider, "--model", "shared"]);
+                assert_eq!(scoped["provider_id"], provider);
+                assert_eq!(scoped["model_listed"], true);
+                assert_eq!(scoped["offerings"].as_array().unwrap().len(), 1);
+                assert_eq!(scoped["offerings"][0]["name"], provider);
+                assert_eq!(scoped["authority"], "descriptive_metadata_only");
+                assert!(!scoped.to_string().contains("never.invalid"));
+            }
+            let third = list(&["--provider", "third party"]);
+            assert_eq!(third["offerings"][0]["id"], " private/id ");
+            let human = Command::new(command(home.path(), "list", "").get_program())
+                .env_clear()
+                .arg("--install-prefix")
+                .arg(home.path())
+                .args(["agents", "catalog", "list", "--provider", "third party"])
+                .output()
+                .unwrap();
+            assert!(human.status.success());
+            let text = String::from_utf8(human.stdout).unwrap();
+            assert!(text.contains(" private/id "));
+            assert!(!text.contains(['\u{1b}', '\u{202e}']));
+            let exact = list(&["--provider", "third party", "--model", "private/id"]);
+            assert_eq!(exact["provider_listed"], true);
+            assert_eq!(exact["model_listed"], false);
+            assert_eq!(exact["offerings"], serde_json::json!([]));
+            let private = list(&["--provider", "manual", "--model", "shared"]);
+            assert_eq!(private["provider_listed"], false);
+            assert_eq!(private["model_listed"], false);
+            assert_eq!(tree(home.path()), published);
+
+            let server = Server::ok(b"{bad".to_vec());
+            output(&mut command(home.path(), "refresh", &server.origin), 1);
+            server.finish();
+            let retained = list(&lookup);
+            assert_eq!(retained["offline"], true);
+            assert_eq!(retained["stale"], true);
+            assert_eq!(retained["model_listed"], true);
+            assert_eq!(
+                retained["normalized_sha256"],
+                refreshed["normalized_sha256"]
+            );
+            assert_eq!(outside_catalog(tree(home.path())), before);
+        }
+
+        #[test]
         fn test_full_cli_status_missing_cached_failure_and_refusal_are_nonmutating() {
             let home = fixture();
             let before = tree(home.path());
@@ -952,7 +1043,7 @@ fn test_installed_catalog_refresh_and_offline() {
     assert_eq!(refreshed["available"], true);
     assert_eq!(
         refreshed["origin"],
-        "https://models.dev/experimental/v2.0/api.json?type=chat"
+        "https://models.dev/experimental/v2.0/api.json?include=openai-codex&type=chat"
     );
     let snapshot = profile.accepted_home.join("model-catalog/snapshot.json");
     let valid = fs::read(&snapshot).unwrap();

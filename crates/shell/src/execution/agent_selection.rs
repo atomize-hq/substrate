@@ -327,6 +327,49 @@ mod tests {
     }
 
     #[test]
+    fn test_model_catalog_preserves_manual_selection() {
+        let model = "private/acme-v2";
+        let mut definitions = [definition(
+            "custom",
+            AgentSelectionSourceScopeV1::Global,
+            model,
+        )];
+        for placement in [
+            AgentSelectionPlacementV1::Host,
+            AgentSelectionPlacementV1::World,
+        ] {
+            let selected = resolve(
+                &definitions,
+                "different-default",
+                Some("custom"),
+                None,
+                placement,
+            )
+            .unwrap();
+            selected.validate().unwrap();
+            assert_eq!(selected.selection, tuple(model));
+            assert_eq!(selected.routed_model_id, model);
+            assert_eq!(selected.upstream_model_id, model);
+
+            // A public catalog ID cannot replace the provider of the configured profile.
+            for provider in ["openai-codex", "third-party"] {
+                definitions[0]
+                    .placements
+                    .get_mut(&placement)
+                    .unwrap()
+                    .selection
+                    .provider = provider.into();
+                assert!(resolve(&definitions, model, Some("custom"), None, placement).is_err());
+            }
+            definitions[0]
+                .placements
+                .get_mut(&placement)
+                .unwrap()
+                .selection = tuple(model);
+        }
+    }
+
+    #[test]
     fn test_workspace_whole_replacement_mask_and_delete_reveal_global() {
         let global = definition(
             "custom",

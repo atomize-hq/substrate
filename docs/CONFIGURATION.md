@@ -183,23 +183,44 @@ and standalone CLI sessions unchanged. Substrate has no per-session plugin switc
 
 ## Descriptive model catalog (Linux)
 
-Catalog refresh is explicit:
+Run `refresh` explicitly to fetch public chat metadata. Use `status` to check
+freshness and `list` to explore the saved snapshot offline.
 
 ```bash
 substrate agents catalog refresh --json
 substrate agents catalog status --json
+substrate agents catalog list
+substrate agents catalog list --provider openai-codex
+substrate agents catalog list --provider openai-codex --model gpt-6.1-terra --json
+substrate agents catalog list --provider openrouter --model openai/gpt-6.1-terra --json
 ```
 
 These commands use the accepted installed product home (or the explicit
-`--install-prefix`). The private home must already exist. Status opens it without
+`--install-prefix`). The private home must already exist. Both reads work without
 creating directories, loading agent configuration, initializing tracing, or making
-network requests. A missing cache reports `available: false`; it does not prevent
-agent selection.
+network requests.
+
+`list` shows providers and their offering counts. With `--provider` it shows
+that provider's offerings. `--model` requires a provider and matches the exact
+offering ID, including case, slashes and spaces. JSON includes snapshot-wide
+counts and freshness alongside the filtered results. A miss returns an empty
+`offerings` array and a false `provider_listed` or `model_listed` for the missing
+entry. Without a snapshot, `available` is false and the requested membership
+fields are null. Both outcomes are successful lookups.
+
+The public `openai-codex` subscription listing is separate from the `openai` API
+listing and third-party listings. The ordinary Codex subscription configuration
+still uses `provider: openai` with `connection_profile: built_in:codex-subscription`.
+Keep the exact upstream model ID in the configured selection even if a private
+or newly available model is missing from the catalog. Matching names or
+`canonical_id` claims across providers never switch profiles. Discovering a
+third-party model does not enable a new Codex route or establish account access,
+CLI support or runtime compatibility.
 
 Refresh makes one unauthenticated request to
-`https://models.dev/experimental/v2.0/api.json?type=chat`. It uses normal
-certificate validation, refuses redirects, disables ambient proxies and connection
-reuse, and has a 15-second total network deadline. There are no background
+`https://models.dev/experimental/v2.0/api.json?include=openai-codex&type=chat`.
+It uses normal certificate validation, refuses redirects, disables ambient proxies
+and connection reuse, and has a 15-second total network deadline. There are no background
 refreshes, provider probes, or configurable production origins. Responses are
 bounded to 32 MiB after decompression. Invalid UTF-8, duplicate keys (including
 ignored fields), nesting beyond 32 levels, text or IDs beyond 4096 bytes, more
@@ -217,6 +238,9 @@ schema and source digest for provenance; TLS authenticates the response origin,
 not the truth of a claim or the deployed generator revision. V2 creates no
 canonical model inventory. Existing v1 snapshots retain their distinct validated
 attribution semantics and remain readable offline until a successful replacement.
+Earlier v2 snapshots fetched with only `?type=chat` also remain readable and
+report their original URL. Refresh explicitly to include Codex offerings. Older
+binaries that only recognize the previous v2 URL cannot read the new snapshot.
 The selected v2 chat view differs from v1: upstream omits the former
 `google-vertex-anthropic` and `azure-cognitive-services` providers, and its audio
 classification differs. No v1 provider aliases are synthesized.

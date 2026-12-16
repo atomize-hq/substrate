@@ -12,6 +12,25 @@ default to passive delivery. Only checked assignments can trigger a turn.
 A separate scheduler uses the authenticated result and current permissions.
 An inbox read or a control-only reattach cannot trigger a prompt.
 
+### L5.2a provider-aware discovery
+
+**Local source check on December 16, 2026.** The [catalog commands](../../../docs/CONFIGURATION.md#descriptive-model-catalog-linux)
+use an explicit models.dev refresh and offline lookups by provider and offering.
+A debug build with a private prefix fetched 329 providers and 9,813 offerings,
+including nine under `openai-codex`. With networking disabled, the same build
+found `gpt-6.1-terra` separately under `openai-codex` and `openai`, and
+`openai/gpt-6.1-terra` under `openrouter`. These counts describe one snapshot.
+
+An unlisted `private/acme-v2` inventory validated before and after refresh.
+A forced offline refresh failed, preserved the snapshot and inventory hashes,
+and left the last result readable with stale and offline flags. Source tests
+cover Host and World selection and refusal of mismatched providers.
+
+This check made no inference requests. Public metadata supplies no native Codex
+capabilities or account entitlement. Version-aware diagnostics, runtime
+qualification and startup warning handling remain separate work before L5.3.
+The installed evidence below applies to the earlier candidate.
+
 ### Fresh Worker verification
 
 **Passed locally on December 16, 2026.** In a separate private Linux installation
