@@ -11,10 +11,14 @@ passed local ownership and cleanup checks. Preserve the original failed sessions
 waits for a specific workflow.
 
 [Policy-driven Host continuation](DECISIONS.md#automatic-host-continuation-for-ordinary-linux)
-is [under local verification](../linux-first-codex-release/L5-LOCAL.md#l52-automatic-host-continuation).
-The [installed L5.2 checks](../linux-first-codex-release/ROADMAP.md#automatic-host-continuation)
-must pass before ordinary Linux qualification. Worker-requested Fork remains
-a separate unqualified path.
+passed [L5.3 installed checks](../linux-first-codex-release/L5.3-QUALIFICATION.md).
+First [move to released UAA crates](../linux-first-codex-release/CODEX-UPGRADES.md#upstream-handoff)
+on the qualified Codex pair. The next proposed orchestration work is
+[Worker-requested Fork](evidence/TYPED-FORK-20261204.md#latest-checked-boundary-and-settlement),
+then the broader [inbox and router work](../slices/track-c-obligations-inbox-auto-attach-and-router-attach.md).
+
+The sequence and matrix below describe earlier builds. Use the
+[current index](../index/current.md) for later outcomes.
 
 ## Earlier priorities
 

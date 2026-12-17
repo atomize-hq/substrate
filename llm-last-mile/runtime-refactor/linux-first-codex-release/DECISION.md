@@ -2,7 +2,7 @@
 
 **Kind:** decision
 **Stable ID:** `linux-first-codex-release-decision`
-**Status:** Human-selected on 2026-11-05. [Qualified locally](L5.3-QUALIFICATION.md) for the pinned ordinary Linux preview. External publication is separate.
+**Status:** Human-selected on 2026-11-05. [Qualified locally](L5.3-QUALIFICATION.md) for the pinned ordinary Linux preview. The [feature branch was pushed](ROADMAP.md#current-status-and-sequence). Merge and release remain separate.
 **Canonical for:** this preview's goal, scope, preserved decisions, acceptance and effect boundaries. [ROADMAP](ROADMAP.md) derives execution order and gates; existing architecture, seam and contract owners retain product semantics.
 
 ## Decision and reason

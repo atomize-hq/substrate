@@ -1,4 +1,4 @@
-# Current state · Host–World v3.1 · 2026-12-16
+# Current state · Host–World v3.1 · 2026-12-17
 
 ## Canonical checkout
 
@@ -19,7 +19,11 @@ parks an eligible Host on graceful exit with outstanding work. An unverified
 handoff defers interactive exit. Reattach restores one owner without a prompt.
 Worker Stop remains policy-gated. After settlement, Host Stop can retire the
 original World. Preserve the unresolved historical sessions below. [L5.2](../linux-first-codex-release/L5-LOCAL.md#l52-automatic-host-continuation)
-has local source and partial live evidence. Qualification remains open.
+passed [installed qualification](../linux-first-codex-release/L5.3-QUALIFICATION.md)
+on `c43c94bde`. Both a one-shot Task and a retained Worker triggered exactly
+one authorized Host review and both Worlds retired. The default remains
+inbox-only. The [branch push and next milestone](../linux-first-codex-release/ROADMAP.md#current-status-and-sequence)
+are recorded separately from the earlier observations below.
 
 ## Managed Codex defaults · 2026-12-15
 

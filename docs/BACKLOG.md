@@ -5,8 +5,9 @@ Keep concise, actionable, and security-focused.
 
 ## Codex upgrades and Unified Agent API
 
-Revisit [L5.2c](../llm-last-mile/runtime-refactor/linux-first-codex-release/CODEX-UPGRADES.md)
-after local ordinary Linux qualification and before changing the 0.156.1 pin.
+[Ordinary Linux qualification](../llm-last-mile/runtime-refactor/linux-first-codex-release/L5.3-QUALIFICATION.md)
+passed. Complete the [UAA migration](../llm-last-mile/runtime-refactor/linux-first-codex-release/CODEX-UPGRADES.md#upstream-handoff)
+on the pinned 0.156.1 pair first. L5.2c remains a separate follow-up.
 
 - Reconcile the full vendored delta with UAA staging, including changes after
   the saved patch. Validate the published crate transition on the same CLI.

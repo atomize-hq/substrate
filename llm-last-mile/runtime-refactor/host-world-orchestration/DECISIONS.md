@@ -83,7 +83,9 @@ The existing defaults call for an inbox entry without a Host wake for routine su
 
 **Required in [L5.2](../linux-first-codex-release/ROADMAP.md#automatic-host-continuation),
 after L5-R1.** The [local implementation](../linux-first-codex-release/L5-LOCAL.md#l52-automatic-host-continuation)
-defaults to passive delivery. Installed qualification is still open.
+defaults to passive delivery. [L5.3](../linux-first-codex-release/L5.3-QUALIFICATION.md)
+verified opt-in continuation on the installed ordinary Linux path. The broader
+inbox and router contracts remain open.
 
 ### When to start a turn
 

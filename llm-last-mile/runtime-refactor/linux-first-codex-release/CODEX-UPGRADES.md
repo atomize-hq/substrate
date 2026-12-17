@@ -3,8 +3,8 @@
 **December 16, 2026 · L5.2c deferred, still unqualified.** Keep the ordinary
 Linux preview on the provisioned Codex 0.156.1 CLI and matching helper.
 The [local qualification](L5.3-QUALIFICATION.md) covers that pin only.
-Revisit the upgrade immediately after local preview qualification, or sooner
-if the pinned path breaks. Reopen this work before changing the pin. Any
+First migrate to released UAA crates on that same pair. Revisit the CLI
+upgrade separately after cutover. Any
 defect reproduced on the supported path still counts against that preview.
 
 ## What changed
@@ -44,7 +44,23 @@ Substrate's upgrade decision. It cannot by itself promote a runtime.
 
 ## Upstream handoff
 
-At inspection the local `atomize-hq/unified-agent-api` checkout was on
+**December 17 sequencing.** Wait for UAA [PR #373](https://github.com/atomize-hq/unified-agent-api/pull/373)
+to merge. Verify inclusion in the current remote `staging` history before
+creating a separate worktree from that exact tip. Coordinate required CI
+and merge order with the parallel UAA work. Earlier overlap counts are
+snapshots. Recompute them on the selected base.
+
+The Substrate snapshot at `542d7cf75` has 14 paths changed since `91cd0f53e`
+under `vendor/`. Four overlap the 32 paths in the custody patch, giving
+42 distinct paths to review. Compare the original custody implementation,
+the current vendored behavior and upstream together. Preserve both runtime
+contracts and newer upstream behavior. Verify committed Codex and Claude
+Code artifacts, capability matrices, support-depth wiring and any affected
+capability evidence. Check both the exact integrated revision and the
+published crates against the installed Substrate path before removing
+the overrides and copies.
+
+At the earlier inspection the local `atomize-hq/unified-agent-api` checkout was on
 `staging` at `1f38133f`, 279 commits behind the verified remote
 `staging` tip `644ee59e`. Remote default `main` was `203440ca`.
 Use a refreshed integration base when work begins. At `644ee59e`,

@@ -2,7 +2,7 @@
 
 **Kind:** packet-plan
 **Stable ID:** `linux-first-codex-release-roadmap`
-**Status:** L1–L4 accepted at the revisions below. [L5.3 passed locally](L5.3-QUALIFICATION.md) on `c43c94bde`. Publication remains separate.
+**Status:** L1–L4 accepted at the revisions below. [L5.3 passed locally](L5.3-QUALIFICATION.md) on `c43c94bde`. The feature branch was pushed through `542d7cf75`.
 **Canonical for:** phase order, bounded task fences, proof ledger and handoff derived from [DECISION](DECISION.md). Product/security semantics remain with existing owners. This plan creates no effects or completed gate.
 
 ## Current status and sequence
@@ -13,7 +13,9 @@
 - **L3 accepted on November 30.** All six installed-product tasks closed at `1083a998b` for the [ordinary scope](VERIFICATION-20261215.md#l3-installed-product).
 - **[L4 accepted locally on December 16](L4-CLOSEOUT.md).** The [installed subscription route](VERIFICATION-20261215.md#l4-live-account) succeeded on December 1 at `c128952e9`. The [full canonical install](VERIFICATION-20261215.md#installation-and-cleanup) at `5f353d279` ran another 40 real turns across four sessions on December 15.
 - **[L5.1 ownership](L5-LOCAL.md#l51-ownership-handoff) and [L5.2 automatic continuation](L5-LOCAL.md#l52-automatic-host-continuation)** passed local verification. Worker-requested child creation remains unqualified.
-- **[L5.2c deferred](CODEX-UPGRADES.md).** Keep 0.156.1 pinned for the ordinary Linux preview. [L5.2d passed local checks](L5-LOCAL.md#l52d-startup-diagnostics). [L5.3](L5.3-QUALIFICATION.md) verified the installed 0.156.1 pair. Revisit the upgrade with Unified Agent API after local qualification.
+- **[L5.2c deferred](CODEX-UPGRADES.md).** Keep 0.156.1 pinned for the ordinary Linux preview. [L5.2d passed local checks](L5-LOCAL.md#l52d-startup-diagnostics). [L5.3](L5.3-QUALIFICATION.md) verified the installed 0.156.1 pair. Keep this pair fixed during the crate migration.
+- **Branch delivery.** After local sign-off, 27 commits were pushed to the canonical feature branch. Its remote tip matched `542d7cf75b6e21274789eaef82afbf71c39f5d0b`. The push did not include a PR, hosted qualification, merge, tag or release.
+- **Next milestone.** [Reconcile UAA and switch to its published crates](CODEX-UPGRADES.md#upstream-handoff). A Codex upgrade and new orchestration capabilities follow separately.
 
 ### Earlier planning and observations
 
@@ -58,8 +60,8 @@ Build a complete clause matrix for B3.2/B4 advertised messaging/lifecycle/park/r
 ### L5 — preview documentation, landing and publication
 
 **Passed locally.** The [final qualification](L5.3-QUALIFICATION.md) covers ordinary
-Linux on the pinned pair. L5.2c remains deferred. No push, merge or release
-was performed for L5.3.
+Linux on the pinned pair. L5.2c remains deferred. The [subsequent push](#current-status-and-sequence)
+carried the qualified source and its local evidence summary.
 
 | Step | Required outcome | Status |
 | --- | --- | --- |
@@ -149,7 +151,7 @@ Every row records: stable clause ID; controlling existing requirement/owner and 
 | `LFG-E3-REFUSAL` | [E3](../slices/e3-agent-config-projection-and-gateway-adoption.md), [projection](../contracts/agent-config-projection-v1.md), [gateway](../contracts/managed-gateway-adoption-v1.md) | Four required refusal checks passed again in L5.3. The exact positive R11–R13/R18/F1–F14 DEFERRED, never accepted/deleted |
 | `LFG-LIVE` | [Installed subscription-backed `gpt-6.1-terra`](VERIFICATION-20261215.md#l4-live-account) | [L4 accepted](L4-CLOSEOUT.md) for the recorded ordinary route. Upstream retry counts unknown. [L5.3](L5.3-QUALIFICATION.md) records the fresh install, live calls and cleanup. |
 | `LFG-CONTINUE` | [L5.2 acceptance tests](#automatic-host-continuation) and [policy](../host-world-orchestration/DECISIONS.md#automatic-host-continuation-for-ordinary-linux) | [Passed locally](L5.3-QUALIFICATION.md) for a Task and a retained Worker. Policy and batching checks used controlled fixtures. |
-| `LFG-PUBLISH` | [M1 record/manifest](../milestones/milestone-1-source-completion-2026-11-05.md), [support](../milestones/retained-test-support-review-2026-11-05.md) | [Local qualification](L5.3-QUALIFICATION.md) on the canonical branch. No external publication, hosted CI or merge. |
+| `LFG-PUBLISH` | [M1 record/manifest](../milestones/milestone-1-source-completion-2026-11-05.md), [support](../milestones/retained-test-support-review-2026-11-05.md) | [Local qualification](L5.3-QUALIFICATION.md) on the canonical branch. Feature branch pushed through `542d7cf75`. Hosted CI, merge and release remain separate. |
 
 ## Nine-obligation and frozen-v3 crosswalk
 
