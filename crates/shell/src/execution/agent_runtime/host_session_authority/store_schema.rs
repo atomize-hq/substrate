@@ -1054,6 +1054,9 @@ pub(crate) enum HostSessionTransitionTransportPayloadStateV1 {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct StoreSchemaError(&'static str);
 
+pub(super) const SETTLED_REPLACEMENT_NEEDS_EXACT_HISTORY: StoreSchemaError =
+    StoreSchemaError("settled REPL World replacement requires authenticated Start handles");
+
 impl fmt::Display for StoreSchemaError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.0)
@@ -4322,6 +4325,21 @@ impl StateRootV3 {
             .ok_or_else(err)?
             .transaction(self, session)
             .map_err(|_| err())?;
+        // Settlement replaces the inline registration timestamp with a
+        // settlement reference. Only the authenticated handle reader can
+        // recover that registration and replay the intervening World edges.
+        if matches!(
+            transaction.state,
+            StartTransactionStateV1::TurnSettledAwaitingResponse { .. }
+                | StartTransactionStateV1::PublicResponseDelivered { .. }
+        ) && self
+            .attached_repl_turns
+            .get(session)
+            .is_some_and(|ledger| ledger.parked_selection_sha256.is_some())
+            && super::repl_world_replacement::has_reconciled_policy(self, current)
+        {
+            return Err(SETTLED_REPLACEMENT_NEEDS_EXACT_HISTORY);
+        }
         let StartTransactionStateV1::ContinuationRegistered {
             registration_ref,
             authority_revision_after,

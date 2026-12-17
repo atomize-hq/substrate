@@ -2911,7 +2911,7 @@ fn c3_first_targeted_world_turn_uses_initial_prompt_in_member_dispatch() {
     fs::create_dir_all(&substrate_home).expect("create substrate home");
     fs::write(&trace, "").expect("seed trace");
     write_profile(&project);
-    let host = write_fake_claude_script(temp.path());
+    let host = write_held_repl_host(temp.path());
     let attempts = project.join("initial-member-attempts");
     let member =
         write_c3_terminal_retained_native_member(temp.path(), &attempts, NATIVE_SESSION, "");
@@ -2989,6 +2989,7 @@ fn c3_first_targeted_world_turn_uses_initial_prompt_in_member_dispatch() {
     // The native first turn has finished. Exit still has to release its retained control endpoint.
     let stop = private_stop_transport_path_for_home(&substrate_home, &session, participant);
     wait_for_socket_path(&stop, Duration::from_secs(3));
+    finish_held_repl_host(temp.path(), &substrate_home, &session, repl);
     let mut repl = scoped.0.take().expect("installed REPL");
     repl.send_line("exit");
     let (code, output) = repl.shutdown_graceful(Duration::from_secs(20));
@@ -4941,7 +4942,7 @@ printf '%s\n' "$SUBSTRATE_AGENT_TOOLBOX_ENDPOINT" > "${0%/*}/fake-claude-toolbox
         .unwrap();
     repl.wait_for_prompt(Duration::from_secs(5)).unwrap();
     let prompt_count = repl.output_string().matches("substrate> ").count();
-    repl.send_line("printf 'HANDOFF_WORLD='; /bin/cat /proc/self/cgroup");
+    repl.send_line(r#"printf 'HANDOFF_WORLD=%s\n' "$(/bin/cat /proc/self/cgroup)""#);
     repl.wait_for_output("HANDOFF_WORLD=0::/substrate/", Duration::from_secs(15))
         .unwrap();
     wait_for_c3_terminal_member_prompt(&repl, prompt_count);
@@ -6653,7 +6654,7 @@ fn assert_unsupported_retained_toolbox_arguments(
     fs::create_dir_all(&substrate_home).expect("create SUBSTRATE_HOME");
     fs::write(substrate_home.join("trace.jsonl"), "").expect("seed trace");
     write_profile(&project);
-    let host_script = write_fake_claude_script(temp.path());
+    let host_script = write_held_repl_host(temp.path());
     let attempts = project.join("member-native-attempts");
     let receipt = project.join("member-native-input");
     let native = write_repl_reuse_native_member(temp.path(), &attempts, &receipt);
@@ -6794,6 +6795,7 @@ fn assert_unsupported_retained_toolbox_arguments(
         fs::read_dir(obligations).ok().into_iter().flatten().count(),
         0
     );
+    finish_held_repl_host(temp.path(), &substrate_home, &session, repl);
     let mut repl = scoped.0.take().expect("Toolbox REPL");
     repl.send_line("exit");
     let (code, out) = repl.shutdown_graceful(Duration::from_secs(12));
@@ -6818,7 +6820,7 @@ fn c3_internal_toolbox_control_ack_fail_closed_for_invalid_contexts_and_out_of_s
     fs::create_dir_all(&substrate_home).expect("create authority home");
     fs::write(substrate_home.join("trace.jsonl"), "").expect("seed trace");
     write_profile(&project);
-    let host = write_fake_claude_script(temp.path());
+    let host = write_held_repl_host(temp.path());
     let attempts = project.join("control-ack-native-attempts");
     let member = write_control_ack_native_member(temp.path(), &attempts);
     write_orchestrator_and_world_member_runtime_world_config_with_toolbox(
@@ -7001,6 +7003,7 @@ fn c3_internal_toolbox_control_ack_fail_closed_for_invalid_contexts_and_out_of_s
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => panic!("read durable obligations: {error}"),
     }
+    finish_held_repl_host(temp.path(), &substrate_home, &session, repl);
     let mut repl = scoped.0.take().expect("installed control-ack REPL");
     repl.send_line("exit");
     let (code, output) = repl.shutdown_graceful(Duration::from_secs(20));
@@ -7697,7 +7700,7 @@ fn assert_c3_installed_stop_transport_fault(
     fs::create_dir_all(&substrate_home).expect("create SUBSTRATE_HOME");
     fs::write(substrate_home.join("trace.jsonl"), "").expect("seed trace");
     write_profile(&project);
-    let host = write_fake_claude_script(temp.path());
+    let host = write_held_repl_host(temp.path());
     let native_attempts = project.join("stop-fault-native-attempts");
     let native_input = project.join("stop-fault-native-input");
     let member = write_repl_reuse_native_member(temp.path(), &native_attempts, &native_input);
@@ -7801,6 +7804,9 @@ fn assert_c3_installed_stop_transport_fault(
     assert_eq!(native_cgroup, cgroup);
     assert_eq!(prompt.trim_end_matches('\n'), "first");
 
+    // Isolate the Worker transport fault from Host terminal delivery.
+    // Snapshot the authority only after the Host completion is durable.
+    finish_held_repl_host(temp.path(), &substrate_home, &session, repl);
     let registry_path =
         substrate_home.join("authority-v1/retained-worker-admission-v1/registry-v1.json");
     let root_path = substrate_home.join("authority-v1/state-root-v1.json");
@@ -8352,7 +8358,7 @@ fn c3_same_generation_world_command_reuses_live_member_runtime() {
     let trace = substrate_home.join("trace.jsonl");
     fs::write(&trace, "").expect("seed trace");
     write_profile(&project);
-    let fake_orchestrator = write_fake_claude_script(temp.path());
+    let fake_orchestrator = write_held_repl_host(temp.path());
     let attempts = project.join("member-native-attempts");
     let receipt = project.join("member-native-input");
     let fake_member = write_repl_reuse_native_member(temp.path(), &attempts, &receipt);
@@ -8570,6 +8576,7 @@ fn c3_same_generation_world_command_reuses_live_member_runtime() {
     );
     assert!(!temp.path().join("fake-claude-toolbox-endpoint").exists());
 
+    finish_held_repl_host(temp.path(), &substrate_home, &session_id, repl);
     let mut repl = scoped_repl.0.take().expect("World reuse REPL");
     repl.send_line("exit");
     let (code, output) = repl.shutdown_graceful(Duration::from_secs(20));
@@ -9576,7 +9583,7 @@ fn assert_installed_repl_retained_rollover(prefix: &str, case: C3RolloverCase) {
     fs::create_dir_all(&substrate_home).expect("create SUBSTRATE_HOME");
     fs::write(&trace, "").expect("seed trace");
     write_profile(&project);
-    let host = write_fake_claude_script(temp.path());
+    let host = write_held_repl_host(temp.path());
     let native_attempts = project.join("retained-rollover-native-attempts");
     let native_log = project.join("retained-rollover-native-inputs");
     let programmed_failure = project.join("retained-rollover-programmed-failure");
@@ -9678,6 +9685,8 @@ fn assert_installed_repl_retained_rollover(prefix: &str, case: C3RolloverCase) {
         1
     );
 
+    // Finish the original Host turn while the original World is still current.
+    finish_held_repl_host(temp.path(), &substrate_home, &session_id, repl);
     set_fixture_net_allowed(&substrate_home, &[]);
     if ordinary_restart {
         repl.send_line(
@@ -9905,6 +9914,21 @@ fn assert_installed_repl_retained_rollover(prefix: &str, case: C3RolloverCase) {
         .expect("installed REPL")
         .shutdown_graceful(Duration::from_secs(20));
     assert_eq!(exit, 0, "{output}");
+    let parked = read_repl_authority_root(&substrate_home);
+    let (parked_session, parked_host) = single_repl_session_authority(&parked);
+    assert_eq!(parked_session, session_id);
+    assert!(matches!(
+        parked_host["lifecycle_posture"]["kind"].as_str(),
+        Some("ParkedResumable" | "AwaitingAttention")
+    ));
+    assert_eq!(parked_host["world_binding"]["world_id"], next_world_id);
+    assert_eq!(
+        parked_host["world_binding"]["world_generation"],
+        next_generation
+    );
+    if matches!(case, C3RolloverCase::SuccessorOnly) {
+        reattach_retained_host(&project, &home, &substrate_home, &session_id, &parent);
+    }
     assert_eq!(
         fs::read_to_string(&native_attempts)
             .expect("native invocation witness from before provider input")

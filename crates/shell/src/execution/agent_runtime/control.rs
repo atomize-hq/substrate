@@ -1698,12 +1698,28 @@ pub(crate) fn recover_ordinary_public_selection(
 pub(crate) fn revalidate_ordinary_public_source_permission(
     selection: &Arc<super::native_launch_context::AuthenticatedOrdinarySelectionV1>,
 ) -> Result<()> {
+    revalidate_public_source(selection, false)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn revalidate_ordinary_public_reattach_permission(
+    selection: &Arc<super::native_launch_context::AuthenticatedOrdinarySelectionV1>,
+) -> Result<()> {
+    revalidate_public_source(selection, true)
+}
+
+#[cfg(target_os = "linux")]
+fn revalidate_public_source(
+    selection: &Arc<super::native_launch_context::AuthenticatedOrdinarySelectionV1>,
+    control_only_reattach: bool,
+) -> Result<()> {
     use super::dispatch_contract::*;
     use anyhow::ensure;
     selection.require_ordinary_configured_authority()?;
     selection.revalidate()?;
     ensure!(
-        selection.current_world_binding() == selection.original_world_binding(),
+        selection.current_world_binding() == selection.original_world_binding()
+            || (control_only_reattach && selection.has_settled_repl_replacement()?),
         "ordinary public source placement changed"
     );
     let workspace = Path::new(selection.workspace_root());

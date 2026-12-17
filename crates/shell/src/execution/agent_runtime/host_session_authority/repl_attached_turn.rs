@@ -427,8 +427,16 @@ mod linux {
                     && selection.authority_store_id() == root.authority_store_id
                     && selection.original_start_intent_id() == transaction.start_intent_id
                     && selection.current_participant_id() == self.source.participant_id
+                    // The original selection authenticates the bootstrap Start.
+                    // A policy-driven replacement has a different live producer,
+                    // verified above against this same session and root revision.
                     && selection.original_world_binding()
+                        == transaction.world_id.as_deref().zip(transaction.world_generation)
+                    && (selection.original_world_binding()
                         == Some((&world.world_id, world.world_generation))
+                        || super::super::repl_world_replacement::has_reconciled_policy(
+                            &root, &current.authority,
+                        ))
                     && selection.native_selection().backend_id == self.source.backend_id,
                 "REPL handoff differs from the authenticated selection"
             );

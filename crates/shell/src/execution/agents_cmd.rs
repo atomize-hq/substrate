@@ -2386,7 +2386,7 @@ fn run_reattach(args: &AgentSessionControlArgs, cli: &Cli) -> Result<()> {
                 error
             }
         })?;
-    crate::execution::agent_runtime::control::revalidate_ordinary_public_source_permission(
+    crate::execution::agent_runtime::control::revalidate_ordinary_public_reattach_permission(
         &ordinary_source,
     )?;
     let store = AgentRuntimeStateStore::new()?;
@@ -2404,7 +2404,7 @@ fn run_reattach(args: &AgentSessionControlArgs, cli: &Cli) -> Result<()> {
     // An acknowledged control-only join has no new input or effect to mark
     // in flight. A failed observer must not strand the next distinct turn.
     let ordinary_source = Arc::new(ordinary_source.refresh_original_selection()?);
-    crate::execution::agent_runtime::control::revalidate_ordinary_public_source_permission(
+    crate::execution::agent_runtime::control::revalidate_ordinary_public_reattach_permission(
         &ordinary_source,
     )?;
     let plan = build_attach_launch_plan_with_public_coordination(
@@ -4640,9 +4640,13 @@ fn build_authority_managed_successor_launch_plan_with_ordinary_source(
             if selection.original_session_id() != orchestration_session_id {
                 anyhow::bail!("ordinary public successor source session changed");
             }
-            crate::execution::agent_runtime::control::revalidate_ordinary_public_source_permission(
-                selection,
-            )?;
+            use crate::execution::agent_runtime::control;
+            match launch_intent {
+                AttachLaunchIntent::Reattach if transition_input.is_none() => {
+                    control::revalidate_ordinary_public_reattach_permission(selection)?;
+                }
+                _ => control::revalidate_ordinary_public_source_permission(selection)?,
+            }
         }
         Ok(())
     };

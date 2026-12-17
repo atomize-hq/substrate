@@ -3304,6 +3304,10 @@ pub(super) fn validate_v3_schema_with_external_exact_authority_history(
 ) -> Result<(), AuthorityFacadeError> {
     match root.validate() {
         Ok(()) => Ok(()),
+        // Only this preliminary projection lacks the two Start objects.
+        // Publication still checks both objects and the full authority chain
+        // through validate_v3_schema_and_exact_history_with_reader.
+        Err(super::store_schema::SETTLED_REPLACEMENT_NEEDS_EXACT_HISTORY) => Ok(()),
         Err(error)
             if error.to_string()
                 == "V3 preserved V2 retained authority ancestry is not uniquely contiguous" =>

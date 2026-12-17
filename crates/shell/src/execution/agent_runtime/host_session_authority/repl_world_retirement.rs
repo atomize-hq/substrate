@@ -89,6 +89,27 @@ impl StateRootV3 {
 }
 
 impl AuthenticatedOrdinarySelectionV1 {
+    /// A control-only Attach may recover the parked Host on the exact
+    /// committed REPL successor. Never infer continuity from generation alone.
+    pub(crate) fn has_settled_repl_replacement(&self) -> Result<bool> {
+        let current = self.revalidate_current()?;
+        let root = self.held_authority().read_a12b_root()?;
+        let session = self.original_session_id();
+        let (Some(original), Some(world)) = (
+            self.context().original_world_binding.clone(),
+            current.authority.world_binding.as_ref(),
+        ) else {
+            return Ok(false);
+        };
+        Ok(root.authority_store_id == self.authority_store_id()
+            && root.root_revision == current.observation.root_revision
+            && root.has_settled_repl_handoff(session, world)
+            && super::repl_world_replacement::physically_superseded(
+                &root, session, &original, world,
+            )
+            && super::repl_world_replacement::has_reconciled_policy(&root, &current.authority))
+    }
+
     /// Join completed native Stop and settled accepted work to the live
     /// producer's exact World. The synchronous backend effect runs under the
     /// original authority and work-source guards.
