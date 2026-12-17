@@ -3467,6 +3467,7 @@ case "$mode:$prompt:$thread" in
     *) exit 31 ;;
 esac
 printf '{"type":"%s","thread_id":"retained-proof-thread"}\n' "$event"
+printf '%s\n' '__METADATA_WARNING__'
 printf '{"type":"turn.started","thread_id":"retained-proof-thread","turn_id":"%s"}\n' "$id"
 if [ "$mode" = resume ]; then
     printf '{"type":"item.completed","thread_id":"retained-proof-thread","turn_id":"turn-2","item_id":"retained-reply","status":"completed","item_type":"agent_message","content":{"text":"__REPLY__"}}\n'
@@ -3481,6 +3482,13 @@ fi
             .replace(
                 "__ATTEMPTS__",
                 &attempts.to_string_lossy().replace('\'', "'\\''"),
+            )
+            .replace(
+                "__METADATA_WARNING__",
+                include_str!("fixtures/codex_0156_fallback.jsonl")
+                    .lines()
+                    .nth(1)
+                    .unwrap(),
             )
             .replace("__REPLY__", REPLY),
     )
@@ -3675,6 +3683,14 @@ fi
         actual_replies, 1,
         "public Turn must display one retained native reply"
     );
+
+    // Retained turns suppress transport-only status advisories. The notice
+    // must not become an extra Worker reply, failure or terminal event.
+    assert_eq!(frames.len(), 3, "{frames:?}");
+    assert_eq!(completion_frame["turn_outcome"], "success");
+    let output = String::from_utf8_lossy(&turn.stdout);
+    assert!(!output.contains(codex::ThreadEvent::MODEL_METADATA_FALLBACK_NOTICE));
+    assert!(!output.contains("item_0") && !output.contains("agent_wrapper_error"));
 
     let receipts = read_json_file(
         &fixture
@@ -13545,11 +13561,135 @@ fn public_stop_cleans_up_the_live_repl_follow_up() {
 }
 
 #[cfg(target_os = "linux")]
+fn write_codex_with_startup_diagnostic(dir: &Path) -> PathBuf {
+    let path = write_fake_codex_script_with_finite_start(dir);
+    let body = fs::read_to_string(&path).unwrap();
+    let warning = include_str!("fixtures/codex_0156_fallback.jsonl")
+        .lines()
+        .nth(1)
+        .unwrap();
+    let marker = r#"printf '{"type":"turn.started""#;
+    assert_eq!(body.matches(marker).count(), 2);
+    fs::write(
+        &path,
+        body.replace(marker, &format!("printf '%s\\n' '{warning}'\n{marker}")),
+    )
+    .unwrap();
+    path
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn test_headless_codex_startup_diagnostic_cannot_settle_a_turn() {
+    let fixture = AgentControlFixture::new_with_fake_codex(|dir| {
+        let path = write_fake_codex_script_with_indeterminate_start_handoff(dir);
+        let prefix = include_str!("fixtures/codex_0156_fallback.jsonl")
+            .lines()
+            .take(2)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let body = fs::read_to_string(&path).unwrap();
+        let script = body.strip_suffix("exit 17\n").unwrap();
+        // The process exits successfully after the warning, without any turn.
+        fs::write(&path, format!("{script}cat <<'JSONL'\n{prefix}\nJSONL\n")).unwrap();
+        path
+    });
+    fixture.init_workspace();
+    fixture.write_runtime_inventory(false);
+    admit_controlled_gateway_fixture(&fixture, true);
+    let args = [
+        "agent",
+        "start",
+        "--backend",
+        "cli:codex-host",
+        "--prompt",
+        "uncertain",
+        "--json",
+    ];
+    let output = fixture.run(&args);
+    assert!(!output.status.success(), "{output:?}");
+    let records = parse_ndjson_output(&output);
+    assert_eq!(records[0]["kind"], "accepted");
+    assert!(String::from_utf8_lossy(&output.stdout)
+        .contains(codex::ThreadEvent::MODEL_METADATA_FALLBACK_NOTICE));
+    let failed = find_ndjson_record(&records, "failed");
+    assert_eq!(failed["error_code"], "owner_unreachable", "{records:?}");
+    assert_eq!(
+        failed["message"],
+        "startup prompt stream ended before terminal completion"
+    );
+    assert!(records.iter().all(|record| record["kind"] != "completed"));
+
+    // The thread was registered before EOF. An exact retry joins the
+    // unresolved Start and must not reach a second native submission.
+    let retry = fixture.run(&args);
+    assert_eq!(retry.status.code(), Some(2), "{retry:?}");
+    assert!(retry.stdout.is_empty());
+    assert_eq!(
+        stderr_text(&retry),
+        "owner_unreachable: durable Start remains in progress; the real prompt was not replayed\n"
+    );
+    assert!(!fixture.fake_codex_args_path(2).exists());
+    assert!(fixture.fake_codex_args_path(1).exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn test_headless_codex_startup_diagnostic() {
+    let fixture = AgentControlFixture::new_with_fake_codex(write_codex_with_startup_diagnostic);
+    fixture.init_workspace();
+    fixture.write_runtime_inventory(false);
+    admit_controlled_gateway_fixture(&fixture, true);
+    let start = fixture.run(&[
+        "agent",
+        "start",
+        "--backend",
+        "cli:codex-host",
+        "--prompt",
+        "first",
+        "--json",
+    ]);
+    assert!(start.status.success(), "{start:?}");
+    let records = parse_ndjson_output(&start);
+    let session = find_ndjson_record(&records, "completed")["orchestration_session_id"]
+        .as_str()
+        .unwrap();
+    let turn = fixture.run(&[
+        "agent",
+        "turn",
+        "--session",
+        session,
+        "--backend",
+        "cli:codex-host",
+        "--prompt",
+        "next",
+        "--json",
+    ]);
+    assert!(turn.status.success(), "{turn:?}");
+    let resumed = parse_ndjson_output(&turn);
+    find_ndjson_record(&resumed, "completed");
+    for output in [&start, &turn] {
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            text.matches(codex::ThreadEvent::MODEL_METADATA_FALLBACK_NOTICE)
+                .count(),
+            1,
+            "{text}"
+        );
+        assert!(
+            !text.contains("agent_wrapper_error") && !text.contains("item_0"),
+            "{text}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 #[serial]
 fn repl_exit_commits_stop_after_a_completed_host_follow_up() {
-    let fixture =
-        AgentControlFixture::new_with_fake_codex(write_fake_codex_script_with_finite_start);
+    let fixture = AgentControlFixture::new_with_fake_codex(write_codex_with_startup_diagnostic);
     fixture.init_workspace();
     fixture.write_runtime_inventory_with_member_backend(Some("codex-world"));
     admit_controlled_gateway_fixture(&fixture, true);
@@ -13583,6 +13723,25 @@ fn repl_exit_commits_stop_after_a_completed_host_follow_up() {
     repl.send_line("exit");
     let (code, output) = repl.shutdown_graceful(Duration::from_secs(20));
     assert_eq!(code, 0, "{}", String::from_utf8_lossy(&output));
+    let output = String::from_utf8_lossy(&output);
+    // Attached follow-ups render only event.text. The diagnostic must never
+    // become a second answer or duplicate the initial status line.
+    assert_eq!(
+        output
+            .matches(codex::ThreadEvent::MODEL_METADATA_FALLBACK_NOTICE)
+            .count(),
+        1,
+        "{output}"
+    );
+    assert_eq!(
+        output.matches("follow-up prompt success").count(),
+        1,
+        "{output}"
+    );
+    assert!(
+        !output.contains("Codex event error") && !output.contains("item_0"),
+        "{output}"
+    );
     let after = fixture.load_hsa_authority(&session);
     assert_eq!(after["lifecycle_posture"]["kind"], "Terminal");
     let root = read_json_file(&root_path);

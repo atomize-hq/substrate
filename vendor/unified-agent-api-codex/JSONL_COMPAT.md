@@ -43,6 +43,26 @@ The parser accepts multiple upstream names for the same typed variants:
 - `item.started` and `item.created` → `ThreadEvent::ItemStarted`
 - `item.delta` and `item.updated` → `ThreadEvent::ItemDelta`
 
+### Startup metadata notice
+
+Immediately after a parsed `thread.started` or `thread.resumed`, Codex 0.156.1
+can emit the following advisory before any turn exists.
+
+```json
+{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Model metadata for `gpt-6.1-terra` not found. Defaulting to fallback metadata; this can degrade performance and cause issues."}}
+```
+
+Only the first subsequent nonempty record is eligible. The field set, item ID,
+types and wording must match. The model slug may vary within `[A-Za-z0-9_./:-]+`.
+Extra or duplicate fields disqualify the record. A malformed record consumes
+the opportunity. All other inputs follow the ordinary parser rules.
+
+The parser emits `ThreadEvent::ModelMetadataFallback` without an ID, raw
+message or turn transition. Its serialized marker is output only. A native
+event cannot claim that marker directly. The notice cannot settle a turn.
+Display of parse and normalization errors includes the category and byte
+count. Their underlying fields can contain private input.
+
 ### Context inference (thread/turn ids)
 The stream maintains the most recently observed `thread_id` and `turn_id`:
 - If a `turn.*` or `item.*` event is missing `thread_id` and a prior `thread.started`/`thread.resumed`

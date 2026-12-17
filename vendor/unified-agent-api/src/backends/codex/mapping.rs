@@ -7,6 +7,9 @@ use super::TOOLS_FACET_SCHEMA;
 
 pub(super) fn map_thread_event(event: &ThreadEvent) -> AgentWrapperEvent {
     match event {
+        ThreadEvent::ModelMetadataFallback => status_event(Some(
+            ThreadEvent::MODEL_METADATA_FALLBACK_NOTICE.to_string(),
+        )),
         ThreadEvent::ThreadStarted(_) => status_event(None),
         ThreadEvent::TurnStarted(_) => status_event(None),
         ThreadEvent::TurnCompleted(_) => status_event(None),

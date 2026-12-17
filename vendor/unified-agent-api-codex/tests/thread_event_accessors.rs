@@ -15,7 +15,9 @@ fn stored_thread_id(event: &ThreadEvent) -> &String {
         ThreadEvent::ItemDelta(inner) => &inner.thread_id,
         ThreadEvent::ItemCompleted(inner) => &inner.thread_id,
         ThreadEvent::ItemFailed(inner) => &inner.thread_id,
-        ThreadEvent::Error(_) => panic!("ThreadEvent::Error has no thread id"),
+        ThreadEvent::ModelMetadataFallback | ThreadEvent::Error(_) => {
+            panic!("diagnostics have no thread id")
+        }
     }
 }
 

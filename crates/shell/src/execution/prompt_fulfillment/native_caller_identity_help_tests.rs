@@ -635,6 +635,7 @@ async fn protocol_sdk_turn(
                             codex::ThreadEvent::ItemDelta(_) => "ItemDelta",
                             codex::ThreadEvent::ItemCompleted(_) => "ItemCompleted",
                             codex::ThreadEvent::ItemFailed(_) => "ItemFailed",
+                            codex::ThreadEvent::ModelMetadataFallback => "ModelMetadataFallback",
                             codex::ThreadEvent::Error(_) => "Error",
                         };
                         let decoded_item_kind = match &event {

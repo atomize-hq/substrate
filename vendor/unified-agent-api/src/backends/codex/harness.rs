@@ -195,14 +195,7 @@ fn codex_error_kind(err: &CodexError) -> &'static str {
 
 pub(super) fn redact_exec_stream_error(err: &ExecStreamError) -> String {
     match err {
-        ExecStreamError::Parse { source, line } => format!(
-            "codex stream parse error (redacted): {source} (line_bytes={})",
-            line.len()
-        ),
-        ExecStreamError::Normalize { message, line } => format!(
-            "codex stream normalize error (redacted): {message} (line_bytes={})",
-            line.len()
-        ),
+        ExecStreamError::Parse { .. } | ExecStreamError::Normalize { .. } => err.to_string(),
         ExecStreamError::IdleTimeout { idle_for } => {
             format!("codex stream idle timeout: {idle_for:?}")
         }

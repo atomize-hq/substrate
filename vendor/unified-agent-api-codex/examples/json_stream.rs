@@ -115,6 +115,9 @@ fn summarize_event(event: &ThreadEvent) -> String {
                 item.item.item_id, item.item.error.message
             )
         }
+        ThreadEvent::ModelMetadataFallback => {
+            ThreadEvent::MODEL_METADATA_FALLBACK_NOTICE.to_string()
+        }
         ThreadEvent::Error(err) => format!("stream error: {}", err.message),
     }
 }

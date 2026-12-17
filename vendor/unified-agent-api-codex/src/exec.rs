@@ -645,13 +645,13 @@ pub struct ExecCompletion {
 pub enum ExecStreamError {
     #[error(transparent)]
     Codex(#[from] CodexError),
-    #[error("failed to parse codex JSONL event: {source}: `{line}`")]
+    #[error("codex stream parse error (redacted) (line_bytes={})", .line.len())]
     Parse {
         line: String,
         #[source]
         source: serde_json::Error,
     },
-    #[error("codex JSONL event missing required context: {message}: `{line}`")]
+    #[error("codex stream normalize error (redacted) (line_bytes={})", .line.len())]
     Normalize { line: String, message: String },
     #[error("codex JSON stream idle for {idle_for:?}")]
     IdleTimeout { idle_for: Duration },

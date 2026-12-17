@@ -166,6 +166,47 @@ Private evidence under `W/.codex/l52c/` includes `scope`, `acquire2.log`,
 holds the manifests, `worker.times`, `worker.observed`, `worker.inbox`,
 `worker.retirement`, `worker.status` and `cleanup.log`.
 
+### L5.2d startup diagnostics
+
+**Local source checks, December 16, 2026.** Based on `8e90c2a40`. The stock
+Codex 0.156.1 CLI and matching helper verified against the pinned hashes.
+In a loopback-only namespace, the CLI emitted the pre-turn metadata advisory
+for `gpt-6.1-terra` on Start and Resume with both Host and World provider
+configurations. The bundled `gpt-6-astra` control omitted it. The patched UAA
+backend also drove the real CLI through Start and Resume in both configurations.
+Each Terra invocation produced one notice, one answer and a successful exit.
+A local Responses fixture supplied the answers. No account requests were made.
+
+The [parser rule](../../../vendor/unified-agent-api-codex/JSONL_COMPAT.md#startup-metadata-notice)
+recognizes the exact advisory immediately after the thread opens. Both
+adapters emit a fixed status without raw model text. No turn ID is assigned
+to the notice. A genuine error, malformed record or missing terminal retains
+its own handling. The public Linux fixtures verified the REPL startup notice,
+a single follow-up answer, terminal cleanup and headless Host JSON Start and Resume.
+With only the thread and warning followed by exit zero, Start reported
+`owner_unreachable`. Retrying the same Start refused replay. Only one native
+invocation was recorded.
+
+The retained Worker test dispatched a fixture through the Linux World service.
+It emitted the advisory at Start and Resume in the same World cgroup with
+the same native history. The retained turn filtered the status and returned
+exactly one reply between acceptance and successful completion. The test
+also checked the durable receipt, terminal exit and idempotent Stop.
+
+Local checks passed across 42 focused shell unit tests, 23 SDK tests, 14
+vendored parser and accessor tests and six public control tests. Two older
+identity and protocol probes remained gated. Workspace formatting and strict
+shell library and test Clippy passed. Separate vendor formatting checks found
+only pre-existing differences in `mapping.rs`. The active World doctor passed.
+In the disposable prefix, shim doctor and health exited zero but reported
+incomplete passive evidence and missing managers. These checks do not
+establish installed health.
+
+Private evidence lives under `W/.codex/l52d/` in `native/result`, `bridge.log`,
+`red`, `sdk2`, `unit2`, `vendor-final`, `public7`, `world2`, `clippy3` and
+the doctor JSON reports. [L5.2c remains deferred](CODEX-UPGRADES.md). L5.3 still
+requires final installed validation and separately authorized live checks.
+
 ### Fresh Worker verification
 
 **Passed locally on December 16, 2026.** In a separate private Linux installation

@@ -33,11 +33,19 @@ pub enum ThreadEvent {
     ItemCompleted(ItemEnvelope<ItemSnapshot>),
     #[serde(rename = "item.failed")]
     ItemFailed(ItemEnvelope<ItemFailure>),
+    /// A pre-turn diagnostic recognized by the JSONL normalizer only.
+    /// A raw event cannot declare itself a trusted startup notice.
+    #[serde(rename = "model_metadata_fallback", skip_deserializing)]
+    ModelMetadataFallback,
     #[serde(rename = "error")]
     Error(EventError),
 }
 
 impl ThreadEvent {
+    /// Public notice without native JSON or a caller-controlled model name.
+    pub const MODEL_METADATA_FALLBACK_NOTICE: &'static str =
+        "Codex is using fallback model metadata. Tool behavior and performance may differ.";
+
     pub fn thread_id(&self) -> Option<&str> {
         match self {
             ThreadEvent::ThreadStarted(event) => Some(event.thread_id.as_str()),
@@ -48,7 +56,7 @@ impl ThreadEvent {
             ThreadEvent::ItemDelta(event) => Some(event.thread_id.as_str()),
             ThreadEvent::ItemCompleted(event) => Some(event.thread_id.as_str()),
             ThreadEvent::ItemFailed(event) => Some(event.thread_id.as_str()),
-            ThreadEvent::Error(_) => None,
+            ThreadEvent::ModelMetadataFallback | ThreadEvent::Error(_) => None,
         }
     }
 }

@@ -13,7 +13,7 @@
 - **L3 accepted on November 30.** All six installed-product tasks closed at `1083a998b` for the [ordinary scope](VERIFICATION-20261215.md#l3-installed-product).
 - **[L4 accepted locally on December 16](L4-CLOSEOUT.md).** The [installed subscription route](VERIFICATION-20261215.md#l4-live-account) succeeded on December 1 at `c128952e9`. The [full canonical install](VERIFICATION-20261215.md#installation-and-cleanup) at `5f353d279` ran another 40 real turns across four sessions on December 15.
 - **[L5.1 verified locally](L5-LOCAL.md#l51-ownership-handoff).** The repaired source passed focused handoff and recovery checks. [Automatic Host continuation](#automatic-host-continuation) and delivered-build revalidation remain required before sign-off. Worker-requested child creation remains unqualified. Protected E3 positives remain deferred. External publication and hosted CI remain outstanding.
-- **[L5.2c deferred](CODEX-UPGRADES.md).** Keep 0.156.1 pinned for the ordinary Linux preview. L5.2d is next, followed by L5.3. Revisit the upgrade with Unified Agent API after local qualification.
+- **[L5.2c deferred](CODEX-UPGRADES.md).** Keep 0.156.1 pinned for the ordinary Linux preview. [L5.2d passed local checks](L5-LOCAL.md#l52d-startup-diagnostics). L5.3 is next. Revisit the upgrade with Unified Agent API after local qualification.
 
 ### Earlier planning and observations
 
@@ -57,8 +57,8 @@ Build a complete clause matrix for B3.2/B4 advertised messaging/lifecycle/park/r
 
 ### L5 — preview documentation, landing and publication
 
-**HOLD.** L1–L4 stay closed at their recorded revisions. Complete L5.2d and
-L5.3 on the pinned pair. L5.2c is outside this preview’s required sequence.
+**HOLD.** L1–L4 stay closed at their recorded revisions. Complete L5.3
+on the pinned pair. L5.2c is outside this preview’s required sequence.
 External publication remains separate.
 
 | Step | Required outcome | Status |
@@ -68,8 +68,8 @@ External publication remains separate.
 | L5.2a | Discover Codex subscription and third-party offerings by exact provider and model while preserving manual selections. | [Local catalog checks](L5-LOCAL.md#l52a-provider-aware-discovery). Public catalog discovery only. |
 | L5.2b | Inspect the versioned native Codex bundle offline and distinguish public membership, missing metadata and unknown compatibility. | [Local diagnostics](L5-LOCAL.md#l52b-native-codex-catalog-inspection). Runtime upgrade qualification and startup warning handling remain separate. |
 | L5.2c | Qualify a newer Codex CLI and matching helper. | [Deferred to the UAA and Substrate follow-up](CODEX-UPGRADES.md). [0.167.1 failed before Worker dispatch](L5-LOCAL.md#l52c-codex-runtime-comparison). |
-| L5.2d | Handle startup diagnostics on 0.156.1 while preserving genuine errors and completion guarantees. | Next. Verify the pinned adapter and user-facing output. |
-| L5.3 | Revalidate changed behavior on the delivered build, reconcile documentation and obtain final review. | Pending L5.2d and the required L5.2 proof. Include installed and separately authorized real-provider checks. |
+| L5.2d | Handle startup diagnostics on 0.156.1 while preserving genuine errors and completion guarantees. | [Local pinned CLI and public output checks passed](L5-LOCAL.md#l52d-startup-diagnostics). |
+| L5.3 | Revalidate changed behavior on the delivered build, reconcile documentation and obtain final review. | Pending. Recheck the required L5.2 proof. Include installed and separately authorized real-provider checks. |
 
 #### Automatic Host continuation
 

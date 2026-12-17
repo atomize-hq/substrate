@@ -274,6 +274,14 @@ does not actively test connectivity.
 
 ### Inspect the provisioned Codex model catalog
 
+When Codex 0.156.1 reports missing metadata at startup, Substrate shows
+“Codex is using fallback model metadata. Tool behavior and performance may differ.”
+The REPL shows this status at startup. Attached follow-ups show the answer
+without repeating the status. Headless Host JSON includes a status for each
+Start or Resume that emits the advisory. Retained World turns filter these
+status messages so they do not appear as Worker replies. The notice leaves
+the selected model unchanged and says nothing about whether the request succeeded.
+
 Use `inspect` to investigate a missing model metadata warning without starting
 a session or refreshing the public cache.
 

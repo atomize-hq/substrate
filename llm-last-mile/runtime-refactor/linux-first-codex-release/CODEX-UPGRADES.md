@@ -2,7 +2,7 @@
 
 **December 16, 2026 · L5.2c deferred, still unqualified.** Keep the ordinary
 Linux preview on the provisioned Codex 0.156.1 CLI and matching helper.
-Proceed with [L5.2d and L5.3](ROADMAP.md#l5--preview-documentation-landing-and-publication).
+Proceed with [L5.3](ROADMAP.md#l5--preview-documentation-landing-and-publication).
 Revisit the upgrade immediately after local preview qualification, or sooner
 if the pinned path breaks. Reopen this work before changing the pin. Any
 defect reproduced on the supported path still counts against that preview.
@@ -61,8 +61,14 @@ names 0.156.1. Extend that process with model and protocol checks.
    event mapping, JSONL and JSON-RPC changes and tests. Two overlap its
    original 32 patched paths. Of 38 distinct source and test paths, 14 also
    changed upstream by `644ee59e`. Review those overlaps individually.
-   Recheck the inventory after L5.2d. Preserve tests for terminal custody,
-   cancellation, startup probes, event handling, fork and resume.
+   Include the [L5.2d fix](L5-LOCAL.md#l52d-startup-diagnostics) in the
+   inventory. Port the startup parser, redacted errors and status mapping
+   together. Check exhaustive matches for the new `ThreadEvent` variant and
+   preserve its output-only marker. Carry over the sanitized 0.156.1 fixture
+   and parser cases from `crates/shell/tests/sdk_codex_startup_diagnostics.rs`.
+   Keep Substrate's direct Host mapping and public no-replay tests in sync.
+   Preserve tests for terminal custody, cancellation, startup probes, event
+   handling, fork and resume.
 2. **Separate the crate migration from the runtime upgrade.** Port the
    changes to UAA's `agent_api`, `codex` and `claude_code` crates. Validate
    UAA and Substrate with 0.156.1 held fixed. After an authorized crate

@@ -1016,6 +1016,12 @@ fn codex_lifecycle_event(
 ) -> AgentWrapperEvent {
     let raw = serde_json::to_value(&event).unwrap_or(serde_json::Value::Null);
     match event {
+        codex::ThreadEvent::ModelMetadataFallback => typed_event(
+            "codex",
+            AgentWrapperEventKind::Status,
+            Some(codex::ThreadEvent::MODEL_METADATA_FALLBACK_NOTICE.to_owned()),
+            raw,
+        ),
         codex::ThreadEvent::ThreadStarted(event) => typed_event(
             "codex",
             AgentWrapperEventKind::Status,
