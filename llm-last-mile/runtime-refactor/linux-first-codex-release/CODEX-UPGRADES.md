@@ -2,7 +2,7 @@
 
 **December 16, 2026 · L5.2c deferred, still unqualified.** Keep the ordinary
 Linux preview on the provisioned Codex 0.156.1 CLI and matching helper.
-Proceed with [L5.3](ROADMAP.md#l5--preview-documentation-landing-and-publication).
+The [local qualification](L5.3-QUALIFICATION.md) covers that pin only.
 Revisit the upgrade immediately after local preview qualification, or sooner
 if the pinned path breaks. Reopen this work before changing the pin. Any
 defect reproduced on the supported path still counts against that preview.

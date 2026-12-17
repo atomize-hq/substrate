@@ -78,6 +78,7 @@ follow-ups. Keep the exact orchestration session ID and worker receipts.
 | --- | --- |
 | Start and follow up | The REPL targets the configured Host. Outside the REPL use `agent start` and `agent turn` with the exact backend and session as shown [below](#public-session-control). |
 | Inspect and deliver results | `agent status` and `agent inbox` expose session state and checked notices. Reading an inbox does not start another model turn. |
+| One-shot Task | The Host toolbox calls `run_world_task`. Check the terminal result in the inbox. A Task has no retained Worker to resume or stop. |
 | Spawn and continue | The authorized Host toolbox starts a retained World worker and addresses subsequent work by receipt. A completed turn leaves the worker available. |
 | Inspect, cancel and stop | Toolbox inspection reads a worker result. Cancel targets active work. Stop closes the worker. Host `agent stop` is a separate operation. Policy and exact identity apply to each. |
 | Resume and reattach | A prompt-bearing Host turn can resume an eligible parked session. `agent reattach` restores eligible ownership without a prompt. It cannot replace an owner still recorded as attached. |
@@ -101,7 +102,7 @@ work for manual review. Worker Stop never generates another assignment.
 authorized Host toolbox, then type `exit`. This is also the safe sequence for
 the [earlier installed build](../llm-last-mile/runtime-refactor/linux-first-codex-release/VERIFICATION-20261215.md).
 
-**To keep a worker for later** on a build with the [L5.1 repair](../llm-last-mile/runtime-refactor/linux-first-codex-release/L5-LOCAL.md#l51-ownership-handoff),
+**To keep a worker for later**,
 type `exit` and check the message. If exit is deferred, the Host stays
 connected. Let the current Host turn settle and retry. If the REPL reports
 that it preserved work, use the session ID it printed in the same workspace.
@@ -111,7 +112,10 @@ substrate agent reattach --session <id> --json
 substrate agent inbox --session <id> --json
 ```
 
-Reattachment restores control without submitting a prompt. If the reply is
+Reattachment restores control without submitting a prompt. After a policy-driven
+World replacement, it requires a settled handoff and a verified chain to the
+current World. The exception applies only to control. A new prompt or automatic
+review still requires the original placement. If the reply is
 lost, retry reattachment and check status before requesting new work. Send a
 new `agent turn` only when you intend another turn. If Host Stop reports
 `retained_workers_pending`, settle the workers first. See

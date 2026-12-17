@@ -17,11 +17,14 @@ World are separate events.
   through the authorized Host toolbox. A reply or cancellation alone leaves the
   worker registered. After settlement, normal REPL exit asks the attached owner
   to stop the Host. The four earlier live sessions followed this path.
-- **To leave work available**, the [L5.1 source repair](../llm-last-mile/runtime-refactor/linux-first-codex-release/L5-LOCAL.md#l51-ownership-handoff)
-  checks the current owner, native Host completion and original World before
-  parking the Host. If it cannot verify the handoff, interactive exit is
-  deferred. A parked session keeps the worker and receipts. Use
-  [reattach](USAGE.md#ordinary-codex-controls-on-linux) to restore one owner.
+- **To leave work available**, exit after the Host turn settles. Substrate
+  verifies the owner, completion and World before parking. A policy-driven
+  World replacement needs a committed history from the original World to the
+  current producer and matching policy. If the handoff cannot be verified,
+  interactive exit is deferred. A parked session preserves outstanding work
+  and receipts. Use [reattach](USAGE.md#ordinary-codex-controls-on-linux)
+  for control. The [qualification record](../llm-last-mile/runtime-refactor/linux-first-codex-release/L5.3-QUALIFICATION.md)
+  distinguishes simulated replacement from live Worker recovery.
 - **Automatic review is optional.** With [Host continuation](CONFIGURATION.md#automatic-host-continuation-on-linux)
   enabled, an outstanding Task can also keep its World available on exit.
   A retained Worker may remain idle after delivering a checked result.

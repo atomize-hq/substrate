@@ -33,11 +33,29 @@ followed by `substrate --shim-deploy`. Manager repair handles a different proble
 Provisioning and diagnostics left [12 empty generic cgroups](../llm-last-mile/runtime-refactor/linux-first-codex-release/VERIFICATION-20261215.md#installation-and-cleanup)
 without network namespaces. All four Host–worker Worlds retired automatically.
 
+The [L5.3 runs](../llm-last-mile/runtime-refactor/linux-first-codex-release/L5.3-QUALIFICATION.md) reproduced eight more
+empty groups across two installations and the diagnostic workspaces.
+Both live orchestration Worlds retired automatically. Only the eight new
+generic groups were removed manually, after checking registry identity,
+scope, creation time, process counts and absence of child groups.
+
 - Reproduce with repeated install and diagnostic commands. Track registry
   ownership, reuse and expiry through a cleanup cycle, including groups whose
   namespace is already gone. Determine whether eligible groups accumulate.
 - If they do, reclaim only expired, owned, empty groups. Verify repeated cleanup
   is safe and active, reusable, shared and unrelated Worlds survive.
+
+## Linux retained Worker — update the isolated release test
+
+The [L5.3 supplemental check](../llm-last-mile/runtime-refactor/linux-first-codex-release/L5.3-QUALIFICATION.md) found
+that `test_ordinary_parked_exact_retry_waits_for_actual_native_slot_release`
+still wires a private boolean probe. The client now requires an authenticated
+release witness on the installed socket. Rebuild the fixture around the
+current service in a private mount and network namespace. Keep alternate
+socket refusal intact. Make the [passing installed-binary retry check](../llm-last-mile/runtime-refactor/linux-first-codex-release/L5.3-QUALIFICATION.md#retained-worker-exact-retry)
+repeatable in the suite. Cover refusal while busy, identical parked receipts
+after release and no additional submission. Document the test stack and
+exact service and helper binaries.
 
 ## Deferred — profile longer Host and worker sessions
 

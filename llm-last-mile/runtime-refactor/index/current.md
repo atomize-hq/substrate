@@ -7,9 +7,9 @@
 <!-- linux-preview-overlay:A16:start -->
 ## Linux preview applicability (2026-11-05)
 
-[L5.2 local progress](../linux-first-codex-release/L5-LOCAL.md#l52-automatic-host-continuation)
-records successful fresh Worker settlement and cleanup. The earlier uncertain
-session remains preserved. L5.3 has not started.
+[L5.3 local qualification](../linux-first-codex-release/L5.3-QUALIFICATION.md)
+passed on `c43c94bde` for ordinary Linux with Codex 0.156.1. The
+earlier uncertain session remains preserved. Publication, protected execution and the Codex upgrade remain separate.
 
 **Refresh 2026-12-16.** Use the [canonical checkout](../host-world-orchestration/README.md#locations) and [ordinary Linux roadmap](../linux-first-codex-release/ROADMAP.md#current-status-and-sequence). Older refreshes below retain their historical scope.
 
@@ -20,7 +20,7 @@ session remains preserved. L5.3 has not started.
 | Ordinary Linux developer gate | PASS at `540938d9f` on 2026-11-27. The [L1 closeout evidence](../evidence/l1-540938d9f/README.md) records the complete verified run and the earlier unseparated failure. |
 | Source installer and installed product | [L2 passed](../evidence/l2-67fb4b351/README.md) at `67fb4b351`. [L3 accepted](../linux-first-codex-release/VERIFICATION-20261215.md#l3-installed-product) at `1083a998b`. |
 | Live provider/model | [L4 accepted locally](../linux-first-codex-release/L4-CLOSEOUT.md) using the December 1 and 15 evidence. The [canonical install](../linux-first-codex-release/VERIFICATION-20261215.md#installation-and-cleanup) at `5f353d279` completed four live sessions. |
-| Local preview | [L5.1 passed local review](../linux-first-codex-release/L5-LOCAL.md#l51-ownership-handoff). [Automatic continuation and batching](../linux-first-codex-release/ROADMAP.md#automatic-host-continuation) and final installed checks remain open. Worker-requested child creation remains unqualified. No external publication. |
+| Local preview | [L5.3 passed locally](../linux-first-codex-release/L5.3-QUALIFICATION.md) at `c43c94bde`, including automatic continuation and the fresh default installation. Worker-requested child creation remains unqualified. No external publication. |
 | Protected E3 | A–E preserved; E3-F/R11–R13/R18/F1–F14 DEFERRED, unaccepted/unclosed; [E3 owner](../slices/e3-agent-config-projection-and-gateway-adoption.md) |
 | B-track / larger goal | [B2.2 present historical acceptance](../slices/b2-2-foreground-receipt-return.md#terminal-closure--2026-10-27) and completed E2-RM work reused; [B3.2 shipping qualification](../slices/b3-2-retained-receipt-messaging-and-lifecycle.md#linux-preview-applicability-2026-11-05)/[B4 shipping qualification](../slices/b4-receipt-targeted-cancel-inspect-stop.md#linux-preview-applicability-2026-11-05) covered within L3 limits, with later changes subject to L5 review. Historical terminal gaps remain distinct; original nine-obligation checkpoint incomplete |
 

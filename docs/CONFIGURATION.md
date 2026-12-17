@@ -7,7 +7,10 @@ Environment variables and advanced configuration options for Substrate.
 Ordinary Codex sessions default to `inbox_only`. To let the Host request
 automatic review for specific assignments, create
 `$SUBSTRATE_HOME/host-continuation.yaml` (normally under `~/.substrate`).
-This example permits certain dispatches to start additional model turns.
+The [installed Linux checks](../llm-last-mile/runtime-refactor/linux-first-codex-release/L5.3-QUALIFICATION.md) used
+`host_directed`, `allowed: [on_completion]`, `batch_ms: 350` and `max_turns: 1`.
+The following example also permits attention and failure triggers and raises
+the limit to three automatic turns.
 
 ```yaml
 mode: host_directed

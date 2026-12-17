@@ -355,7 +355,9 @@ tooling.
 
 ### Ordinary Codex preview on Linux
 
-The verified source revision is `5f353d279c3a335a8da9857aacf346dfbfe5972b`.
+The [locally qualified source revision](../llm-last-mile/runtime-refactor/linux-first-codex-release/L5.3-QUALIFICATION.md)
+is `c43c94bdec3811ee6c211f1a70bb92ab9019ef71`. This is a local branch commit.
+Use a checkout containing that revision. Published installers can differ.
 Use a clean checkout and a fresh Substrate home. Preserve any older experimental
 state separately. The preview has no migration procedure for that state.
 The installer builds from the checkout, updates system services with sudo and
@@ -363,7 +365,7 @@ links the user commands back to that checkout. Keep its release artifacts availa
 
 For the validated x86-64 Manjaro/systemd source install, use a clean Git checkout
 with the repository's Rust 1.89.0 toolchain and its `x86_64-unknown-linux-musl`
-target. The host uses a native C toolchain with OpenSSL development headers
+target. The host uses a native C toolchain with OpenSSL and libseccomp development headers
 and pkg-config, Bash, Python 3, Git, curl, tar, sudo, the systemd tools and
 `getfacl`/`setfacl`. Codex provisioning uses HTTPS to fetch the pinned archives.
 Run the release profile with World enabled:

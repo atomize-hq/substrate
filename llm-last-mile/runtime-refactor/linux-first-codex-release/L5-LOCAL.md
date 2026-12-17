@@ -1,13 +1,12 @@
 # Ordinary Codex on Linux · local preview review
 
-**L5.1 passed local source review on December 16, 2026.**
-The [ownership repair](#l51-ownership-handoff) addresses L5-R1 for graceful exit.
-The [ordinary Linux preview](ROADMAP.md#l5--preview-documentation-landing-and-publication)
-remains on hold for automatic Host continuation and final qualification.
+**[L5.3 passed locally](L5.3-QUALIFICATION.md)** on `c43c94bde`.
+The earlier checks below describe their original builds, budgets and limits.
+The earlier uncertain session remains preserved.
 
 ## L5.2 automatic Host continuation
 
-**Local candidate `30ecdcabf`, December 16, 2026. Qualification open.** [Operator settings](../../../docs/CONFIGURATION.md#automatic-host-continuation-on-linux)
+**Local candidate `30ecdcabf`, December 16, 2026. Qualification was open at this point.** [Operator settings](../../../docs/CONFIGURATION.md#automatic-host-continuation-on-linux)
 default to passive delivery. Only checked assignments can trigger a turn.
 A separate scheduler uses the authenticated result and current permissions.
 An inbox read or a control-only reattach cannot trigger a prompt.
@@ -204,8 +203,7 @@ establish installed health.
 
 Private evidence lives under `W/.codex/l52d/` in `native/result`, `bridge.log`,
 `red`, `sdk2`, `unit2`, `vendor-final`, `public7`, `world2`, `clippy3` and
-the doctor JSON reports. [L5.2c remains deferred](CODEX-UPGRADES.md). L5.3 still
-requires final installed validation and separately authorized live checks.
+the doctor JSON reports. [L5.2c remains deferred](CODEX-UPGRADES.md). [L5.3](L5.3-QUALIFICATION.md) records final installed validation and separately authorized live checks.
 
 ### Fresh Worker verification
 
@@ -331,7 +329,7 @@ The original account checks used ten confirmed model turns and reserved
 one failed launch. The [fresh Worker check](#fresh-worker-verification) used
 a separate authorization. The [L5.2 acceptance criteria](ROADMAP.md#automatic-host-continuation)
 distinguish the remaining coverage limits above from this live result.
-L5.3 has not started.
+[L5.3](L5.3-QUALIFICATION.md) used a separate eight-turn authorization.
 
 ## L5.1 ownership handoff
 
@@ -385,9 +383,7 @@ integration tests did not check a second live World during retirement.
 The private runners `gates`, `check` and `unit` record the commands, selected
 cases and isolation settings. Use a new log suffix for reruns to preserve
 the evidence above. This is focused source verification. The original installed and account
-results below remain tied to their earlier product. L5.3 must recheck the
-delivered build, including the developer suite, real provider, diagnostics
-and cleanup. Historical stranded sessions remain untouched.
+results below remain tied to their earlier product. [L5.3](L5.3-QUALIFICATION.md) rechecked the delivered build, developer suite, real provider, diagnostics and cleanup. Historical stranded sessions remain untouched.
 
 ## Original candidate and findings
 

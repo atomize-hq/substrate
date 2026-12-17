@@ -28,16 +28,15 @@ Today, Substrate delivers a cross-platform **command tracing stack**:
 
 ## Ordinary Codex preview on Linux
 
-**Release qualification is on hold.** The [L5.1 source change](llm-last-mile/runtime-refactor/linux-first-codex-release/L5-LOCAL.md#l51-ownership-handoff)
-lets an eligible Host park with outstanding work. The local
-[automatic review option](docs/CONFIGURATION.md#automatic-host-continuation-on-linux)
-defaults to inbox-only delivery. Installed qualification remains open. On the earlier build below, confirm
-worker Stop before exiting to avoid losing the control connection.
+The [locally qualified source preview](llm-last-mile/runtime-refactor/linux-first-codex-release/L5.3-QUALIFICATION.md)
+at `c43c94bde` runs on x86-64 Manjaro with systemd, Rust 1.89.0
+and Codex CLI 0.156.1. The installed REPL used a configured Codex subscription
+through Substrate Gateway for Host follow-ups, a one-shot World Task and a
+retained Worker that recalled an earlier turn. Results go to the inbox by
+default. [Automatic Host review](docs/CONFIGURATION.md#automatic-host-continuation-on-linux)
+is opt-in and can spend additional model turns.
 
-The local source build at `5f353d279` was tested on x86-64 Manjaro with systemd,
-Rust 1.89.0 and Codex CLI 0.156.1. It ran a Host and a retained World worker
-through the Substrate Gateway with a configured Codex subscription. Start with
-the [source installer](docs/INSTALLATION.md#ordinary-codex-preview-on-linux),
+Start with the [source installer](docs/INSTALLATION.md#ordinary-codex-preview-on-linux),
 then [configure the workspace](docs/CONFIGURATION.md#ordinary-codex-workspace)
 and check the [supported controls](docs/USAGE.md#ordinary-codex-controls-on-linux).
 
