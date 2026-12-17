@@ -72,11 +72,13 @@ below tests the candidate separately.
 
 ### L5.2c Codex runtime comparison
 
-**Blocked on December 16, 2026. Keep the 0.156.1 pin.** On Substrate
+**Upgrade deferred on December 16, 2026.** The [UAA and Substrate follow-up](CODEX-UPGRADES.md)
+retains this failed qualification. L5.2d and L5.3 proceed on 0.156.1.
+
+**Original comparison.** On Substrate
 `0731c8e98`, the installed 0.156.1 workload completed. The 0.167.1 Host
 turn was interrupted after repeated transport failures before Worker dispatch.
-There is no candidate end-to-end latency or speedup estimate. L5.2d and L5.3
-have not started.
+There is no candidate end-to-end latency or speedup estimate.
 
 #### Live comparison
 
@@ -153,7 +155,7 @@ its original hashes and four earlier continuation journals were unchanged.
 
 The Gateway's `TransportDrift` category covers multiple provider and protocol
 failures. The live evidence cannot distinguish an upstream rejection from a
-transport or translation failure. Next, capture a bounded failure stage and
+transport or translation failure. When reopening L5.2c, capture a bounded failure stage and
 safe status or event category without bodies, credentials or prompts. Reproduce
 the failing case offline before changing transport behavior. A fresh live
 comparison needs separate authorization. Keep startup warning handling separate.

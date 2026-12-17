@@ -3,6 +3,18 @@
 Status: living document capturing near-term and upcoming work.
 Keep concise, actionable, and security-focused.
 
+## Codex upgrades and Unified Agent API
+
+Revisit [L5.2c](../llm-last-mile/runtime-refactor/linux-first-codex-release/CODEX-UPGRADES.md)
+after local ordinary Linux qualification and before changing the 0.156.1 pin.
+
+- Reconcile the full vendored delta with UAA staging, including changes after
+  the saved patch. Validate the published crate transition on the same CLI.
+- Extend UAA's release checks to model metadata, tool formats and event handling.
+  Keep Gateway diagnostics and installed qualification in Substrate.
+- Isolate the 0.167.1 live transport failure. Require a separately authorized
+  comparison with verified settlement and cleanup before promoting a candidate.
+
 ## Linux developer installs — validate shim targets across checkouts
 
 On an in-place install from another checkout at the same version, all 25 shims

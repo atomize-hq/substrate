@@ -13,7 +13,7 @@
 - **L3 accepted on November 30.** All six installed-product tasks closed at `1083a998b` for the [ordinary scope](VERIFICATION-20261215.md#l3-installed-product).
 - **[L4 accepted locally on December 16](L4-CLOSEOUT.md).** The [installed subscription route](VERIFICATION-20261215.md#l4-live-account) succeeded on December 1 at `c128952e9`. The [full canonical install](VERIFICATION-20261215.md#installation-and-cleanup) at `5f353d279` ran another 40 real turns across four sessions on December 15.
 - **[L5.1 verified locally](L5-LOCAL.md#l51-ownership-handoff).** The repaired source passed focused handoff and recovery checks. [Automatic Host continuation](#automatic-host-continuation) and delivered-build revalidation remain required before sign-off. Worker-requested child creation remains unqualified. Protected E3 positives remain deferred. External publication and hosted CI remain outstanding.
-- **[L5.2c runtime comparison blocked](L5-LOCAL.md#l52c-codex-runtime-comparison).** Keep 0.156.1 pinned. Investigate the 0.167.1 live transport failure before changing the runtime.
+- **[L5.2c deferred](CODEX-UPGRADES.md).** Keep 0.156.1 pinned for the ordinary Linux preview. L5.2d is next, followed by L5.3. Revisit the upgrade with Unified Agent API after local qualification.
 
 ### Earlier planning and observations
 
@@ -57,8 +57,9 @@ Build a complete clause matrix for B3.2/B4 advertised messaging/lifecycle/park/r
 
 ### L5 — preview documentation, landing and publication
 
-**HOLD.** L1–L4 stay closed at their recorded revisions. Complete these steps
-in order for ordinary Linux. External publication remains separate.
+**HOLD.** L1–L4 stay closed at their recorded revisions. Complete L5.2d and
+L5.3 on the pinned pair. L5.2c is outside this preview’s required sequence.
+External publication remains separate.
 
 | Step | Required outcome | Status |
 | --- | --- | --- |
@@ -66,9 +67,9 @@ in order for ordinary Linux. External publication remains separate.
 | L5.2 | Implement [automatic Host continuation](#automatic-host-continuation) and verify the policy, safeguards and batching on the installed path. | [Fresh live Worker settlement and cleanup passed](L5-LOCAL.md#fresh-worker-verification). Local qualification remains open. |
 | L5.2a | Discover Codex subscription and third-party offerings by exact provider and model while preserving manual selections. | [Local catalog checks](L5-LOCAL.md#l52a-provider-aware-discovery). Public catalog discovery only. |
 | L5.2b | Inspect the versioned native Codex bundle offline and distinguish public membership, missing metadata and unknown compatibility. | [Local diagnostics](L5-LOCAL.md#l52b-native-codex-catalog-inspection). Runtime upgrade qualification and startup warning handling remain separate. |
-| L5.2c | Qualify Codex 0.167.1 with its matching helper, retained Worker and automatic Host follow-up. | [Blocked before live Worker dispatch](L5-LOCAL.md#l52c-codex-runtime-comparison). The 0.156.1 baseline completed. |
-| L5.2d | Handle startup diagnostics separately while preserving real inference failures. | Pending L5.2c. |
-| L5.3 | Revalidate changed behavior on the delivered build, reconcile documentation and obtain final review. | Pending L5.2. Include installed and real-provider rechecks of L5.1 |
+| L5.2c | Qualify a newer Codex CLI and matching helper. | [Deferred to the UAA and Substrate follow-up](CODEX-UPGRADES.md). [0.167.1 failed before Worker dispatch](L5-LOCAL.md#l52c-codex-runtime-comparison). |
+| L5.2d | Handle startup diagnostics on 0.156.1 while preserving genuine errors and completion guarantees. | Next. Verify the pinned adapter and user-facing output. |
+| L5.3 | Revalidate changed behavior on the delivered build, reconcile documentation and obtain final review. | Pending L5.2d and the required L5.2 proof. Include installed and separately authorized real-provider checks. |
 
 #### Automatic Host continuation
 
@@ -99,10 +100,22 @@ generate a second completion.
   submission outcomes. Check for no duplicate submissions, concurrent Host
   turns, unauthorized actions or unbounded chains. Preserve unresolved work.
 
+#### L5.2d startup diagnostics
+
+Handle the known pre-turn metadata warning without inventing a turn ID or
+marking a turn failed or complete. Keep a useful fallback notice. Preserve
+real errors, malformed events and ambiguous completion as distinct outcomes.
+Check Host and World Start and Resume, REPL and headless output, redaction
+and terminal settlement. Include adapter changes and regression tests in
+the [UAA handoff](CODEX-UPGRADES.md#upstream-handoff).
+
 #### Final qualification
 
-Recheck affected developer, install, control and provider evidence against the
-final revision. Keep L5 open if either required step lacks proof.
+For L5.3, recheck affected developer, install, control and provider evidence
+against the final revision with the pinned 0.156.1 pair. Verify the actual
+vendored sources used by that build. Keep L5 open until ownership, automatic
+continuation and startup diagnostics have the required proof. An issue
+affecting the pinned path stays in scope even if discovered during L5.2c.
 
 `LF-L5` joins applicable reviewed→committed→installed→provider axes once. After exact proof exists, update conditional public README/INSTALLATION/CONFIGURATION/USAGE/WORLD claims: exact source revision/dev-installer command, Rust/system prerequisites, one qualified target, supported ordinary command/control matrix and protected-E3 unsupported/deferred limits. Exit: required gates apply to delivered bytes, no unresolved applicable P1/P2, scoped Git/install/provider manifests and actual branch/push/merge/release state; external release/main merge only within later actual authority. Report the selected preview and STOP. Original nine-obligation/full-refactor completion remains incomplete.
 
