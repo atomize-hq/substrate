@@ -9212,6 +9212,55 @@ fn lifecycle_status_transient_failure(
     ))
 }
 
+#[cfg(test)]
+fn run_test_child(mut command: Command) -> std::process::Output {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            return child.wait_with_output().unwrap();
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            let _ = child.wait();
+            panic!("test child did not exit before timeout");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+// A concurrent fork can retain a pipe or socket until exec, even with CLOEXEC.
+// Create the descriptors only after re-exec, with no other tests in the child.
+#[cfg(test)]
+fn run_descriptor_test_in_child() -> bool {
+    const CHILD: &str = "SUBSTRATE_WORLD_SERVICE_DESCRIPTOR_TEST";
+    let thread = std::thread::current();
+    let name = thread.name().expect("libtest names the test thread");
+    if let Some(requested) = std::env::var_os(CHILD) {
+        assert_eq!(requested, name);
+        return false;
+    }
+
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", name, "--test-threads=1"])
+        .env(CHILD, name);
+    let output = run_test_child(command);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // libtest also exits successfully when a filter selects zero tests.
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+        "isolated {name} exited with {}\n{stdout}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    true
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
@@ -9257,26 +9306,6 @@ mod tests {
         }
     }
 
-    fn fc01_run_child(mut command: Command) -> std::process::Output {
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = command.spawn().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            if child.try_wait().unwrap().is_some() {
-                return child.wait_with_output().unwrap();
-            }
-            if Instant::now() >= deadline {
-                child.kill().unwrap();
-                let _ = child.wait();
-                panic!("FC01 child did not exit before timeout");
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
     #[test]
     fn fc01_gateway_auth_reader_is_receiver_scoped() {
         use std::os::unix::fs::MetadataExt;
@@ -9306,13 +9335,13 @@ mod tests {
         unrelated_command
             .env("FC01_DEV", metadata.dev().to_string())
             .env("FC01_INO", metadata.ino().to_string());
-        let unrelated = fc01_run_child(unrelated_command);
+        let unrelated = run_test_child(unrelated_command);
         let mut receiver = child("receiver");
         receiver
             .env("FC01_FD", fd.to_string())
             .env("FC01_EXPECTED", expected);
         configure_gateway_auth_bundle_inheritance(&mut receiver, fd);
-        let received = fc01_run_child(receiver);
+        let received = run_test_child(receiver);
         let parent_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
         assert!(parent_flags >= 0 && parent_flags & libc::FD_CLOEXEC != 0);
         drop(handoff);
@@ -11327,6 +11356,9 @@ mod tests {
 
     #[test]
     fn e3_e_listener_reservation_cannot_accept_and_holds_exclusion_until_close() {
+        if run_descriptor_test_in_child() {
+            return;
+        }
         let exclusion = finished_child_exclusion();
         let lease = exclusion.acquire_e3_exclusive("e3-bind-test", 1).unwrap();
         let mut gateway = E3GatewayRuntimeAuthorityV1::new(lease);
@@ -11353,6 +11385,9 @@ mod tests {
 
     #[test]
     fn e3_e_listener_owner_loss_with_unresolved_intent_keeps_admission_closed() {
+        if run_descriptor_test_in_child() {
+            return;
+        }
         let exclusion = finished_child_exclusion();
         let mut gateway = E3GatewayRuntimeAuthorityV1::new(
             exclusion.acquire_e3_exclusive("e3-owner-loss", 1).unwrap(),
@@ -12783,6 +12818,9 @@ mod e3_e_secret_ready_pipe_tests {
 
     #[test]
     fn e3_e_namespace_parent_closes_after_setup_ready_or_failure() {
+        if run_descriptor_test_in_child() {
+            return;
+        }
         use config_projection::ConfigProjectionCodecV1;
         use std::io::Write;
         type Launch = ManagedGatewayLaunchCapabilityV1;
@@ -12845,6 +12883,9 @@ mod e3_e_secret_ready_pipe_tests {
 
     #[test]
     fn e3_e_deadline_pipe_protocol() {
+        if run_descriptor_test_in_child() {
+            return;
+        }
         type Launch = ManagedGatewayLaunchCapabilityV1;
         let mut deadline = libc::timespec {
             tv_sec: 0,
