@@ -3,7 +3,9 @@ use std::{path::PathBuf, sync::Arc};
 use agent_api::{
     backends::{
         claude_code::{ClaudeCodeBackend, ClaudeCodeBackendConfig},
-        codex::{CodexBackend, CodexBackendConfig},
+        codex::{
+            run_control_with_mcp_observations, CodexBackend, CodexBackendConfig, CodexObservedEvent,
+        },
     },
     AgentWrapperError, AgentWrapperGateway, AgentWrapperKind, AgentWrapperRunControl,
     AgentWrapperRunRequest,
@@ -31,6 +33,7 @@ impl GatewayAdapterBackendKind {
 
 pub struct GatewayAdapterRuntime {
     gateway: AgentWrapperGateway,
+    codex: Option<Arc<CodexBackend>>,
     agent_kind: AgentWrapperKind,
 }
 
@@ -41,16 +44,19 @@ impl GatewayAdapterRuntime {
     ) -> Result<Self> {
         let mut gateway = AgentWrapperGateway::new();
         let binary = Some(binary_path);
+        let mut codex = None;
 
         let agent_kind = match backend_kind {
             GatewayAdapterBackendKind::Codex => {
+                let backend = Arc::new(CodexBackend::new(CodexBackendConfig {
+                    allow_external_sandbox_exec: true,
+                    binary,
+                    ..Default::default()
+                }));
                 gateway
-                    .register(Arc::new(CodexBackend::new(CodexBackendConfig {
-                        allow_external_sandbox_exec: true,
-                        binary,
-                        ..Default::default()
-                    })))
+                    .register(backend.clone())
                     .map_err(map_wrapper_error)?;
+                codex = Some(backend);
                 backend_kind.agent_kind().map_err(map_wrapper_error)?
             }
             GatewayAdapterBackendKind::ClaudeCode => {
@@ -65,9 +71,27 @@ impl GatewayAdapterRuntime {
         };
 
         Ok(Self {
+            codex,
             gateway,
             agent_kind,
         })
+    }
+
+    /// Observe native MCP results only for an admitted Codex member turn.
+    /// Uses the same registered backend and execution policy as ordinary control.
+    /// Never forward private observations into shared event data or diagnostics.
+    pub async fn run_codex_member_control(
+        &self,
+        mut request: AgentWrapperRunRequest,
+    ) -> Result<AgentWrapperRunControl<CodexObservedEvent>, AgentWrapperError> {
+        let backend = self
+            .codex
+            .as_ref()
+            .ok_or_else(|| AgentWrapperError::Backend {
+                message: "native MCP observation requires Codex".into(),
+            })?;
+        maybe_enable_codex_external_sandbox(&self.agent_kind, &mut request);
+        run_control_with_mcp_observations(backend, "substrate_worker", request).await
     }
 
     pub async fn run_control(

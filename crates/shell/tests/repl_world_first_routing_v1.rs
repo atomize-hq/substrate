@@ -3670,7 +3670,7 @@ import sys
 
 args = sys.argv[1:]
 if args and args[0] in ("--version", "--help", "features"):
-    print({"--version": "codex-cli 0.88.0",
+    print({"--version": "codex-cli 0.156.1",
            "--help": "Usage: --add-dir --allow-dangerously-skip-permissions",
            "features": '{"features":["add_dir"]}'}[args[0]])
     raise SystemExit(0)
@@ -3709,6 +3709,7 @@ def fork_server():
         if method == "initialize":
             result = {"ready": True}
         elif method == "thread/fork":
+            assert params["sandbox"] == "danger-full-access"
             assert not claimed and params["threadId"] == source_id
             assert params["persistExtendedHistory"] is True
             assert params["cwd"] == os.getcwd()
@@ -3724,14 +3725,14 @@ def fork_server():
             state = json.loads(child_history.read_text())
             assert state["turns"] == 0
             emit(dict(jsonrpc="2.0", method="turn/started",
-                      params=dict(threadId=child_id, turn=dict(id="c3-child-turn-1"))))
+                      params=dict(threadId=child_id, turn=dict(id="c3-child-turn-1", items=[], status="inProgress"))))
             state["turns"] = 1
             child_history.write_text(json.dumps(state))
             record("fork", child_id, fork_prompt, child_history, source_thread=source_id)
             assert source_history.read_bytes() == source_bytes
             emit(dict(jsonrpc="2.0", method="turn/completed",
-                      params=dict(threadId=child_id, turn=dict(id="c3-child-turn-1", status="completed"))))
-            result = {"turn": {"id": "c3-child-turn-1", "status": "completed"}}
+                      params=dict(threadId=child_id, turn=dict(id="c3-child-turn-1", items=[], status="completed"))))
+            result = {"turn": {"id": "c3-child-turn-1", "status": "completed", "items": []}}
         elif method == "shutdown":
             result = {}
         elif method == "exit":
@@ -3740,7 +3741,7 @@ def fork_server():
             continue
         emit(dict(jsonrpc="2.0", id=request["id"], result=result))
 
-if args == ["app-server"]:
+if args == ["--config", 'sandbox_mode="danger-full-access"', "app-server"]:
     fork_server()
     raise SystemExit(0)
 
@@ -4197,6 +4198,91 @@ fn test_repl_continuation_worker() {
 #[cfg(target_os = "linux")]
 #[test]
 #[serial]
+#[ignore = "requires private installed identity, socket-activated World and Gateway"]
+fn test_repl_worker_fork_inbox_and_exact_retry() {
+    exercise_automatic_host(false, false, Case::WorkerForkRetry);
+}
+
+// The scripted native provider exercises the managed MCP endpoint. Only the
+// model and provider JSONL encoding are simulated. Host, World and UAA run
+// unmodified, including the installed socket's peer and release checks.
+#[cfg(target_os = "linux")]
+fn install_worker_fork_probe(member: &Path, release: &Path) {
+    let body = fs::read_to_string(member).unwrap();
+    let marker = "if [ \"$mode\" = resume ]; then";
+    assert_eq!(body.matches(marker).count(), 1);
+    let probe = r#"if [ "$mode" = resume ]; then
+/usr/bin/python3 - "$CODEX_HOME/config.toml" '__RELEASE__' <<'PROBE'
+import json, pathlib, sys, time, tomllib, urllib.parse, urllib.request
+config = tomllib.loads(pathlib.Path(sys.argv[1]).read_text())
+url = config["mcp_servers"]["substrate_worker"]["url"]
+target = urllib.parse.urlsplit(url)
+assert target.scheme == "http" and target.hostname == "127.0.0.1"
+assert target.path == "/v1/worker-fork-intents"
+release = pathlib.Path(sys.argv[2])
+deadline = time.monotonic() + 45
+while not release.exists():
+    assert time.monotonic() < deadline
+    time.sleep(0.05)
+for index, name in enumerate(["request_self_fork", "recommend_self_fork"], 1):
+    args = {"reason":"parallel review","goal":name,"context_handoff_summary":"check fixtures"}
+    body = {"jsonrpc":"2.0", "id":index, "method":"tools/call",
+            "params":{"name":name, "arguments":args}}
+    req = urllib.request.Request(url, json.dumps(body).encode(), {"Content-Type":"application/json"})
+    with urllib.request.urlopen(req, timeout=5) as response:
+        result = json.load(response)["result"]
+    assert result["isError"] is False
+    result["structured_content"] = result.pop("structuredContent")
+    item = {"id":"fork_" + str(index), "type":"mcp_tool_call", "server":"substrate_worker",
+            "tool":name,"arguments":args,"status":"completed","result":result,"error":None}
+    print(json.dumps({"type":"item.completed","item":item}), flush=True)
+PROBE"#;
+    fs::write(
+        member,
+        body.replace(
+            marker,
+            &probe.replace("__RELEASE__", release.to_str().unwrap()),
+        ),
+    )
+    .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+fn check_worker_fork_notices(inbox: &Value, receipt: &Value) {
+    let notices = inbox["notices"].as_array().unwrap();
+    assert_eq!(notices.len(), 3, "two proposals and one completion");
+    let completion = notices
+        .iter()
+        .find(|notice| notice["terminal_event"].is_object())
+        .expect("Worker completion");
+    assert_eq!(completion["exit_code"], 0);
+    assert!(completion.get("fork_intent").is_none());
+    let mut ids = std::collections::BTreeSet::new();
+    for notice in notices {
+        assert_eq!(
+            notice["acceptance_record_id"],
+            receipt["acceptance_record_id"]
+        );
+        assert!(ids.insert(notice["obligation_id"].as_str().unwrap()));
+    }
+    for (class, tool) in [
+        ("fork_request", "request_self_fork"),
+        ("fork_recommendation", "recommend_self_fork"),
+    ] {
+        let matching: Vec<_> = notices.iter().filter(|n| n["kind"] == class).collect();
+        assert_eq!(matching.len(), 1, "{class}");
+        assert_eq!(
+            matching[0]["fork_intent"],
+            serde_json::json!({
+                "reason":"parallel review","goal":tool,"context_handoff_summary":"check fixtures"
+            })
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
 fn test_repl_continuation_task() {
     exercise_automatic_host(true, false, Case::Single);
 }
@@ -4261,6 +4347,7 @@ fn test_repl_continuation_inbox_only() {
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum Case {
     Single,
+    WorkerForkRetry,
     Failure,
     Burst,
     Unbatched,
@@ -4318,6 +4405,10 @@ printf '{"type":"turn.completed""#);
             "RECEIPT_WORKER_522",
         )
     };
+    let release = attempts.with_extension("release");
+    if case == Case::WorkerForkRetry {
+        install_worker_fork_probe(&member, &release);
+    }
     if park {
         let script = fs::read_to_string(&member).unwrap().replace(
             "prompt=$(cat)",
@@ -4402,6 +4493,11 @@ printf '%s\n' "$SUBSTRATE_AGENT_TOOLBOX_ENDPOINT" > "${0%/*}/fake-claude-toolbox
             .unwrap();
         actions.push("inspect_world_worker".into());
         actions.push("stop_world_worker".into());
+        if case == Case::WorkerForkRetry {
+            let fork = &mut p["agents"]["world_dispatch"]["fork"];
+            fork["requests_allowed"] = true.into();
+            fork["recommendations_allowed"] = true.into();
+        }
     });
     fs::write(
         prefix.join("host-continuation.yaml"),
@@ -4502,6 +4598,38 @@ printf '%s\n' "$SUBSTRATE_AGENT_TOOLBOX_ENDPOINT" > "${0%/*}/fake-claude-toolbox
         },
     );
     assert_eq!(result["ok"], true, "{result:?} {}", repl.output_string());
+    let mut native_calls = None;
+    if case == Case::WorkerForkRetry {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let calls = loop {
+            let calls = fs::read_to_string(&attempts).unwrap();
+            if calls.lines().count() >= 2 {
+                break calls;
+            }
+            assert!(Instant::now() < deadline, "Worker never resumed");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let rows: Vec<_> = calls
+            .lines()
+            .map(|row| row.split('\t').collect::<Vec<_>>())
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(&rows[0][..2], &["start", "first"]);
+        assert_eq!(&rows[1][..2], &["resume", "second"]);
+        assert_eq!(&rows[0][2..], &rows[1][2..]);
+        assert_eq!(rows[0][2], format!("0::/substrate/{world}"));
+        assert_eq!(result["outcome"]["state"], "accepted");
+        assert_eq!(result["outcome"]["state_revision"], 1);
+        assert_eq!(result["outcome"]["cancel_supported"], true);
+        let pending = invoke(&request, "on_completion");
+        assert_eq!(pending["ok"], false);
+        assert_eq!(
+            pending["error"],
+            "ordinary historical release witness unavailable"
+        );
+        native_calls = Some(calls);
+        fs::write(&release, b"release").unwrap();
+    }
     if pair || slow {
         // Hold the same lease as a busy manual Host. Both receipts must
         // remain eligible while inference is unavailable.
@@ -4810,6 +4938,25 @@ printf '%s\n' "$SUBSTRATE_AGENT_TOOLBOX_ENDPOINT" > "${0%/*}/fake-claude-toolbox
     }
     assert_eq!(read_invocation_count(&count), expected + 1);
     let command = || repl_agent_command(&project, &home, &prefix);
+    if case == Case::WorkerForkRetry {
+        let mut parked = result.clone();
+        parked["outcome"]["state"] = "parked".into();
+        parked["outcome"]["state_revision"] = 3.into();
+        parked["outcome"]["cancel_supported"] = false.into();
+        for _ in 0..2 {
+            assert_eq!(invoke(&request, "on_completion"), parked);
+            let inbox = command()
+                .args(["inbox", "--session", &session, "--json"])
+                .output()
+                .unwrap();
+            assert!(inbox.status.success(), "{inbox:?}");
+            check_worker_fork_notices(
+                &serde_json::from_slice(&inbox.stdout).unwrap(),
+                &parked["outcome"],
+            );
+        }
+        assert_eq!(journal()[0]["turns"].as_array().unwrap().len(), 1);
+    }
     if park && !task {
         let attach = command()
             .args(["reattach", "--session", &session, "--json"])
@@ -4845,6 +4992,9 @@ printf '%s\n' "$SUBSTRATE_AGENT_TOOLBOX_ENDPOINT" > "${0%/*}/fake-claude-toolbox
         assert!(stop.status.success(), "{stop:?}");
     }
     assert_eq!(read_invocation_count(&count), expected + 1);
+    if let Some(calls) = native_calls {
+        assert_eq!(fs::read_to_string(&attempts).unwrap(), calls);
+    }
     assert!(!Path::new("/sys/fs/cgroup/substrate").join(&world).exists());
 }
 

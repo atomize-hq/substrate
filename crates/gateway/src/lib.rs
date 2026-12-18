@@ -10,6 +10,9 @@ pub mod providers;
 pub mod router;
 pub mod server;
 pub mod structured_events;
+#[cfg(target_os = "linux")]
+#[path = "server/worker_fork_intent.rs"]
+pub mod worker_fork_intent;
 
 #[cfg(test)]
 mod tests {

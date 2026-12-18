@@ -70,6 +70,11 @@ fn ordinary_turn_prelaunch_refusal(error: anyhow::Error) -> anyhow::Error {
     error
 }
 
+#[path = "worker_fork_delivery.rs"]
+mod worker_fork_delivery;
+use substrate_gateway::worker_fork_intent::{ValidatedWorkerFork, WorkerForkScope};
+use worker_fork_delivery::WorkerForkDelivery;
+
 const MEMBER_ROLE: &str = "member";
 const SESSION_HANDLE_SCHEMA_V1: &str = "agent_api.session.handle.v1";
 const CANCELLED_MESSAGE: &str = "cancelled";
@@ -845,6 +850,7 @@ impl OrdinaryNativeWorkerHistoryV1 {
 
 /// Each process owns fresh effect/gateway custody, while history survives turns.
 struct PreparedOrdinaryNativeHomeV1 {
+    worker_fork_scope: Option<WorkerForkScope>,
     _history_use: OrdinaryNativeHistoryUseV1,
     history: Arc<OrdinaryNativeWorkerHistoryV1>,
     config_sha256: String,
@@ -868,17 +874,22 @@ impl PreparedOrdinaryNativeHomeV1 {
         #[cfg(test)] ordinary_native_fixture: Option<Arc<CheckedOrdinaryNativeFixtureV1>>,
     ) -> Result<Self> {
         let (name, mut content) = ordinary_native_config(workspace_dir, selected, wiring)?;
+        let mut worker_fork_scope = None;
         if selected.selection.harness == transport_api_types::AgentHarnessFamilyV1::Codex {
             let (request, recommendation) = effect.worker_fork_intent_permissions()?;
             if request || recommendation {
                 let origin = ordinary_native_managed_origin(&wiring.openai_base_url)?;
+                let scope = WorkerForkScope::new(request, recommendation);
                 content.push_str(&format!(
-                    "\n[mcp_servers.substrate_worker]\nurl = \"{origin}/v1/worker-fork-intents?request={request}&recommendation={recommendation}\"\n"
+                    "\n[mcp_servers.substrate_worker]\nurl = \"{origin}{}\"\n",
+                    scope.endpoint()
                 ));
+                worker_fork_scope = Some(scope);
             }
         }
         let config_sha256 = history.write_config(name, &content)?;
         let home = Self {
+            worker_fork_scope,
             _history_use: history_use,
             history,
             config_sha256,
@@ -1226,7 +1237,15 @@ fn classify_ordinary_fork_codex_args(args: &[String]) -> Result<Option<usize>> {
             return Ok(Some(index));
         }
     }
-    if borrowed != ["app-server"] {
+    // UAA mirrors the Gateway's external sandbox selection at startup and
+    // in thread/fork. This is one exact argv, never a general config parser.
+    if borrowed
+        != [
+            "--config",
+            r#"sandbox_mode="danger-full-access""#,
+            "app-server",
+        ]
+    {
         anyhow::bail!("ordinary Fork argv differs from exact pinned app-server invocation");
     }
     Ok(None)
@@ -2831,7 +2850,7 @@ impl MemberRuntimeManager {
         let manager = self.clone();
         let participant_id = dispatch.participant_id.clone();
         tokio::spawn(async move {
-            let mut events = handle.events;
+            let mut events = handle.events.map(|delivery| delivery.event);
             let completion = handle.completion;
             let mut emitted_registered = false;
             let mut pending_authority_bootstrap_events = Vec::new();
@@ -2874,6 +2893,7 @@ impl MemberRuntimeManager {
                     &binding,
                     &span_id,
                     wrapper_event,
+                    None,
                     &mut emitted_registered,
                     MemberStreamMode::Bootstrap,
                     active.agent_id.as_str(),
@@ -2900,6 +2920,7 @@ impl MemberRuntimeManager {
                             &binding,
                             &span_id,
                             pending_event,
+                            None,
                             &mut emitted_registered,
                             MemberStreamMode::Bootstrap,
                             active.agent_id.as_str(),
@@ -2968,6 +2989,7 @@ impl MemberRuntimeManager {
                                 &binding,
                                 &span_id,
                                 pending_event,
+                                None,
                                 &mut emitted_registered,
                                 MemberStreamMode::Bootstrap,
                                 active.agent_id.as_str(),
@@ -3399,7 +3421,7 @@ impl MemberRuntimeManager {
         let binding = active.binding.clone();
         tokio::spawn(async move {
             let _turn_policy_launcher = turn_policy_launcher;
-            let mut events = handle.events;
+            let mut events = handle.events.map(|delivery| delivery.event);
             let completion = handle.completion;
             let mut emitted_registered = false;
 
@@ -3417,6 +3439,7 @@ impl MemberRuntimeManager {
                     &binding,
                     &span_id,
                     wrapper_event,
+                    None,
                     &mut emitted_registered,
                     MemberStreamMode::SubmittedTurn,
                     active.agent_id.as_str(),
@@ -3700,6 +3723,14 @@ impl MemberRuntimeManager {
                 return Err(failure);
             }
         }
+        let scope = ordinary_native_home
+            .as_ref()
+            .and_then(|home| home.worker_fork_scope);
+        let prompt_fulfillment = if scope.is_some() {
+            prompt_fulfillment.observe_worker_mcp()
+        } else {
+            prompt_fulfillment
+        };
         let mut context = active.submit_context(req.run_id.clone(), req.acceptance_context.clone());
         if let Some(effect) = ordinary_effect.as_ref() {
             context.orchestrator_participant_id =
@@ -3832,22 +3863,33 @@ impl MemberRuntimeManager {
             let mut emitted_registered = false;
             let mut persistence_failed = false;
 
-            while let Some(wrapper_event) = events.next().await {
+            let mut fork_delivery = WorkerForkDelivery::new(scope);
+            while let Some(delivery) = events.next().await {
+                let wrapper_event = delivery.event;
                 if let Some(session_id) =
                     surfaced_uaa_session_id_from_data(wrapper_event.data.as_ref())
                 {
                     manager.remember_uaa_session_id(&turn.participant_id, session_id);
                 }
-                match frame_from_wrapper_event(
-                    &context,
-                    &binding,
-                    &span_id,
-                    wrapper_event,
-                    &mut emitted_registered,
-                    MemberStreamMode::SubmittedTurn,
-                    active.agent_id.as_str(),
-                    &mut producer,
-                ) {
+                let frame = fork_delivery
+                    .prepare(&context, &wrapper_event, delivery.mcp.as_deref())
+                    .and_then(|disposition| {
+                        let Some(intent) = disposition else {
+                            return Ok(None);
+                        };
+                        frame_from_wrapper_event(
+                            &context,
+                            &binding,
+                            &span_id,
+                            wrapper_event,
+                            intent,
+                            &mut emitted_registered,
+                            MemberStreamMode::SubmittedTurn,
+                            active.agent_id.as_str(),
+                            &mut producer,
+                        )
+                    });
+                match frame {
                     Ok(Some(frame)) => {
                         if let Err(error) = leader.publish_frame(&frame) {
                             tracing::error!(error = %error, "failed to persist E2 member-turn Event");
@@ -6292,6 +6334,7 @@ fn frame_from_wrapper_event(
     binding: &SharedWorldBindingSnapshot,
     span_id: &str,
     wrapper_event: AgentWrapperEvent,
+    fork_intent: Option<ValidatedWorkerFork>,
     emitted_registered: &mut bool,
     mode: MemberStreamMode,
     agent_id: &str,
@@ -6300,7 +6343,7 @@ fn frame_from_wrapper_event(
     if should_suppress_untyped_retained_transport_advisory(context, mode, &wrapper_event) {
         return Ok(None);
     }
-    let prepared = agent_event_from_wrapper_event(
+    let mut prepared = agent_event_from_wrapper_event(
         context,
         binding,
         span_id,
@@ -6309,6 +6352,13 @@ fn frame_from_wrapper_event(
         mode,
         agent_id,
     )?;
+    if let Some(intent) = fork_intent {
+        let facet = prepared
+            .worker_event_facet
+            .as_mut()
+            .context("native Fork completion lacks retained acceptance")?;
+        worker_fork_delivery::apply(facet, intent)?;
+    }
     let mut frame = producer.event(prepared.event)?;
     if let Some(facet) = prepared.worker_event_facet {
         let ExecuteStreamFrame::Event {
@@ -6880,8 +6930,9 @@ fn normalized_world_worker_event_class_v1(
             "approval_request" => Ok(WorldWorkerEventClassV1::ApprovalRequest),
             "blocked" => Ok(WorldWorkerEventClassV1::Blocked),
             "attention_required" => Ok(WorldWorkerEventClassV1::AttentionRequired),
-            "fork_request" => Ok(WorldWorkerEventClassV1::ForkRequest),
-            "fork_recommendation" => Ok(WorldWorkerEventClassV1::ForkRecommendation),
+            "fork_request" | "fork_recommendation" => {
+                anyhow::bail!("generic events cannot supply Worker Fork intents")
+            }
             "result" => Ok(WorldWorkerEventClassV1::Result),
             "failure" => Ok(WorldWorkerEventClassV1::Failure),
             "approval_response" | "fork_command" | "progress_ack" | "control_directive" => {
@@ -8200,6 +8251,9 @@ mod tests {
     }
 
     include!("member_runtime_native0156_tests.rs");
+    mod worker_fork_tests {
+        include!("worker_fork_delivery_tests.rs");
+    }
 
     // These exercise the consumed UAA adapters and generated launcher, using only
     // a test-owned regular file. They prove attachment-step composition, not
@@ -12928,11 +12982,34 @@ mod initial_fork_join_tests {
 
     #[test]
     fn test_fork_app_server_shape_does_not_expand_exec_admission() {
-        assert_eq!(
-            classify_ordinary_fork_codex_args(&["app-server".into()]).unwrap(),
-            None
-        );
+        let pinned = [
+            "--config",
+            r#"sandbox_mode="danger-full-access""#,
+            "app-server",
+        ]
+        .map(str::to_owned);
+        assert_eq!(classify_ordinary_fork_codex_args(&pinned).unwrap(), None);
         for args in [
+            vec!["app-server"],
+            vec![
+                "--config",
+                r#"sandbox_mode="workspace-write""#,
+                "app-server",
+            ],
+            vec!["--config", "sandbox_mode=danger-full-access", "app-server"],
+            vec![
+                "--config",
+                r#"sandbox_mode="danger-full-access""#,
+                "app-server",
+                "--analytics-default-enabled",
+            ],
+            vec![
+                "--config",
+                r#"sandbox_mode="danger-full-access""#,
+                "--config",
+                "model=other",
+                "app-server",
+            ],
             vec!["app-server", "--analytics-default-enabled"],
             vec!["app-server", "--model", "other"],
             vec!["--config", "model=other", "app-server"],
@@ -12944,17 +13021,13 @@ mod initial_fork_join_tests {
             assert!(classify_ordinary_fork_codex_args(&args).is_err());
         }
         let temp = tempfile::tempdir().unwrap();
-        assert!(
-            classify_ordinary_codex_args(
-                &["app-server".into()],
-                None,
-                temp.path(),
-                "model",
-                temp.path(),
-            )
-            .is_err(),
-            "ordinary Start/Resume must retain their closed exec classifier"
-        );
+        for args in [pinned.as_slice(), &["app-server".into()]] {
+            assert!(
+                classify_ordinary_codex_args(args, None, temp.path(), "model", temp.path())
+                    .is_err(),
+                "ordinary Start/Resume must retain their closed exec classifier"
+            );
+        }
     }
 
     #[tokio::test]

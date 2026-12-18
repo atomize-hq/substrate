@@ -49,18 +49,19 @@ if args and args[0] in ('--version', '--help', 'features'):
     print({'--version':'codex 1.2.3','--help':'Usage: --add-dir --allow-dangerously-skip-permissions','features':'{"features":["add_dir"]}'}[args[0]])
     raise SystemExit(0)
 root = pathlib.Path(__file__).resolve().parent
+fork_args = ["--config", 'sandbox_mode="danger-full-access"', "app-server"]
 fork_phase = 'entry'
 def record_fork_phase(phase, **facts):
     global fork_phase
     fork_phase = phase
-    if args != ['app-server']: return
+    if args != fork_args: return
     try:
         with (root / 'fork-diagnostic.jsonl').open('a') as handle:
             handle.write(json.dumps(dict(phase=phase, pid=os.getpid(),
                 parent_pid=os.getppid(), monotonic_ns=time.monotonic_ns(), **facts)) + '\n')
     except OSError:
         pass
-if args == ['app-server']:
+if args == fork_args:
     record_fork_phase('entry', fixture_sha256=hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest())
 def report_component_native_failure(error_type, error, trace):
     import traceback
@@ -102,7 +103,7 @@ assert not (home / 'auth.json').exists()
 for key in ('OPENAI_API_KEY','SUBSTRATE_LLM_BACKEND_AUTH_CLI_CODEX_ACCESS_TOKEN','SUBSTRATE_LLM_BACKEND_AUTH_CLI_CODEX_ACCOUNT_ID'):
     assert not os.environ.get(key), key
 history = home / 'fixture-history'
-if args == ['app-server']:
+if args == fork_args:
     import uuid
     assert history.is_file(), 'Fork must consume the held original source history'
     assert not os.environ.get('SUBSTRATE_ORDINARY_HOME_HANDOFF')
@@ -143,7 +144,7 @@ if args == ['app-server']:
             assert params['cwd']==os.getcwd()
             assert 'model' not in params and 'addDirs' not in params
             print(json.dumps({'jsonrpc':'2.0','method':'turn/started',
-                'params':{'threadId':child_id,'turn':{'id':'component-fork-turn'}}}),flush=True)
+                'params':{'threadId':child_id,'turn':{'id':'component-fork-turn','items':[],'status':'inProgress'}}}),flush=True)
             assert urllib.request.urlopen(origin+'/fixture-native',timeout=3).read()==b'ok'
             record_fork_phase('native_callback_complete')
             record=json.loads(child_file.read_text()); assert record['child_session']==child_id
@@ -169,8 +170,8 @@ if args == ['app-server']:
             record_fork_phase('terminal_release_seen')
             assert history.read_bytes()==source_bytes, 'Fork must not fabricate/copy/overwrite source history'
             print(json.dumps({'jsonrpc':'2.0','method':'turn/completed',
-                'params':{'threadId':child_id,'turn':{'id':'component-fork-turn','status':'completed'}}}),flush=True)
-            result={'turn':{'id':'component-fork-turn','status':'completed'}}
+                'params':{'threadId':child_id,'turn':{'id':'component-fork-turn','items':[],'status':'completed'}}}),flush=True)
+            result={'turn':{'id':'component-fork-turn','items':[],'status':'completed'}}
         elif method=='shutdown':
             record_fork_phase('shutdown_received')
             result={}
@@ -1482,7 +1483,14 @@ async fn exercise_ordinary_initial_fork_for_test(
     let observed = observations(&cwd.join("fork-observations.jsonl"));
     assert_eq!(observed.len(), before_native.len() + 1);
     let fork = observed.last().unwrap().clone();
-    assert_eq!(fork["args"], serde_json::json!(["app-server"]));
+    assert_eq!(
+        fork["args"],
+        serde_json::json!([
+            "--config",
+            r#"sandbox_mode="danger-full-access""#,
+            "app-server"
+        ])
+    );
     assert_eq!(fork["parent_pid"], service_pid);
     assert_eq!(fork["home"], native[0]["home"]);
     assert_eq!(fork["home_device"], native[0]["home_device"]);

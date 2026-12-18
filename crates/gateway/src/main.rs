@@ -16,6 +16,8 @@ mod providers;
 mod router;
 mod server;
 mod structured_events;
+#[cfg(target_os = "linux")]
+use substrate_gateway::worker_fork_intent;
 
 use launch::GatewayLaunchContract;
 

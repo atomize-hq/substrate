@@ -664,6 +664,68 @@ mod native0156 {
         }
     }
 
+    // A later /proc sample can lose argv during exit. Require a complete observation
+    // of parent, image and arguments together, once per PID and start time.
+    fn direct_codex_exec_samples(
+        samples: impl IntoIterator<Item = Process>,
+        parent: u32,
+        executable: &std::path::Path,
+    ) -> BTreeMap<(u32, String), Process> {
+        let mut work = BTreeMap::new();
+        for p in samples {
+            if p.ppid == parent
+                && std::path::Path::new(&p.exe) == executable
+                && p.argv.iter().any(|a| a == "exec")
+            {
+                work.entry((p.pid, p.start.clone())).or_insert(p);
+            }
+        }
+        work
+    }
+
+    #[test]
+    fn direct_codex_exec_survives_later_argv_changes() {
+        let exec = Process {
+            pid: 42,
+            start: "100".into(),
+            ppid: 7,
+            state: "R".into(),
+            exe: "/package/bin/codex".into(),
+            argv: vec!["codex".into(), "exec".into()],
+        };
+        let samples = [
+            exec.clone(),
+            exec.clone(),
+            Process {
+                argv: vec![],
+                ..exec.clone()
+            },
+            Process {
+                start: "101".into(),
+                ..exec.clone()
+            },
+            Process {
+                pid: 43,
+                ppid: 42,
+                ..exec.clone()
+            },
+            Process {
+                pid: 44,
+                exe: "/bin/sh".into(),
+                ..exec.clone()
+            },
+            Process {
+                pid: 44,
+                argv: vec!["--version".into()],
+                ..exec.clone()
+            },
+        ];
+        let work = direct_codex_exec_samples(samples, 7, std::path::Path::new(&exec.exe));
+        assert_eq!(work.len(), 2);
+        assert_eq!(work[&(42, "100".into())], exec);
+        assert!(work.contains_key(&(42, "101".into())));
+    }
+
     #[tokio::test]
     #[ignore = "sanitized self-test worker; parent owns explicit prerequisites"]
     async fn codex0156_native_isolated_worker() {
@@ -944,30 +1006,17 @@ mod native0156 {
                         );
                     }
                     "disconnect" => {
+                        // This fixture submits a volatile turn. It has no durable
+                        // E2 leader to retain custody after the last reader leaves.
+                        assert!(request.acceptance_context.is_none());
+                        assert!(request.policy_snapshot_carrier.is_none());
                         drop(response);
-                        tokio::time::sleep(Duration::from_millis(250)).await;
-                        assert!(
-                            is_alive(&tool),
-                            "client disconnect must not masquerade as cancellation"
-                        );
-                        assert_eq!(
-                            active.active_turn_span_id.lock().unwrap().as_deref(),
-                            Some(span.as_str())
-                        );
-                        assert!(manager
+                        wait_turn_free(active.as_ref()).await;
+                        assert!(!manager
                             .active_turns_by_span_id
                             .read()
                             .unwrap()
                             .contains_key(&span));
-                        assert!(
-                            manager.submit_turn(request.clone()).await.is_err(),
-                            "background turn must retain exclusion"
-                        );
-                        assert!(manager.cancel(&span, "TERM").unwrap());
-                        write_json(
-                            root.join("disconnect-result.json"),
-                            &json!({"dropped_client_stream":true,"background_custody_observed":true,"tool_alive_after_disconnect":true,"explicit_abandonment_cancel":true,"automatic_disconnect_cleanup_claim":false}),
-                        );
                     }
                     _ => {
                         assert!(manager.cancel(&span, "TERM").unwrap());
@@ -985,6 +1034,13 @@ mod native0156 {
                 wait_turn_free(active.as_ref()).await;
                 assert_eq!(active.uaa_session_id().as_deref(), Some(uuid.as_str()));
                 assert_fault_quiescent(&root, &bin, label, &tool).await;
+                if label == "disconnect" {
+                    write_json(
+                        root.join("disconnect-result.json"),
+                        &json!({"dropped_client_stream":true,"durable_acceptance":false,
+                            "explicit_abandonment_cancel":false,"automatic_disconnect_cleanup":true}),
+                    );
+                }
             }
 
             // A separate actual bridge request qualifies existing UAA request.timeout.
@@ -1088,7 +1144,7 @@ mod native0156 {
                 root.join("fault-oracles-passed.json"),
                 &json!({"missing_regular_attach":true,"missing_exact_uuid":true,
                 "explicit_cancel":true,"test_deadline_then_cancel":true,"separate_uaa_request_timeout":true,
-                "disconnect_background_custody_then_cancel":true,"ambiguous_completion_stock_retries":true}),
+                "volatile_disconnect_cleanup":true,"ambiguous_completion_stock_retries":true}),
             );
         }
         assert!(lane == "history" || lane == "faults");
@@ -1126,14 +1182,16 @@ mod native0156 {
             &json!({"gateway":gateway_port,"tls_port":gateway_ready["tls_port"],"gateway_worker_success":true,"connections_rejected_after_shutdown":true}),
         );
         let observed = observer.finish();
-        let work = observed
-            .iter()
-            .filter(|p| {
-                p.ppid == std::process::id()
-                    && p.exe == bin.join("codex").display().to_string()
-                    && p.argv.iter().any(|a| a == "exec")
-            })
-            .collect::<Vec<_>>();
+        let transitions = fs::read_to_string(root.join("observed-process-transitions.jsonl"))
+            .expect("observer must record process transitions");
+        let executions = direct_codex_exec_samples(
+            transitions
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("process sample")),
+            std::process::id(),
+            &bin.join("codex"),
+        );
+        let work = executions.values().collect::<Vec<_>>();
         let other_native_images = observed
             .iter()
             .filter(|p| {
@@ -1201,6 +1259,7 @@ mod native0156 {
             .iter()
             .filter(|p| {
                 p.exe == bin.join("codex").display().to_string()
+                    && !executions.contains_key(&(p.pid, p.start.clone()))
                     && !p.argv.iter().any(|a| a == "exec")
             })
             .collect::<Vec<_>>();
@@ -1672,7 +1731,7 @@ else:
                 let mut events = control.handle.events;
                 let registered = tokio::time::timeout(Duration::from_secs(5), async {
                     while let Some(event) = events.next().await {
-                        if surfaced_uaa_session_id_from_data(event.data.as_ref()).as_deref()
+                        if surfaced_uaa_session_id_from_data(event.event.data.as_ref()).as_deref()
                             == Some("thread-sdk-component")
                         {
                             return true;

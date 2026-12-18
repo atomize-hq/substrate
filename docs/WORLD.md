@@ -44,6 +44,31 @@ status and inbox. Never resend an uncertain prompt to recover ownership.
 [Generic idle cgroups](BACKLOG.md#linux-world--check-reclamation-of-idle-generic-cgroups)
 from installation or diagnostics have a separate lifecycle.
 
+### Worker Fork requests on Linux
+
+During an admitted Codex Worker turn, current permissions determine which
+self-fork tools the in-world Gateway offers. A request calls for Host attention.
+A recommendation is passive. Neither creates a child or grants approval.
+
+Only a separately admitted retained Fork may launch Codex 0.156.1 with
+`--config 'sandbox_mode="danger-full-access"' app-server`. This mirrors
+the existing external sandbox selection in the Fork RPC. Substrate World
+provides isolation. The launch check rejects other overrides and extra
+arguments. Start and Resume remain on their separate exec path.
+
+The Gateway validates the reason, goal and handoff summary without keeping
+a queue. Its acknowledgement means validation succeeded. A crash before the
+World records the event can still interrupt delivery. Check the durable
+receipt before retrying an uncertain action.
+
+The World reads the private MCP completion beside its metadata on the same
+Codex stream. It checks the admitted session, per-turn scope, allowed tool and
+exact echoed arguments. The scope and response ID help detect replays and
+confer no permissions. Separate calls with identical arguments stay distinct.
+A repeated response is suppressed, and conflicting reuse ends the turn as
+indeterminate. Only the checked Worker event carries the intent. Generic tool
+events remain metadata-only. The Host applies current policy before acting.
+
 ## 1) Overview
 
 A “world” is a reusable Linux execution context providing:

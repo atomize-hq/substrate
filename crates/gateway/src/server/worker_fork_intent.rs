@@ -1,14 +1,25 @@
+use agent_api::backends::codex::CodexMcpCompletion;
 use axum::extract::Query;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use substrate_common::agent_events::WorldWorkerEventClassV1;
+use uuid::Uuid;
 
-pub(super) const PATH: &str = "/v1/worker-fork-intents";
+/// Add the stateless MCP endpoint to the in-world loopback router.
+pub fn mount(router: axum::Router) -> axum::Router {
+    router.route(
+        PATH,
+        axum::routing::post(handle).layer(axum::extract::DefaultBodyLimit::max(8192)),
+    )
+}
+
+const PATH: &str = "/v1/worker-fork-intents";
 
 #[derive(Deserialize)]
-pub(super) struct Request {
+struct Request {
     jsonrpc: String,
     id: Option<Value>,
     method: String,
@@ -26,20 +37,89 @@ struct ForkIntent {
 
 #[derive(Clone, Copy, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub(super) struct ToolPermissions {
+pub struct WorkerForkScope {
+    scope: Uuid,
     request: bool,
     recommendation: bool,
 }
 
-fn call_tool(params: &Value, permissions: ToolPermissions) -> Result<Value, &'static str> {
-    let class = match params.get("name").and_then(Value::as_str) {
-        Some("request_self_fork") if permissions.request => "fork_request",
-        Some("recommend_self_fork") if permissions.recommendation => "fork_recommendation",
-        _ => return Err("Worker intent tool is unavailable"),
-    };
+/// A checked response, still subject to the World receipt and Host policy.
+pub struct ValidatedWorkerFork {
+    pub invocation: Uuid,
+    pub class: WorldWorkerEventClassV1,
+    pub intent: Value,
+}
+
+impl WorkerForkScope {
+    /// Each admitted turn receives a fresh replay scope. It conveys no authority.
+    pub fn new(request: bool, recommendation: bool) -> Self {
+        Self {
+            scope: Uuid::new_v4(),
+            request,
+            recommendation,
+        }
+    }
+
+    /// Relative MCP endpoint for this turn's managed configuration.
+    pub fn endpoint(&self) -> String {
+        format!(
+            "{PATH}?request={}&recommendation={}&scope={}",
+            self.request, self.recommendation, self.scope
+        )
+    }
+
+    fn classify(&self, tool: &str) -> Option<(&'static str, WorldWorkerEventClassV1)> {
+        match tool {
+            "request_self_fork" if self.request => {
+                Some(("fork_request", WorldWorkerEventClassV1::ForkRequest))
+            }
+            "recommend_self_fork" if self.recommendation => Some((
+                "fork_recommendation",
+                WorldWorkerEventClassV1::ForkRecommendation,
+            )),
+            _ => None,
+        }
+    }
+
+    /// Check the private native completion against the locally admitted policy.
+    /// A response from a different invocation scope cannot create an inbox row.
+    pub fn validate_completion(&self, call: &CodexMcpCompletion) -> Option<ValidatedWorkerFork> {
+        if self.scope.is_nil() || call.server != "substrate_worker" {
+            return None;
+        }
+        let (label, class) = self.classify(&call.tool)?;
+        let result = call.result.as_object()?;
+        let content = match (
+            result.get("structured_content"),
+            result.get("structuredContent"),
+        ) {
+            (Some(content), None) | (None, Some(content)) => content.as_object()?,
+            _ => return None,
+        };
+        if content.len() != 5
+            || content.get("schema_version")?.as_u64()? != 2
+            || content.get("event_class")?.as_str()? != label
+            || content.get("scope")?.as_str()? != self.scope.to_string()
+            || content.get("intent")? != &call.arguments
+        {
+            return None;
+        }
+        let invocation = Uuid::parse_str(content.get("invocation")?.as_str()?).ok()?;
+        if invocation.is_nil() {
+            return None;
+        }
+        checked_intent(&call.arguments).ok()?;
+        Some(ValidatedWorkerFork {
+            invocation,
+            class,
+            intent: call.arguments.clone(),
+        })
+    }
+}
+
+fn checked_intent(value: &Value) -> Result<ForkIntent, &'static str> {
     let intent: ForkIntent =
-        serde_json::from_value(params.get("arguments").cloned().unwrap_or(Value::Null))
-            .map_err(|_| "Invalid worker Fork intent")?;
+        serde_json::from_value(value.clone()).map_err(|_| "Invalid worker Fork intent")?;
     if [
         &intent.reason,
         &intent.goal,
@@ -50,10 +130,23 @@ fn call_tool(params: &Value, permissions: ToolPermissions) -> Result<Value, &'st
     {
         return Err("Worker Fork intent fields must be short, nonempty text");
     }
+    Ok(intent)
+}
+
+fn call_tool(params: &Value, permissions: WorkerForkScope) -> Result<Value, &'static str> {
+    let (class, _) = params
+        .get("name")
+        .and_then(Value::as_str)
+        .and_then(|tool| permissions.classify(tool))
+        .filter(|_| !permissions.scope.is_nil())
+        .ok_or("Worker intent tool is unavailable")?;
+    let intent = checked_intent(params.get("arguments").unwrap_or(&Value::Null))?;
     Ok(json!({
-        "content": [{"type": "text", "text": "Intent submitted for Host policy review."}],
+        "content": [{"type": "text", "text": "Intent validated. Host delivery and approval are pending."}],
         "structuredContent": {
-            "schema_version": 1,
+            "schema_version": 2,
+            "scope": permissions.scope,
+            "invocation": Uuid::new_v4(),
             "event_class": class,
             "intent": intent,
         },
@@ -61,7 +154,7 @@ fn call_tool(params: &Value, permissions: ToolPermissions) -> Result<Value, &'st
     }))
 }
 
-fn list_tools(permissions: ToolPermissions) -> Value {
+fn list_tools(permissions: WorkerForkScope) -> Value {
     let text = json!({"type":"string","minLength":1,"maxLength":1024});
     let schema = json!({
         "type": "object",
@@ -85,9 +178,9 @@ fn list_tools(permissions: ToolPermissions) -> Value {
 
 /// Stateless submission surface. The admitted native stream supplies every
 /// worker and receipt identity. This handler has no access to action authority.
-pub(super) async fn handle(
+async fn handle(
     headers: HeaderMap,
-    Query(permissions): Query<ToolPermissions>,
+    Query(permissions): Query<WorkerForkScope>,
     Json(request): Json<Request>,
 ) -> Response {
     if headers.contains_key(header::ORIGIN) {
@@ -145,15 +238,12 @@ mod tests {
 
     #[test]
     fn typed_tools_submit_intent_without_target_or_control() {
-        let permissions = ToolPermissions {
-            request: true,
-            recommendation: true,
-        };
+        let permissions = WorkerForkScope::new(true, true);
         let mut request = json!({
             "name":"request_self_fork",
             "arguments":{"reason":"parallel check","goal":"check fixtures","context_handoff_summary":"check the tests"},
         });
-        assert!(call_tool(&request, ToolPermissions::default()).is_err());
+        assert!(call_tool(&request, WorkerForkScope::default()).is_err());
         assert_eq!(
             call_tool(&request, permissions).unwrap()["structuredContent"]["event_class"],
             "fork_request"
@@ -173,3 +263,64 @@ mod tests {
         assert!(call_tool(&request, permissions).is_err());
     }
 }
+
+#[cfg(test)]
+mod response_tests {
+    use super::*;
+
+    #[test]
+    fn scope_permissions_and_the_exact_echo_are_required() {
+        let scope = WorkerForkScope::new(true, false);
+        let mut params = json!({"name":"request_self_fork","arguments":{
+            "reason":"parallel check","goal":"verify","context_handoff_summary":"review"
+        }});
+        let first = call_tool(&params, scope).unwrap();
+        let second = call_tool(&params, scope).unwrap();
+        assert_ne!(
+            first["structuredContent"]["invocation"],
+            second["structuredContent"]["invocation"]
+        );
+        let mut call = CodexMcpCompletion {
+            thread_id: "thread".into(),
+            turn_id: "turn".into(),
+            item_id: "item_1".into(),
+            server: "substrate_worker".into(),
+            tool: "request_self_fork".into(),
+            arguments: params["arguments"].clone(),
+            result: first.clone(),
+        };
+        assert_eq!(
+            scope.validate_completion(&call).unwrap().class,
+            WorldWorkerEventClassV1::ForkRequest
+        );
+        assert!(WorkerForkScope::new(true, true)
+            .validate_completion(&call)
+            .is_none());
+        call.result["structured_content"] = first["structuredContent"].clone();
+        assert!(scope.validate_completion(&call).is_none());
+        call.result = first.clone();
+        call.result["structuredContent"]["extra"] = json!(true);
+        assert!(scope.validate_completion(&call).is_none());
+        call.result = first.clone();
+        call.arguments["goal"] = json!("changed");
+        assert!(scope.validate_completion(&call).is_none());
+        call.arguments = params["arguments"].clone();
+        call.server = "other".into();
+        assert!(scope.validate_completion(&call).is_none());
+        call.server = "substrate_worker".into();
+        call.tool = "recommend_self_fork".into();
+        params["name"] = json!("recommend_self_fork");
+        assert!(call_tool(&params, scope).is_err());
+        let recommendations = WorkerForkScope::new(false, true);
+        call.result = call_tool(&params, recommendations).unwrap();
+        assert_eq!(
+            recommendations.validate_completion(&call).unwrap().class,
+            WorldWorkerEventClassV1::ForkRecommendation
+        );
+        assert!(scope.validate_completion(&call).is_none());
+    }
+}
+
+#[cfg(test)]
+#[path = "worker_fork_intent/native_test.rs"]
+mod native_test;

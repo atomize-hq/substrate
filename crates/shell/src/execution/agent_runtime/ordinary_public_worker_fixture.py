@@ -114,7 +114,7 @@ def run_app_server():
             assert "model" not in params and "addDirs" not in params
             assert "task20 native World child turn 1" in json.dumps(params["input"])
             print(json.dumps(dict(jsonrpc="2.0", method="turn/started",
-                                  params=dict(threadId=child_id, turn=dict(id="child-turn-1")))), flush=True)
+                                  params=dict(threadId=child_id, turn=dict(id="child-turn-1", items=[], status="inProgress")))), flush=True)
             child = json.loads(child_file.read_text())
             child["turns"] = 1
             child_file.write_text(json.dumps(child))
@@ -123,8 +123,8 @@ def run_app_server():
                                source_sha256=hashlib.sha256(source_bytes).hexdigest())
             assert history.read_bytes() == source_bytes
             print(json.dumps(dict(jsonrpc="2.0", method="turn/completed",
-                                  params=dict(threadId=child_id, turn=dict(id="child-turn-1", status="completed")))), flush=True)
-            result = {"turn": {"id": "child-turn-1", "status": "completed"}}
+                                  params=dict(threadId=child_id, turn=dict(id="child-turn-1", items=[], status="completed")))), flush=True)
+            result = {"turn": {"id": "child-turn-1", "status": "completed", "items": []}}
         elif method == "shutdown":
             result = {}
         elif method == "exit":
@@ -134,7 +134,7 @@ def run_app_server():
         print(json.dumps(dict(jsonrpc="2.0", id=request["id"], result=result)), flush=True)
 
 
-if args == ["app-server"]:
+if args == ["--config", 'sandbox_mode="danger-full-access"', "app-server"]:
     run_app_server()
     raise SystemExit(0)
 

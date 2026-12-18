@@ -14152,8 +14152,14 @@ fn write_fake_codex_script_with_held_stop_transport_turn(dir: &Path) -> PathBuf 
     let source = fs::read_to_string(&path).expect("read active Stop fixture");
     assert_eq!(source.matches("cat >/dev/null\n").count(), 1);
     assert_eq!(source.matches("\nelse\n").count(), 1);
+    // The reader treats the final stdin path as proof the entire input is available.
     let recording = format!(
-        "SCRIPT_DIR='{}'\nprintf '%s\\n' \"$@\" > \"$SCRIPT_DIR/fake-codex-$count.args\"\ncat > \"$SCRIPT_DIR/fake-codex-$count.stdin\"\n",
+        r#"SCRIPT_DIR='{}'
+printf '%s\n' "$@" > "$SCRIPT_DIR/fake-codex-$count.args"
+input="$SCRIPT_DIR/fake-codex-$count.stdin"
+cat > "$input.tmp"
+mv "$input.tmp" "$input"
+"#,
         dir.display(),
     );
     fs::write(

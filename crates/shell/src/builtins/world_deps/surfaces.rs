@@ -2318,15 +2318,17 @@ exit 0
 
     #[test]
     fn world_deps_codex_runtime_selects_trusted_0156_independently_of_uaa_metadata() {
-        let spec = resolve_codex_runtime_install_spec_for_target_v1("x86_64-unknown-linux-musl")
-            .expect("resolve validated codex runtime");
+        let target = "x86_64-unknown-linux-musl";
+        let advertised = agent_api::resolve_runtime_support("codex", target)
+            .expect("UAA validates this Codex target");
+        assert_eq!(advertised.target_triple, target);
+        assert!(!advertised.version.is_empty());
 
-        let advertised =
-            agent_api::resolve_runtime_support("codex", "x86_64-unknown-linux-musl").unwrap();
-        assert_eq!(
-            advertised.version, "0.125.0",
-            "consumed UAA metadata is deliberately unchanged"
-        );
+        // UAA's latest validated version can coincide with or differ from our pin.
+        let spec = resolve_codex_runtime_install_spec_for_target_v1(target)
+            .expect("resolve trusted codex runtime");
+        assert_eq!(spec.target_triple, target);
+        assert_eq!(spec.version, "0.156.1");
         assert_eq!(
             spec.release_catalog.selected.get(&spec.target_triple),
             Some(&spec.version)
@@ -2367,7 +2369,11 @@ exit 0
 
     #[test]
     fn world_deps_codex_runtime_support_fails_closed_for_validated_but_unmapped_target() {
-        let err = resolve_codex_runtime_install_spec_for_target_v1("aarch64-unknown-linux-musl")
+        // A positive UAA record alone must never authorize an installation.
+        let target = "aarch64-unknown-linux-musl";
+        let advertised = agent_api::resolve_runtime_support("codex", target)
+            .expect("control requires a UAA-validated target");
+        let err = resolve_codex_runtime_install_spec_for_target_v1(&advertised.target_triple)
             .expect_err("validated-but-unmapped target should fail closed");
 
         assert!(
