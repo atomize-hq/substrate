@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   paired:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     timeout-minutes: 60
     env:
       SUBSTRATE_SHA: 292b99890180652ea314a77775e9b691e0ff4d2c
@@ -110,10 +110,14 @@ jobs:
               timeout -k 10 360 "$binary" --ignored --exact "$test_id" | tee result.log
             grep -F 'test result: ok. 1 passed;' result.log
           done
-      - name: Gateway and World libraries, Shell release selection and workspace doctests
+      - name: Gateway and World libraries
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
+          mkdir -p "$HOME/.cache"
           cargo test --locked --lib -p substrate-gateway -p world-service --no-fail-fast
+      - name: Shell release selection and workspace doctests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
           cargo test --locked --lib -p shell -- --exact \
             builtins::world_deps::surfaces::tests::world_deps_codex_runtime_selects_trusted_0156_independently_of_uaa_metadata \
             builtins::world_deps::surfaces::tests::world_deps_codex_runtime_support_fails_closed_for_validated_but_unmapped_target | tee "$RUNNER_TEMP/selection.log"
