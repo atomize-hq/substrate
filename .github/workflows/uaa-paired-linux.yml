@@ -1,0 +1,118 @@
+# Qualification branch only. The migration commits keep their original dependency manifests.
+name: UAA paired Linux qualification
+on:
+  push:
+    branches: [feat/uaa-paired-linux-ci]
+permissions:
+  contents: read
+jobs:
+  paired:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      SUBSTRATE_SHA: 292b99890180652ea314a77775e9b691e0ff4d2c
+      UAA_SHA: b3cd13a0691af0113566d164d466f5229b893684
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      RUST_TEST_THREADS: 1
+      RUSTUP_TOOLCHAIN: 1.89.0
+    defaults:
+      run:
+        shell: bash
+        working-directory: substrate
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.SUBSTRATE_SHA }}
+          path: substrate
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          repository: atomize-hq/unified-agent-api
+          ref: ${{ env.UAA_SHA }}
+          path: uaa
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libseccomp-dev libssl-dev acl bubblewrap
+          rustup toolchain install 1.89.0 --profile minimal --component clippy,rustfmt
+      - name: Verify both revisions and all three temporary Cargo overrides
+        run: |
+          test "$(git rev-parse HEAD)" = "$SUBSTRATE_SHA"
+          test "$(git -C ../uaa rev-parse HEAD)" = "$UAA_SHA"
+          echo "Substrate $SUBSTRATE_SHA and UAA $UAA_SHA"
+          mkdir -p .cargo
+          test ! -e .cargo/config.toml
+          cat >.cargo/config.toml <<EOF
+          [patch.crates-io]
+          unified-agent-api = { path = "$GITHUB_WORKSPACE/uaa/crates/agent_api" }
+          unified-agent-api-codex = { path = "$GITHUB_WORKSPACE/uaa/crates/codex" }
+          unified-agent-api-claude-code = { path = "$GITHUB_WORKSPACE/uaa/crates/claude_code" }
+          EOF
+          cargo metadata --format-version 1 --locked >"$RUNNER_TEMP/metadata.json"
+          for mapping in unified-agent-api:agent_api unified-agent-api-codex:codex unified-agent-api-claude-code:claude_code; do
+            jq -e --arg name "${mapping%:*}" --arg path "$GITHUB_WORKSPACE/uaa/crates/${mapping#*:}/Cargo.toml" '
+              [.packages[] | select(.name==$name)] |
+              select(length==1 and .[0].source==null and .[0].manifest_path==$path) |
+              .[0] | [.name,.version,.manifest_path]' "$RUNNER_TEMP/metadata.json"
+          done
+      - name: Verify official Codex 0.156.1 CLI and code-mode host
+        run: |
+          cd "$RUNNER_TEMP"
+          mkdir pinned
+          for tool in codex codex-code-mode-host; do
+            archive="$tool-x86_64-unknown-linux-musl.tar.gz"
+            curl -fsSL --retry 3 "https://github.com/openai/codex/releases/download/rust-v0.156.1/$archive" -o "$archive"
+          done
+          sha256sum --check <<'EOF'
+          aff46539a83aff86e3c62c592bce2c50d95391f9df289afaf03a50c01d14533d  codex-x86_64-unknown-linux-musl.tar.gz
+          a929daa9f6a0bddc00c0c9e6402df117b125acd96f9d554f6c99c32c7e66c608  codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz
+          EOF
+          for tool in codex codex-code-mode-host; do
+            member="$tool-x86_64-unknown-linux-musl"
+            tar -xOzf "$member.tar.gz" "$member" > "pinned/$tool"
+            chmod 755 "pinned/$tool"
+          done
+          sha256sum --check <<'EOF'
+          0b2e9301d6100dddda3b9d5c80ebaeaa3a2f1962388f2f36f6b96a9f08b1f33f  pinned/codex
+          45ba654b0e145406f3316be4729b886980ce811aa2e3b6ed4e033dd41ab524f1  pinned/codex-code-mode-host
+          EOF
+      - name: Workspace formatting, strict Clippy and all-target test build
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace --all-targets --no-run
+      - name: Native Worker Fork, exact history, cancellation and settlement with synthetic responses
+        run: |
+          cargo test --lib --locked --no-run -p world-service -p substrate-gateway --message-format=json >"$RUNNER_TEMP/bins"
+          gateway=$(jq -r 'select(.target.name=="substrate_gateway" and .executable!=null)|.executable' "$RUNNER_TEMP/bins")
+          world=$(jq -r 'select(.target.name=="world_service" and .executable!=null)|.executable' "$RUNNER_TEMP/bins")
+          test -x "$gateway" && test -x "$world"
+          for lane in native_worker_fork_start_and_resume initial_tool_and_two_exact_history_resumes cancel_timeout_disconnect_and_ambiguous_response; do
+            cwd=$(mktemp -d)
+            cd "$cwd"
+            binary="$world"
+            test_id="member_runtime::tests::native0156::codex0156_native_$lane"
+            if [[ "$lane" == native_worker_fork_start_and_resume ]]; then
+              binary="$gateway"
+              test_id="worker_fork_intent::native_test::$lane"
+            fi
+            env -i PATH=/usr/bin:/bin HOME="$cwd" LANG=C.UTF-8 \
+              SUBSTRATE_NATIVE_CODEX_0156_PACKAGE_DIR="$RUNNER_TEMP/pinned" \
+              SUBSTRATE_NATIVE_CODEX_0156_GATEWAY_FIXTURE_BIN="$gateway" \
+              SUBSTRATE_NATIVE_CODEX_0156_ATTEMPT_DIR="$cwd/attempt" \
+              timeout -k 10 360 "$binary" --ignored --exact "$test_id" | tee result.log
+            grep -F 'test result: ok. 1 passed;' result.log
+          done
+      - name: Gateway and World libraries, Shell release selection and workspace doctests
+        run: |
+          cargo test --locked --lib -p substrate-gateway -p world-service --no-fail-fast
+          cargo test --locked --lib -p shell -- --exact \
+            builtins::world_deps::surfaces::tests::world_deps_codex_runtime_selects_trusted_0156_independently_of_uaa_metadata \
+            builtins::world_deps::surfaces::tests::world_deps_codex_runtime_support_fails_closed_for_validated_but_unmapped_target | tee "$RUNNER_TEMP/selection.log"
+          grep -F 'test result: ok. 2 passed;' "$RUNNER_TEMP/selection.log"
+          cargo test --locked --workspace --doc --no-fail-fast
+          git diff --exit-code -- Cargo.toml Cargo.lock vendor
+          git -C ../uaa diff --exit-code
