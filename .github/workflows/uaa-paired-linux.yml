@@ -80,6 +80,7 @@ jobs:
           45ba654b0e145406f3316be4729b886980ce811aa2e3b6ed4e033dd41ab524f1  pinned/codex-code-mode-host
           EOF
       - name: Workspace formatting, strict Clippy and all-target test build
+        id: build
         run: |
           cargo fmt --all -- --check
           cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -93,20 +94,24 @@ jobs:
           for lane in native_worker_fork_start_and_resume initial_tool_and_two_exact_history_resumes cancel_timeout_disconnect_and_ambiguous_response; do
             cwd=$(mktemp -d)
             cd "$cwd"
+            extra=()
             binary="$world"
             test_id="member_runtime::tests::native0156::codex0156_native_$lane"
             if [[ "$lane" == native_worker_fork_start_and_resume ]]; then
               binary="$gateway"
               test_id="worker_fork_intent::native_test::$lane"
+            else
+              extra=("SUBSTRATE_NATIVE_CODEX_0156_GATEWAY_FIXTURE_BIN=$gateway"
+                     "SUBSTRATE_NATIVE_CODEX_0156_ATTEMPT_DIR=$cwd/attempt")
             fi
             env -i PATH=/usr/bin:/bin HOME="$cwd" LANG=C.UTF-8 \
               SUBSTRATE_NATIVE_CODEX_0156_PACKAGE_DIR="$RUNNER_TEMP/pinned" \
-              SUBSTRATE_NATIVE_CODEX_0156_GATEWAY_FIXTURE_BIN="$gateway" \
-              SUBSTRATE_NATIVE_CODEX_0156_ATTEMPT_DIR="$cwd/attempt" \
+              "${extra[@]}" \
               timeout -k 10 360 "$binary" --ignored --exact "$test_id" | tee result.log
             grep -F 'test result: ok. 1 passed;' result.log
           done
       - name: Gateway and World libraries, Shell release selection and workspace doctests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           cargo test --locked --lib -p substrate-gateway -p world-service --no-fail-fast
           cargo test --locked --lib -p shell -- --exact \
