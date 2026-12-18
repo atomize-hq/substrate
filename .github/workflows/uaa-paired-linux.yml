@@ -113,8 +113,16 @@ jobs:
       - name: Gateway and World libraries
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
-          mkdir -p "$HOME/.cache"
-          cargo test --locked --lib -p substrate-gateway -p world-service --no-fail-fast
+          # Trusted homes require a non-writable ancestor chain. Give the test
+          # actor a fresh private root without changing the runner's own home.
+          umask 022
+          fixture=$(sudo mktemp -d /uaa-home.XXXXXXXX)
+          sudo chown "$(id -u):$(id -g)" "$fixture"
+          mkdir -m 700 "$fixture/.cache"
+          stat -c '%a %u %g %n' / "$HOME" "$fixture" "$fixture/.cache"
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          HOME="$fixture" cargo test --locked --lib -p substrate-gateway -p world-service --no-fail-fast
       - name: Shell release selection and workspace doctests
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
