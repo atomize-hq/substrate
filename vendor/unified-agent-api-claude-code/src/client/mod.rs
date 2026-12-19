@@ -22,6 +22,7 @@ use crate::{
         McpAddFromClaudeDesktopRequest, McpAddJsonRequest, McpAddRequest, McpGetRequest,
         McpRemoveRequest, McpServeRequest,
     },
+    commands::non_tui::ClaudeNonTuiCommandRequest,
     commands::plugin::{
         PluginDisableRequest, PluginEnableRequest, PluginInstallRequest, PluginListRequest,
         PluginManifestMarketplaceRequest, PluginManifestRequest, PluginMarketplaceAddRequest,
@@ -100,6 +101,14 @@ impl ClaudeClient {
         .await
     }
 
+    /// Runs a packet-maintained non-TUI command through its bounded forwarding surface.
+    pub async fn run_non_tui_command(
+        &self,
+        request: ClaudeNonTuiCommandRequest,
+    ) -> Result<CommandOutput, ClaudeCodeError> {
+        self.run_command(request.into_command()).await
+    }
+
     pub async fn print(
         &self,
         request: ClaudePrintRequest,
@@ -153,6 +162,8 @@ impl ClaudeClient {
         Ok(ClaudePrintResult { output, parsed })
     }
 
+    /// Dropping the completion future alone leaves the event stream active.
+    /// Keep completion to observe the exit status. Stream EOF does not imply success.
     pub fn print_stream_json(
         &self,
         request: ClaudePrintRequest,
@@ -165,6 +176,7 @@ impl ClaudeClient {
         })
     }
 
+    /// Like [`Self::print_stream_json`], with an independent termination handle.
     pub fn print_stream_json_control(
         &self,
         request: ClaudePrintRequest,
@@ -196,20 +208,20 @@ impl ClaudeClient {
         ),
         ClaudeCodeError,
     > {
-        let custody = crate::ClaudeProcessCustody::new();
-        self.spawn_print_stream_json_with_custody(request, &custody)
+        self.spawn_print_stream_json_with_custody(request, None)
             .await
     }
 
     /// Streaming startup with an independently retained child/stdio acknowledgment owner.
     /// Construct custody before polling this future and await `settle` after completion/errors.
+    /// Dropping pending completion requests termination even if events are retained.
     pub async fn print_stream_json_control_with_custody(
         &self,
         request: ClaudePrintRequest,
         custody: &crate::ClaudeProcessCustody,
     ) -> Result<ClaudePrintStreamJsonControlHandle, ClaudeCodeError> {
         let (events, completion, termination) = self
-            .spawn_print_stream_json_with_custody(request, custody)
+            .spawn_print_stream_json_with_custody(request, Some(custody))
             .await?;
         Ok(ClaudePrintStreamJsonControlHandle {
             events,
@@ -221,7 +233,7 @@ impl ClaudeClient {
     async fn spawn_print_stream_json_with_custody(
         &self,
         request: ClaudePrintRequest,
-        custody: &crate::ClaudeProcessCustody,
+        retained: Option<&crate::ClaudeProcessCustody>,
     ) -> Result<
         (
             DynClaudeStreamJsonEventStream,
@@ -230,6 +242,7 @@ impl ClaudeClient {
         ),
         ClaudeCodeError,
     > {
+        let custody = retained.cloned().unwrap_or_default();
         custody.ensure_open()?;
         let allow_missing_prompt = request.stdin.is_some()
             || request.continue_session
@@ -311,10 +324,15 @@ impl ClaudeClient {
             .await
             .map_err(|_| ClaudeCodeError::Join("stream startup owner failed".to_string()))?
             .map_err(ClaudeCodeError::StdinWrite)?;
-        startup_drop.disarm();
+        // On the published streaming APIs only the event receiver owns cancellation
+        // after startup. A status observer may be discarded while events or child
+        // cleanup are pending. Explicit custody also cancels on completion drop.
+        if retained.is_none() {
+            startup_drop.disarm();
+        }
         let completion = crate::process_custody::OwnedCompletion {
             receiver: completion_rx,
-            cancel: custody.cancel_on_drop(),
+            cancel: startup_drop,
         };
         Ok((
             Box::pin(ClaudeStreamJsonEventChannelStream::new(events_rx)),
@@ -323,7 +341,7 @@ impl ClaudeClient {
                     ClaudeCodeError::Join("stream completion owner failed".to_string())
                 })?
             }),
-            ClaudeTerminationHandle::with_custody(custody.clone()),
+            ClaudeTerminationHandle::with_custody(custody),
         ))
     }
 

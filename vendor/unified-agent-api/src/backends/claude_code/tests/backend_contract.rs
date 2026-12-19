@@ -27,7 +27,7 @@ fn claude_backend_routes_through_harness_and_does_not_reintroduce_orchestration_
         "expected Claude backend to route through the harness entrypoint"
     );
     assert!(
-        SOURCE.contains("run_harnessed_backend_control("),
+        SOURCE.contains("run_harnessed_backend_control::<_, crate::AgentWrapperEvent>("),
         "expected Claude backend to route cancellation through the harness control entrypoint"
     );
     assert!(
@@ -36,7 +36,7 @@ fn claude_backend_routes_through_harness_and_does_not_reintroduce_orchestration_
     );
 
     assert!(
-        !SOURCE.contains("build_gated_run_handle("),
+        !SOURCE.contains("build_gated_run_handle(") && !SOURCE.contains("gated_run_parts("),
         "expected Claude backend to not bypass harness-owned completion gating"
     );
     assert!(

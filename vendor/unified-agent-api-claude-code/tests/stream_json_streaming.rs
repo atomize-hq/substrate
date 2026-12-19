@@ -134,3 +134,40 @@ async fn print_stream_json_redacts_parse_errors() {
     assert!(events.next().await.is_none(), "no extra events expected");
     completion.await.unwrap();
 }
+
+async fn consume_without_completion(controlled: bool) {
+    let client = make_fake_client("two_events_delayed");
+    let request = ClaudePrintRequest::new("hello");
+    let (mut events, completion) = if controlled {
+        let run = client.print_stream_json_control(request).await.unwrap();
+        (run.events, run.completion)
+    } else {
+        let run = client.print_stream_json(request).await.unwrap();
+        (run.events, run.completion)
+    };
+    // Release only the status observer while the child still has output pending.
+    drop(completion);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        assert!(matches!(
+            events.next().await,
+            Some(Ok(ClaudeStreamJsonEvent::SystemInit { .. }))
+        ));
+        assert!(matches!(
+            events.next().await,
+            Some(Ok(ClaudeStreamJsonEvent::UserMessage { .. }))
+        ));
+        assert!(events.next().await.is_none());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn print_stream_json_can_consume_events_without_completion() {
+    consume_without_completion(false).await;
+}
+
+#[tokio::test]
+async fn print_stream_json_control_can_consume_events_without_completion() {
+    consume_without_completion(true).await;
+}

@@ -190,3 +190,26 @@ async fn test_claude_observed_child_wait_retains_actual_signal() {
     assert_eq!(observations[0].status.unwrap().signal(), Some(9));
     assert!(observations[0].recovery_status.is_none());
 }
+
+#[tokio::test]
+async fn test_explicit_custody_completion_drop_still_terminates_with_events_retained() {
+    use futures_util::StreamExt;
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("owned-completion");
+    let custody = ClaudeProcessCustody::new();
+    let mut control = client(dir.path(), &marker)
+        .print_stream_json_control_with_custody(ClaudePrintRequest::new("quiet"), &custody)
+        .await
+        .unwrap();
+    admitted(&marker).await;
+    drop(control.completion);
+    tokio::time::timeout(Duration::from_secs(3), custody.settle())
+        .await
+        .expect("explicit completion must cancel")
+        .unwrap();
+    assert!(!custody.observed_process_terminations()[0]
+        .status
+        .unwrap()
+        .success());
+    assert!(control.events.next().await.is_none());
+}

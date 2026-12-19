@@ -5,7 +5,6 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::ExitStatus;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,9 +12,13 @@ use futures_core::Stream;
 
 mod agent_kind;
 mod cancel_settlement;
+#[allow(dead_code)]
+mod runtime_advertising;
 use cancel_settlement::AgentWrapperCancelInner;
-pub use cancel_settlement::{DynAgentWrapperDisposalRequested, DynAgentWrapperSettlement,
-    DynAgentWrapperProcessSettlement, AgentWrapperProcessTerminationObservation, AgentWrapperProcessSettlementObservation};
+pub use cancel_settlement::{
+    AgentWrapperProcessSettlementObservation, AgentWrapperProcessTerminationObservation,
+    DynAgentWrapperDisposalRequested, DynAgentWrapperProcessSettlement, DynAgentWrapperSettlement,
+};
 mod runtime_support;
 
 use crate::mcp::{
@@ -153,47 +156,6 @@ impl std::fmt::Debug for AgentWrapperRunHandle {
 #[derive(Clone)]
 pub struct AgentWrapperCancelHandle {
     inner: Arc<AgentWrapperCancelInner>,
-}
-
-impl std::fmt::Debug for AgentWrapperCancelHandle {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AgentWrapperCancelHandle")
-            .finish_non_exhaustive()
-    }
-}
-
-impl AgentWrapperCancelHandle {
-    #[allow(dead_code)]
-    pub(crate) fn new(cancel: impl Fn() + Send + Sync + 'static) -> Self {
-        Self {
-            inner: Arc::new(AgentWrapperCancelInner {
-                called: AtomicBool::new(false),
-                cancel: Box::new(cancel),
-                settlement: None,
-                disposal: None,
-                process_settlement: None,
-            }),
-        }
-    }
-
-    /// Requests best-effort cancellation of the underlying backend process.
-    ///
-    /// This method MUST be idempotent.
-    ///
-    /// If cancellation is requested before `AgentWrapperRunHandle.completion` resolves, the completion
-    /// MUST resolve to `Err(AgentWrapperError::Backend { message: "cancelled" })`.
-    ///
-    /// Canonical semantics: `docs/specs/unified-agent-api/run-protocol-spec.md` ("Explicit
-    /// cancellation semantics").
-    pub fn cancel(&self) {
-        if self.inner.called.swap(true, Ordering::SeqCst) {
-            return;
-        }
-
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            (self.inner.cancel)();
-        }));
-    }
 }
 
 #[derive(Debug)]

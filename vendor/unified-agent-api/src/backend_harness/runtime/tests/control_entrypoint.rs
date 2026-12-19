@@ -125,9 +125,14 @@ async fn control_entrypoint_exposes_cancel_handle_wired_to_driver() {
     };
 
     let crate::AgentWrapperRunControl { mut handle, cancel } =
-        run_harnessed_backend_control(adapter, BackendDefaults::default(), request, None)
-            .await
-            .expect("control entrypoint succeeds");
+        run_harnessed_backend_control::<_, crate::AgentWrapperEvent>(
+            adapter,
+            BackendDefaults::default(),
+            request,
+            None,
+        )
+        .await
+        .expect("control entrypoint succeeds");
 
     let first = handle.events.next().await.expect("first event forwarded");
     assert_eq!(first.kind, AgentWrapperEventKind::TextOutput);
@@ -277,7 +282,12 @@ async fn control_entrypoint_returns_before_spawn_finishes() {
         cancel: _,
     } = tokio::time::timeout(
         Duration::from_millis(100),
-        run_harnessed_backend_control(adapter, BackendDefaults::default(), request, None),
+        run_harnessed_backend_control::<_, crate::AgentWrapperEvent>(
+            adapter,
+            BackendDefaults::default(),
+            request,
+            None,
+        ),
     )
     .await
     .expect("control entrypoint should not wait for startup")
@@ -564,9 +574,14 @@ async fn control_entrypoint_cancels_while_startup_is_in_flight() {
     };
 
     let crate::AgentWrapperRunControl { mut handle, cancel } =
-        run_harnessed_backend_control(adapter, BackendDefaults::default(), request, None)
-            .await
-            .expect("control entrypoint succeeds");
+        run_harnessed_backend_control::<_, crate::AgentWrapperEvent>(
+            adapter,
+            BackendDefaults::default(),
+            request,
+            None,
+        )
+        .await
+        .expect("control entrypoint succeeds");
 
     spawn_started_rx.await.expect("startup task entered spawn");
 

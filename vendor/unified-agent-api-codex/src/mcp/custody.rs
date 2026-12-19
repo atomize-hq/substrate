@@ -434,7 +434,6 @@ pub(super) fn pipe_task(
     category: u8,
     work: impl std::future::Future<Output = io::Result<()>> + Send + 'static,
     custody: McpProcessCustody,
-    end_transport: bool,
 ) -> (u8, PipeTask) {
     (
         category,
@@ -442,7 +441,7 @@ pub(super) fn pipe_task(
             let mut guard = PipePanicGuard(Some(custody.clone()));
             let result = work.await;
             drop(guard.0.take());
-            if result.is_err() || end_transport {
+            if result.is_err() {
                 custody.request_termination();
             }
             #[cfg(test)]

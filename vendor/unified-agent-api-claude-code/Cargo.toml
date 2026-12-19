@@ -230,6 +230,10 @@ name = "mcp_argv"
 path = "tests/mcp_argv.rs"
 
 [[test]]
+name = "non_tui_argv"
+path = "tests/non_tui_argv.rs"
+
+[[test]]
 name = "plugin_argv"
 path = "tests/plugin_argv.rs"
 
@@ -290,6 +294,10 @@ name = "support_paths"
 path = "tests/support_paths.rs"
 
 [[test]]
+name = "terminal_custody"
+path = "tests/terminal_custody.rs"
+
+[[test]]
 name = "update_argv"
 path = "tests/update_argv.rs"
 
@@ -314,7 +322,7 @@ version = "1.0"
 version = "1.0"
 
 [dependencies.tokio]
-version = "1.38"
+version = "1.51.6"
 features = [
     "process",
     "io-util",
@@ -344,7 +352,3 @@ version = "0.3"
 
 [dev-dependencies.tempfile]
 version = "3.12"
-
-[[test]]
-name = "terminal_custody"
-path = "tests/terminal_custody.rs"

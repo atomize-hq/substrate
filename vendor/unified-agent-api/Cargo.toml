@@ -76,8 +76,16 @@ name = "fake_codex_app_server_jsonrpc_agent_api"
 path = "src/bin/fake_codex_app_server_jsonrpc_agent_api.rs"
 
 [[bin]]
+name = "fake_codex_depth_core"
+path = "src/bin/fake_codex_depth_core.rs"
+
+[[bin]]
 name = "fake_codex_mcp_agent_api"
 path = "src/bin/fake_codex_mcp_agent_api.rs"
+
+[[bin]]
+name = "fake_codex_native_bridge"
+path = "src/bin/fake_codex_native_bridge.rs"
 
 [[bin]]
 name = "fake_codex_stream_exec_scenarios_agent_api"
@@ -152,6 +160,50 @@ name = "c6_codex_add_dirs_preflight_rejection"
 path = "tests/c6_codex_add_dirs_preflight_rejection.rs"
 
 [[test]]
+name = "codex_fork_setup_lifecycle"
+path = "tests/codex_fork_setup_lifecycle.rs"
+
+[[test]]
+name = "codex_mcp_observation"
+path = "tests/codex_mcp_observation.rs"
+
+[[test]]
+name = "codex_native_bridge"
+path = "tests/codex_native_bridge.rs"
+
+[[test]]
+name = "codex_pinned_exec_approval"
+path = "tests/codex_pinned_exec_approval.rs"
+
+[[test]]
+name = "codex_pinned_fork"
+path = "tests/codex_pinned_fork.rs"
+
+[[test]]
+name = "codex_process_settlement"
+path = "tests/codex_process_settlement.rs"
+
+[[test]]
+name = "codex_startup_diagnostics"
+path = "tests/codex_startup_diagnostics.rs"
+
+[[test]]
+name = "codex_startup_probes"
+path = "tests/codex_startup_probes.rs"
+
+[[test]]
+name = "depth_ci_core"
+path = "tests/depth_ci_core.rs"
+
+[[test]]
+name = "facade_compat"
+path = "tests/facade_compat.rs"
+
+[[test]]
+name = "runtime_advertising_bridge"
+path = "tests/runtime_advertising_bridge.rs"
+
+[[test]]
 name = "runtime_support_codex"
 path = "tests/runtime_support_codex.rs"
 
@@ -202,7 +254,7 @@ version = "1.0"
 version = "1.0"
 
 [dependencies.tokio]
-version = "1.38"
+version = "1.51.6"
 features = [
     "process",
     "io-util",
@@ -223,7 +275,7 @@ version = "2"
 version = "3.12"
 
 [dev-dependencies.tokio]
-version = "1.38"
+version = "1.51.6"
 features = [
     "process",
     "io-util",

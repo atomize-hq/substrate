@@ -110,9 +110,14 @@ async fn control_startup_failure_prefers_cancelled_when_cancel_arrives_before_fa
     };
 
     let crate::AgentWrapperRunControl { mut handle, cancel } =
-        run_harnessed_backend_control(adapter, BackendDefaults::default(), request, None)
-            .await
-            .expect("control entrypoint succeeds");
+        run_harnessed_backend_control::<_, crate::AgentWrapperEvent>(
+            adapter,
+            BackendDefaults::default(),
+            request,
+            None,
+        )
+        .await
+        .expect("control entrypoint succeeds");
 
     spawn_started_rx.await.expect("startup task entered spawn");
 

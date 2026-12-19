@@ -50,9 +50,14 @@ async fn spawn_failures_surface_via_control_handle_after_return() {
     let crate::AgentWrapperRunControl {
         mut handle,
         cancel: _,
-    } = run_harnessed_backend_control(adapter, BackendDefaults::default(), request, None)
-        .await
-        .expect("control entrypoint should return before startup resolves");
+    } = run_harnessed_backend_control::<_, crate::AgentWrapperEvent>(
+        adapter,
+        BackendDefaults::default(),
+        request,
+        None,
+    )
+    .await
+    .expect("control entrypoint should return before startup resolves");
 
     let event = handle
         .events

@@ -1,5 +1,7 @@
 #![cfg(feature = "codex")]
 
+include!("support/cargo_profile.rs");
+
 use std::{path::PathBuf, pin::Pin, sync::Arc, time::Duration};
 
 use agent_api::{
@@ -15,8 +17,11 @@ const DROP_COMPLETION_TIMEOUT: Duration = Duration::from_secs(3);
 const STDERR_SECRET_SENTINEL: &str = "RAW-STDERR-SECRET-CANCEL";
 
 fn fake_codex_binary() -> PathBuf {
-    PathBuf::from(env!(
-        "CARGO_BIN_EXE_fake_codex_stream_exec_scenarios_agent_api"
+    // Resolve Cargo's sibling binary at runtime so the test executable has no temporary
+    // target-directory literal; isolated evidence mappings bind its reproducible hash.
+    cargo_profile_dir().join(format!(
+        "fake_codex_stream_exec_scenarios_agent_api{}",
+        std::env::consts::EXE_SUFFIX
     ))
 }
 

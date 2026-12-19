@@ -183,6 +183,9 @@ async fn test_unacknowledged_owner_never_reports_success() {
     drop(ChildOwner {
         custody: custody.clone(),
         acknowledged: false,
+        process_id: None,
+        status: None,
+        recovery_status: None,
     });
     assert!(
         custody.ensure_open().is_err(),

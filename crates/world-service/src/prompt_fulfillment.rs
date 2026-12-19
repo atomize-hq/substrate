@@ -1,8 +1,10 @@
-use agent_api::backends::codex::CodexObservedEvent;
+use agent_api::backends::codex::{
+    CodexObservedEvent, CodexObservedRunControl, CodexObservedRunHandle,
+};
 use futures_util::StreamExt;
 use std::path::PathBuf;
 
-use agent_api::{AgentWrapperError, AgentWrapperRunHandle, AgentWrapperRunRequest};
+use agent_api::{AgentWrapperError, AgentWrapperRunRequest};
 use anyhow::Result;
 use substrate_gateway::adapter_runtime::{GatewayAdapterBackendKind, GatewayAdapterRuntime};
 use transport_api_types::MemberRuntimeBackendKindV1;
@@ -12,7 +14,7 @@ pub(crate) use native_terminal::retain_native_completion;
 pub(crate) use native_terminal::{NativeSettlementOutcome, NativeTerminalObservation};
 
 pub(crate) struct PromptFulfillmentRunControl {
-    pub(crate) handle: AgentWrapperRunHandle<CodexObservedEvent>,
+    pub(crate) handle: CodexObservedRunHandle,
     pub(crate) cancel: agent_api::AgentWrapperCancelHandle,
     pub(crate) terminal: NativeTerminalObservation,
 }
@@ -51,8 +53,8 @@ impl PromptFulfillmentBridge {
             self.runtime.run_codex_member_control(request).await?
         } else {
             let ordinary = self.runtime.run_control(request).await?;
-            agent_api::AgentWrapperRunControl {
-                handle: AgentWrapperRunHandle {
+            CodexObservedRunControl {
+                handle: CodexObservedRunHandle {
                     events: Box::pin(ordinary.handle.events.map(CodexObservedEvent::from)),
                     completion: ordinary.handle.completion,
                 },
@@ -92,7 +94,7 @@ impl PromptFulfillmentBridge {
 /// Dispose consumer events before awaiting DR-0012 completion. This observation
 /// is not successful cleanup when the actual SDK acknowledgment is absent/failed.
 pub(crate) async fn cancel_and_join(
-    handle: AgentWrapperRunHandle<CodexObservedEvent>,
+    handle: CodexObservedRunHandle,
     cancel: agent_api::AgentWrapperCancelHandle,
     terminal: NativeTerminalObservation,
 ) -> (
@@ -108,7 +110,7 @@ pub(crate) async fn cancel_and_join(
 
 pub(crate) async fn join_failed_control(
     error: anyhow::Error,
-    handle: AgentWrapperRunHandle<CodexObservedEvent>,
+    handle: CodexObservedRunHandle,
     cancel: agent_api::AgentWrapperCancelHandle,
     terminal: NativeTerminalObservation,
 ) -> anyhow::Error {

@@ -180,6 +180,7 @@ pub(super) async fn stream_exec_with_custody(
         client,
         command,
         dir_ctx,
+        crate::native_context::Route::InitialExec,
         Some(input),
         idle_timeout,
         json_event_log,
@@ -363,6 +364,7 @@ pub(super) async fn stream_resume_with_custody(
         client,
         command,
         dir_ctx,
+        crate::native_context::Route::ResumeExec,
         input,
         idle_timeout,
         json_event_log,
@@ -378,6 +380,7 @@ async fn launch_stream(
     client: &CodexClient,
     mut command: Command,
     dir_ctx: crate::client_core::DirectoryContext,
+    route: crate::native_context::Route,
     input: Option<Vec<u8>>,
     idle_timeout: Option<std::time::Duration>,
     json_event_log: Option<std::path::PathBuf>,
@@ -392,9 +395,27 @@ async fn launch_stream(
             .filter(|path| !path.as_os_str().is_empty()),
     )
     .await?;
+    let context_owner = crate::native_context::new_owner();
+    let observe = |command: &tokio::process::Command, spawned| {
+        crate::native_context::launch(
+            command,
+            client.command_env.binary_path(),
+            client
+                .command_env
+                .codex_home_layout()
+                .as_ref()
+                .map(|h| h.root()),
+            dir_ctx.path(),
+            route,
+            spawned,
+            context_owner,
+        );
+    };
+    observe(&command, false);
     let (child, owner) = custody
         .spawn_admitted(&mut command, client.command_env.binary_path())
         .await?;
+    observe(&command, true);
     // Child still owns every pipe here; move it into the independent runner without any await.
     let (tx, rx) = mpsc::channel(32);
     let (ready_tx, ready_rx) = oneshot::channel();

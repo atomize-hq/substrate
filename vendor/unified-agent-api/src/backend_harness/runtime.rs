@@ -109,12 +109,49 @@ async fn surface_spawn_failure(
     let _ = completion_tx.send(Err(AgentWrapperError::Backend { message }));
 }
 
-async fn surface_control_startup_failure(
+/// The default path never retains native content. An opt-in backend can pair
+/// a private observation with the same bounded delivery, including cancellation.
+pub(crate) trait ControlEvent<A: BackendHarnessAdapter>:
+    From<AgentWrapperEvent> + Send + 'static
+{
+    type Observation: Send;
+    type Control;
+    fn control(
+        events: crate::run_handle_gate::EventStream<Self>,
+        completion: crate::DynAgentWrapperCompletion,
+        cancel: AgentWrapperCancelHandle,
+    ) -> Self::Control;
+    fn observe(adapter: &A, event: &A::BackendEvent) -> Option<Self::Observation>;
+    fn pair(event: AgentWrapperEvent, observation: Option<Self::Observation>) -> Self;
+}
+
+impl<A: BackendHarnessAdapter> ControlEvent<A> for AgentWrapperEvent {
+    type Observation = ();
+    type Control = AgentWrapperRunControl;
+    fn control(
+        events: crate::DynAgentWrapperEventStream,
+        completion: crate::DynAgentWrapperCompletion,
+        cancel: AgentWrapperCancelHandle,
+    ) -> Self::Control {
+        AgentWrapperRunControl {
+            handle: AgentWrapperRunHandle { events, completion },
+            cancel,
+        }
+    }
+    fn observe(_: &A, _: &A::BackendEvent) -> Option<()> {
+        None
+    }
+    fn pair(event: AgentWrapperEvent, _: Option<()>) -> Self {
+        event
+    }
+}
+
+async fn surface_control_startup_failure<E: From<AgentWrapperEvent> + Send>(
     agent_kind: crate::AgentWrapperKind,
     message: String,
     cancel_signal: HarnessCancelSignal,
     request_termination: Option<RequestTerminationHook>,
-    tx: mpsc::Sender<AgentWrapperEvent>,
+    tx: mpsc::Sender<E>,
     completion_tx: oneshot::Sender<Result<AgentWrapperCompletion, AgentWrapperError>>,
 ) {
     if cancel_signal.is_cancelled() {
@@ -135,7 +172,7 @@ async fn surface_control_startup_failure(
                 let _ = completion_tx.send(Err(cancelled_completion_error()));
                 return;
             }
-            send_outcome = tx.send(bounded) => {
+            send_outcome = tx.send(bounded.into()) => {
                 if send_outcome.is_err() {
                     break;
                 }
@@ -155,7 +192,7 @@ async fn surface_control_startup_failure(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn drive_control_backend_startup<A: BackendHarnessAdapter>(
+async fn drive_control_backend_startup<A: BackendHarnessAdapter, E: ControlEvent<A>>(
     adapter: Arc<A>,
     normalized: NormalizedRequest<A::Policy>,
     agent_kind: crate::AgentWrapperKind,
@@ -163,7 +200,7 @@ async fn drive_control_backend_startup<A: BackendHarnessAdapter>(
     request_termination: Option<RequestTerminationHook>,
     custody: Option<BackendAttemptCustody>,
     publisher: Option<SettlementPublisher>,
-    tx: mpsc::Sender<AgentWrapperEvent>,
+    tx: mpsc::Sender<E>,
     completion_tx: oneshot::Sender<Result<AgentWrapperCompletion, AgentWrapperError>>,
 ) {
     // Own the actual startup future in an Option so cancellation drops it before awaiting custody.
@@ -291,10 +328,10 @@ async fn pump_backend_events<A: BackendHarnessAdapter>(
 }
 
 #[allow(dead_code)]
-async fn pump_backend_events_with_cancel<A: BackendHarnessAdapter>(
+async fn pump_backend_events_with_cancel<A: BackendHarnessAdapter, E: ControlEvent<A>>(
     adapter: Arc<A>,
     mut events: DynBackendEventStream<A::BackendEvent, A::BackendError>,
-    tx: mpsc::Sender<AgentWrapperEvent>,
+    tx: mpsc::Sender<E>,
     cancel: HarnessCancelSignal,
     events_observability: Option<super::EventObservabilitySignal>,
 ) {
@@ -326,6 +363,7 @@ async fn pump_backend_events_with_cancel<A: BackendHarnessAdapter>(
                     continue;
                 }
 
+                let mut observation = outcome.as_ref().ok().and_then(|ev| E::observe(&adapter, ev));
                 let mapped: Vec<AgentWrapperEvent> = match outcome {
                     Ok(ev) => adapter.map_event(ev),
                     Err(err) => vec![pump_error_event(
@@ -352,7 +390,7 @@ async fn pump_backend_events_with_cancel<A: BackendHarnessAdapter>(
                                 drop(tx.take());
                                 break 'mapped;
                             }
-                            send_outcome = sender.send(bounded) => {
+                            send_outcome = sender.send(E::pair(bounded, observation.take())) => {
                                 if send_outcome.is_err() {
                                     forward = false;
                                     if let Some(signal) = events_observability.as_ref() {
@@ -457,12 +495,12 @@ fn finish_attempt_settlement(
 }
 
 #[allow(dead_code)]
-pub(crate) async fn run_harnessed_backend_control<A: BackendHarnessAdapter>(
+pub(crate) async fn run_harnessed_backend_control<A: BackendHarnessAdapter, E: ControlEvent<A>>(
     adapter: Arc<A>,
     defaults: BackendDefaults,
     request: AgentWrapperRunRequest,
     request_termination: Option<Arc<dyn Fn() + Send + Sync + 'static>>,
-) -> Result<AgentWrapperRunControl, AgentWrapperError> {
+) -> Result<E::Control, AgentWrapperError> {
     let normalized = normalize_request(adapter.as_ref(), &defaults, request)?;
     let custody = adapter.attempt_custody(&normalized);
     let supports_process_observation = custody
@@ -471,7 +509,7 @@ pub(crate) async fn run_harnessed_backend_control<A: BackendHarnessAdapter>(
     let observation = custody.as_ref().map(|_| SettlementObservation::default());
     let publisher = observation.as_ref().map(SettlementObservation::publisher);
     let agent_kind = normalized.agent_kind.clone();
-    let (tx, rx) = mpsc::channel::<AgentWrapperEvent>(super::DEFAULT_EVENT_CHANNEL_CAPACITY);
+    let (tx, rx) = mpsc::channel::<E>(super::DEFAULT_EVENT_CHANNEL_CAPACITY);
     let (completion_tx, completion_rx) =
         oneshot::channel::<Result<AgentWrapperCompletion, AgentWrapperError>>();
 
@@ -508,10 +546,8 @@ pub(crate) async fn run_harnessed_backend_control<A: BackendHarnessAdapter>(
         completion_tx,
     ));
 
-    Ok(AgentWrapperRunControl {
-        handle: crate::run_handle_gate::build_gated_run_handle(rx, completion_rx),
-        cancel,
-    })
+    let (events, completion) = crate::run_handle_gate::gated_run_parts(rx, completion_rx);
+    Ok(E::control(events, completion, cancel))
 }
 
 pub(crate) async fn run_harnessed_backend<A: BackendHarnessAdapter>(

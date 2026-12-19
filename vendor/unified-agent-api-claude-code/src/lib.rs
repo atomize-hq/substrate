@@ -24,7 +24,9 @@ mod error;
 mod home;
 mod process;
 mod process_custody;
-pub use process_custody::{ClaudeProcessCustody, ClaudeSettlementError, ProcessTerminationObservation};
+pub use process_custody::{
+    ClaudeProcessCustody, ClaudeSettlementError, ProcessTerminationObservation,
+};
 mod stream_json;
 pub mod wrapper_coverage_manifest;
 
@@ -37,6 +39,7 @@ pub use commands::mcp::{
     McpAddFromClaudeDesktopRequest, McpAddJsonRequest, McpAddRequest, McpGetRequest,
     McpRemoveRequest, McpScope, McpServeRequest, McpTransport,
 };
+pub use commands::non_tui::{ClaudeNonTuiCommand, ClaudeNonTuiCommandRequest};
 pub use commands::plugin::{
     PluginDisableRequest, PluginEnableRequest, PluginInstallRequest, PluginListRequest,
     PluginManifestMarketplaceRequest, PluginManifestRequest, PluginMarketplaceAddRequest,

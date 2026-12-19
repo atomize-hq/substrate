@@ -266,6 +266,10 @@ name = "support_paths"
 path = "tests/support_paths.rs"
 
 [[test]]
+name = "terminal_custody"
+path = "tests/terminal_custody.rs"
+
+[[test]]
 name = "thread_event_accessors"
 path = "tests/thread_event_accessors.rs"
 
@@ -290,7 +294,7 @@ version = "3.12"
 version = "1.0"
 
 [dependencies.tokio]
-version = "1.38"
+version = "1.51.6"
 features = [
     "process",
     "io-util",
@@ -320,7 +324,3 @@ version = "0.1"
 
 [dev-dependencies.futures-util]
 version = "0.3"
-
-[[test]]
-name = "terminal_custody"
-path = "tests/terminal_custody.rs"

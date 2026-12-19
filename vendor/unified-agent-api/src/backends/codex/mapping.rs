@@ -148,197 +148,6 @@ fn world_lane_completed_message_facet_v1(
     }
 }
 
-fn native_worker_fork_intent(
-    state: &codex::McpToolCallState,
-    phase: ToolPhase,
-) -> Option<(&'static str, &Value)> {
-    if !matches!(phase, ToolPhase::Complete)
-        || state.status != codex::ToolCallStatus::Completed
-        || state.server_name != "substrate_worker"
-    {
-        return None;
-    }
-    let class = match state.tool_name.as_str() {
-        "request_self_fork" => "fork_request",
-        "recommend_self_fork" => "fork_recommendation",
-        _ => return None,
-    };
-    let result = state.result.as_ref()?;
-    if result.get("isError").or_else(|| result.get("is_error")).and_then(Value::as_bool) == Some(true) {
-        return None;
-    }
-    let content = result.get("structuredContent").or_else(|| result.get("structured_content"))?;
-    let intent = content.get("intent")?;
-    if content.as_object()?.len() != 3
-        || content.get("schema_version").and_then(Value::as_u64) != Some(1)
-        || content.get("event_class").and_then(Value::as_str) != Some(class)
-        || state.arguments.as_ref()? != intent
-        || intent.as_object()?.len() != 3
-        || !["reason", "goal", "context_handoff_summary"].into_iter().all(|key| {
-            intent.get(key).and_then(Value::as_str).is_some_and(|value| {
-                !value.trim().is_empty() && value.len() <= 1024 && !value.chars().any(char::is_control)
-            })
-        })
-    {
-        return None;
-    }
-    Some((class, intent))
-}
-
-#[cfg(test)]
-mod world_lane_completed_message_tests_v1 {
-    use super::*;
-
-    #[test]
-    fn authenticated_worker_fork_tool_result_carries_only_the_matching_intent() {
-        let intent = serde_json::json!({
-            "reason": "independent review", "goal": "review tests",
-            "context_handoff_summary": "focus on this worker's hypotheses",
-        });
-        for (tool, label) in [
-            ("request_self_fork", "fork_request"),
-            ("recommend_self_fork", "fork_recommendation"),
-        ] {
-            let mut state: codex::McpToolCallState = serde_json::from_value(serde_json::json!({
-                "server_name": "substrate_worker",
-                "tool_name": tool,
-                "status": "completed",
-                "arguments": intent,
-                "result": {"structured_content": {
-                    "schema_version": 1, "event_class": label, "intent": intent,
-                }},
-            })).unwrap();
-            assert_eq!(native_worker_fork_intent(&state, ToolPhase::Complete), Some((label, &intent)));
-            assert!(native_worker_fork_intent(&state, ToolPhase::Start).is_none());
-            state.arguments.as_mut().unwrap()["goal"] = serde_json::json!("altered");
-            assert!(native_worker_fork_intent(&state, ToolPhase::Complete).is_none());
-            state.arguments = Some(intent.clone());
-            state.server_name = "workspace_mcp".into();
-            assert!(native_worker_fork_intent(&state, ToolPhase::Complete).is_none());
-        }
-    }
-
-    fn world_lane_item(event_type: &str, item_type: &str, text: &str, turn: &str) -> ThreadEvent {
-        serde_json::from_value(serde_json::json!({
-            "type": event_type,
-            "thread_id": "thread-1",
-            "turn_id": turn,
-            "item_id": "item-1",
-            "item_type": item_type,
-            "content": {"text": text}
-        }))
-        .unwrap()
-    }
-
-    #[test]
-    fn world_lane_completed_message_preserves_empty_and_normalized_ids() {
-        for text in ["", "quoted \"text\"\n"] {
-            let mapped = map_thread_event(&world_lane_item(
-                "item.completed",
-                "agent_message",
-                text,
-                "synthetic-turn-1",
-            ));
-            assert_eq!(mapped.text.as_deref(), Some(text));
-            let data = mapped.data.unwrap();
-            assert_eq!(data["event_class"], "reply");
-            let facet = &data["completed_agent_message"];
-            assert_eq!(facet["id_origin"], "sdk_normalized");
-            assert_eq!(facet["turn_id"], "synthetic-turn-1");
-            assert_eq!(facet["text"], text);
-        }
-        for (event_type, item_type) in [
-            ("item.started", "agent_message"),
-            ("item.completed", "reasoning"),
-        ] {
-            assert!(
-                map_thread_event(&world_lane_item(event_type, item_type, "text", "turn-1"))
-                    .data
-                    .is_none()
-            );
-        }
-    }
-
-    #[test]
-    fn world_lane_oversize_facet_stays_unavailable_after_sdk_split() {
-        let text = "x".repeat(65_537);
-        let mapped = map_thread_event(&world_lane_item(
-            "item.completed",
-            "agent_message",
-            &text,
-            "turn-1",
-        ));
-        let expected = serde_json::json!({"event_class":"reply", "completed_agent_message": {
-            "schema_version":1, "kind":"completed_agent_message_unavailable", "reason":"representation_limit"
-        }});
-        assert_eq!(mapped.data.as_ref(), Some(&expected));
-        let chunks = crate::bounds::enforce_event_bounds(mapped);
-        assert_eq!(chunks.len(), 2);
-        assert!(chunks
-            .iter()
-            .all(|chunk| chunk.data.as_ref() == Some(&expected)));
-        assert_eq!(
-            chunks
-                .iter()
-                .map(|chunk| chunk.text.as_deref().unwrap())
-                .collect::<String>(),
-            text
-        );
-    }
-
-    #[test]
-    fn world_lane_facet_bound_counts_outer_envelope_and_escaping() {
-        let empty = map_thread_event(&world_lane_item(
-            "item.completed",
-            "agent_message",
-            "",
-            "turn-1",
-        ));
-        let overhead = serde_json::to_vec(empty.data.as_ref().unwrap())
-            .unwrap()
-            .len();
-        let at_limit = "x".repeat(16_384 - overhead);
-        let mapped = map_thread_event(&world_lane_item(
-            "item.completed",
-            "agent_message",
-            &at_limit,
-            "turn-1",
-        ));
-        assert_eq!(
-            serde_json::to_vec(mapped.data.as_ref().unwrap())
-                .unwrap()
-                .len(),
-            16_384
-        );
-        assert_eq!(
-            mapped.data.as_ref().unwrap()["completed_agent_message"]["text"],
-            at_limit
-        );
-        let too_large = format!("{at_limit}\n");
-        let mapped = map_thread_event(&world_lane_item(
-            "item.completed",
-            "agent_message",
-            &too_large,
-            "turn-1",
-        ));
-        assert_eq!(
-            mapped.data.unwrap()["completed_agent_message"]["kind"],
-            "completed_agent_message_unavailable"
-        );
-        let oversized_id = "i".repeat(16_384);
-        let mapped = map_thread_event(&world_lane_item(
-            "item.completed",
-            "agent_message",
-            "text",
-            &oversized_id,
-        ));
-        assert_eq!(
-            mapped.data.unwrap()["completed_agent_message"]["kind"],
-            "completed_agent_message_unavailable"
-        );
-    }
-}
-
 fn map_item_snapshot_event(
     envelope: &codex::ItemEnvelope<codex::ItemSnapshot>,
     phase: ToolPhase,
@@ -439,28 +248,22 @@ fn map_item_snapshot_event(
                 // Count only MCP tool output (`result`), never `arguments`.
                 result: tool_result_bytes(&state.result),
             };
-            let mut data = tools_facet_data(
-                Some(envelope.item.item_id.as_str()),
-                Some(envelope.thread_id.as_str()),
-                Some(envelope.turn_id.as_str()),
-                "mcp_tool_call",
-                phase,
-                status,
-                None,
-                bytes,
-            );
-            if let Some((class, intent)) = native_worker_fork_intent(state, phase) {
-                data["event_class"] = serde_json::json!(class);
-                data["thread_id"] = serde_json::json!(&envelope.thread_id);
-                data["payload"] = serde_json::json!({"fork_intent": intent});
-            }
             AgentWrapperEvent {
                 agent_kind: AgentWrapperKind("codex".to_string()),
                 kind: event_kind,
                 channel: Some("tool".to_string()),
                 text: None,
                 message: None,
-                data: Some(data),
+                data: Some(tools_facet_data(
+                    Some(envelope.item.item_id.as_str()),
+                    Some(envelope.thread_id.as_str()),
+                    Some(envelope.turn_id.as_str()),
+                    "mcp_tool_call",
+                    phase,
+                    status,
+                    None,
+                    bytes,
+                )),
             }
         }
         codex::ItemPayload::WebSearch(state) => {
@@ -647,5 +450,176 @@ fn map_item_failed_event(envelope: &codex::ItemEnvelope<codex::ItemFailure>) -> 
             None,
             ToolBytes::default(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod world_lane_completed_message_tests_v1 {
+    use super::*;
+
+    #[test]
+    fn echoed_mcp_arguments_remain_metadata_only() {
+        let intent = serde_json::json!({
+            "summary": "private input", "priority": "normal",
+        });
+        for (tool, label) in [("submit_job", "requested"), ("suggest_job", "suggested")] {
+            let result = serde_json::json!({"structured_content": {
+                "schema_version": 1, "event_class": label, "intent": intent,
+            }});
+            let event: ThreadEvent = serde_json::from_value(serde_json::json!({
+                "type": "item.completed",
+                "thread_id": "thread-1",
+                "turn_id": "turn-1",
+                "item_id": "item-1",
+                "item_type": "mcp_tool_call",
+                "content": {
+                    "server_name": "job_service",
+                    "tool_name": tool,
+                    "status": "completed",
+                    "arguments": intent,
+                    "result": result,
+                }
+            }))
+            .unwrap();
+            let mapped = map_thread_event(&event);
+            assert_eq!(mapped.kind, AgentWrapperEventKind::ToolResult);
+            assert!(mapped.text.is_none() && mapped.message.is_none());
+            assert_eq!(
+                mapped.data,
+                Some(tools_facet_data(
+                    Some("item-1"),
+                    Some("thread-1"),
+                    Some("turn-1"),
+                    "mcp_tool_call",
+                    ToolPhase::Complete,
+                    "completed",
+                    None,
+                    ToolBytes {
+                        result: serde_json::to_vec(&result).unwrap().len(),
+                        ..Default::default()
+                    },
+                ))
+            );
+        }
+    }
+
+    fn world_lane_item(event_type: &str, item_type: &str, text: &str, turn: &str) -> ThreadEvent {
+        serde_json::from_value(serde_json::json!({
+            "type": event_type,
+            "thread_id": "thread-1",
+            "turn_id": turn,
+            "item_id": "item-1",
+            "item_type": item_type,
+            "content": {"text": text}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn world_lane_completed_message_preserves_empty_and_normalized_ids() {
+        for text in ["", "quoted \"text\"\n"] {
+            let mapped = map_thread_event(&world_lane_item(
+                "item.completed",
+                "agent_message",
+                text,
+                "synthetic-turn-1",
+            ));
+            assert_eq!(mapped.text.as_deref(), Some(text));
+            let data = mapped.data.unwrap();
+            assert_eq!(data["event_class"], "reply");
+            let facet = &data["completed_agent_message"];
+            assert_eq!(facet["id_origin"], "sdk_normalized");
+            assert_eq!(facet["turn_id"], "synthetic-turn-1");
+            assert_eq!(facet["text"], text);
+        }
+        for (event_type, item_type) in [
+            ("item.started", "agent_message"),
+            ("item.completed", "reasoning"),
+        ] {
+            assert!(
+                map_thread_event(&world_lane_item(event_type, item_type, "text", "turn-1"))
+                    .data
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn world_lane_oversize_facet_stays_unavailable_after_sdk_split() {
+        let text = "x".repeat(65_537);
+        let mapped = map_thread_event(&world_lane_item(
+            "item.completed",
+            "agent_message",
+            &text,
+            "turn-1",
+        ));
+        let expected = serde_json::json!({"event_class":"reply", "completed_agent_message": {
+            "schema_version":1, "kind":"completed_agent_message_unavailable", "reason":"representation_limit"
+        }});
+        assert_eq!(mapped.data.as_ref(), Some(&expected));
+        let chunks = crate::bounds::enforce_event_bounds(mapped);
+        assert_eq!(chunks.len(), 2);
+        assert!(chunks
+            .iter()
+            .all(|chunk| chunk.data.as_ref() == Some(&expected)));
+        assert_eq!(
+            chunks
+                .iter()
+                .map(|chunk| chunk.text.as_deref().unwrap())
+                .collect::<String>(),
+            text
+        );
+    }
+
+    #[test]
+    fn world_lane_facet_bound_counts_outer_envelope_and_escaping() {
+        let empty = map_thread_event(&world_lane_item(
+            "item.completed",
+            "agent_message",
+            "",
+            "turn-1",
+        ));
+        let overhead = serde_json::to_vec(empty.data.as_ref().unwrap())
+            .unwrap()
+            .len();
+        let at_limit = "x".repeat(16_384 - overhead);
+        let mapped = map_thread_event(&world_lane_item(
+            "item.completed",
+            "agent_message",
+            &at_limit,
+            "turn-1",
+        ));
+        assert_eq!(
+            serde_json::to_vec(mapped.data.as_ref().unwrap())
+                .unwrap()
+                .len(),
+            16_384
+        );
+        assert_eq!(
+            mapped.data.as_ref().unwrap()["completed_agent_message"]["text"],
+            at_limit
+        );
+        let too_large = format!("{at_limit}\n");
+        let mapped = map_thread_event(&world_lane_item(
+            "item.completed",
+            "agent_message",
+            &too_large,
+            "turn-1",
+        ));
+        assert_eq!(
+            mapped.data.unwrap()["completed_agent_message"]["kind"],
+            "completed_agent_message_unavailable"
+        );
+        let oversized_id = "i".repeat(16_384);
+        let mapped = map_thread_event(&world_lane_item(
+            "item.completed",
+            "agent_message",
+            "text",
+            &oversized_id,
+        ));
+        assert_eq!(
+            mapped.data.unwrap()["completed_agent_message"]["kind"],
+            "completed_agent_message_unavailable"
+        );
     }
 }

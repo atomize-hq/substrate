@@ -1,11 +1,32 @@
-# Unified Agent API terminal custody dependency
+# Unified Agent API snapshot
 
-These three packages are the published `0.3.7` crates from upstream commit `416c094953ce20d6e231b5047453273287248510`, with the bounded terminal custody changes retained from TASK11. Cargo resolves them through repository-relative `[patch.crates-io]` paths. No private worktree or unpublished upstream package is needed to build this source.
+Substrate uses the three UAA crates from [staging commit `e76e1acc`](https://github.com/atomize-hq/unified-agent-api/commit/e76e1acc81fa3676009e94b1476f34ac7085cba7). This is an unpublished snapshot. The package manifests still say `0.3.7`. Keep the repository-relative `[patch.crates-io]` entries until a published replacement passes Substrate qualification. The Codex CLI and code-mode host remain pinned separately at `0.156.1`.
 
-`unified-agent-api-custody.json` records each registry archive SHA-256, every delivered file SHA-256, original/patched source hashes, and the exact source patch digest. `unified-agent-api-custody.patch` applies to the three unpacked published packages under their unversioned package names. The only additional manifest adaptation registers the supplied `terminal_custody` integration target in the two normalized wrapper manifests, which otherwise disable test autodiscovery. Registry cache metadata and dependency-local lockfiles are omitted; this workspace's `Cargo.lock` controls the build. Original MIT and Apache licenses are retained in each package.
+UAA owns process settlement, startup diagnostics, streaming and the opt-in Codex MCP observation handles. Generic tool events carry metadata only. Substrate validates the private Worker Fork result and owns admission, identity and durable delivery. See [Worker Fork requests on Linux](../docs/WORLD.md#worker-fork-requests-on-linux).
 
-The patch adds checked native process/stdio settlement, cancellation/startup custody and the shared harness acknowledgment surface consumed by Substrate. It does not select models, grant execution permission or publish a new SDK release. SDK behavioral tests and integrated Substrate custody proof remain distinct.
+## Reproduce the snapshot
 
-Codex Exec/Resume add-directory preflight probes the resolved request working directory and effective environment under the same process custody used for execution. Streaming reuses that attempt's actual compatibility result instead of probing a second time. This does not cache results across requests or replace executable custody, current policy checks, or native admission. `cargo +1.89.0 test --offline --locked -p shell --test sdk_codex_startup_probes` covers absolute, relative and PATH-selected binaries, including support revoked by a later request's environment.
+1. Export the exact UAA commit above with `git archive`. From its root run the following with Cargo 1.89.0 and a populated offline registry.
 
-The vendored packages stay outside the main workspace membership. The shell package registers their two supplied terminal-custody integration files as `sdk_codex_terminal_custody` and `sdk_claude_terminal_custody`; `cargo +1.89.0 test --offline --locked -p shell --test sdk_codex_terminal_custody --test sdk_claude_terminal_custody` exercises the actual patched dependencies with this workspace's pinned lockfile. The extra shell test dependency on `futures-util` uses its existing locked version.
+   ```sh
+   for crate in codex claude_code agent_api; do
+       cargo +1.89.0 package --locked --offline --no-verify --allow-dirty \
+           --manifest-path "crates/$crate/Cargo.toml"
+   done
+   ```
+
+2. Extract each archive from `target/package` into the directory named for its package, stripping the versioned outer directory. Omit `Cargo.lock`, `Cargo.toml.orig` and `.cargo_vcs_info.json`. Use the normalized Cargo manifests and the Substrate workspace lockfile. Every other packaged file matches staging, including both licenses.
+3. Verify the file list and SHA-256 digests against [the custody manifest](unified-agent-api-custody.json). It also records the original registry commit, published archive digests and the [reconstruction patch](unified-agent-api-custody.patch). To reconstruct from published 0.3.7 instead, extract its three verified archives with the same exclusions. From their common parent outside a Git checkout run `git apply /path/to/unified-agent-api-custody.patch`. This patch includes normalized manifests. A null base digest denotes a new file.
+
+## Verify the integration
+
+Run `cargo +1.89.0 metadata --offline --locked --format-version=1` and check that the three UAA manifest paths are under this directory. The vendored crates are excluded from workspace membership. The shell package runs the supplied custody tests against the resolved dependencies.
+
+```sh
+cargo +1.89.0 test --offline --locked -p shell \
+    --test sdk_codex_terminal_custody --test sdk_claude_terminal_custody \
+    --test sdk_codex_process_settlement \
+    --test sdk_codex_startup_probes --test sdk_codex_startup_diagnostics
+```
+
+Codex Exec and Resume probe add-directory support in the request's effective working directory and environment. Streaming reuses that attempt's result. Each new request still checks executable custody, current policy and native admission.

@@ -172,6 +172,19 @@ async fn fork_id_oversize_forked_thread_id_refuses_before_child_input() {
         "expected oversize forked thread id to be treated as unknown (no handle facet)"
     );
 
+    let warnings: Vec<&AgentWrapperEvent> = seen
+        .iter()
+        .filter(|ev| ev.kind == AgentWrapperEventKind::Status)
+        .filter(|ev| {
+            ev.message.as_deref().is_some_and(|message| {
+                message.contains("session handle id oversize")
+                    && message.contains("len_bytes=1025")
+                    && !message.contains(&oversize)
+            })
+        })
+        .collect();
+    assert_eq!(warnings.len(), 1, "expected exactly one oversize warning");
+
     assert!(
         !any_event_contains(&seen, &oversize),
         "expected oversize id to not appear in message/text/data"

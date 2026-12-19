@@ -304,3 +304,29 @@ async fn test_natural_exit_drains_buffered_initialize_response() {
     settled(&custody).await.unwrap();
     drop(server);
 }
+
+#[tokio::test]
+async fn test_forced_settlement_releases_pending_call_on_retained_server() {
+    let custody = McpProcessCustody::new();
+    let (_dir, binary, marker) = silent_fixture();
+    let mut config = test_config(binary);
+    config
+        .env
+        .push(("MCP_START_MARKER".into(), marker.into_os_string()));
+    let (server, _messages) = CodexAppServer::spawn_with_interactions_and_custody(
+        config,
+        Default::default(),
+        custody.clone(),
+    )
+    .await
+    .unwrap();
+    let call = server.config_read(_dir.path().to_owned()).await.unwrap();
+    custody.request_termination();
+    settled(&custody).await.unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(1), call.response)
+        .await
+        .expect("retaining the server cannot keep a terminated call pending")
+        .unwrap();
+    assert!(matches!(response, Err(McpError::ChannelClosed)));
+    drop(server);
+}

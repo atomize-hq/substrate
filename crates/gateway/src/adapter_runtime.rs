@@ -4,7 +4,8 @@ use agent_api::{
     backends::{
         claude_code::{ClaudeCodeBackend, ClaudeCodeBackendConfig},
         codex::{
-            run_control_with_mcp_observations, CodexBackend, CodexBackendConfig, CodexObservedEvent,
+            run_control_with_mcp_observations, CodexBackend, CodexBackendConfig,
+            CodexObservedRunControl,
         },
     },
     AgentWrapperError, AgentWrapperGateway, AgentWrapperKind, AgentWrapperRunControl,
@@ -83,7 +84,7 @@ impl GatewayAdapterRuntime {
     pub async fn run_codex_member_control(
         &self,
         mut request: AgentWrapperRunRequest,
-    ) -> Result<AgentWrapperRunControl<CodexObservedEvent>, AgentWrapperError> {
+    ) -> Result<CodexObservedRunControl, AgentWrapperError> {
         let backend = self
             .codex
             .as_ref()

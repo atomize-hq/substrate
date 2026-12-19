@@ -11849,7 +11849,7 @@ printf '{"type":"turn.completed","thread_id":"route-component"}\n'
                         async move {
                             held_control.await.unwrap();
                             Ok(PromptFulfillmentRunControl {
-                                handle: agent_api::AgentWrapperRunHandle {
+                                handle: agent_api::backends::codex::CodexObservedRunHandle {
                                     events: Box::pin(futures_util::stream::empty()),
                                     completion,
                                 },
@@ -11906,7 +11906,7 @@ printf '{"type":"turn.completed","thread_id":"route-component"}\n'
                     tokio::spawn(async move {
                         let error = join_failed_control(
                             anyhow!("original registration failure"),
-                            agent_api::AgentWrapperRunHandle {
+                            agent_api::backends::codex::CodexObservedRunHandle {
                                 events: Box::pin(futures_util::stream::empty()),
                                 completion,
                             },

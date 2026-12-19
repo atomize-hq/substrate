@@ -131,10 +131,14 @@ fn request() -> AgentWrapperRunRequest {
 #[tokio::test]
 async fn test_startup_cancel_waits_for_ack_and_keeps_failed_settlement_separate() {
     let adapter = adapter(true, false, true);
-    let control =
-        run_harnessed_backend_control(adapter.clone(), BackendDefaults::default(), request(), None)
-            .await
-            .unwrap();
+    let control = run_harnessed_backend_control::<_, crate::AgentWrapperEvent>(
+        adapter.clone(),
+        BackendDefaults::default(),
+        request(),
+        None,
+    )
+    .await
+    .unwrap();
     let mut settlement = control
         .cancel
         .settlement()
@@ -170,10 +174,14 @@ async fn test_startup_cancel_waits_for_ack_and_keeps_failed_settlement_separate(
 #[tokio::test]
 async fn test_startup_error_does_not_publish_terminal_before_ack() {
     let adapter = adapter(false, true, false);
-    let control =
-        run_harnessed_backend_control(adapter.clone(), BackendDefaults::default(), request(), None)
-            .await
-            .unwrap();
+    let control = run_harnessed_backend_control::<_, crate::AgentWrapperEvent>(
+        adapter.clone(),
+        BackendDefaults::default(),
+        request(),
+        None,
+    )
+    .await
+    .unwrap();
     let mut settlement = control.cancel.settlement().unwrap();
     drop(control.handle.events);
     let mut completion = control.handle.completion;
@@ -196,10 +204,14 @@ async fn test_startup_error_does_not_publish_terminal_before_ack() {
 #[tokio::test]
 async fn test_successful_non_cancel_completion_cannot_hide_failed_settlement() {
     let adapter = adapter(false, false, true);
-    let control =
-        run_harnessed_backend_control(adapter.clone(), BackendDefaults::default(), request(), None)
-            .await
-            .unwrap();
+    let control = run_harnessed_backend_control::<_, crate::AgentWrapperEvent>(
+        adapter.clone(),
+        BackendDefaults::default(),
+        request(),
+        None,
+    )
+    .await
+    .unwrap();
     let settlement = control.cancel.settlement().unwrap();
     drop(control.handle.events);
     let mut completion = control.handle.completion;
@@ -217,10 +229,14 @@ async fn test_successful_non_cancel_completion_cannot_hide_failed_settlement() {
 #[tokio::test]
 async fn test_full_consumer_drop_retains_real_settlement_observer() {
     let adapter = adapter(true, false, true);
-    let control =
-        run_harnessed_backend_control(adapter.clone(), BackendDefaults::default(), request(), None)
-            .await
-            .unwrap();
+    let control = run_harnessed_backend_control::<_, crate::AgentWrapperEvent>(
+        adapter.clone(),
+        BackendDefaults::default(),
+        request(),
+        None,
+    )
+    .await
+    .unwrap();
     let cancel = control.cancel.clone();
     let settlement = cancel.settlement().unwrap();
     adapter.entered.notified().await;
@@ -270,7 +286,7 @@ async fn test_disposal_observation_precedes_hidden_failure_and_cancel_ack() {
                     },
                 )
             };
-            let control = run_harnessed_backend_control(
+            let control = run_harnessed_backend_control::<_, crate::AgentWrapperEvent>(
                 adapter.clone(),
                 BackendDefaults::default(),
                 request(),

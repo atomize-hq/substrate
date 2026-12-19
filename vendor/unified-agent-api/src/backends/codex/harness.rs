@@ -66,7 +66,10 @@ pub(super) struct CodexHarnessAdapter {
     custody: codex::ExecProcessCustody,
     mcp_custody: codex::mcp::McpProcessCustody,
     config: CodexBackendConfig,
+    pub(super) observed_mcp_server: Option<String>,
+    pub(super) interaction_handler: Option<super::interaction::Handler>,
     run_start_cwd: Option<PathBuf>,
+    started_at: tokio::time::Instant,
     termination: Option<Arc<super::super::termination::TerminationState<CodexTerminationHandle>>>,
     handle_state: Arc<Mutex<CodexHandleFacetState>>,
 }
@@ -123,7 +126,10 @@ pub(super) fn new_harness_adapter(
         custody: codex::ExecProcessCustody::new(),
         mcp_custody: codex::mcp::McpProcessCustody::new(),
         config,
+        interaction_handler: None,
+        observed_mcp_server: None,
         run_start_cwd,
+        started_at: tokio::time::Instant::now(),
         termination,
         handle_state: Arc::new(Mutex::new(CodexHandleFacetState::default())),
     }
@@ -166,6 +172,9 @@ fn codex_error_kind(err: &CodexError) -> &'static str {
         CodexError::EmptyPrompt
         | CodexError::EmptySandboxCommand
         | CodexError::EmptyExecPolicyCommand
+        | CodexError::InvalidNonTuiPassthrough { .. }
+        | CodexError::NonTuiServerRequiresSpawn { .. }
+        | CodexError::NonTuiCommandIsNotServer { .. }
         | CodexError::EmptyApiKey
         | CodexError::EmptyTaskId
         | CodexError::EmptyEnvId
@@ -210,11 +219,21 @@ pub(super) fn redact_exec_stream_error(err: &ExecStreamError) -> String {
     }
 }
 
-fn render_backend_error_message(err: &CodexBackendError) -> String {
+pub(super) fn render_backend_error_message(err: &CodexBackendError) -> String {
     match err {
         CodexBackendError::Exec(err) => redact_exec_stream_error(err),
         CodexBackendError::AppServer(codex::mcp::McpError::Handshake(_)) => {
             "codex app-server handshake failed".to_string()
+        }
+        CodexBackendError::AppServer(codex::mcp::McpError::Server(message))
+            if message == super::PINNED_APPROVAL_REQUIRED =>
+        {
+            super::PINNED_APPROVAL_REQUIRED.to_string()
+        }
+        CodexBackendError::AppServer(codex::mcp::McpError::Server(message))
+            if message == "native approval policy unsupported" =>
+        {
+            "codex native approval policy unsupported (details redacted)".into()
         }
         CodexBackendError::AppServer(_) => "codex app-server rpc error".to_string(),
         CodexBackendError::AppServerCleanup { original, cleanup } => {
@@ -337,8 +356,10 @@ impl BackendHarnessAdapter for CodexHarnessAdapter {
         &self,
         req: &NormalizedRequest<Self::Policy>,
     ) -> Option<crate::backend_harness::BackendAttemptCustody> {
-        if req.policy.fork.is_some() {
-            let cancel = self.mcp_custody.clone();
+        if req.policy.uses_app_server() {
+            // The app-server owner sends turn/interrupt before closing stdin.
+            // Killing it here would race that ordered cancellation path.
+            let cancel = self.termination.clone();
             let settle = self.mcp_custody.clone();
             let observed = self.mcp_custody.clone();
             let admission_observed = self.mcp_custody.clone();
@@ -346,7 +367,11 @@ impl BackendHarnessAdapter for CodexHarnessAdapter {
                 observe_closed_before_any_spawn: Some(Arc::new(move || {
                     admission_observed.observed_closed_before_any_spawn()
                 })),
-                request_termination: Arc::new(move || cancel.request_termination()),
+                request_termination: Arc::new(move || {
+                    if let Some(state) = &cancel {
+                        state.request();
+                    }
+                }),
                 observe_processes: Some(Arc::new(move || {
                     observed
                         .observed_process_terminations()
@@ -427,8 +452,11 @@ impl BackendHarnessAdapter for CodexHarnessAdapter {
         let custody = self.custody.clone();
         let mcp_custody = self.mcp_custody.clone();
         let run_start_cwd = self.run_start_cwd.clone();
+        let started_at = self.started_at;
         let termination = self.termination.clone();
         let handle_state = Arc::clone(&self.handle_state);
+        let interaction_handler = self.interaction_handler.clone();
+        let uses_app_server = req.policy.uses_app_server();
         let super::CodexExecPolicy {
             add_dirs,
             non_interactive,
@@ -445,10 +473,15 @@ impl BackendHarnessAdapter for CodexHarnessAdapter {
         let env = req.env;
 
         Box::pin(async move {
-            let spawned = match if let Some(selector) = fork {
+            let spawned = match if uses_app_server {
                 super::fork::spawn_fork_v1_flow(super::fork::ForkFlowRequest {
                     custody: mcp_custody,
-                    selector,
+                    selector: fork.clone().or(resume),
+                    is_fork: fork.is_some(),
+                    model_id,
+                    add_dirs,
+                    interaction_handler,
+                    started_at,
                     prompt,
                     working_dir,
                     effective_timeout,
@@ -701,5 +734,11 @@ impl BackendHarnessAdapter for CodexHarnessAdapter {
 
     fn redact_error(&self, _phase: BackendHarnessErrorPhase, err: &Self::BackendError) -> String {
         render_backend_error_message(err)
+    }
+}
+
+impl super::CodexExecPolicy {
+    fn uses_app_server(&self) -> bool {
+        self.fork.is_some() || (!self.non_interactive && !self.external_sandbox)
     }
 }
