@@ -9273,6 +9273,11 @@ mod tests {
         GatewayIntegratedAuthPayloadV1,
     };
 
+    mod gateway_fixture {
+        include!("../tests/support/gateway_fixture.rs");
+    }
+    use gateway_fixture::GatewayFixture;
+
     // Executed in a separate test process so the parent can inspect actual exec inheritance.
     #[test]
     fn fc01_exec_child() {
@@ -11602,6 +11607,7 @@ mod tests {
             format!(
                 r#"#!/bin/sh
 set -eu
+echo "$$" >> "$SUBSTRATE_GATEWAY_RUNTIME_ROOT.pids"
 config=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -11710,6 +11716,7 @@ exec python3 -m http.server "$port" --bind 127.0.0.1 --directory "$root"
             format!(
                 r#"#!/bin/sh
 set -eu
+echo "$$" >> "$SUBSTRATE_GATEWAY_RUNTIME_ROOT.pids"
 config=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -11779,8 +11786,7 @@ if "SUBSTRATE_LLM_BACKEND_AUTH_CLI_CODEX_ACCESS_TOKEN" not in fields:
 PY
 
 if [ "$launch" = "1" ]; then
-  sleep 30
-  exit 0
+  exec sleep 30
 fi
 
 port="$(python3 - "$config" <<'PY'
@@ -12180,8 +12186,7 @@ exec python3 -m http.server "$port" --bind 127.0.0.1 --directory "$root"
     async fn managed_runtime_artifacts_use_group_readable_modes() {
         let _env_lock = ENV_LOCK.lock().await;
         let temp_dir = TempDir::new().unwrap();
-        let runtime_root = temp_dir.path().join("runtime-root");
-        let _runtime_root_guard = EnvGuard::set("SUBSTRATE_GATEWAY_RUNTIME_ROOT", &runtime_root);
+        let _fixture = GatewayFixture::new(&temp_dir);
         let (binary, _pid_dir, _launch_count_path) = delayed_gateway_binary(&temp_dir, 0);
         let _binary_guard = EnvGuard::set(GATEWAY_BINARY_OVERRIDE_ENV, binary);
 
@@ -12194,6 +12199,7 @@ exec python3 -m http.server "$port" --bind 127.0.0.1 --directory "$root"
         )
         .expect("create runtime");
 
+        let runtime_root = temp_dir.path().join("runtime-root");
         assert_mode(&runtime_root, GATEWAY_RUNTIME_DIR_MODE);
         let backend_root = backend_runtime_root_dir(DEFAULT_BACKEND);
         assert_mode(&backend_root, GATEWAY_RUNTIME_DIR_MODE);
@@ -12232,8 +12238,7 @@ exec python3 -m http.server "$port" --bind 127.0.0.1 --directory "$root"
     async fn concurrent_same_world_sync_reuses_one_runtime() {
         let _env_lock = ENV_LOCK.lock().await;
         let temp_dir = TempDir::new().unwrap();
-        let runtime_root = temp_dir.path().join("runtime-root");
-        let _runtime_root_guard = EnvGuard::set("SUBSTRATE_GATEWAY_RUNTIME_ROOT", &runtime_root);
+        let _fixture = GatewayFixture::new(&temp_dir);
         let (binary, pid_dir, launch_count_path) = delayed_gateway_binary(&temp_dir, 350);
         let _binary_guard = EnvGuard::set(GATEWAY_BINARY_OVERRIDE_ENV, binary);
         let manager = Arc::new(GatewayRuntimeManager::new(finished_child_exclusion()));
@@ -12262,8 +12267,7 @@ exec python3 -m http.server "$port" --bind 127.0.0.1 --directory "$root"
     async fn timed_out_cleanup_does_not_kill_next_same_world_runtime() {
         let _env_lock = ENV_LOCK.lock().await;
         let temp_dir = TempDir::new().unwrap();
-        let runtime_root = temp_dir.path().join("runtime-root");
-        let _runtime_root_guard = EnvGuard::set("SUBSTRATE_GATEWAY_RUNTIME_ROOT", &runtime_root);
+        let _fixture = GatewayFixture::new(&temp_dir);
         let (binary, pid_dir, launch_count_path) =
             first_launch_hangs_second_ready_binary(&temp_dir);
         let _binary_guard = EnvGuard::set(GATEWAY_BINARY_OVERRIDE_ENV, binary);
@@ -12306,8 +12310,7 @@ exec python3 -m http.server "$port" --bind 127.0.0.1 --directory "$root"
     async fn status_during_start_returns_transient_failure() {
         let _env_lock = ENV_LOCK.lock().await;
         let temp_dir = TempDir::new().unwrap();
-        let runtime_root = temp_dir.path().join("runtime-root");
-        let _runtime_root_guard = EnvGuard::set("SUBSTRATE_GATEWAY_RUNTIME_ROOT", &runtime_root);
+        let _fixture = GatewayFixture::new(&temp_dir);
         let (binary, pid_dir, _) = delayed_gateway_binary(&temp_dir, 1000);
         let _binary_guard = EnvGuard::set(GATEWAY_BINARY_OVERRIDE_ENV, binary);
         let manager = Arc::new(GatewayRuntimeManager::new(finished_child_exclusion()));
@@ -12341,8 +12344,7 @@ exec python3 -m http.server "$port" --bind 127.0.0.1 --directory "$root"
     async fn status_during_restart_returns_transient_failure() {
         let _env_lock = ENV_LOCK.lock().await;
         let temp_dir = TempDir::new().unwrap();
-        let runtime_root = temp_dir.path().join("runtime-root");
-        let _runtime_root_guard = EnvGuard::set("SUBSTRATE_GATEWAY_RUNTIME_ROOT", &runtime_root);
+        let _fixture = GatewayFixture::new(&temp_dir);
         let (ready_binary, _, _) = delayed_gateway_binary(&temp_dir, 0);
         let _binary_guard = EnvGuard::set(GATEWAY_BINARY_OVERRIDE_ENV, &ready_binary);
         let manager = Arc::new(GatewayRuntimeManager::new(finished_child_exclusion()));
@@ -12393,8 +12395,7 @@ exec python3 -m http.server "$port" --bind 127.0.0.1 --directory "$root"
     async fn restart_redelivers_a_fresh_auth_bundle() {
         let _env_lock = ENV_LOCK.lock().await;
         let temp_dir = TempDir::new().unwrap();
-        let runtime_root = temp_dir.path().join("runtime-root");
-        let _runtime_root_guard = EnvGuard::set("SUBSTRATE_GATEWAY_RUNTIME_ROOT", &runtime_root);
+        let _fixture = GatewayFixture::new(&temp_dir);
         let (binary, _pid_dir, launch_count_path) = delayed_gateway_binary(&temp_dir, 0);
         let _binary_guard = EnvGuard::set(GATEWAY_BINARY_OVERRIDE_ENV, binary);
         let manager = Arc::new(GatewayRuntimeManager::new(finished_child_exclusion()));
