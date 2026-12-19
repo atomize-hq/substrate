@@ -1244,10 +1244,140 @@ fn fixture_for_start_caller(
     }
 }
 
+fn begin_ordinary_world_start_transaction(
+    fixture: &Fixture,
+) -> super::super::host_session_authority::store_schema::StartTransactionRecordV1 {
+    use super::super::host_session_authority::store_schema::*;
+
+    let context = &fixture.context;
+    let original = fixture.authority.read_preserved_start_root_v2().unwrap();
+    let intent = &original.transition_intent_map[&context.intent_id];
+    let HostSessionTransitionIntentStateV2::Applied {
+        application_result_ref,
+        authority_revision_after,
+        applied_at,
+        ..
+    } = &intent.state
+    else {
+        panic!("expected applied fixture Start");
+    };
+    let world = intent.world_binding.as_ref().unwrap();
+    let key = "a".repeat(64);
+    let mut digest = Sha256::new();
+    digest.update(b"substrate.a1.3-p1.start-transaction-id.v1");
+    digest.update([0]);
+    digest.update(key.as_bytes());
+    digest.update([0]);
+    digest.update(context.orchestration_session_id.as_bytes());
+    let transaction = StartTransactionRecordV1 {
+        schema_version: 1,
+        transaction_id: format!("stx_{:x}", digest.finalize()),
+        request_key_sha256: key,
+        prompt_sha256: "b".repeat(64),
+        authority_store_id: context.workspace_binding.authority_store_id.clone(),
+        orchestration_session_id: context.orchestration_session_id.clone(),
+        shell_trace_session_id: context.shell_trace_session_id.clone(),
+        authoritative_participant_id: context.original_participant_id.clone(),
+        backend_id: context.descriptor.backend_id.clone(),
+        protocol: context.descriptor.protocol.clone(),
+        workspace_root: context
+            .workspace_binding
+            .workspace_root
+            .physical_path
+            .clone(),
+        world_id: Some(world.world_id.clone()),
+        world_generation: Some(world.world_generation),
+        public_backend_id: context.descriptor.backend_id.clone(),
+        public_scope: "host".into(),
+        start_intent_id: context.intent_id.clone(),
+        start_issuer_request_id: context.issuer_request_id().unwrap(),
+        start_payload_commitment: intent.payload_commitment.clone(),
+        start_application_result_ref: application_result_ref.clone(),
+        start_run_id: context.original_run_id.clone(),
+        start_authority_revision: *authority_revision_after,
+        created_at: applied_at.clone(),
+        updated_at: applied_at.clone(),
+        state: StartTransactionStateV1::PromptNotSubmitted,
+    };
+    fixture
+        .authority
+        .begin_start_transaction(&transaction)
+        .unwrap();
+    transaction
+}
+
+#[test]
+fn test_repl_bootstrap_prepares_control_before_first_successor_inspection() {
+    use super::super::host_session_authority::store;
+
+    let fixture = fixture(true);
+    let start = begin_ordinary_world_start_transaction(&fixture);
+    let session = &start.orchestration_session_id;
+    let authority = &fixture.authority;
+    let control = fixture.home.join("runtime-control");
+    assert!(!control.try_exists().unwrap());
+    let original = authority.resolve_current_exact(session, None).unwrap();
+    authority
+        .pin_repl_bootstrap_world(
+            &original.observation,
+            start.world_id.as_deref().unwrap(),
+            start.world_generation.unwrap(),
+            &"c".repeat(64),
+        )
+        .unwrap();
+
+    // Deterministically interleave first successor setup with World closeout.
+    let guards = control.join("durable-start/successor-launch-guards");
+    assert!(!guards.try_exists().unwrap());
+    store::set_e2_rm_before_final_verify_hook(move || std::fs::create_dir_all(guards).unwrap());
+    authority
+        .with_ordinary_selection_read_source_v1(session, |_| ())
+        .unwrap();
+    assert_eq!(control.metadata().unwrap().mode() & 0o7777, 0o700);
+
+    // A new top-level entry must still invalidate an inspection.
+    let unexpected = fixture.home.join("unexpected");
+    store::set_e2_rm_before_final_verify_hook(move || std::fs::create_dir(unexpected).unwrap());
+    let error = authority
+        .with_ordinary_selection_read_source_v1(session, |_| ())
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("AuthorityRootReplaced"),
+        "{error}"
+    );
+}
+
+#[test]
+fn test_repl_bootstrap_refuses_untrusted_runtime_control() {
+    let fixture = fixture(true);
+    let start = begin_ordinary_world_start_transaction(&fixture);
+    let authority = &fixture.authority;
+    let current = authority
+        .resolve_current_exact(&start.orchestration_session_id, None)
+        .unwrap();
+    let control = fixture.home.join("runtime-control");
+    let other = fixture.home.join("other");
+    std::fs::create_dir(&other).unwrap();
+    std::os::unix::fs::symlink(&other, &control).unwrap();
+    let root = fixture.home.join("authority-v1/state-root-v1.json");
+    let before = std::fs::read(&root).unwrap();
+    assert!(authority
+        .pin_repl_bootstrap_world(
+            &current.observation,
+            start.world_id.as_deref().unwrap(),
+            start.world_generation.unwrap(),
+            &"c".repeat(64),
+        )
+        .is_err());
+    assert_eq!(std::fs::read(root).unwrap(), before);
+    assert_eq!(std::fs::read_link(control).unwrap(), other);
+    assert_eq!(std::fs::read_dir(other).unwrap().count(), 0);
+}
+
 #[test]
 fn test_ordinary_repl_b1_enrollment_checks_exact_start_and_preserves_state() {
     use super::super::{
-        host_session_authority::{store, store_schema::*, world_bound_controller::*},
+        host_session_authority::{store, world_bound_controller::*},
         state_store::WorldWorkReceiptRegistry,
     };
 
@@ -1257,59 +1387,7 @@ fn test_ordinary_repl_b1_enrollment_checks_exact_start_and_preserves_state() {
     ] {
         let fixture = fixture_for_start_caller(true, true, false, false, caller);
         let context = &fixture.context;
-        let original = fixture.authority.read_preserved_start_root_v2().unwrap();
-        let intent = &original.transition_intent_map[&context.intent_id];
-        let HostSessionTransitionIntentStateV2::Applied {
-            application_result_ref,
-            authority_revision_after,
-            applied_at,
-            ..
-        } = &intent.state
-        else {
-            panic!("expected applied fixture Start");
-        };
-        let world = intent.world_binding.as_ref().unwrap();
-        let key = "a".repeat(64);
-        let mut digest = Sha256::new();
-        digest.update(b"substrate.a1.3-p1.start-transaction-id.v1");
-        digest.update([0]);
-        digest.update(key.as_bytes());
-        digest.update([0]);
-        digest.update(context.orchestration_session_id.as_bytes());
-        let transaction = StartTransactionRecordV1 {
-            schema_version: 1,
-            transaction_id: format!("stx_{:x}", digest.finalize()),
-            request_key_sha256: key.clone(),
-            prompt_sha256: "b".repeat(64),
-            authority_store_id: context.workspace_binding.authority_store_id.clone(),
-            orchestration_session_id: context.orchestration_session_id.clone(),
-            shell_trace_session_id: context.shell_trace_session_id.clone(),
-            authoritative_participant_id: context.original_participant_id.clone(),
-            backend_id: context.descriptor.backend_id.clone(),
-            protocol: context.descriptor.protocol.clone(),
-            workspace_root: context
-                .workspace_binding
-                .workspace_root
-                .physical_path
-                .clone(),
-            world_id: Some(world.world_id.clone()),
-            world_generation: Some(world.world_generation),
-            public_backend_id: context.descriptor.backend_id.clone(),
-            public_scope: "host".into(),
-            start_intent_id: context.intent_id.clone(),
-            start_issuer_request_id: context.issuer_request_id().unwrap(),
-            start_payload_commitment: intent.payload_commitment.clone(),
-            start_application_result_ref: application_result_ref.clone(),
-            start_run_id: context.original_run_id.clone(),
-            start_authority_revision: *authority_revision_after,
-            created_at: applied_at.clone(),
-            updated_at: applied_at.clone(),
-            state: StartTransactionStateV1::PromptNotSubmitted,
-        };
-        fixture
-            .authority
-            .begin_start_transaction(&transaction)
-            .unwrap();
+        let transaction = begin_ordinary_world_start_transaction(&fixture);
         let selected = OrdinarySelectionAuthorityV1::from_ordinary_configured_accepted_home(
             Arc::clone(&fixture.configured),
         )
@@ -1371,7 +1449,7 @@ fn test_ordinary_repl_b1_enrollment_checks_exact_start_and_preserves_state() {
             .authority
             .mark_start_prompt_submission_no_replay_barrier(
                 &transaction.transaction_id,
-                &key,
+                &transaction.request_key_sha256,
                 timestamp,
             )
             .unwrap();

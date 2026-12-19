@@ -284,7 +284,20 @@ mod linux {
             let mut next = root.clone();
             next.repl_bootstrap_worlds
                 .insert(session.to_owned(), record);
-            publish(self, &workspace, &root, next)
+            publish(self, &workspace, &root, next, || {
+                // Closeout snapshots the home's top-level entries under this same
+                // authority lock. Prepare the private parent before a continuation
+                // can race closeout. The publication guard may run more than once.
+                self.trusted_root()
+                    .directory()
+                    .create_directory("runtime-control")
+                    .map(|_| ())
+                    .map_err(|_| {
+                        store::BootstrapError::direct_host_inbox(
+                            "could not prepare private REPL runtime-control directory",
+                        )
+                    })
+            })
         }
 
         pub(crate) fn retire_indeterminate_repl_bootstrap_world(
@@ -357,7 +370,7 @@ mod linux {
                 authority_after: authority_record_commitment(&terminal)?,
                 retired_at,
             };
-            publish(self, &workspace, &root, next)
+            publish(self, &workspace, &root, next, || Ok(()))
         }
     }
 
@@ -410,6 +423,7 @@ mod linux {
         workspace: &TrustedWorkspaceRoot,
         current: &StateRootV3,
         mut next: StateRootV3,
+        mut publication_guard: impl FnMut() -> Result<(), store::BootstrapError>,
     ) -> Result<()> {
         next.root_revision = current
             .root_revision
@@ -425,7 +439,8 @@ mod linux {
                     store::BootstrapError::direct_host_inbox(
                         "REPL bootstrap workspace changed before publication",
                     )
-                })
+                })?;
+                publication_guard()
             },
         )?;
         Ok(())
