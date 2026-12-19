@@ -21,6 +21,10 @@ use transport_api_types::{
 };
 use world_service::WorldService;
 
+#[path = "support/gateway_fixture.rs"]
+mod gateway_fixture;
+use gateway_fixture::GatewayFixture;
+
 const REGRESSION_FLOOR_BACKEND_ID: &str = "cli:codex";
 const FIRST_ADDITIONAL_BACKEND_ID: &str = "api:openai";
 const UNSUPPORTED_BACKEND_ID: &str = "api:anthropic";
@@ -202,6 +206,7 @@ fn fake_gateway_binary(temp_dir: &TempDir) -> PathBuf {
         format!(
             r#"#!/bin/sh
 set -eu
+echo "$$" >> "$SUBSTRATE_GATEWAY_RUNTIME_ROOT.pids"
 config=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -302,6 +307,7 @@ while True:
         format!(
             r#"#!/bin/sh
 set -eu
+echo "$$" >> "$SUBSTRATE_GATEWAY_RUNTIME_ROOT.pids"
 config=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -357,6 +363,7 @@ fn delayed_gateway_binary(temp_dir: &TempDir, name: &str, delay_ms: u64) -> (Pat
         format!(
             r#"#!/bin/sh
 set -eu
+echo "$$" >> "$SUBSTRATE_GATEWAY_RUNTIME_ROOT.pids"
 config=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -424,6 +431,7 @@ fn tracking_gateway_binary(
         format!(
             r#"#!/bin/sh
 set -eu
+echo "$$" >> "$SUBSTRATE_GATEWAY_RUNTIME_ROOT.pids"
 config=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -550,6 +558,7 @@ fn hanging_gateway_binary(temp_dir: &TempDir) -> (PathBuf, PathBuf) {
         format!(
             r#"#!/bin/sh
 set -eu
+echo "$$" >> "$SUBSTRATE_GATEWAY_RUNTIME_ROOT.pids"
 config=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -567,7 +576,7 @@ while [ "$#" -gt 0 ]; do
 done
 {bundle_check}
 printf '%s\n' "$$" >"{pid_path}"
-sleep 30
+exec sleep 30
 "#,
             bundle_check = gateway_auth_bundle_check_snippet(),
             pid_path = pid_path.display(),
@@ -664,6 +673,7 @@ impl Drop for EnvGuard {
 async fn gateway_status_returns_unavailable_before_sync() {
     let _env_lock = ENV_LOCK.lock().await;
     let temp_dir = TempDir::new().unwrap();
+    let _fixture = GatewayFixture::new(&temp_dir);
     let binary = fake_gateway_binary(&temp_dir);
     let _binary_guard = EnvGuard::set("SUBSTRATE_GATEWAY_BINARY", binary);
     let Some(service) = service_or_skip() else {
@@ -684,6 +694,7 @@ async fn gateway_status_returns_unavailable_before_sync() {
 async fn missing_backend_binding_returns_unavailable_for_lifecycle_actions() {
     let _env_lock = ENV_LOCK.lock().await;
     let temp_dir = TempDir::new().unwrap();
+    let _fixture = GatewayFixture::new(&temp_dir);
     let binary = fake_gateway_binary(&temp_dir);
     let _binary_guard = EnvGuard::set("SUBSTRATE_GATEWAY_BINARY", binary);
     let Some(service) = service_or_skip() else {
@@ -714,6 +725,7 @@ async fn missing_backend_binding_returns_unavailable_for_lifecycle_actions() {
 async fn gateway_sync_makes_status_available_and_is_idempotent() {
     let _env_lock = ENV_LOCK.lock().await;
     let temp_dir = TempDir::new().unwrap();
+    let _fixture = GatewayFixture::new(&temp_dir);
     let (binary, pid_dir, launch_count_path) = tracking_gateway_binary(&temp_dir, "idempotent", 0);
     let _binary_guard = EnvGuard::set("SUBSTRATE_GATEWAY_BINARY", binary);
     let Some(service) = service_or_skip() else {
@@ -781,6 +793,7 @@ async fn gateway_sync_makes_status_available_and_is_idempotent() {
 async fn gateway_openai_sync_makes_status_available_and_is_idempotent() {
     let _env_lock = ENV_LOCK.lock().await;
     let temp_dir = TempDir::new().unwrap();
+    let _fixture = GatewayFixture::new(&temp_dir);
     let (binary, pid_dir, launch_count_path) =
         tracking_gateway_binary(&temp_dir, "openai-idempotent", 0);
     let _binary_guard = EnvGuard::set("SUBSTRATE_GATEWAY_BINARY", binary);
@@ -836,6 +849,7 @@ async fn gateway_openai_sync_makes_status_available_and_is_idempotent() {
 async fn gateway_sync_succeeds_against_strict_health_server() {
     let _env_lock = ENV_LOCK.lock().await;
     let temp_dir = TempDir::new().unwrap();
+    let _fixture = GatewayFixture::new(&temp_dir);
     let binary = strict_gateway_binary(&temp_dir, "strict-ready");
     let _binary_guard = EnvGuard::set("SUBSTRATE_GATEWAY_BINARY", binary);
     let Some(service) = service_or_skip() else {
@@ -864,6 +878,7 @@ async fn gateway_sync_succeeds_against_strict_health_server() {
 async fn gateway_restart_recycles_the_runtime() {
     let _env_lock = ENV_LOCK.lock().await;
     let temp_dir = TempDir::new().unwrap();
+    let _fixture = GatewayFixture::new(&temp_dir);
     let (binary, pid_dir, launch_count_path) = tracking_gateway_binary(&temp_dir, "restart", 0);
     let _binary_guard = EnvGuard::set("SUBSTRATE_GATEWAY_BINARY", binary);
     let Some(service) = service_or_skip() else {
@@ -896,6 +911,7 @@ async fn gateway_restart_recycles_the_runtime() {
 async fn gateway_restart_uses_fresh_codex_bundle_after_rotation() {
     let _env_lock = ENV_LOCK.lock().await;
     let temp_dir = TempDir::new().unwrap();
+    let _fixture = GatewayFixture::new(&temp_dir);
     let (binary, pid_dir, launch_count_path) =
         tracking_gateway_binary(&temp_dir, "codex-rotation", 0);
     let _binary_guard = EnvGuard::set("SUBSTRATE_GATEWAY_BINARY", binary);
@@ -970,6 +986,7 @@ async fn gateway_restart_uses_fresh_codex_bundle_after_rotation() {
 async fn gateway_openai_restart_recycles_the_runtime() {
     let _env_lock = ENV_LOCK.lock().await;
     let temp_dir = TempDir::new().unwrap();
+    let _fixture = GatewayFixture::new(&temp_dir);
     let (binary, pid_dir, launch_count_path) =
         tracking_gateway_binary(&temp_dir, "openai-restart", 0);
     let _binary_guard = EnvGuard::set("SUBSTRATE_GATEWAY_BINARY", binary);
@@ -1000,6 +1017,7 @@ async fn gateway_openai_restart_recycles_the_runtime() {
 async fn gateway_openai_restart_uses_fresh_bundle_after_rotation() {
     let _env_lock = ENV_LOCK.lock().await;
     let temp_dir = TempDir::new().unwrap();
+    let _fixture = GatewayFixture::new(&temp_dir);
     let (binary, pid_dir, launch_count_path) =
         tracking_gateway_binary(&temp_dir, "openai-rotation", 0);
     let _binary_guard = EnvGuard::set("SUBSTRATE_GATEWAY_BINARY", binary);
@@ -1066,6 +1084,7 @@ async fn gateway_openai_restart_uses_fresh_bundle_after_rotation() {
 async fn gateway_unbound_lifecycle_actions_do_not_fall_back_to_running_codex_runtime() {
     let _env_lock = ENV_LOCK.lock().await;
     let temp_dir = TempDir::new().unwrap();
+    let _fixture = GatewayFixture::new(&temp_dir);
     let (binary, pid_dir, launch_count_path) = tracking_gateway_binary(&temp_dir, "continuity", 0);
     let _binary_guard = EnvGuard::set("SUBSTRATE_GATEWAY_BINARY", binary);
     let Some(service) = service_or_skip() else {
@@ -1148,6 +1167,7 @@ async fn gateway_unbound_lifecycle_actions_do_not_fall_back_to_running_codex_run
 async fn gateway_manifest_recovery_restores_status_sync_and_restart() {
     let _env_lock = ENV_LOCK.lock().await;
     let temp_dir = TempDir::new().unwrap();
+    let fixture = GatewayFixture::new(&temp_dir);
     let (binary, pid_dir, launch_count_path) = tracking_gateway_binary(&temp_dir, "recovery", 0);
     let _binary_guard = EnvGuard::set("SUBSTRATE_GATEWAY_BINARY", binary);
     let Some(service) = service_or_skip() else {
@@ -1192,12 +1212,17 @@ async fn gateway_manifest_recovery_restores_status_sync_and_restart() {
     );
     assert_eq!(read_launch_count(&launch_count_path), 2);
     assert_process_exited(initial_pid);
+
+    drop(service);
+    drop(fixture);
+    assert_process_exited(restarted_pid);
 }
 
 #[tokio::test]
 async fn gateway_openai_manifest_recovery_restores_status_sync_and_restart() {
     let _env_lock = ENV_LOCK.lock().await;
     let temp_dir = TempDir::new().unwrap();
+    let fixture = GatewayFixture::new(&temp_dir);
     let (binary, pid_dir, launch_count_path) =
         tracking_gateway_binary(&temp_dir, "openai-recovery", 0);
     let _binary_guard = EnvGuard::set("SUBSTRATE_GATEWAY_BINARY", binary);
@@ -1240,12 +1265,17 @@ async fn gateway_openai_manifest_recovery_restores_status_sync_and_restart() {
     assert_ne!(restarted_pid, initial_pid);
     assert_eq!(read_launch_count(&launch_count_path), 2);
     assert_process_exited(initial_pid);
+
+    drop(service);
+    drop(fixture);
+    assert_process_exited(restarted_pid);
 }
 
 #[tokio::test]
 async fn gateway_status_turns_unavailable_after_child_exit() {
     let _env_lock = ENV_LOCK.lock().await;
     let temp_dir = TempDir::new().unwrap();
+    let _fixture = GatewayFixture::new(&temp_dir);
     let (binary, pid_dir, _) = tracking_gateway_binary(&temp_dir, "child-exit", 0);
     let _binary_guard = EnvGuard::set("SUBSTRATE_GATEWAY_BINARY", binary);
     let Some(service) = service_or_skip() else {
@@ -1277,6 +1307,7 @@ async fn gateway_supported_backend_matrix_keeps_regression_floor_and_first_proof
 
     for case in SUPPORTED_BACKEND_MATRIX {
         let temp_dir = TempDir::new().unwrap();
+        let _fixture = GatewayFixture::new(&temp_dir);
         let (binary, pid_dir, launch_count_path) =
             tracking_gateway_binary(&temp_dir, case.binary_name, 0);
         let _binary_guard = EnvGuard::set("SUBSTRATE_GATEWAY_BINARY", binary);
@@ -1346,6 +1377,7 @@ async fn gateway_supported_backend_matrix_keeps_regression_floor_and_first_proof
 async fn gateway_sync_reports_transient_failure_when_startup_crashes() {
     let _env_lock = ENV_LOCK.lock().await;
     let temp_dir = TempDir::new().unwrap();
+    let _fixture = GatewayFixture::new(&temp_dir);
     let binary = crashing_gateway_binary(&temp_dir);
     let _binary_guard = EnvGuard::set("SUBSTRATE_GATEWAY_BINARY", binary);
     let Some(service) = service_or_skip() else {
@@ -1367,6 +1399,7 @@ async fn gateway_sync_reports_transient_failure_when_startup_crashes() {
 async fn gateway_sync_kills_child_after_ready_timeout() {
     let _env_lock = ENV_LOCK.lock().await;
     let temp_dir = TempDir::new().unwrap();
+    let _fixture = GatewayFixture::new(&temp_dir);
     let (binary, pid_path) = hanging_gateway_binary(&temp_dir);
     let _binary_guard = EnvGuard::set("SUBSTRATE_GATEWAY_BINARY", binary);
     let Some(service) = service_or_skip() else {
@@ -1400,6 +1433,7 @@ async fn gateway_sync_kills_child_after_ready_timeout() {
 async fn gateway_status_reports_transient_failure_while_starting() {
     let _env_lock = ENV_LOCK.lock().await;
     let temp_dir = TempDir::new().unwrap();
+    let _fixture = GatewayFixture::new(&temp_dir);
     let (binary, pid_path) = delayed_gateway_binary(&temp_dir, "starting", 1000);
     let _binary_guard = EnvGuard::set("SUBSTRATE_GATEWAY_BINARY", binary);
     let Some(service) = service_or_skip() else {
@@ -1435,6 +1469,7 @@ async fn gateway_status_reports_transient_failure_while_starting() {
 async fn gateway_status_reports_transient_failure_while_restarting() {
     let _env_lock = ENV_LOCK.lock().await;
     let temp_dir = TempDir::new().unwrap();
+    let _fixture = GatewayFixture::new(&temp_dir);
     let binary = fake_gateway_binary(&temp_dir);
     let _binary_guard = EnvGuard::set("SUBSTRATE_GATEWAY_BINARY", binary);
     let Some(service) = service_or_skip() else {

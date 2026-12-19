@@ -9212,6 +9212,55 @@ fn lifecycle_status_transient_failure(
     ))
 }
 
+#[cfg(test)]
+fn run_test_child(mut command: Command) -> std::process::Output {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            return child.wait_with_output().unwrap();
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            let _ = child.wait();
+            panic!("test child did not exit before timeout");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+// A concurrent fork can retain a pipe or socket until exec, even with CLOEXEC.
+// Create the descriptors only after re-exec, with no other tests in the child.
+#[cfg(test)]
+fn run_descriptor_test_in_child() -> bool {
+    const CHILD: &str = "SUBSTRATE_WORLD_SERVICE_DESCRIPTOR_TEST";
+    let thread = std::thread::current();
+    let name = thread.name().expect("libtest names the test thread");
+    if let Some(requested) = std::env::var_os(CHILD) {
+        assert_eq!(requested, name);
+        return false;
+    }
+
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", name, "--test-threads=1"])
+        .env(CHILD, name);
+    let output = run_test_child(command);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // libtest also exits successfully when a filter selects zero tests.
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+        "isolated {name} exited with {}\n{stdout}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    true
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
@@ -9223,6 +9272,11 @@ mod tests {
         GatewayApiEnvIntegratedAuthV1, GatewayCliCodexIntegratedAuthV1,
         GatewayIntegratedAuthPayloadV1,
     };
+
+    mod gateway_fixture {
+        include!("../tests/support/gateway_fixture.rs");
+    }
+    use gateway_fixture::GatewayFixture;
 
     // Executed in a separate test process so the parent can inspect actual exec inheritance.
     #[test]
@@ -9257,26 +9311,6 @@ mod tests {
         }
     }
 
-    fn fc01_run_child(mut command: Command) -> std::process::Output {
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = command.spawn().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            if child.try_wait().unwrap().is_some() {
-                return child.wait_with_output().unwrap();
-            }
-            if Instant::now() >= deadline {
-                child.kill().unwrap();
-                let _ = child.wait();
-                panic!("FC01 child did not exit before timeout");
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
     #[test]
     fn fc01_gateway_auth_reader_is_receiver_scoped() {
         use std::os::unix::fs::MetadataExt;
@@ -9306,13 +9340,13 @@ mod tests {
         unrelated_command
             .env("FC01_DEV", metadata.dev().to_string())
             .env("FC01_INO", metadata.ino().to_string());
-        let unrelated = fc01_run_child(unrelated_command);
+        let unrelated = run_test_child(unrelated_command);
         let mut receiver = child("receiver");
         receiver
             .env("FC01_FD", fd.to_string())
             .env("FC01_EXPECTED", expected);
         configure_gateway_auth_bundle_inheritance(&mut receiver, fd);
-        let received = fc01_run_child(receiver);
+        let received = run_test_child(receiver);
         let parent_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
         assert!(parent_flags >= 0 && parent_flags & libc::FD_CLOEXEC != 0);
         drop(handoff);
@@ -11327,6 +11361,9 @@ mod tests {
 
     #[test]
     fn e3_e_listener_reservation_cannot_accept_and_holds_exclusion_until_close() {
+        if run_descriptor_test_in_child() {
+            return;
+        }
         let exclusion = finished_child_exclusion();
         let lease = exclusion.acquire_e3_exclusive("e3-bind-test", 1).unwrap();
         let mut gateway = E3GatewayRuntimeAuthorityV1::new(lease);
@@ -11353,6 +11390,9 @@ mod tests {
 
     #[test]
     fn e3_e_listener_owner_loss_with_unresolved_intent_keeps_admission_closed() {
+        if run_descriptor_test_in_child() {
+            return;
+        }
         let exclusion = finished_child_exclusion();
         let mut gateway = E3GatewayRuntimeAuthorityV1::new(
             exclusion.acquire_e3_exclusive("e3-owner-loss", 1).unwrap(),
@@ -11567,6 +11607,7 @@ mod tests {
             format!(
                 r#"#!/bin/sh
 set -eu
+echo "$$" >> "$SUBSTRATE_GATEWAY_RUNTIME_ROOT.pids"
 config=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -11675,6 +11716,7 @@ exec python3 -m http.server "$port" --bind 127.0.0.1 --directory "$root"
             format!(
                 r#"#!/bin/sh
 set -eu
+echo "$$" >> "$SUBSTRATE_GATEWAY_RUNTIME_ROOT.pids"
 config=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -11744,8 +11786,7 @@ if "SUBSTRATE_LLM_BACKEND_AUTH_CLI_CODEX_ACCESS_TOKEN" not in fields:
 PY
 
 if [ "$launch" = "1" ]; then
-  sleep 30
-  exit 0
+  exec sleep 30
 fi
 
 port="$(python3 - "$config" <<'PY'
@@ -12145,8 +12186,7 @@ exec python3 -m http.server "$port" --bind 127.0.0.1 --directory "$root"
     async fn managed_runtime_artifacts_use_group_readable_modes() {
         let _env_lock = ENV_LOCK.lock().await;
         let temp_dir = TempDir::new().unwrap();
-        let runtime_root = temp_dir.path().join("runtime-root");
-        let _runtime_root_guard = EnvGuard::set("SUBSTRATE_GATEWAY_RUNTIME_ROOT", &runtime_root);
+        let _fixture = GatewayFixture::new(&temp_dir);
         let (binary, _pid_dir, _launch_count_path) = delayed_gateway_binary(&temp_dir, 0);
         let _binary_guard = EnvGuard::set(GATEWAY_BINARY_OVERRIDE_ENV, binary);
 
@@ -12159,6 +12199,7 @@ exec python3 -m http.server "$port" --bind 127.0.0.1 --directory "$root"
         )
         .expect("create runtime");
 
+        let runtime_root = temp_dir.path().join("runtime-root");
         assert_mode(&runtime_root, GATEWAY_RUNTIME_DIR_MODE);
         let backend_root = backend_runtime_root_dir(DEFAULT_BACKEND);
         assert_mode(&backend_root, GATEWAY_RUNTIME_DIR_MODE);
@@ -12197,8 +12238,7 @@ exec python3 -m http.server "$port" --bind 127.0.0.1 --directory "$root"
     async fn concurrent_same_world_sync_reuses_one_runtime() {
         let _env_lock = ENV_LOCK.lock().await;
         let temp_dir = TempDir::new().unwrap();
-        let runtime_root = temp_dir.path().join("runtime-root");
-        let _runtime_root_guard = EnvGuard::set("SUBSTRATE_GATEWAY_RUNTIME_ROOT", &runtime_root);
+        let _fixture = GatewayFixture::new(&temp_dir);
         let (binary, pid_dir, launch_count_path) = delayed_gateway_binary(&temp_dir, 350);
         let _binary_guard = EnvGuard::set(GATEWAY_BINARY_OVERRIDE_ENV, binary);
         let manager = Arc::new(GatewayRuntimeManager::new(finished_child_exclusion()));
@@ -12227,8 +12267,7 @@ exec python3 -m http.server "$port" --bind 127.0.0.1 --directory "$root"
     async fn timed_out_cleanup_does_not_kill_next_same_world_runtime() {
         let _env_lock = ENV_LOCK.lock().await;
         let temp_dir = TempDir::new().unwrap();
-        let runtime_root = temp_dir.path().join("runtime-root");
-        let _runtime_root_guard = EnvGuard::set("SUBSTRATE_GATEWAY_RUNTIME_ROOT", &runtime_root);
+        let _fixture = GatewayFixture::new(&temp_dir);
         let (binary, pid_dir, launch_count_path) =
             first_launch_hangs_second_ready_binary(&temp_dir);
         let _binary_guard = EnvGuard::set(GATEWAY_BINARY_OVERRIDE_ENV, binary);
@@ -12271,8 +12310,7 @@ exec python3 -m http.server "$port" --bind 127.0.0.1 --directory "$root"
     async fn status_during_start_returns_transient_failure() {
         let _env_lock = ENV_LOCK.lock().await;
         let temp_dir = TempDir::new().unwrap();
-        let runtime_root = temp_dir.path().join("runtime-root");
-        let _runtime_root_guard = EnvGuard::set("SUBSTRATE_GATEWAY_RUNTIME_ROOT", &runtime_root);
+        let _fixture = GatewayFixture::new(&temp_dir);
         let (binary, pid_dir, _) = delayed_gateway_binary(&temp_dir, 1000);
         let _binary_guard = EnvGuard::set(GATEWAY_BINARY_OVERRIDE_ENV, binary);
         let manager = Arc::new(GatewayRuntimeManager::new(finished_child_exclusion()));
@@ -12306,8 +12344,7 @@ exec python3 -m http.server "$port" --bind 127.0.0.1 --directory "$root"
     async fn status_during_restart_returns_transient_failure() {
         let _env_lock = ENV_LOCK.lock().await;
         let temp_dir = TempDir::new().unwrap();
-        let runtime_root = temp_dir.path().join("runtime-root");
-        let _runtime_root_guard = EnvGuard::set("SUBSTRATE_GATEWAY_RUNTIME_ROOT", &runtime_root);
+        let _fixture = GatewayFixture::new(&temp_dir);
         let (ready_binary, _, _) = delayed_gateway_binary(&temp_dir, 0);
         let _binary_guard = EnvGuard::set(GATEWAY_BINARY_OVERRIDE_ENV, &ready_binary);
         let manager = Arc::new(GatewayRuntimeManager::new(finished_child_exclusion()));
@@ -12358,8 +12395,7 @@ exec python3 -m http.server "$port" --bind 127.0.0.1 --directory "$root"
     async fn restart_redelivers_a_fresh_auth_bundle() {
         let _env_lock = ENV_LOCK.lock().await;
         let temp_dir = TempDir::new().unwrap();
-        let runtime_root = temp_dir.path().join("runtime-root");
-        let _runtime_root_guard = EnvGuard::set("SUBSTRATE_GATEWAY_RUNTIME_ROOT", &runtime_root);
+        let _fixture = GatewayFixture::new(&temp_dir);
         let (binary, _pid_dir, launch_count_path) = delayed_gateway_binary(&temp_dir, 0);
         let _binary_guard = EnvGuard::set(GATEWAY_BINARY_OVERRIDE_ENV, binary);
         let manager = Arc::new(GatewayRuntimeManager::new(finished_child_exclusion()));
@@ -12783,6 +12819,9 @@ mod e3_e_secret_ready_pipe_tests {
 
     #[test]
     fn e3_e_namespace_parent_closes_after_setup_ready_or_failure() {
+        if run_descriptor_test_in_child() {
+            return;
+        }
         use config_projection::ConfigProjectionCodecV1;
         use std::io::Write;
         type Launch = ManagedGatewayLaunchCapabilityV1;
@@ -12845,6 +12884,9 @@ mod e3_e_secret_ready_pipe_tests {
 
     #[test]
     fn e3_e_deadline_pipe_protocol() {
+        if run_descriptor_test_in_child() {
+            return;
+        }
         type Launch = ManagedGatewayLaunchCapabilityV1;
         let mut deadline = libc::timespec {
             tv_sec: 0,
