@@ -58,6 +58,27 @@ repeatable in the suite. Cover refusal while busy, identical parked receipts
 after release and no additional submission. Document the test stack and
 exact service and helper binaries.
 
+## Deferred — Worker-owned World Tasks
+
+Explore letting a retained World Worker, including a Fork, start and manage
+its own one-shot Tasks alongside the Host. [Today the Host owns Task
+dispatch](WORLD.md#worker-lifetime-and-capacity). A Worker can describe work
+to the Host, but a Host-dispatched Task still belongs to the Host. This
+proposal is separate from C2 and C3 recovery.
+
+- Decide when a Worker may dispatch directly and when it needs Host approval.
+  Bind every Task to its actual issuer, orchestration session, World generation
+  and permitted backend. Keep Host oversight and define who can inspect,
+  cancel and receive results. A sibling or Fork must not inherit ownership.
+- Share the session's `max_concurrent_ephemeral` limit across Host and Worker
+  callers. Keep retained capacity separate. Tasks stay one-shot with no
+  Continue, Fork or further delegation.
+- Specify what happens on owner Stop, failure, disconnection and recovery.
+  Preserve exact receipts and prevent duplicate execution. Test competing
+  callers for the last place, unauthorized control, result delivery, checked
+  capacity release and cleanup. Benchmark first and subsequent Task startup
+  against the [Host baseline](../llm-last-mile/runtime-refactor/host-world-orchestration/evidence/TASK-REGISTRY-20261220.md#first-task-startup).
+
 ## Deferred — profile longer Host and worker sessions
 
 Revisit after core orchestration and recovery work lands, or sooner for a

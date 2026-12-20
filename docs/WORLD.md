@@ -69,7 +69,9 @@ occupying retained capacity.
 When policy allows, a retained Worker can request or recommend a Fork of
 itself. The Host decides whether to create that child. Workers cannot start
 or own World Tasks. If a Worker suggests a Task in a message, the Host can
-dispatch it and pass the result back to the Worker.
+dispatch it and pass the result back to the Worker. The
+[Worker-owned World Tasks proposal](BACKLOG.md#deferred--worker-owned-world-tasks)
+is deferred.
 
 ### Worker Fork requests on Linux
 

@@ -25,6 +25,17 @@ one authorized Host review and both Worlds retired. The default remains
 inbox-only. The [branch push and next milestone](../linux-first-codex-release/ROADMAP.md#current-status-and-sequence)
 are recorded separately from the earlier observations below.
 
+## Task startup and registry investigation · 2026-12-20
+
+The [local timing and caller traces](evidence/TASK-REGISTRY-20261220.md)
+found the same guarded read counts on both builds. Task startup did not
+run the retained registry decoder. Direct Fork still resolved 148 individual
+registrations across seven graph assemblies after 20 Stops. The proposed
+next optimization shares history within each guarded session observation
+and retains every target check. No runtime changes were made.
+[Worker-owned Tasks](../../../docs/BACKLOG.md#deferred--worker-owned-world-tasks)
+remain deferred.
+
 ## Local Fork scaling · 2026-12-20
 
 The [matched Fork and Task measurements](evidence/FORK-SCALING-20261220.md)

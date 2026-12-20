@@ -24,6 +24,10 @@ recovery is next, followed by C3 reattachment and ownership recovery.
 Protected execution stays deferred. Keep the Codex pair at 0.156.1 and retain
 the vendor overrides pending a separate [UAA cutover](../linux-first-codex-release/CODEX-UPGRADES.md#upstream-handoff).
 
+[Worker-owned World Tasks](../../../docs/BACKLOG.md#deferred--worker-owned-world-tasks)
+remain a separate design proposal. The current Host owns Task dispatch and
+control. C2 and C3 do not depend on extending that authority to Workers.
+
 The sequence and matrix below describe earlier builds. Use the
 [current index](../index/current.md) for later outcomes.
 
