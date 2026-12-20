@@ -1209,6 +1209,9 @@ fn observe_codex_native_stream_error(operation: &'static str, error: &codex::Exe
                 C::CaptureIo(_) => "capture_io",
                 C::StdinWrite(_) => "stdin_write",
                 C::Join(_) => "join",
+                // The vendor snapshot is exhaustive. Upstream permits new variants.
+                #[allow(unreachable_patterns)]
+                _ => "unknown",
             },
         ),
         E::Parse { .. } => ("parse", "none"),
