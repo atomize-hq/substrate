@@ -27,8 +27,9 @@ reached `542d7cf75`. Hosted CI, merge and release remain separate.
 
 ### What follows ordinary Linux qualification
 
-The current sequence is Worker-requested Fork, C2 durable orchestration recovery,
-then C3 reattachment and ownership recovery. Hold [UAA publication and registry cutover](../linux-first-codex-release/CODEX-UPGRADES.md#upstream-handoff)
+[Worker-requested Fork and capacity](../host-world-orchestration/evidence/CAPACITY-20261220.md#isolated-subscription-qualification)
+passed isolated subscription qualification with a scripted Host. The next steps
+are C2 durable orchestration recovery, then C3 reattachment and ownership recovery. Hold [UAA publication and registry cutover](../linux-first-codex-release/CODEX-UPGRADES.md#upstream-handoff)
 separately. Keep both Codex binaries pinned at 0.156.1 and retain the vendor overrides.
 The [slice dependencies](../slices/README.md#sequencing-rules)
 and individual acceptance gates still apply.

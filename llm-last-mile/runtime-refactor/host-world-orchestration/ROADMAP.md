@@ -18,7 +18,9 @@ verification. The first Host terminal passed both publication orders locally.
 [World publication during Spawn](evidence/WORKER-FORK-LOCAL-20261219.md#world-publication-during-spawn)
 passed the corresponding local checks. The [capacity decision and evidence](evidence/CAPACITY-20261220.md)
 supersede the proposed [one-child guard](evidence/WORKER-FORK-LOCAL-20261219.md#active-sibling-investigation).
-C2 durable orchestration recovery precedes C3 reattachment and ownership recovery.
+[Isolated live qualification](evidence/CAPACITY-20261220.md#isolated-subscription-qualification)
+passed with 14 subscription turns and a scripted Host. C2 durable orchestration
+recovery is next, followed by C3 reattachment and ownership recovery.
 Protected execution stays deferred. Keep the Codex pair at 0.156.1 and retain
 the vendor overrides pending a separate [UAA cutover](../linux-first-codex-release/CODEX-UPGRADES.md#upstream-handoff).
 

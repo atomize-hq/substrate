@@ -1,4 +1,4 @@
-# Current state · Host–World v3.1 · 2026-12-19
+# Current state · Host–World v3.1 · 2026-12-20
 
 ## Canonical checkout
 
@@ -24,6 +24,16 @@ on `c43c94bde`. Both a one-shot Task and a retained Worker triggered exactly
 one authorized Host review and both Worlds retired. The default remains
 inbox-only. The [branch push and next milestone](../linux-first-codex-release/ROADMAP.md#current-status-and-sequence)
 are recorded separately from the earlier observations below.
+
+## Ordinary capacity · 2026-12-20
+
+[Local and isolated subscription qualification](evidence/CAPACITY-20261220.md#isolated-subscription-qualification)
+passed on `73125149d`. Six retained places held two Spawns and four Forks,
+including siblings and a nested child. Two independent Tasks completed at
+that limit. A real Worker request resolved after checked registration.
+All Workers stopped and the World retired. The live Host was scripted.
+C2 durable orchestration recovery remains next, then C3. Protected execution
+and UAA cutover remain deferred.
 
 ## Worker-requested Fork · 2026-12-19
 
