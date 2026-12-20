@@ -931,6 +931,34 @@ impl HistoryDirectoryListings {
 
 #[cfg(target_os = "linux")]
 impl ReadOnlyVersionedAuthorityTransactionV1<'_> {
+    /// Keep the selected-history layout and legacy checks around the whole
+    /// observation, even when the caller shares a current-authority preflight.
+    pub(in crate::execution::agent_runtime::host_session_authority) fn with_history_layout<T>(
+        &self,
+        root: &StateRootV3,
+        operation: impl FnOnce() -> T,
+    ) -> Result<T, ReadOnlyAuthoritySnapshotErrorV1> {
+        let layout = StoreLayoutLockScope::open_existing_activated(self.supplied_root.directory())
+            .and_then(|scope| scope.finish())
+            .map_err(|error| typed_object_read_error(error.0))?;
+        layout
+            .validate_closed_layout()
+            .and_then(|()| layout.validate_matching_marker_if_present_v3(root))
+            .map_err(|error| typed_object_read_error(error.0))?;
+        let legacy = LegacyObservation::capture(layout.bootstrap)
+            .map_err(|error| typed_object_read_error(error.0))?;
+        if legacy.has_artifact {
+            return Err(typed_object_read_error(
+                "legacy state conflicts with selected history",
+            ));
+        }
+        let output = operation();
+        legacy
+            .revalidate(layout.bootstrap)
+            .map_err(|error| typed_object_read_error(error.0))?;
+        Ok(output)
+    }
+
     pub(in crate::execution::agent_runtime::host_session_authority) fn with_admission<T>(
         &self,
         operation: impl FnOnce(&VersionedStateRoot, Option<&[u8]>, Vec<(String, Vec<u8>)>) -> T,
@@ -2969,25 +2997,7 @@ pub(in crate::execution::agent_runtime::host_session_authority) fn with_selected
             VersionedStateRoot::V2(_) if expected.is_none() => return Ok(operation(&transaction)),
             _ => return Err(ReadOnlyAuthoritySnapshotErrorV1::AuthorityRootReplaced),
         };
-        let layout = StoreLayoutLockScope::open_existing_activated(opened.directory())
-            .and_then(|scope| scope.finish())
-            .map_err(|error| typed_object_read_error(error.0))?;
-        layout
-            .validate_closed_layout()
-            .and_then(|()| layout.validate_matching_marker_if_present_v3(root))
-            .map_err(|error| typed_object_read_error(error.0))?;
-        let legacy = LegacyObservation::capture(layout.bootstrap)
-            .map_err(|error| typed_object_read_error(error.0))?;
-        if legacy.has_artifact {
-            return Err(typed_object_read_error(
-                "legacy state conflicts with selected history",
-            ));
-        }
-        let output = operation(&transaction);
-        legacy
-            .revalidate(layout.bootstrap)
-            .map_err(|error| typed_object_read_error(error.0))?;
-        Ok(output)
+        transaction.with_history_layout(root, || operation(&transaction))
     })();
     #[cfg(test)]
     if expected.is_none() {

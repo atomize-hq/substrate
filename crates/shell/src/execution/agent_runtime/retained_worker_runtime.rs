@@ -588,6 +588,12 @@ enum AdmissionHeadPreparationV1 {
     Queued,
 }
 
+struct PostR0GraphTarget<'a> {
+    participant: &'a str,
+    registration: &'a RetainedWorkerAdmissionRegistrationV1,
+    fork: Option<&'a ordinary_fork::OrdinaryForkRecordV1>,
+}
+
 struct ResolvedPostR0RegisteredGraphV1 {
     result: RetainedWorkerRegistrationResultV1,
     resolved_target: ResolvedRetainedTargetV1,
@@ -1613,10 +1619,15 @@ impl RetainedWorkerRuntime {
                     return Ok(None);
                 };
                 let target = build(&admission, root)?;
-                let resolved =
-                    Self::resolve_target_inputs(&target, current, root, history()?, |reference| {
+                let resolved = Self::resolve_target_inputs(
+                    &target,
+                    &current,
+                    root,
+                    history()?.as_ref(),
+                    |reference| {
                         read(reference).map_err(|e| RetainedWorkerRuntimeError(e.to_string()))
-                    })?;
+                    },
+                )?;
                 Ok(Some((admission, resolved)))
             },
         )?
@@ -2535,13 +2546,25 @@ impl RetainedWorkerRuntime {
         let root = authority
             .read_preserved_start_root_v2()
             .map_err(|error| RetainedWorkerRuntimeError(error.to_string()))?;
+        let result = Self::registration_from_root(&root, admission_registration)?;
+        let resolved = self.resolve_retained_target(authority, &result)?;
+        Ok(ResolvedPostR0RegisteredGraphV1 {
+            result,
+            resolved_target: resolved,
+        })
+    }
+
+    fn registration_from_root(
+        root: &StateRootV2,
+        admission_registration: &RetainedWorkerAdmissionRegistrationV1,
+    ) -> Result<RetainedWorkerRegistrationResultV1, RetainedWorkerRuntimeError> {
         let registration = root
             .retained_worker_registration_journal
             .get(&admission_registration.registration_id)
             .ok_or_else(|| {
                 RetainedWorkerRuntimeError("post-R0 admission registration is absent".into())
             })?;
-        let result = RetainedWorkerRegistrationResultV1 {
+        Ok(RetainedWorkerRegistrationResultV1 {
             registration_id: registration.registration_id.clone(),
             registration_commitment: canonical_registration_commitment(registration)?,
             authority_store_id: root.authority_store_id.clone(),
@@ -2552,11 +2575,6 @@ impl RetainedWorkerRuntime {
             authority_record_commitment_after: registration
                 .authority_record_commitment_after
                 .clone(),
-        };
-        let resolved = self.resolve_retained_target(authority, &result)?;
-        Ok(ResolvedPostR0RegisteredGraphV1 {
-            result,
-            resolved_target: resolved,
         })
     }
 
@@ -2679,40 +2697,125 @@ impl RetainedWorkerRuntime {
         }
         let (registrations, fork_registrations) =
             registrations.map_err(|error| RetainedWorkerRuntimeError(error.to_string()))?;
-        // One session snapshot per graph assembly. Each registration still
-        // resolves its own immutable target. The caller joins every graph to
-        // the locked current root before use. Nothing survives this operation.
-        let mut sessions = BTreeMap::<String, Arc<ResolvedPostR0SessionV1>>::new();
-        let mut session_facts = |session: &str| -> Result<_, RetainedWorkerRuntimeError> {
-            if let Some(facts) = sessions.get(session) {
-                return Ok(Arc::clone(facts));
-            }
-            let current = authority
-                .resolve_current_exact(session, None)
-                .map_err(|error| RetainedWorkerRuntimeError(error.to_string()))?;
-            let history = authority
-                .resolve_exact_typed_history(session)
-                .map_err(|error| RetainedWorkerRuntimeError(error.to_string()))?;
-            let facts = Arc::new(ResolvedPostR0SessionV1 {
-                current_exact_authority: CanonicalExactCurrentAuthorityV1::from_resolved(&current),
-                typed_authority_history: history,
-            });
-            sessions.insert(session.to_owned(), Arc::clone(&facts));
-            Ok(facts)
-        };
+        // The admission transaction has closed. Never enter the current reader
+        // under its lock. The caller re-joins all results to the locked registry.
+        let mut sessions = BTreeMap::<&str, Vec<PostR0GraphTarget<'_>>>::new();
+        for (record, registration) in &registrations {
+            sessions
+                .entry(&record.orchestration_session_id)
+                .or_default()
+                .push(PostR0GraphTarget {
+                    participant: &record.retained_participant_id,
+                    registration,
+                    fork: None,
+                });
+        }
+        for (record, registration) in &fork_registrations {
+            sessions
+                .entry(&record.activation.orchestration_session_id)
+                .or_default()
+                .push(PostR0GraphTarget {
+                    participant: &record.activation.retained_participant_id,
+                    registration,
+                    fork: Some(record),
+                });
+        }
         let mut graphs = BTreeMap::new();
-        for (record, registration) in registrations {
-            let registered_graph =
-                self.resolve_admission_registration_graph(authority, &registration)?;
-            let key = (
-                record.orchestration_session_id.clone(),
-                record.retained_participant_id.clone(),
-            );
+        for (session, targets) in sessions {
+            #[cfg(target_os = "linux")]
+            authority
+                .with_current_registration_sources(
+                    session,
+                    None,
+                    super::host_session_authority::facade::RegistrationReadV1::RegistryGraph,
+                    |current, root, read, _, selected_history, _, _, _| {
+                        let history = selected_history()
+                            .map_err(|e| RetainedWorkerRuntimeError(e.to_string()))?;
+                        Self::assemble_session_graphs(
+                            session,
+                            targets,
+                            &current,
+                            history,
+                            &mut graphs,
+                            |registration, facts| {
+                                let result = Self::registration_from_root(root, registration)?;
+                                let resolved_target = Self::resolve_target_inputs(
+                                    &result,
+                                    &current,
+                                    root,
+                                    facts.typed_authority_history.as_ref(),
+                                    |reference| {
+                                        read(reference)
+                                            .map_err(|e| RetainedWorkerRuntimeError(e.to_string()))
+                                    },
+                                )?;
+                                Ok(ResolvedPostR0RegisteredGraphV1 {
+                                    result,
+                                    resolved_target,
+                                })
+                            },
+                        )
+                    },
+                )
+                .map_err(|e| RetainedWorkerRuntimeError(e.to_string()))??;
+            #[cfg(not(target_os = "linux"))]
+            {
+                let current = authority
+                    .resolve_current_exact(session, None)
+                    .map_err(|e| RetainedWorkerRuntimeError(e.to_string()))?;
+                let history = authority
+                    .resolve_exact_typed_history(session)
+                    .map_err(|e| RetainedWorkerRuntimeError(e.to_string()))?;
+                Self::assemble_session_graphs(
+                    session,
+                    targets,
+                    &current,
+                    history,
+                    &mut graphs,
+                    |registration, _| {
+                        self.resolve_admission_registration_graph(authority, registration)
+                    },
+                )?;
+            }
+        }
+        Ok(graphs)
+    }
+
+    fn assemble_session_graphs(
+        session: &str,
+        targets: Vec<PostR0GraphTarget<'_>>,
+        current: &ResolvedCurrentAuthorityV1,
+        typed_authority_history: Option<BTreeMap<u64, ResolvedSessionAuthorityV1>>,
+        graphs: &mut BTreeMap<(String, String), ResolvedPostR0RegistryGraphV1>,
+        resolve: impl Fn(
+            &RetainedWorkerAdmissionRegistrationV1,
+            &ResolvedPostR0SessionV1,
+        ) -> Result<ResolvedPostR0RegisteredGraphV1, RetainedWorkerRuntimeError>,
+    ) -> Result<(), RetainedWorkerRuntimeError> {
+        let facts = Arc::new(ResolvedPostR0SessionV1 {
+            current_exact_authority: CanonicalExactCurrentAuthorityV1::from_resolved(current),
+            typed_authority_history,
+        });
+        for target in targets {
+            let registered_graph = resolve(target.registration, &facts)?;
+            let result = &registered_graph.result;
+            if result.orchestration_session_id != session
+                || result.retained_participant_id != target.participant
+                || result.retained_worker_ref != target.registration.retained_worker_ref
+            {
+                return Err(RetainedWorkerRuntimeError(
+                    "post-R0 registry graph target is inexact".into(),
+                ));
+            }
+            if let Some(fork) = target.fork {
+                ordinary_fork::validate_fork_target(fork, &registered_graph.resolved_target)?;
+            }
+            let key = (session.to_owned(), target.participant.to_owned());
             if graphs
                 .insert(
                     key,
                     ResolvedPostR0RegistryGraphV1 {
-                        session: session_facts(&record.orchestration_session_id)?,
+                        session: Arc::clone(&facts),
                         registered_graph,
                     },
                 )
@@ -2723,30 +2826,7 @@ impl RetainedWorkerRuntime {
                 ));
             }
         }
-        for (record, registration) in fork_registrations {
-            let registered_graph =
-                self.resolve_admission_registration_graph(authority, &registration)?;
-            ordinary_fork::validate_fork_target(&record, &registered_graph.resolved_target)?;
-            let session = &record.activation.orchestration_session_id;
-            if graphs
-                .insert(
-                    (
-                        session.clone(),
-                        record.activation.retained_participant_id.clone(),
-                    ),
-                    ResolvedPostR0RegistryGraphV1 {
-                        session: session_facts(session)?,
-                        registered_graph,
-                    },
-                )
-                .is_some()
-            {
-                return Err(RetainedWorkerRuntimeError(
-                    "post-R0 Fork graph identity is duplicated".into(),
-                ));
-            }
-        }
-        Ok(graphs)
+        Ok(())
     }
 
     pub(crate) fn claim_admission_transport(
@@ -3663,9 +3743,15 @@ impl RetainedWorkerRuntime {
                     })?;
                     let history =
                         history().map_err(|e| RetainedWorkerRuntimeError(e.to_string()))?;
-                    Self::resolve_target_inputs(&target, current, root, history, |reference| {
-                        read(reference).map_err(|e| RetainedWorkerRuntimeError(e.to_string()))
-                    })
+                    Self::resolve_target_inputs(
+                        &target,
+                        &current,
+                        root,
+                        history.as_ref(),
+                        |reference| {
+                            read(reference).map_err(|e| RetainedWorkerRuntimeError(e.to_string()))
+                        },
+                    )
                 },
             )
             .map_err(|e| RetainedWorkerRuntimeError(e.to_string()))?
@@ -3685,10 +3771,16 @@ impl RetainedWorkerRuntime {
                     |current, root, read, _, selected_history| {
                         let history = selected_history()
                             .map_err(|error| RetainedWorkerRuntimeError(error.to_string()))?;
-                        Self::resolve_target_inputs(target, current, root, history, |reference| {
-                            read(reference)
-                                .map_err(|error| RetainedWorkerRuntimeError(error.to_string()))
-                        })
+                        Self::resolve_target_inputs(
+                            target,
+                            &current,
+                            root,
+                            history.as_ref(),
+                            |reference| {
+                                read(reference)
+                                    .map_err(|error| RetainedWorkerRuntimeError(error.to_string()))
+                            },
+                        )
                     },
                 )
                 .map_err(|error| RetainedWorkerRuntimeError(error.to_string()))?
@@ -3704,7 +3796,7 @@ impl RetainedWorkerRuntime {
             let history = authority
                 .resolve_exact_typed_history(&target.orchestration_session_id)
                 .map_err(|error| RetainedWorkerRuntimeError(error.to_string()))?;
-            Self::resolve_target_inputs(target, current, &root, history, |reference| {
+            Self::resolve_target_inputs(target, &current, &root, history.as_ref(), |reference| {
                 authority
                     .read_authority_object_v2_at(root.root_revision, reference)
                     .map_err(|error| RetainedWorkerRuntimeError(error.to_string()))
@@ -3714,9 +3806,9 @@ impl RetainedWorkerRuntime {
 
     fn resolve_target_inputs(
         target: &RetainedWorkerRegistrationResultV1,
-        current: ResolvedCurrentAuthorityV1,
+        current: &ResolvedCurrentAuthorityV1,
         root: &StateRootV2,
-        typed_history: Option<BTreeMap<u64, ResolvedSessionAuthorityV1>>,
+        typed_history: Option<&BTreeMap<u64, ResolvedSessionAuthorityV1>>,
         read: impl Fn(&AuthorityObjectRefV1) -> Result<Vec<u8>, RetainedWorkerRuntimeError>,
     ) -> Result<ResolvedRetainedTargetV1, RetainedWorkerRuntimeError> {
         if current.observation.authority_store_id != target.authority_store_id
@@ -10215,6 +10307,101 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn test_registry_graph_shares_one_guard_and_checks_each_target() {
+        let (parent, authority, _) = started_authority();
+        let runtime = RetainedWorkerRuntime;
+        let register = |id| {
+            let plan = admission_plan(&authority, id, "prompt", 3);
+            runtime
+                .register_admitted_worker(&authority, &plan, None)
+                .unwrap()
+                .record
+        };
+        let first = register("graph-first");
+        let measure = || {
+            let before = HostSessionAuthority::retained_preflight_count_for_test();
+            let graphs = runtime
+                .resolve_all_post_r0_registry_graphs(&authority)
+                .unwrap();
+            (
+                graphs,
+                HostSessionAuthority::retained_preflight_count_for_test() - before,
+            )
+        };
+        let (single, preflights) = measure();
+        assert_eq!(single.len(), 1);
+        let second = register("graph-second");
+        let lock_path = parent.path().join("home/authority-v1/lock/root.lock");
+        let contender = fs::File::open(&lock_path).unwrap();
+        HostSessionAuthority::before_retained_final_verify_for_test(move || {
+            assert_eq!(
+                fs2::FileExt::try_lock_exclusive(&contender)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        });
+        let (graphs, two_preflights) = measure();
+        assert_eq!(two_preflights, preflights);
+        assert_eq!(graphs.len(), 2);
+        let mut sessions = Vec::new();
+        for record in [&first, &second] {
+            let graph = &graphs[&(
+                record.orchestration_session_id.clone(),
+                record.retained_participant_id.clone(),
+            )];
+            let registration = admission_registration(&record.state).unwrap();
+            assert_eq!(
+                graph.registered_graph.result.registration_id,
+                registration.registration_id
+            );
+            assert_eq!(
+                graph
+                    .registered_graph
+                    .resolved_target
+                    .resume_handle
+                    .participant_id,
+                record.retained_participant_id
+            );
+            sessions.push(&graph.session);
+        }
+        assert!(Arc::ptr_eq(sessions[0], sessions[1]));
+        assert!(!Arc::ptr_eq(
+            sessions[0],
+            &single.values().next().unwrap().session
+        ));
+        fs2::FileExt::try_lock_exclusive(&fs::File::open(lock_path).unwrap()).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_registry_graph_rejects_root_replacement_on_finalization() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let (parent, authority, _) = started_authority();
+        let runtime = RetainedWorkerRuntime;
+        let plan = admission_plan(&authority, "graph-replace", "prompt", 3);
+        runtime
+            .register_admitted_worker(&authority, &plan, None)
+            .unwrap();
+        let path = parent.path().join("home/authority-v1/state-root-v1.json");
+        let original = parent.path().join("original-root");
+        let previous = fs::metadata(&path).unwrap().ino();
+        let replaced = path.clone();
+        HostSessionAuthority::before_retained_final_verify_for_test(move || {
+            fs::rename(&path, &original).unwrap();
+            fs::copy(&original, &path).unwrap();
+        });
+        let error = runtime
+            .resolve_all_post_r0_registry_graphs(&authority)
+            .err()
+            .expect("must reject a new inode with identical bytes");
+        assert_ne!(fs::metadata(replaced).unwrap().ino(), previous);
+        assert!(error.to_string().contains("custody"), "{error}");
+    }
+
+    #[test]
     fn exact_resolution_rejects_substituted_target_without_mutation() {
         let (_parent, authority, observation) = started_authority();
         let runtime = RetainedWorkerRuntime;
@@ -10564,13 +10751,23 @@ mod tests {
             .unwrap()
             .parse()
             .unwrap();
-        let plan = admission_plan(&authority, &issuer, &prompt, cap);
+        // The parent installs policy before either child opens the home.
+        // Only the admission transactions should race.
+        let plan = admission_plan_for_installed_policy(&authority, &issuer, &prompt, cap);
         let reservation = RetainedWorkerRuntime.reserve_admission_slot(&authority, &plan, None);
         drop(plan);
         if let Some(path) = std::env::var_os(ADMISSION_RESERVATION_SUBPROCESS_DROP_PROOF) {
             fs::write(path, "creating request dropped").unwrap();
         }
-        drop(reservation);
+        if let Err(error) = reservation {
+            assert!(
+                cap == 1
+                    && error
+                        .to_string()
+                        .starts_with("retained_worker_cap_reached:"),
+                "{error}"
+            );
+        }
     }
 
     #[test]
@@ -11587,6 +11784,11 @@ mod tests {
         issuer_request_id: &str,
         prompt: &str,
     ) -> (RetainedWorkerAdmissionPlanV1, RetainedWorkerAdmissionSlotV1) {
+        let observation = authority
+            .resolve_current_exact("r0-session", None)
+            .unwrap()
+            .observation;
+        install_admission_policy(authority, &plan(observation).descriptor.backend_id, 4);
         let drop_proof = parent
             .path()
             .join(format!("{issuer_request_id}-drop-proof"));
@@ -12777,9 +12979,25 @@ mod tests {
         prompt: &str,
         max_live_retained_workers: u64,
     ) -> RetainedWorkerAdmissionPlanV1 {
-        let resolved = authority.resolve_current_exact("r0-session", None).unwrap();
-        let descriptor = plan(resolved.observation.clone()).descriptor;
-        let target_backend_id = descriptor.backend_id.clone();
+        let request = admission_plan_for_installed_policy(
+            authority,
+            issuer_request_id,
+            prompt,
+            max_live_retained_workers,
+        );
+        install_admission_policy(
+            authority,
+            &request.spawn_request.target_backend_id,
+            max_live_retained_workers,
+        );
+        request
+    }
+
+    fn install_admission_policy(
+        authority: &HostSessionAuthority,
+        target_backend_id: &str,
+        max_live_retained_workers: u64,
+    ) {
         let bootstrap_home = authority
             .bootstrap_home()
             .identity()
@@ -12795,6 +13013,17 @@ mod tests {
         )
         .unwrap();
         fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn admission_plan_for_installed_policy(
+        authority: &HostSessionAuthority,
+        issuer_request_id: &str,
+        prompt: &str,
+        max_live_retained_workers: u64,
+    ) -> RetainedWorkerAdmissionPlanV1 {
+        let resolved = authority.resolve_current_exact("r0-session", None).unwrap();
+        let descriptor = plan(resolved.observation.clone()).descriptor;
+        let target_backend_id = descriptor.backend_id.clone();
         RetainedWorkerAdmissionPlanV1 {
             issuer_request_id: issuer_request_id.into(),
             spawn_request: CanonicalValidatedSpawnRequestV1 {
@@ -14387,7 +14616,8 @@ mod tests {
 
     #[test]
     fn concurrent_process_cap_reservation_commits_exactly_one_live_slot() {
-        let (parent, authority, _) = started_authority();
+        let (parent, authority, observation) = started_authority();
+        install_admission_policy(&authority, &plan(observation).descriptor.backend_id, 1);
         let executable = std::env::current_exe().unwrap();
         let test_name = "execution::agent_runtime::retained_worker_runtime::tests::admission_reservation_subprocess_worker";
         let spawn = |issuer: &str, prompt: &str| {
@@ -14433,7 +14663,8 @@ mod tests {
 
     #[test]
     fn concurrent_process_exact_retry_joins_one_admission_identity() {
-        let (parent, _authority, _) = started_authority();
+        let (parent, authority, observation) = started_authority();
+        install_admission_policy(&authority, &plan(observation).descriptor.backend_id, 2);
         let executable = std::env::current_exe().unwrap();
         let test_name = "execution::agent_runtime::retained_worker_runtime::tests::admission_reservation_subprocess_worker";
         let spawn = || {

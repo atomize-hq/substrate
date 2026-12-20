@@ -25,6 +25,16 @@ one authorized Host review and both Worlds retired. The default remains
 inbox-only. The [branch push and next milestone](../linux-first-codex-release/ROADMAP.md#current-status-and-sequence)
 are recorded separately from the earlier observations below.
 
+## Shared registration reads · 2026-12-20
+
+The [Linux graph change and qualification](evidence/REGISTRY-GRAPHS-20261220.md)
+keep one guarded root and typed history per session in each graph assembly.
+All 148 targets were checked after 20 Stops. The median next Fork fell from
+2.54 to 2.29 seconds in four local pairs. Individual lock holds grew while
+cumulative time decreased. Keep the lock scope bounded and watch contention.
+Decoding and seal verification still scale with history. Task dispatch and
+the recovery sequence are unchanged.
+
 ## Task startup and registry investigation · 2026-12-20
 
 The [local timing and caller traces](evidence/TASK-REGISTRY-20261220.md)

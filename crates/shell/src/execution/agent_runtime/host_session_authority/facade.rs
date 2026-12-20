@@ -371,6 +371,7 @@ pub(crate) struct ResolvedCurrentAuthorityV1 {
 #[derive(Clone, Copy)]
 pub(crate) enum RegistrationReadV1 {
     Current,
+    RegistryGraph,
     LaunchWithAdmission,
     ObserveWithAdmission,
 }
@@ -2108,6 +2109,11 @@ impl HostSessionAuthority {
         store::semantic_preflight_count_for_test()
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn before_retained_final_verify_for_test(hook: impl FnOnce() + 'static) {
+        store::set_reconciling_current_before_final_verify_hook(hook);
+    }
+
     pub(crate) fn resolve_current_exact(
         &self,
         orchestration_session_id: &str,
@@ -2331,7 +2337,10 @@ impl HostSessionAuthority {
                     )
                 })
             };
-            if !matches!(mode, RegistrationReadV1::Current) {
+            if matches!(
+                mode,
+                RegistrationReadV1::ObserveWithAdmission | RegistrationReadV1::LaunchWithAdmission
+            ) {
                 // Admission, selected history and typed registration share
                 // the original lock. Both physical finalizers run on refusal.
                 snapshot.with_admission(consume)
@@ -2350,6 +2359,16 @@ impl HostSessionAuthority {
                     inspect(snapshot)
                 })
                 .map_err(store::CurrentAuthoritySnapshotErrorV1::Custody)
+            }
+            RegistrationReadV1::RegistryGraph => {
+                store::with_existing_reconciling_current_snapshot_opened(&self.root, |snapshot| {
+                    match snapshot.captured_root() {
+                        VersionedStateRoot::V3(root) => {
+                            snapshot.with_history_layout(root, || inspect(snapshot))?
+                        }
+                        _ => inspect(snapshot),
+                    }
+                })
             }
             RegistrationReadV1::Current | RegistrationReadV1::LaunchWithAdmission => {
                 store::with_existing_reconciling_current_snapshot_opened(&self.root, inspect)
