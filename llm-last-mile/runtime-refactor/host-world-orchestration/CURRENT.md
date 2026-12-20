@@ -25,6 +25,15 @@ one authorized Host review and both Worlds retired. The default remains
 inbox-only. The [branch push and next milestone](../linux-first-codex-release/ROADMAP.md#current-status-and-sequence)
 are recorded separately from the earlier observations below.
 
+## Registry decoding and seals · 2026-12-20
+
+The [transaction profile](evidence/REGISTRY-SEALS-20261220.md) found 53
+registry decodes and 54 committed-key checks per Direct Fork at every
+history depth tested. Their total rose from 35 to 807 ms after 20 Stops.
+Most checks belonged to separate observations. Keep the current checks
+and close this performance pass. C2 remains next, starting with the
+[B4 eligibility question](../slices/README.md#sequencing-rules).
+
 ## Shared registration reads · 2026-12-20
 
 The [Linux graph change and qualification](evidence/REGISTRY-GRAPHS-20261220.md)
