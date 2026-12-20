@@ -33,7 +33,9 @@ independent control and recovery without a second native send. Spawn now reads
 selected history under one lock. The first Host terminal now publishes under
 one lock after native completion. [World publication during Spawn](evidence/WORKER-FORK-LOCAL-20261219.md#world-publication-during-spawn)
 passed local overlap and substitution tests. The [active sibling investigation](evidence/WORKER-FORK-LOCAL-20261219.md#active-sibling-investigation)
-traced the refusal to late slot registration. Review earlier rejection before live qualification or C2. Preserve the original failed attempts.
+traced the refusal to late slot registration. The [capacity change](evidence/CAPACITY-20261220.md)
+supersedes the proposed one-child guard for ordinary Linux. Preserve the
+earlier ambiguous attempts. C2 and C3 have not started under this change.
 
 ## Managed Codex defaults · 2026-12-15
 

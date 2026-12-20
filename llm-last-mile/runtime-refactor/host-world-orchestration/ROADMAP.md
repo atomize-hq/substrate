@@ -16,8 +16,8 @@ passed [L5.3 installed checks](../linux-first-codex-release/L5.3-QUALIFICATION.m
 authenticated local cases. The selected history read now holds one lock through
 verification. The first Host terminal passed both publication orders locally.
 [World publication during Spawn](evidence/WORKER-FORK-LOCAL-20261219.md#world-publication-during-spawn)
-passed the corresponding local checks. Review the [one-child slot guard](evidence/WORKER-FORK-LOCAL-20261219.md#active-sibling-investigation)
-before further optimization, live qualification or C2.
+passed the corresponding local checks. The [capacity decision and evidence](evidence/CAPACITY-20261220.md)
+supersede the proposed [one-child guard](evidence/WORKER-FORK-LOCAL-20261219.md#active-sibling-investigation).
 C2 durable orchestration recovery precedes C3 reattachment and ownership recovery.
 Protected execution stays deferred. Keep the Codex pair at 0.156.1 and retain
 the vendor overrides pending a separate [UAA cutover](../linux-first-codex-release/CODEX-UPGRADES.md#upstream-handoff).

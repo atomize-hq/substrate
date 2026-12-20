@@ -2136,7 +2136,7 @@ fn reserve_validated_fresh_spawn_in_storage(
         if let Some(maximum) = ordinary_maximum {
             return transaction.with_existing_retained_admission_source(|root, bytes, keys, verify_population| {
                 let population = retain_semantic(ordinary_bootstrap_population_from_registry(&registry), &mut semantic_failure)?;
-                let live = retain_semantic(super::retained_worker_runtime::count_existing_ordinary_retained_population(root, bytes, &keys, &population)
+                let live = retain_semantic(super::retained_worker_runtime::count_existing_ordinary_retained_population(root, bytes, &keys, &population, &input.spawn_request.orchestration_session_id, None)
                     .map_err(|error| DispatchPolicyCommitmentError::new(error.to_string())), &mut semantic_failure)?;
                 if live >= maximum {
                     semantic_failure = Some(DispatchPolicyCommitmentError::new(format!(
@@ -4039,11 +4039,8 @@ fn publish_fork_commitment_in_storage_with_issuance(
         #[cfg(target_os = "linux")]
         if let Some(maximum) = ordinary_max_live_retained_workers {
             return transaction.with_existing_retained_admission_source(|root, bytes, keys, verify_population| {
-                retain_semantic(super::retained_worker_runtime::require_ordinary_retained_target_open_from_sources(
-                    root, bytes, &keys, &input.orchestration_session_id, &input.source_participant_id)
-                    .map_err(|error| DispatchPolicyCommitmentError::new(error.to_string())), &mut semantic_failure)?;
                 let population = retain_semantic(ordinary_bootstrap_population_from_registry(&registry), &mut semantic_failure)?;
-                let live = retain_semantic(super::retained_worker_runtime::count_existing_ordinary_retained_population(root, bytes, &keys, &population)
+                let live = retain_semantic(super::retained_worker_runtime::count_existing_ordinary_retained_population(root, bytes, &keys, &population, &input.orchestration_session_id, Some(&input.source_participant_id))
                     .map_err(|error| DispatchPolicyCommitmentError::new(error.to_string())), &mut semantic_failure)?;
                 if live >= maximum {
                     semantic_failure = Some(DispatchPolicyCommitmentError::new(format!(

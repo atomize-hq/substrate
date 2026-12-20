@@ -116,7 +116,20 @@ printf '%s\n' "$SUBSTRATE_AGENT_TOOLBOX_ENDPOINT" > "${0%/*}/fake-claude-toolbox
         }
         dispatch["fork"]["requests_allowed"] = true.into();
         dispatch["fork"]["recommendations_allowed"] = true.into();
-        dispatch["max_live_retained_workers"] = 2.into();
+        dispatch["max_live_retained_workers"] = match mode {
+            "workers" => 6,
+            "parallel" => 3,
+            "tasks" => 1,
+            _ => 2,
+        }
+        .into();
+        if mode == "tasks" {
+            dispatch["allowed_actions"]
+                .as_sequence_mut()
+                .unwrap()
+                .push("cancel_world_work".into());
+            dispatch["max_concurrent_ephemeral"] = 2.into();
+        }
     });
     admit_native_host_fixture(prefix, CODEX_HOST_AND_WORLD);
     (provider, count)
@@ -546,7 +559,7 @@ fn exercise_fork(mode: &str) {
         .unwrap();
     repl.wait_for_prompt(Duration::from_secs(5)).unwrap();
     let prompts = repl.output_string().matches("substrate> ").count();
-    repl.send_line("printf 'AUTO_WORLD='; /bin/cat /proc/self/cgroup");
+    repl.send_line("/bin/sed 's/^/AUTO_WORLD=/' /proc/self/cgroup");
     repl.wait_for_output("AUTO_WORLD=0::/substrate/", Duration::from_secs(15))
         .unwrap();
     wait_for_c3_terminal_member_prompt(repl, prompts);
@@ -589,55 +602,61 @@ fn exercise_fork(mode: &str) {
         session,
         generation,
     };
-    let proposal = host.turn(src, "PROPOSE_ONCE", "PROPOSALS_SUBMITTED");
-    let Some((child, report)) = host.fork(src, &proposal, mode) else {
+    if matches!(mode, "race" | "parallel") {
+        exercise_race(&host, src, &marker, mode == "parallel");
+    } else if matches!(mode, "workers" | "tasks") {
+        exercise_capacity(&host, src, &marker, mode == "tasks");
+    } else {
+        let proposal = host.turn(src, "PROPOSE_ONCE", "PROPOSALS_SUBMITTED");
+        let Some((child, report)) = host.fork(src, &proposal, mode) else {
+            host.stop(src);
+            let mut repl = scoped.0.take().unwrap();
+            repl.send_line("exit");
+            let (status, output) = repl.shutdown_graceful(Duration::from_secs(35));
+            assert_eq!(status, 0, "{output}");
+            assert!(!Path::new("/sys/fs/cgroup/substrate")
+                .join(&host.world)
+                .exists());
+            return;
+        };
+        let source_id = &bootstrap.observation().native_session_id;
+        let child_id = &report.observation().native_session_id;
+        assert_ne!(child_id, source_id);
+        assert_eq!(&report.provenance().source_native_session_id, source_id);
+        assert_eq!(
+            report.provenance().source_runtime,
+            bootstrap.observation().runtime
+        );
+        assert_eq!(
+            &report.provenance().transferred_child_native_session_id,
+            child_id
+        );
+        let child_turn = host.turn(&child, "CHILD_AGAIN", &marker);
+        host.stop(&child);
+        let source_turn = host.turn(src, "SOURCE_AGAIN", "SEPARATE_SOURCE");
         host.stop(src);
-        let mut repl = scoped.0.take().unwrap();
-        repl.send_line("exit");
-        let (status, output) = repl.shutdown_graceful(Duration::from_secs(35));
-        assert_eq!(status, 0, "{output}");
-        assert!(!Path::new("/sys/fs/cgroup/substrate")
-            .join(&host.world)
-            .exists());
-        return;
-    };
-    let source_id = &bootstrap.observation().native_session_id;
-    let child_id = &report.observation().native_session_id;
-    assert_ne!(child_id, source_id);
-    assert_eq!(&report.provenance().source_native_session_id, source_id);
-    assert_eq!(
-        report.provenance().source_runtime,
-        bootstrap.observation().runtime
-    );
-    assert_eq!(
-        &report.provenance().transferred_child_native_session_id,
-        child_id
-    );
-    let child_turn = host.turn(&child, "CHILD_AGAIN", &marker);
-    host.stop(&child);
-    let source_turn = host.turn(src, "SOURCE_AGAIN", "SEPARATE_SOURCE");
-    host.stop(src);
-    check_journals(
-        &host,
-        [
-            (&proposal, "PROPOSALS_SUBMITTED"),
-            (&child_turn, &marker),
-            (&source_turn, "SEPARATE_SOURCE"),
-        ],
-    );
-    let launches = read_c3_live_fork_native_log(&project.join("launch.jsonl"));
-    assert_eq!(
-        launches
-            .iter()
-            .map(|v| v["kind"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        ["start", "resume", "fork", "resume", "resume"]
-    );
-    for launch in &launches {
-        assert_eq!(launch["cgroup"], format!("0::/substrate/{}", host.world));
-    }
-    for (index, id) in [(1, source_id), (3, child_id), (4, source_id)] {
-        assert_eq!(launches[index]["selector"], *id);
+        check_journals(
+            &host,
+            [
+                (&proposal, "PROPOSALS_SUBMITTED"),
+                (&child_turn, &marker),
+                (&source_turn, "SEPARATE_SOURCE"),
+            ],
+        );
+        let launches = read_c3_live_fork_native_log(&project.join("launch.jsonl"));
+        assert_eq!(
+            launches
+                .iter()
+                .map(|v| v["kind"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["start", "resume", "fork", "resume", "resume"]
+        );
+        for launch in &launches {
+            assert_eq!(launch["cgroup"], format!("0::/substrate/{}", host.world));
+        }
+        for (index, id) in [(1, source_id), (3, child_id), (4, source_id)] {
+            assert_eq!(launches[index]["selector"], *id);
+        }
     }
     assert_eq!(read_invocation_count(&count), 1);
     let mut repl = scoped.0.take().unwrap();
@@ -652,4 +671,214 @@ fn exercise_fork(mode: &str) {
     assert!(!Path::new("/sys/fs/cgroup/substrate")
         .join(&host.world)
         .exists());
+}
+
+#[test]
+#[ignore = "requires private authenticated Linux installation and pinned Codex 0.156.1"]
+#[serial]
+fn test_worker_capacity() {
+    exercise_fork("workers");
+}
+
+#[test]
+#[ignore = "requires private authenticated Linux installation and pinned Codex 0.156.1"]
+#[serial]
+fn test_task_capacity() {
+    exercise_fork("tasks");
+}
+
+fn exercise_capacity(host: &Host<'_>, source: &str, marker: &str, tasks: bool) {
+    let fresh =
+        |prompt: &str| json!({"target_backend_id":"cli:codex-world","payload":{"prompt":prompt}});
+    if tasks {
+        let task = |prompt: &str| {
+            let reply = host.call("run_world_task", fresh(prompt));
+            assert_eq!(reply["state"], "accepted");
+            let id = reply["task_run_id"].as_str().unwrap().to_owned();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !host.project.join(prompt).exists() {
+                assert!(
+                    Instant::now() < deadline,
+                    "task never reached provider: {prompt}"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            id
+        };
+        let first = task("TASK_ONE");
+        let second = task("TASK_TWO");
+        assert_ne!(first, second);
+        let denied = host.request("run_world_task", fresh("TASK_EXTRA"));
+        assert_eq!(denied["ok"], false);
+        assert!(
+            denied["error"]
+                .as_str()
+                .unwrap()
+                .contains("concurrent ephemeral"),
+            "{denied}"
+        );
+        for action in ["fork_world_worker", "continue_world_worker"] {
+            assert_eq!(
+                host.request(
+                    action,
+                    json!({"participant_id":first,"payload":{"prompt":"INVALID"}})
+                )["ok"],
+                false
+            );
+        }
+        host.turn(source, "SOURCE_AGAIN", "SEPARATE_SOURCE");
+        let cancel = host.call(
+            "cancel_world_work",
+            json!({"task_run_id":first,"payload":{"reason":"capacity test","graceful":false}}),
+        );
+        assert_eq!(cancel["task_run_id"], first);
+        let wait = |id: &str, expected: &str| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                let response = host.call(
+                    "inspect_world_worker",
+                    json!({"task_run_id":id,"payload":{}}),
+                );
+                assert_eq!(response["task_run_id"], id);
+                if response["terminal"].is_object() {
+                    assert_eq!(response["terminal"]["result_class"], expected);
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "task did not terminate: {response}"
+                );
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        };
+        wait(&first, "cancelled");
+        let replacement = task("TASK_THREE");
+        fs::write(host.project.join("release-tasks"), "").unwrap();
+        wait(&second, "completed");
+        wait(&replacement, "completed");
+        assert!(!host.project.join("TASK_EXTRA").exists());
+        host.stop(source);
+        return;
+    }
+    let other_marker = format!("MEMENTO{}", uuid::Uuid::new_v4().simple());
+    let spawn = fresh(&format!("remember {other_marker}"));
+    let other = host.call("spawn_world_worker", spawn.clone());
+    let other = other["participant_id"].as_str().unwrap();
+    assert_ne!(source, other);
+    host.turn(source, "SOURCE_AGAIN", "SEPARATE_SOURCE");
+    host.turn(other, "SOURCE_AGAIN", "SEPARATE_SOURCE");
+    let args = |parent: &str| json!({"participant_id":parent,"payload":{"prompt":"CHILD_FIRST"}});
+    let fork = |parent: &str| {
+        let start = Instant::now();
+        let reply = host.call("fork_world_worker", args(parent));
+        let elapsed = start.elapsed();
+        let id = reply["participant_id"].as_str().unwrap().to_owned();
+        let records = host.registry("ordinary_forks_v1");
+        eprintln!(
+            "CAPACITY forks={} direct_us={}",
+            records.as_object().unwrap().len(),
+            elapsed.as_micros()
+        );
+        assert_eq!(records[&id]["activation"]["source_participant_id"], parent);
+        let report: RetainedForkBootstrapCompletionV1 =
+            serde_json::from_value(records[&id]["completion"]["report"].clone()).unwrap();
+        report.validate().unwrap();
+        assert_ne!(
+            report.observation().native_session_id,
+            report.provenance().source_native_session_id
+        );
+        (id, report)
+    };
+    let (one, first) = fork(source);
+    let (two, second) = fork(source);
+    let (nested, third) = fork(&one);
+    assert_eq!(
+        third.provenance().source_native_session_id,
+        first.observation().native_session_id
+    );
+    assert_ne!(
+        first.observation().native_session_id,
+        second.observation().native_session_id
+    );
+    let (four, _) = fork(other);
+    let before = host.registry("ordinary_forks_v1");
+    for (action, request) in [
+        ("spawn_world_worker", spawn),
+        ("fork_world_worker", args(&nested)),
+    ] {
+        let denied = host.request(action, request);
+        assert_eq!(denied["ok"], false);
+        assert!(
+            denied["error"].as_str().unwrap().contains("cap"),
+            "{denied}"
+        );
+    }
+    assert_eq!(host.registry("ordinary_forks_v1"), before);
+    host.stop(source);
+    host.stop(&one);
+    host.turn(&nested, "CHILD_AGAIN", marker);
+    host.turn(&two, "CHILD_AGAIN", marker);
+    host.turn(&four, "CHILD_AGAIN", &other_marker);
+    let (replacement, _) = fork(&nested);
+    for id in [other, &two, &nested, &four, &replacement] {
+        host.stop(id);
+    }
+}
+
+#[test]
+#[ignore = "requires private authenticated Linux installation and pinned Codex 0.156.1"]
+#[serial]
+fn test_last_retained_slot() {
+    exercise_fork("race");
+}
+
+#[test]
+#[ignore = "requires private authenticated Linux installation and pinned Codex 0.156.1"]
+#[serial]
+fn test_concurrent_forks() {
+    exercise_fork("parallel");
+}
+
+fn exercise_race(host: &Host<'_>, source: &str, marker: &str, parallel: bool) {
+    let barrier = std::sync::Barrier::new(2);
+    let submit = || {
+        barrier.wait();
+        host.request(
+            "fork_world_worker",
+            json!({"participant_id":source,"payload":{"prompt":"CHILD_FIRST"}}),
+        )
+    };
+    let replies = std::thread::scope(|scope| {
+        let a = scope.spawn(submit);
+        let b = submit();
+        [a.join().unwrap(), b]
+    });
+    let expected = if parallel { 2 } else { 1 };
+    let rows = host.registry("ordinary_forks_v1");
+    assert_eq!(
+        rows.as_object().unwrap().len(),
+        expected,
+        "unexpected claim count"
+    );
+    let mut accepted = std::collections::BTreeSet::new();
+    for reply in replies {
+        if reply["ok"] == false {
+            assert!(
+                !parallel && reply["error"].as_str().unwrap().contains("cap"),
+                "unexpected refusal: {}",
+                reply["error"]
+            );
+            continue;
+        }
+        let id = reply["outcome"]["participant_id"].as_str().unwrap();
+        assert!(accepted.insert(id.to_owned()));
+        assert_eq!(rows[id]["activation"]["source_participant_id"], source);
+        assert!(rows[id]["registration"]["registration_id"].is_string());
+    }
+    assert_eq!(accepted.len(), expected);
+    host.stop(source);
+    for child in accepted {
+        host.turn(&child, "CHILD_AGAIN", marker);
+        host.stop(&child);
+    }
 }

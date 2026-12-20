@@ -1419,7 +1419,7 @@ impl RetainedWorkerRuntime {
                 }
                 // The existing slot crosses from E2 to R0 in the same guarded join.
                 // For a generic request, count other E2 reservations against the cap.
-                (forks + unowned_spawn_reservations(&registry, &population, reservation_proof), uses_reserved_capacity)
+                (forks + unowned_spawn_reservations(&registry, &population, reservation_proof, None), uses_reserved_capacity)
             };
             #[cfg(not(target_os = "linux"))]
             let (unclassified_issuances, uses_reserved_capacity) = (0, false);
@@ -2674,16 +2674,39 @@ impl RetainedWorkerRuntime {
         }
         let (registrations, fork_registrations) =
             registrations.map_err(|error| RetainedWorkerRuntimeError(error.to_string()))?;
+        // One session snapshot per graph assembly. Each registration still
+        // resolves its own immutable target. The caller joins every graph to
+        // the locked current root before use. Nothing survives this operation.
+        let mut sessions = BTreeMap::<
+            String,
+            (
+                CanonicalExactCurrentAuthorityV1,
+                Option<BTreeMap<u64, ResolvedSessionAuthorityV1>>,
+            ),
+        >::new();
+        let mut session_facts = |session: &str| -> Result<_, RetainedWorkerRuntimeError> {
+            if let Some(facts) = sessions.get(session) {
+                return Ok(facts.clone());
+            }
+            let current = authority
+                .resolve_current_exact(session, None)
+                .map_err(|error| RetainedWorkerRuntimeError(error.to_string()))?;
+            let history = authority
+                .resolve_exact_typed_history(session)
+                .map_err(|error| RetainedWorkerRuntimeError(error.to_string()))?;
+            let facts = (
+                CanonicalExactCurrentAuthorityV1::from_resolved(&current),
+                history,
+            );
+            sessions.insert(session.to_owned(), facts.clone());
+            Ok(facts)
+        };
         let mut graphs = BTreeMap::new();
         for (record, registration) in registrations {
             let registered_graph =
                 self.resolve_admission_registration_graph(authority, &registration)?;
-            let current = authority
-                .resolve_current_exact(&record.orchestration_session_id, None)
-                .map_err(|error| RetainedWorkerRuntimeError(error.to_string()))?;
-            let typed_authority_history = authority
-                .resolve_exact_typed_history(&record.orchestration_session_id)
-                .map_err(|error| RetainedWorkerRuntimeError(error.to_string()))?;
+            let (current_exact_authority, typed_authority_history) =
+                session_facts(&record.orchestration_session_id)?;
             let key = (
                 record.orchestration_session_id.clone(),
                 record.retained_participant_id.clone(),
@@ -2692,9 +2715,7 @@ impl RetainedWorkerRuntime {
                 .insert(
                     key,
                     ResolvedPostR0RegistryGraphV1 {
-                        current_exact_authority: CanonicalExactCurrentAuthorityV1::from_resolved(
-                            &current,
-                        ),
+                        current_exact_authority,
                         typed_authority_history,
                         registered_graph,
                     },
@@ -2711,12 +2732,7 @@ impl RetainedWorkerRuntime {
                 self.resolve_admission_registration_graph(authority, &registration)?;
             ordinary_fork::validate_fork_target(&record, &registered_graph.resolved_target)?;
             let session = &record.activation.orchestration_session_id;
-            let current = authority
-                .resolve_current_exact(session, None)
-                .map_err(|error| RetainedWorkerRuntimeError(error.to_string()))?;
-            let typed_authority_history = authority
-                .resolve_exact_typed_history(session)
-                .map_err(|error| RetainedWorkerRuntimeError(error.to_string()))?;
+            let (current_exact_authority, typed_authority_history) = session_facts(session)?;
             if graphs
                 .insert(
                     (
@@ -2724,9 +2740,7 @@ impl RetainedWorkerRuntime {
                         record.activation.retained_participant_id.clone(),
                     ),
                     ResolvedPostR0RegistryGraphV1 {
-                        current_exact_authority: CanonicalExactCurrentAuthorityV1::from_resolved(
-                            &current,
-                        ),
+                        current_exact_authority,
                         typed_authority_history,
                         registered_graph,
                     },
@@ -6469,7 +6483,7 @@ fn reserve_slot_in_registry(
     let (closed_spawns, closed_forks) = registry
         .ordinary_stops_v1
         .as_ref()
-        .map(|stops| stops.acknowledged_counts(registry))
+        .map(|stops| stops.acknowledged_counts(registry, None))
         .transpose()?
         .unwrap_or_default();
     let live_count = registry
@@ -6498,7 +6512,7 @@ fn reserve_slot_in_registry(
     let (retired_spawns, retired_forks) = registry
         .ordinary_bootstrap_receivers_v1
         .as_ref()
-        .map_or((0, 0), |receivers| receivers.retirement_counts());
+        .map_or((0, 0), |receivers| receivers.retirement_counts(None));
     let live_count = live_count
         .checked_sub(retired_spawns)
         .and_then(|count| count.checked_sub(retired_forks))
@@ -17775,33 +17789,61 @@ pub(crate) fn count_existing_ordinary_retained_population(
     bytes: &[u8],
     keys: &[(String, Vec<u8>)],
     population: &super::dispatch_policy_commitment::OrdinaryBootstrapPopulationV1,
+    session: &str,
+    fork_source: Option<&str>,
 ) -> Result<u64, RetainedWorkerRuntimeError> {
     let registry: RetainedWorkerAdmissionRegistryV1 =
         decode_canonical(bytes, "decode complete retained population source")?;
     load_committed_admission_key(root.authority_store_id(), &registry, keys)?;
     validate_admission_registry(&registry, root)?;
+    if let Some(source) = fork_source {
+        ordinary_stop::require_ordinary_retained_target_open(&registry, session, source)?;
+    }
     validate_admission_e2_population(&registry, population)?;
+    ordinary_session_population(&registry, population, session)
+}
+
+// Both publication and native claim use the same authenticated session join.
+// Unclaimed issuances still own capacity. A Stop intent alone frees nothing.
+#[cfg(target_os = "linux")]
+fn ordinary_session_population(
+    registry: &RetainedWorkerAdmissionRegistryV1,
+    population: &super::dispatch_policy_commitment::OrdinaryBootstrapPopulationV1,
+    session: &str,
+) -> Result<u64, RetainedWorkerRuntimeError> {
+    let forks = population
+        .world_lane_session_members(session)
+        .filter(|a| a.launch_kind == transport_api_types::E2MemberLaunchKindV1::Fork)
+        .count() as u64;
     let spawn = registry
         .records_by_session
-        .values()
+        .get(session)
+        .into_iter()
         .flat_map(BTreeMap::values)
         .filter(|record| admission_state_is_live(&record.state))
         .count() as u64;
     let (closed_spawns, closed_forks) = registry
         .ordinary_stops_v1
         .as_ref()
-        .map(|stops| stops.acknowledged_counts(&registry))
+        .map(|stops| stops.acknowledged_counts(registry, Some(session)))
         .transpose()?
         .unwrap_or_default();
     let (retired_spawns, retired_forks) = registry
         .ordinary_bootstrap_receivers_v1
         .as_ref()
-        .map_or((0, 0), |receivers| receivers.retirement_counts());
+        .map_or((0, 0), |receivers| {
+            receivers.retirement_counts(Some(session))
+        });
     spawn
         .checked_sub(closed_spawns)
-        .and_then(|count| count.checked_add(population.fork_count()))
+        .and_then(|count| count.checked_add(forks))
         .and_then(|count| {
-            count.checked_add(unowned_spawn_reservations(&registry, population, None))
+            count.checked_add(unowned_spawn_reservations(
+                registry,
+                population,
+                None,
+                Some(session),
+            ))
         })
         .and_then(|count| count.checked_sub(closed_forks))
         .and_then(|count| count.checked_sub(retired_spawns))
@@ -17816,11 +17858,13 @@ fn unowned_spawn_reservations(
     registry: &RetainedWorkerAdmissionRegistryV1,
     population: &super::dispatch_policy_commitment::OrdinaryBootstrapPopulationV1,
     transferred: Option<&AuthenticatedFreshSpawnReservationProofV1>,
+    scope: Option<&str>,
 ) -> u64 {
     population
         .spawn_reservations()
         .filter(|(session, participant, reference)| {
-            !transferred.is_some_and(|proof| proof.matches_reservation_ref(reference))
+            scope.is_none_or(|id| id == *session)
+                && !transferred.is_some_and(|proof| proof.matches_reservation_ref(reference))
                 && !registry
                     .records_by_session
                     .get(*session)

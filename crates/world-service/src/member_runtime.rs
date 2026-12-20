@@ -2300,6 +2300,9 @@ enum MemberStreamMode {
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct RetainedMemberKey {
+    // Ordinary admission reserves the exact participant before native startup.
+    // Other launch paths retain their original shared backend slot.
+    ordinary_participant_id: Option<String>,
     orchestration_session_id: String,
     world_generation: u64,
     backend_id: String,
@@ -4479,6 +4482,25 @@ impl MemberRuntimeManager {
             ))
             .into());
         }
+        if active.ordinary_effect.is_some() {
+            anyhow::ensure!(
+                !guard.by_retained_key.contains_key(&retained_key),
+                "ordinary participant slot is still occupied"
+            );
+            validate_ordinary_registration(&active, &guard.by_participant_id)?;
+            if active.e2_launch_activation.is_none() {
+                // Authenticated one-shot Tasks need exact live control for
+                // Inspect/Cancel, but never own a retained submit slot.
+                anyhow::ensure!(
+                    active.participant_id.starts_with("awm_"),
+                    "ordinary retained member missing activation"
+                );
+                guard
+                    .by_participant_id
+                    .insert(active.participant_id.clone(), active);
+                return Ok(());
+            }
+        }
         match guard.by_retained_key.get(&retained_key).cloned() {
             Some(slot) => {
                 let slot = prune_stale_fork_child_slot(&mut guard, &retained_key, slot);
@@ -5585,11 +5607,20 @@ impl MemberRuntimeManager {
     }
 
     fn validate_submit_target_slot(&self, req: &MemberTurnSubmitRequestV1) -> Result<()> {
-        let retained_key = RetainedMemberKey::from_submit(req);
+        let mut retained_key = RetainedMemberKey::from_submit(req);
         let guard = self
             .active_members
             .read()
             .expect("member runtime registry lock poisoned");
+        // Derive the namespace from the authenticated owner. Keep all the
+        // request's own session, backend and generation fields in the lookup.
+        if guard
+            .by_participant_id
+            .get(&req.participant_id)
+            .is_some_and(|active| active.ordinary_effect.is_some())
+        {
+            retained_key.ordinary_participant_id = Some(req.participant_id.clone());
+        }
         match guard.by_retained_key.get(&retained_key) {
             Some(slot) if slot.contains(&req.participant_id) => Ok(()),
             Some(slot) => {
@@ -7889,9 +7920,60 @@ impl ActiveSubmittedTurn {
     }
 }
 
+// This runs under the registry write lock. Never reacquire it or read
+// authority here. Join the very same source pinned before native handoff,
+// including when the caller and original controller happen to be identical.
+fn validate_ordinary_registration(
+    candidate: &ActiveMemberRuntime,
+    members: &HashMap<String, Arc<ActiveMemberRuntime>>,
+) -> Result<()> {
+    let pinned = candidate
+        .ordinary_native_history
+        .as_ref()
+        .and_then(|history| history.fork_source.as_ref());
+    let Some(activation) = candidate
+        .e2_launch_activation
+        .as_ref()
+        .filter(|a| a.launch_kind == E2MemberLaunchKindV1::Fork)
+    else {
+        anyhow::ensure!(pinned.is_none(), "unexpected ordinary Fork history");
+        return Ok(());
+    };
+    let source = pinned.ok_or_else(|| anyhow!("ordinary Fork lacks a pinned source"))?;
+    let parent_id = &source.active.participant_id;
+    anyhow::ensure!(
+        activation.source_participant_id.as_ref() == Some(parent_id)
+            && candidate.parent_participant_id.as_ref() == Some(parent_id)
+            && candidate.resumed_from_participant_id.is_none()
+            && members
+                .get(parent_id)
+                .is_some_and(|parent| Arc::ptr_eq(parent, &source.active))
+            && source.active.ordinary_effect.is_some()
+            && source
+                .active
+                .ordinary_native_history
+                .as_ref()
+                .is_some_and(|history| Arc::ptr_eq(history, &source.history))
+            && candidate
+                .ordinary_effect
+                .as_ref()
+                .is_some_and(|effect| effect.authenticated_runtime()
+                    == source.effect.authenticated_runtime())
+            && candidate.orchestration_session_id == source.active.orchestration_session_id
+            && candidate.backend_id == source.active.backend_id
+            && candidate.binding == source.active.binding,
+        "ordinary Fork does not match the held source and child"
+    );
+    Ok(())
+}
+
 impl RetainedMemberKey {
     fn from_active(active: &ActiveMemberRuntime) -> Self {
         Self {
+            ordinary_participant_id: active
+                .ordinary_effect
+                .as_ref()
+                .map(|_| active.participant_id.clone()),
             orchestration_session_id: active.orchestration_session_id.clone(),
             world_generation: active.binding.world_generation,
             backend_id: active.backend_id.clone(),
@@ -7900,6 +7982,7 @@ impl RetainedMemberKey {
 
     fn from_submit(req: &MemberTurnSubmitRequestV1) -> Self {
         Self {
+            ordinary_participant_id: None,
             orchestration_session_id: req.orchestration_session_id.clone(),
             world_generation: req.world_generation,
             backend_id: req.backend_id.clone(),
@@ -7972,34 +8055,8 @@ impl RetainedMemberSlot {
                 retained_slot_registration_conflict_error(retained_key, &self, candidate).into(),
             );
         };
-        // A genuine ordinary Fork may be issued by a later controller while
-        // its source retains the original controller identity. Its private
-        // native-history pin must join this exact registry parent and this
-        // child's authenticated effect; metadata alone never grants this edge.
-        // Do not revalidate the source here: that would reacquire this registry
-        // while register_member holds its write lock. Native handoff performs
-        // the independent current-effect revalidation before the actual spawn.
-        let orchestrator_matches =
-            parent.orchestrator_participant_id == candidate.orchestrator_participant_id;
-        let pinned_ordinary_fork = !orchestrator_matches
-            && parent.ordinary_effect.is_some()
-            && candidate
-                .ordinary_effect
-                .as_ref()
-                .zip(candidate.ordinary_native_history.as_ref())
-                .is_some_and(|(effect, history)| {
-                    history.fork_source.as_ref().is_some_and(|source| {
-                        Arc::ptr_eq(&source.active, parent)
-                            && parent
-                                .ordinary_native_history
-                                .as_ref()
-                                .is_some_and(|history| Arc::ptr_eq(history, &source.history))
-                            && source.effect.authenticated_runtime()
-                                == effect.authenticated_runtime()
-                    })
-                });
         if parent.orchestration_session_id != candidate.orchestration_session_id
-            || (!orchestrator_matches && !pinned_ordinary_fork)
+            || parent.orchestrator_participant_id != candidate.orchestrator_participant_id
             || parent.backend_id != candidate.backend_id
             || parent.binding.world_id != candidate.binding.world_id
             || parent.binding.world_generation != candidate.binding.world_generation
@@ -10360,6 +10417,7 @@ base_url = "https://gateway.example.invalid/v1"
         assert_eq!(
             RetainedMemberKey::from_submit(&req),
             RetainedMemberKey {
+                ordinary_participant_id: None,
                 orchestration_session_id: "orch_123".to_string(),
                 world_generation: 7,
                 backend_id: "cli:codex".to_string(),
@@ -10915,6 +10973,7 @@ base_url = "https://gateway.example.invalid/v1"
     fn retained_slot_owner_mismatch_error_mentions_expected_participant() {
         let err = retained_slot_owner_mismatch_error(
             &RetainedMemberKey {
+                ordinary_participant_id: None,
                 orchestration_session_id: "orch_123".to_string(),
                 world_generation: 7,
                 backend_id: "cli:codex".to_string(),
@@ -10939,6 +10998,7 @@ base_url = "https://gateway.example.invalid/v1"
     fn find_submit_target_rejects_participant_id_drift_for_retained_slot() {
         let manager = MemberRuntimeManager::new();
         let retained_key = RetainedMemberKey {
+            ordinary_participant_id: None,
             orchestration_session_id: "orch_123".to_string(),
             world_generation: 7,
             backend_id: "cli:codex".to_string(),
@@ -10982,6 +11042,7 @@ base_url = "https://gateway.example.invalid/v1"
             .by_retained_key
             .insert(
                 RetainedMemberKey {
+                    ordinary_participant_id: None,
                     orchestration_session_id: "orch_123".to_string(),
                     world_generation: 7,
                     backend_id: "cli:codex".to_string(),

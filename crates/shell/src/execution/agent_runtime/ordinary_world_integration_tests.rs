@@ -9990,12 +9990,28 @@ async fn test_ordinary_pending_stop_blocks_new_work_without_closing_bootstrap() 
         read.snapshot().hsa_state_root_bytes(),
     )
     .unwrap();
+    // Authenticate the same complete registry, but charge all four claims
+    // only to their own orchestration session.
     assert_eq!(
         super::super::retained_worker_runtime::count_existing_ordinary_retained_population(
             &root,
             read.admission_registry_bytes(),
             &read.admission_key_files(),
-            &population
+            &population,
+            "other-session",
+            None,
+        )
+        .unwrap(),
+        0,
+    );
+    assert_eq!(
+        super::super::retained_worker_runtime::count_existing_ordinary_retained_population(
+            &root,
+            read.admission_registry_bytes(),
+            &read.admission_key_files(),
+            &population,
+            source.selection.original_session_id(),
+            None,
         )
         .unwrap(),
         4,
@@ -10614,7 +10630,7 @@ fn exercise_ordinary_bootstrap_receiver_claim(interrupt_before_receiver: bool) {
                     let root = super::super::host_session_authority::store_schema::VersionedStateRoot::decode(
                         source.snapshot().hsa_state_root_bytes())?;
                     let count = super::super::retained_worker_runtime::count_existing_ordinary_retained_population(
-                        &root, source.admission_registry_bytes(), &source.admission_key_files(), &population)?;
+                        &root, source.admission_registry_bytes(), &source.admission_key_files(), &population, prepared.selection.original_session_id(), None)?;
                     verify(None)?;
                     Ok(count)
                 },
@@ -11111,7 +11127,7 @@ fn exercise_ordinary_bootstrap_receiver_claim(interrupt_before_receiver: bool) {
                 source.snapshot().e2(), prepared.selection.authority_store_id())?;
             let root = super::super::host_session_authority::store_schema::VersionedStateRoot::decode(source.snapshot().hsa_state_root_bytes())?;
             let count = crate::execution::agent_runtime::retained_worker_runtime::count_existing_ordinary_retained_population(
-                &root, source.admission_registry_bytes(), &source.admission_key_files(), &population)?;
+                &root, source.admission_registry_bytes(), &source.admission_key_files(), &population, prepared.selection.original_session_id(), None)?;
             verify(None)?;
             Ok(count)
         }).unwrap()

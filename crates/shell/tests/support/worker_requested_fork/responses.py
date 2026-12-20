@@ -23,6 +23,14 @@ def respond(items):
                 assert time.monotonic() < deadline
                 time.sleep(0.02)
         answer = marker
+    elif "TASK_" in last:
+        prompt, = re.findall(r"TASK_(?:ONE|TWO|THREE|EXTRA)", last)
+        Path(prompt).touch(exist_ok=False)
+        deadline = time.monotonic() + 60
+        while not Path("release-tasks").exists():
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        answer = "TASK_FINISHED"
     elif "SOURCE_AGAIN" in last:
         assert "CHILD_FIRST" not in str(users) and "CHILD_AGAIN" not in str(users)
         answer = "SEPARATE_SOURCE"

@@ -15,7 +15,7 @@
 - **[L5.1 ownership](L5-LOCAL.md#l51-ownership-handoff) and [L5.2 automatic continuation](L5-LOCAL.md#l52-automatic-host-continuation)** passed local verification. The later [Worker-requested Fork checks](../host-world-orchestration/evidence/WORKER-FORK-LOCAL-20261219.md) cover local fixtures only.
 - **[L5.2c deferred](CODEX-UPGRADES.md).** Keep 0.156.1 pinned for the ordinary Linux preview. [L5.2d passed local checks](L5-LOCAL.md#l52d-startup-diagnostics). [L5.3](L5.3-QUALIFICATION.md) verified the installed 0.156.1 pair. Keep this pair fixed during the crate migration.
 - **Branch delivery.** After local sign-off, 27 commits were pushed to the canonical feature branch. Its remote tip matched `542d7cf75b6e21274789eaef82afbf71c39f5d0b`. The push did not include a PR, hosted qualification, merge, tag or release.
-- **Next milestone.** Review [Worker-requested Fork](../host-world-orchestration/ROADMAP.md#current-priority) and the [late sibling refusal](../host-world-orchestration/evidence/WORKER-FORK-LOCAL-20261219.md#active-sibling-investigation) before live qualification or C2. [UAA publication and registry cutover](CODEX-UPGRADES.md#upstream-handoff) remain on hold.
+- **Next milestone.** [Worker-requested Fork](../host-world-orchestration/ROADMAP.md#current-priority) and [ordinary capacity qualification](../host-world-orchestration/evidence/CAPACITY-20261220.md) precede C2 durable orchestration recovery and then C3 reattachment and ownership recovery. [UAA publication and registry cutover](CODEX-UPGRADES.md#upstream-handoff) remain on hold.
 
 ### Earlier planning and observations
 

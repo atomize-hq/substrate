@@ -2281,6 +2281,8 @@ enum InternalToolboxDispatchRequestKind {
         runtime_context: InternalToolboxRuntimeContext,
         #[cfg(target_os = "linux")]
         accepted_episode: InternalToolboxEpisodeContextV1,
+        #[cfg(target_os = "linux")]
+        registration_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     },
 }
 
@@ -12324,6 +12326,11 @@ async fn register_internal_toolbox_transport_for_session_at_path(
         #[cfg(target_os = "linux")]
         episode_context: Arc::clone(&episode_context),
     };
+    // Registration advances the Host revision. Serialize only bootstrap
+    // admission at this endpoint, before taking the immutable episode snapshot.
+    // The owner drops the permit after dispatch, independent of client I/O.
+    #[cfg(target_os = "linux")]
+    let registrations = Arc::new(tokio::sync::Mutex::new(()));
     let handlers = OwnedTransportHandlers::default();
     let handlers_for_task = handlers.clone();
     let task = tokio::spawn(async move {
@@ -12334,6 +12341,8 @@ async fn register_internal_toolbox_transport_for_session_at_path(
                 accept = listener.accept() => {
                     let (stream, _) = accept.context("accept internal toolbox connection")?;
                     let request_tx = request_tx.clone();
+                    #[cfg(target_os = "linux")]
+                    let registrations = Arc::clone(&registrations);
                     let runtime_context = runtime_context.clone();
                     handlers_for_task.spawn(async move {
                         let mut write_failures = OwnedTransportFailures::default();
@@ -12349,7 +12358,9 @@ async fn register_internal_toolbox_transport_for_session_at_path(
                             Ok(_) => match decode_internal_toolbox_dispatch_request(
                                 line.trim(),
                                 &runtime_context,
-                            ) {
+                                #[cfg(target_os = "linux")]
+                                registrations,
+                            ).await {
                                 Ok(request) => {
                                     let (response_tx, response_rx) = mpsc::unbounded_channel();
                                     if request_tx
@@ -12994,6 +13005,8 @@ async fn handle_internal_toolbox_dispatch_request(
             runtime_context,
             #[cfg(target_os = "linux")]
             accepted_episode,
+            #[cfg(target_os = "linux")]
+                registration_guard: _registration_guard,
         } => {
             #[cfg(target_os = "linux")]
             if let Err(error) = validate_host_execution_episode_against_current_hsa(
@@ -13488,31 +13501,42 @@ fn is_exact_member_dispatch_world_id_mismatch_message(message: &str) -> bool {
     !expected.is_empty() && !got.is_empty()
 }
 
-fn decode_internal_toolbox_dispatch_request(
+async fn decode_internal_toolbox_dispatch_request(
     raw: &str,
     runtime_context: &InternalToolboxRuntimeContext,
+    #[cfg(target_os = "linux")] registrations: Arc<tokio::sync::Mutex<()>>,
 ) -> anyhow::Result<InternalToolboxDispatchRequestKind> {
+    let request = serde_json::from_str::<HostToolInvocationRequestEnvelopeV1>(raw)
+        .context("expected a host tool invocation envelope")?;
     #[cfg(target_os = "linux")]
-    return decode_internal_toolbox_dispatch_request_with_episode_validator(
-        raw,
-        runtime_context,
-        validate_host_execution_episode_against_current_hsa,
-    );
-    #[cfg(not(target_os = "linux"))]
     {
-        let request = serde_json::from_str::<HostToolInvocationRequestEnvelopeV1>(raw)
-            .context("expected a host tool invocation envelope")?;
-        Ok(InternalToolboxDispatchRequestKind::HostToolInvocation {
+        let guard = if matches!(
+            request.tool_name.as_str(),
+            "spawn_world_worker" | "fork_world_worker"
+        ) {
+            Some(registrations.lock_owned().await)
+        } else {
+            None
+        };
+        decode_internal_toolbox_dispatch_request_with_episode_validator(
             request,
-            runtime_context: runtime_context.clone(),
-        })
+            runtime_context,
+            guard,
+            validate_host_execution_episode_against_current_hsa,
+        )
     }
+    #[cfg(not(target_os = "linux"))]
+    Ok(InternalToolboxDispatchRequestKind::HostToolInvocation {
+        request,
+        runtime_context: runtime_context.clone(),
+    })
 }
 
 #[cfg(target_os = "linux")]
 fn decode_internal_toolbox_dispatch_request_with_episode_validator(
-    raw: &str,
+    request: HostToolInvocationRequestEnvelopeV1,
     runtime_context: &InternalToolboxRuntimeContext,
+    registration_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     validate_episode: impl FnOnce(&HostExecutionEpisodeV1, &HostExecutionEpisodeBindingV1) -> Result<()>,
 ) -> anyhow::Result<InternalToolboxDispatchRequestKind> {
     let accepted_episode = runtime_context
@@ -13522,12 +13546,11 @@ fn decode_internal_toolbox_dispatch_request_with_episode_validator(
         .clone();
     validate_episode(&accepted_episode.episode, &accepted_episode.binding)
         .context("stale internal toolbox episode")?;
-    let request = serde_json::from_str::<HostToolInvocationRequestEnvelopeV1>(raw)
-        .context("expected a host tool invocation envelope")?;
     Ok(InternalToolboxDispatchRequestKind::HostToolInvocation {
         request,
         runtime_context: runtime_context.clone(),
         accepted_episode,
+        registration_guard,
     })
 }
 
@@ -14391,7 +14414,15 @@ async fn handle_ordinary_spawn_world_worker_request(
         launch_span_id,
         summary,
     });
-    member_runtimes.insert(retained_member_runtime_storage_key(&runtime), runtime);
+    // A second independent Spawn on this backend must not drop the first
+    // Worker's observer. Use the same exact key as an ordinary Fork.
+    member_runtimes.insert(
+        format!(
+            "{}#{}",
+            manifest.handle.backend_id, manifest.handle.participant_id
+        ),
+        runtime,
+    );
     Ok(outcome)
 }
 
@@ -24911,8 +24942,9 @@ mod tests {
             episode_context: Arc::clone(&episode_context),
         };
         let decoded = decode_internal_toolbox_dispatch_request_with_episode_validator(
-            r#"{"version":1,"tool_name":"run_world_task","tool_call_id":"queue-race","arguments":{}}"#,
+            serde_json::from_str(r#"{"version":1,"tool_name":"run_world_task","tool_call_id":"queue-race","arguments":{}}"#).unwrap(),
             &runtime_context,
+            None,
             |episode, binding| {
                 assert_eq!(binding.authority_revision, 7);
                 episode.validate_binding(binding)

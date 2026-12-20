@@ -631,6 +631,21 @@ agents:
       recommendations_allowed: false
 ```
 
+For ordinary Linux Host dispatch, these two limits apply independently to
+each orchestration session across its allowed backends.
+
+- `agents.world_dispatch.max_live_retained_workers` counts each Spawn and
+  each Fork once. With a limit of six you can use six independently spawned
+  Workers, or two Spawns and four Forks in any permitted family tree. Idle
+  Workers count. Pending reservations and uncertain launches still occupy
+  capacity until checked closeout.
+- `agents.world_dispatch.max_concurrent_ephemeral` limits simultaneous
+  one-shot Tasks. Completed and confirmed cancelled Tasks free their places.
+  A Task cannot be continued or forked.
+
+These limits grant no actions or backends. Enable the corresponding mode and
+actions separately. See [Worker lifetime and capacity](WORLD.md#worker-lifetime-and-capacity).
+
 Policy patch management (CLI):
 
 - Global: `substrate policy global init|show|set|reset`

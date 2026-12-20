@@ -891,16 +891,8 @@ impl RetainedWorkerRuntime {
                 return Ok(OrdinaryForkNativeClaimV1 { record: existing.clone(), new_native_claim: false, native_send: None });
             }
             if had_existing_claim { return Err(conflict()); }
-            let live_spawn = registry.records_by_session.values().flat_map(BTreeMap::values)
-                .filter(|r| admission_state_is_live(&r.state)).count();
-            // The current newly published E2 child is already in this set.
-            let (closed_spawn, closed_fork) = registry.ordinary_stops_v1.as_ref()
-                .map(|stops| stops.acknowledged_counts(registry)).transpose()?.unwrap_or_default();
-            let (retired_spawn, retired_fork) = registry.ordinary_bootstrap_receivers_v1.as_ref()
-                .map_or((0, 0), |receivers| receivers.retirement_counts());
-            let live = (live_spawn as u64).checked_add(population.fork_count())
-                .and_then(|count| count.checked_sub(closed_spawn)).and_then(|count| count.checked_sub(closed_fork))
-                .and_then(|count| count.checked_sub(retired_spawn)).and_then(|count| count.checked_sub(retired_fork)).ok_or_else(conflict)?;
+            // This child's E2 issuance already consumes one slot.
+            let live = ordinary_session_population(registry, population, &activation.orchestration_session_id)?;
             if live > max_live_retained_workers {
                 return Err(RetainedWorkerRuntimeError(format!("retained_worker_cap_reached: live retained worker count {live} reaches configured maximum {max_live_retained_workers}")));
             }

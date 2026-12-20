@@ -44,6 +44,27 @@ status and inbox. Never resend an uncertain prompt to recover ownership.
 [Generic idle cgroups](BACKLOG.md#linux-world--check-reclamation-of-idle-generic-cgroups)
 from installation or diagnostics have a separate lifecycle.
 
+### Worker lifetime and capacity
+
+In an ordinary Linux orchestration session, multiple Workers may use the same
+backend and World generation. Each Spawn or Fork needs one available retained
+place under the [effective dispatch policy](CONFIGURATION.md). A permitted
+Fork can itself be a source. The new Worker has its own participant ID and
+native session ID. Its immediate source stays recorded even when that source
+stops. Use the exact participant ID to continue or stop each Worker.
+
+The Host orders concurrent Spawn and Fork requests before admitting them
+against its current authority. A Fork requires an idle, registered source.
+Related Workers share a native history store with one writer at a time.
+The retained limit describes how many Workers can be held, not how many
+writes to the same store can overlap. Sending Stop does not by itself free
+a place. Wait for checked retirement. Never retry ambiguous native work as
+a new request solely to reclaim capacity.
+
+A World Task runs once and has a separate concurrency limit. Use its
+`task_run_id` for Inspect or Cancel. Task results remain inspectable after
+the Task finishes without occupying retained capacity.
+
 ### Worker Fork requests on Linux
 
 During an admitted Codex Worker turn, current permissions determine which

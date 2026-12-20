@@ -304,10 +304,14 @@ impl OrdinaryStopRegistryV1 {
     pub(super) fn acknowledged_counts(
         &self,
         registry: &RetainedWorkerAdmissionRegistryV1,
+        session: Option<&str>,
     ) -> Result<(u64, u64), RetainedWorkerRuntimeError> {
         let mut spawns = 0u64;
         let mut forks = 0u64;
-        for records in self.body.records_by_session.values() {
+        for (id, records) in &self.body.records_by_session {
+            if session.is_some_and(|session| session != id) {
+                continue;
+            }
             for record in records
                 .values()
                 .filter(|record| record.acknowledgment.is_some())
@@ -660,6 +664,15 @@ pub(crate) fn require_ordinary_retained_target_open_from_sources(
         decode_canonical(bytes, "decode ordinary retained lifecycle gate")?;
     load_committed_admission_key(root.authority_store_id(), &registry, keys)?;
     validate_admission_registry(&registry, root)?;
+    require_ordinary_retained_target_open(&registry, session, target)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn require_ordinary_retained_target_open(
+    registry: &RetainedWorkerAdmissionRegistryV1,
+    session: &str,
+    target: &str,
+) -> Result<(), RetainedWorkerRuntimeError> {
     if registry
         .ordinary_stops_v1
         .as_ref()

@@ -191,13 +191,21 @@ impl OrdinaryBootstrapReceiverRegistryV1 {
             .and_then(|record| record.retirement_v1.as_ref())
     }
 
-    pub(super) fn retirement_counts(&self) -> (u64, u64) {
+    pub(super) fn retirement_counts(&self, session: Option<&str>) -> (u64, u64) {
         self.body
             .by_activation
             .values()
-            .filter(|record| record.retirement_v1.is_some())
+            .filter(|record| {
+                record.retirement_v1.is_some()
+                    && session.is_none_or(|id| id == record.activation.orchestration_session_id)
+            })
             .fold(
-                (self.closed_before_receiver_activations().count() as u64, 0),
+                (
+                    self.closed_before_receiver_activations()
+                        .filter(|a| session.is_none_or(|id| id == a.orchestration_session_id))
+                        .count() as u64,
+                    0,
+                ),
                 |(spawn, fork), record| match record.activation.launch_kind {
                     E2MemberLaunchKindV1::FreshSpawn => (spawn + 1, fork),
                     E2MemberLaunchKindV1::Fork => (spawn, fork + 1),
