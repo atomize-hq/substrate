@@ -10231,48 +10231,52 @@ impl AgentRuntimeStateStore {
     #[cfg(target_os = "linux")]
     pub(crate) fn settle_accepted_worker_fork_intent(
         &self,
+        selection: &super::native_launch_context::AuthenticatedOrdinarySelectionV1,
         fork: &super::dispatch_contract::ForkWorldWorkerOutcomeV1,
     ) -> Result<()> {
-        use super::obligation_ledger::{
-            completion::REVIEWED_FORK_REQUEST_PREFIX, OrchestrationObligationReviewState,
-            OrchestrationObligationState,
-        };
+        use super::obligation_ledger::completion::REVIEWED_FORK_REQUEST_PREFIX;
         let Some(id) = fork.request_id.strip_prefix(REVIEWED_FORK_REQUEST_PREFIX) else {
             return Ok(());
         };
-        self.with_legacy_snapshot_transaction(|transaction| {
-            let mut row = self
-                .load_obligation_transaction(transaction, &fork.orchestration_session_id, id)?
-                .context("accepted Fork's reviewed obligation is absent")?;
-            anyhow::ensure!(
-                row.has_c1_materialization_identity()
-                    && matches!(
-                        row.kind,
-                        OrchestrationObligationKind::ForkRequest
-                            | OrchestrationObligationKind::ForkRecommendation
-                    )
-                    && row.source_participant_id.as_deref() == Some(&fork.source_participant_id)
-                    && row.world_id.as_deref() == Some(&fork.world_id)
-                    && row.world_generation == Some(fork.world_generation)
-                    && row.source_journal_event.as_ref().is_some_and(|source| {
-                        matches!(&source.accepted_work_identity,
-                            AcceptedWorldWorkIdentityV1::RetainedTurn { target_participant_id, .. }
-                                if target_participant_id == &fork.source_participant_id)
-                    }),
-                "accepted Fork review changed its exact causal scope"
-            );
-            let note = format!(
-                "Host accepted worker Fork and created {}",
-                fork.child_participant_id
-            );
-            if !row.is_pending() {
-                anyhow::ensure!(
-                    row.review_state == OrchestrationObligationReviewState::Resolved
-                        && row.resolution_note.as_deref() == Some(&note),
-                    "worker Fork review already has a different disposition"
-                );
-                return Ok(());
-            }
+        self.verify_or_settle_worker_fork_request(
+            selection,
+            id,
+            &fork.source_participant_id,
+            Some(fork),
+        )
+    }
+
+    // The inbox projection authenticates the event but does not attest to its
+    // on-disk location. Require the exact same ledger key before and after launch.
+    #[cfg(target_os = "linux")]
+    pub(super) fn verify_or_settle_worker_fork_request(
+        &self,
+        selection: &super::native_launch_context::AuthenticatedOrdinarySelectionV1,
+        id: &str,
+        source: &str,
+        outcome: Option<&super::dispatch_contract::ForkWorldWorkerOutcomeV1>,
+    ) -> Result<()> {
+        use super::obligation_ledger::{
+            completion::{checked_worker_fork_request, REVIEW_NOTE_PREFIX},
+            OrchestrationObligationReviewState, OrchestrationObligationState,
+        };
+        let (observation, mut row) =
+            checked_worker_fork_request(self, selection, id, source, outcome)?;
+        let storage = self.bind_post_hsa_obligation_ledger_storage(&observation)?;
+        let mut transaction = storage.begin_transaction()?;
+        transaction.verify_post_hsa_authority_binding(&observation, None)?;
+
+        let session = &observation.orchestration_session_id;
+        let acceptance = row
+            .source_journal_event
+            .as_ref()
+            .context("missing Fork receipt")?
+            .acceptance_record_id
+            .clone();
+        let filename = format!("{id}.json");
+        let path = &["acceptances", acceptance.as_str(), "obligations", &filename];
+        let expected = serde_json::to_vec_pretty(&row)?;
+        if let Some(fork) = outcome.filter(|_| row.is_pending()) {
             let now = Utc::now();
             if matches!(
                 row.attach_state,
@@ -10284,11 +10288,32 @@ impl AgentRuntimeStateStore {
             row.state = OrchestrationObligationState::Resolved;
             row.review_state = OrchestrationObligationReviewState::Resolved;
             row.attention_required = false;
-            row.resolution_note = Some(note);
+            row.resolution_note =
+                Some(format!("{REVIEW_NOTE_PREFIX}{}", fork.child_participant_id));
             row.resolved_at = Some(now);
             row.updated_at = now;
-            self.write_materialized_obligation_ledger_obligation(transaction, &row)
-        })
+            row.validate()?;
+            transaction.replace_post_hsa_obligation_ledger_file(
+                observation.root_revision,
+                session,
+                path,
+                &expected,
+                &serde_json::to_vec_pretty(&row)?,
+            )?;
+        } else {
+            // Both preflight and an exact retry are read-only.
+            let actual = transaction.read_post_hsa_obligation_ledger_file(
+                observation.root_revision,
+                session,
+                path,
+            )?;
+            anyhow::ensure!(
+                actual.as_ref() == Some(&expected),
+                "canonical worker Fork request is absent or changed"
+            );
+        }
+        transaction.finish()?;
+        Ok(())
     }
 
     fn persist_obligation_unlocked(

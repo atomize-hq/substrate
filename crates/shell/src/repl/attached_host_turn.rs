@@ -35,18 +35,20 @@ fn terminal_evidence(event: &AuthoritativeStartTerminalEvidenceV1) -> ReplAttach
 pub(super) async fn record_inaugural_terminal(
     resolved: &ResolvedCurrentAuthorityV1,
     run_id: &str,
+    registration: &super::StartContinuationRegistrationV1,
     event: &AuthoritativeStartTerminalEvidenceV1,
     terminal: &NativeTerminalObservation,
 ) -> Result<()> {
     let authority =
         reopen_bound_host_session_authority(resolved).map_err(|error| anyhow!(error.message))?;
-    let run = authority.observe_attached_repl_host_run_v1(
-        &resolved.authority.orchestration_session_id,
-        &resolved.caller.participant_id,
-        &resolved.caller.descriptor.backend_id,
-        run_id,
-    )?;
-    run.record_inaugural_terminal(terminal, terminal_evidence(event))
+    authority
+        .record_inaugural_terminal(
+            resolved,
+            run_id,
+            registration,
+            terminal,
+            terminal_evidence(event),
+        )
         .await
 }
 

@@ -12,10 +12,15 @@ waits for a specific workflow.
 
 [Policy-driven Host continuation](DECISIONS.md#automatic-host-continuation-for-ordinary-linux)
 passed [L5.3 installed checks](../linux-first-codex-release/L5.3-QUALIFICATION.md).
-First [move to released UAA crates](../linux-first-codex-release/CODEX-UPGRADES.md#upstream-handoff)
-on the qualified Codex pair. The next proposed orchestration work is
-[Worker-requested Fork](evidence/TYPED-FORK-20261204.md#latest-checked-boundary-and-settlement),
-then the broader [inbox and router work](../slices/track-c-obligations-inbox-auto-attach-and-router-attach.md).
+[Worker-requested Fork](evidence/WORKER-FORK-LOCAL-20261219.md) passed the
+authenticated local cases. The selected history read now holds one lock through
+verification. The first Host terminal passed both publication orders locally.
+[World publication during Spawn](evidence/WORKER-FORK-LOCAL-20261219.md#world-publication-during-spawn)
+passed the corresponding local checks. Review the [one-child slot guard](evidence/WORKER-FORK-LOCAL-20261219.md#active-sibling-investigation)
+before further optimization, live qualification or C2.
+C2 durable orchestration recovery precedes C3 reattachment and ownership recovery.
+Protected execution stays deferred. Keep the Codex pair at 0.156.1 and retain
+the vendor overrides pending a separate [UAA cutover](../linux-first-codex-release/CODEX-UPGRADES.md#upstream-handoff).
 
 The sequence and matrix below describe earlier builds. Use the
 [current index](../index/current.md) for later outcomes.

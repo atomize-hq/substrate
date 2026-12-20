@@ -142,7 +142,7 @@ impl From<ReadOnlyAuthoritySnapshotErrorV1> for CurrentAuthoritySnapshotErrorV1 
 }
 
 #[cfg(target_os = "linux")]
-pub(super) use platform::with_matching_history_root;
+pub(super) use platform::{with_matching_history_root, with_selected_history_root};
 
 /// Existing reconciling current-authority admission followed by one guarded
 /// typed-object scope. No snapshot or freshness permission escapes the callback.
@@ -163,10 +163,15 @@ pub(super) use platform::{
 
 #[cfg(all(test, target_os = "linux"))]
 pub(super) use platform::{set_current_host_run_read_hook, CurrentHostRunReadPhaseV1};
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn before_world_publication_finalize_for_test(hook: impl FnOnce() + 'static) {
+    set_current_host_run_read_hook(CurrentHostRunReadPhaseV1::BeforeCustodyFinalize, hook);
+}
 #[cfg(target_os = "linux")]
 pub(super) use platform::{
     with_existing_current_host_run_snapshot_classified_opened,
-    with_existing_current_host_run_snapshot_opened, CurrentHostRunReadViewV1,
+    with_existing_current_host_run_snapshot_opened, with_inaugural_host_publication,
+    with_locked_world_publication_snapshot, CurrentHostRunReadViewV1,
 };
 
 /// Hold the existing authority root lock while HSA authenticates typed objects.
@@ -1159,7 +1164,9 @@ mod platform {
     #[path = "transaction.rs"]
     mod transaction;
     #[cfg(target_os = "linux")]
-    pub(in crate::execution::agent_runtime::host_session_authority) use transaction::with_matching_history_root;
+    pub(in crate::execution::agent_runtime::host_session_authority) use transaction::{
+        with_matching_history_root, with_selected_history_root,
+    };
 
     #[cfg(target_os = "linux")]
     use dispatch_policy_commitment::DispatchPolicyCommitmentReadCapabilityV1;
@@ -1226,7 +1233,8 @@ mod platform {
     #[cfg(target_os = "linux")]
     pub(in crate::execution::agent_runtime::host_session_authority) use transaction::{
         with_existing_current_host_run_snapshot_classified_opened,
-        with_existing_current_host_run_snapshot_opened, CurrentHostRunReadViewV1,
+        with_existing_current_host_run_snapshot_opened, with_inaugural_host_publication,
+        with_locked_world_publication_snapshot, CurrentHostRunReadViewV1,
     };
     #[cfg(target_os = "linux")]
     pub(crate) use transaction::{DirectHostInboxStorageAreaV1, DirectHostInboxTransactionV1};

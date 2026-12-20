@@ -2,6 +2,9 @@
 
 #[path = "support/mod.rs"]
 mod support;
+#[cfg(target_os = "linux")]
+#[path = "support/worker_requested_fork/mod.rs"]
+mod worker_requested_fork;
 
 use serde_json::Value;
 use serial_test::serial;

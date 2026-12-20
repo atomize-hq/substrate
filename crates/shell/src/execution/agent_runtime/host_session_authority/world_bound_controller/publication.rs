@@ -85,19 +85,31 @@ fn authenticate_current_ordinary_world_publication(
         "new ordinary World work requires its genuine local controller roles"
     );
     let authority = selection.held_authority();
-    let current = authority.resolve_current_exact(selection.original_session_id(), None)?;
+    let proof =
+        store::with_locked_world_publication_snapshot(authority.trusted_root(), |snapshot| {
+            capture_world_publication(selection, retained_turn, snapshot)
+        });
+    // Selection revalidation includes account/home checks and takes its own
+    // lock. Always run it outside the snapshot, including on a refusal.
+    let current = selection.revalidate_current()?;
+    let proof = proof?;
     ensure!(
-        current.caller.participant_id == selection.current_participant_id()
-            && current.authority.lifecycle_posture == HostSessionPostureV1::ActiveAttached,
-        "new ordinary World work requires the actual active controller"
+        current.observation.authority_record_commitment
+            == proof.observation.authority_record_commitment
+            && current.caller.participant_id == proof.participant,
+        "World publication current authority changed"
     );
-    // Source capture must never migrate or otherwise publish authority state.
-    let root = store::read_opened_root_v2_or_v3(authority.trusted_root())?;
-    ensure!(
-        current.observation.root_revision == root.root_revision(),
-        "World publication authority moved during current-run capture"
-    );
-    let original = match &root {
+    Ok(proof)
+}
+
+fn capture_world_publication(
+    selection: &AuthenticatedOrdinarySelectionV1,
+    retained_turn: bool,
+    snapshot: &store::CurrentHostRunReadViewV1<'_, '_>,
+) -> Result<AuthenticatedOrdinaryWorldPublicationV1> {
+    let root = snapshot.captured_root();
+    let participant = selection.current_participant_id();
+    let original = match root {
         VersionedStateRoot::V2(root) => root
             .transition_intent_map
             .get(selection.original_start_intent_id()),
@@ -107,20 +119,18 @@ fn authenticate_current_ordinary_world_publication(
         VersionedStateRoot::V1(_) => None,
     }
     .ok_or_else(|| anyhow::anyhow!("World publication original Start absent"))?;
-    let (intent_id, run_id) = if original.target_authoritative_participant_id
-        == current.caller.participant_id
-    {
+    let (intent_id, run_id) = if original.target_authoritative_participant_id == participant {
         (original.intent_id.clone(), original.run_id.clone())
     } else {
-        let VersionedStateRoot::V3(root) = &root else {
+        let VersionedStateRoot::V3(root) = root else {
             anyhow::bail!("World publication current successor source absent");
         };
         let candidates = root
             .successor_transition_intent_map
             .values()
             .filter(|intent| {
-                intent.orchestration_session_id == current.authority.orchestration_session_id
-                    && intent.target_authoritative_participant_id == current.caller.participant_id
+                intent.orchestration_session_id == selection.original_session_id()
+                    && intent.target_authoritative_participant_id == participant
                     && matches!(
                         intent.state,
                         HostSessionTransitionIntentStateV3::Applied { .. }
@@ -132,14 +142,14 @@ fn authenticate_current_ordinary_world_publication(
         };
         (intent.intent_id.clone(), intent.run_id.clone())
     };
-    let observed = authority.observe_current_host_gateway_run_v1(
+    let (run, _) = selection.held_authority().authenticate_locked_host_run(
+        snapshot,
         selection.original_session_id(),
-        &current.caller.participant_id,
+        participant,
         &selection.native_selection().backend_id,
         &run_id,
     )?;
     let outcome = (|| {
-        let run = observed.current_run();
         ensure!(
             run.intent_id() == intent_id
                 && run.run_id() == run_id
@@ -151,31 +161,22 @@ fn authenticate_current_ordinary_world_publication(
                 ) || (retained_turn
                     && run.transition_mode() == HostSessionTransitionModeV1::Attach
                     && is_repl_worker_successor(
-                        &root,
+                        root,
                         selection.original_session_id(),
                         &intent_id
                     ))),
             "World publication current issued run differs"
         );
-        let fresh = authority.resolve_current_exact(selection.original_session_id(), None)?;
-        ensure!(
-            fresh.observation == current.observation && fresh.caller == current.caller,
-            "World publication current authority changed"
-        );
         Ok(AuthenticatedOrdinaryWorldPublicationV1 {
-            observation: current.observation,
+            observation: run.observation().clone(),
             root_bytes: root.to_canonical_bytes()?,
-            participant: current.caller.participant_id,
+            participant: participant.to_owned(),
             intent_id,
             run_id,
             mode: run.transition_mode(),
         })
     })();
-    // Finalizers run on refusals too, without carrying a lock across IPC.
-    let current_exit = observed.revalidate();
-    let source_exit = selection.revalidate();
-    current_exit?;
-    source_exit?;
+    run.into_checked_workspace()?;
     outcome
 }
 

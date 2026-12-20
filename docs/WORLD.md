@@ -69,6 +69,17 @@ A repeated response is suppressed, and conflicting reuse ends the turn as
 indeterminate. Only the checked Worker event carries the intent. Generic tool
 events remain metadata-only. The Host applies current policy before acting.
 
+To approve a Worker request, the Host supplies the request's
+`fork_obligation_id` and the original source participant to `fork_world_worker`.
+A recommendation ID cannot authorize a launch. Success requires checked
+native completion, durable registration of the child and resolution of the
+exact request. The Host can then continue either Worker in the same session.
+
+If registration succeeds but review settlement is unconfirmed, keep the
+reported child ID. Retry only the identical request to reconcile the ledger.
+An ambiguous native attempt remains unresolved and cannot send the input
+again. A new direct Fork is a separate action.
+
 ## 1) Overview
 
 A “world” is a reusable Linux execution context providing:

@@ -275,14 +275,18 @@ pub(crate) use linux::*;
 mod linux {
     use super::*;
     use crate::execution::agent_runtime::host_session_authority::{
+        current_host_run::AuthenticatedCurrentHostRunV1,
         facade::{self, HostSessionAuthority},
         schema::{
-            AgentExecutionScopeV1, HostSessionTransitionCallerKindV1, HostSessionTransitionModeV1,
-            StartContinuationHandleStateV2,
+            AgentDescriptorV1, AgentExecutionScopeV1, HostSessionTransitionCallerKindV1,
+            HostSessionTransitionModeV1, StartContinuationHandleStateV2,
         },
+        start_continuity::StartContinuationRegistrationV1,
         start_continuity::{decode_start_continuation_handle, DecodedStartContinuationHandleV1},
         store,
-        store_schema::{SessionNamespaceRecordV1, VersionedStateRoot},
+        store_schema::{
+            HostSessionTransitionIntentV2, SessionNamespaceRecordV1, VersionedStateRoot,
+        },
         trusted_fs::TrustedWorkspaceRoot,
     };
     use crate::execution::prompt_fulfillment::NativeTerminalObservation;
@@ -312,7 +316,130 @@ mod linux {
         prompt_sha256: String,
     }
 
+    struct InauguralHostV1<'a> {
+        session: &'a str,
+        participant: &'a str,
+        backend: &'a str,
+        run: &'a str,
+        registration: &'a StartContinuationRegistrationV1,
+    }
+
     impl HostSessionAuthority {
+        pub(crate) async fn record_inaugural_terminal(
+            &self,
+            resolved: &facade::ResolvedCurrentAuthorityV1,
+            run: &str,
+            registration: &StartContinuationRegistrationV1,
+            terminal: &NativeTerminalObservation,
+            evidence: ReplAttachedNativeTerminalV1,
+        ) -> Result<()> {
+            // Never hold authority over a native wait. The original exchange is
+            // rejoined below, even if Worker registration advanced the root.
+            let exit_code = checked_exit_code(terminal).await?;
+            ensure!(exit_code == 0, "attached REPL inaugural turn failed");
+            self.record_checked_inaugural_terminal(
+                InauguralHostV1 {
+                    session: &resolved.authority.orchestration_session_id,
+                    participant: &resolved.caller.participant_id,
+                    backend: &resolved.caller.descriptor.backend_id,
+                    run,
+                    registration,
+                },
+                evidence,
+            )
+        }
+
+        fn record_checked_inaugural_terminal(
+            &self,
+            host: InauguralHostV1<'_>,
+            evidence: ReplAttachedNativeTerminalV1,
+        ) -> Result<()> {
+            store::with_inaugural_host_publication(self.trusted_root(), |snapshot| {
+                let VersionedStateRoot::V3(root) = snapshot.captured_root() else {
+                    anyhow::bail!("attached REPL requires existing V3 authority");
+                };
+                let (run, descriptor) = self.authenticate_inaugural_host(
+                    snapshot,
+                    host.session,
+                    host.participant,
+                    host.backend,
+                    host.run,
+                )?;
+                let start = root
+                    .transition_intent_map
+                    .get(run.original_start_intent_id())
+                    .context("attached REPL original Start disappeared")?;
+                validate_original_host(&run, start, &descriptor)?;
+                let (source, native_session_id) = registered_source_from_gateway(
+                    &run,
+                    &descriptor,
+                    root,
+                    Some(host.registration),
+                    |reference| {
+                        snapshot
+                            .read_typed_object(
+                                &root.authority_store_id,
+                                root.root_revision,
+                                reference,
+                                None,
+                            )
+                            .map_err(|error| {
+                                anyhow::anyhow!("attached REPL registration refused: {error:?}")
+                            })
+                    },
+                )?;
+                validate_native_thread(&evidence, &native_session_id, source.backend_kind)?;
+                let terminal = checked_evidence(evidence, 0, source.backend_kind)?;
+                let workspace = run.into_checked_workspace()?;
+                if let Some(existing) = root.attached_repl_turns.get(host.session) {
+                    ensure!(
+                        existing.source == source && existing.inaugural_terminal == terminal,
+                        "attached REPL inaugural terminal conflicts with its durable record"
+                    );
+                    return Ok(None);
+                }
+                let mut next = root.as_ref().clone();
+                next.root_revision = root
+                    .root_revision
+                    .checked_add(1)
+                    .context("REPL authority root revision exhausted")?;
+                next.attached_repl_turns.insert(
+                    host.session.to_owned(),
+                    AttachedReplTurnLedgerV1 {
+                        parked_selection_sha256: None,
+                        source,
+                        inaugural_terminal: terminal,
+                        inputs: BTreeMap::new(),
+                    },
+                );
+                facade::validate_v3_schema_with_external_exact_authority_history(&next)?;
+                Ok(Some((next, workspace)))
+            })
+        }
+
+        #[cfg(test)]
+        pub(in crate::execution::agent_runtime::host_session_authority) fn inaugural_terminal_for_test(
+            &self,
+            registration: &StartContinuationRegistrationV1,
+            digest: &str,
+        ) -> Result<()> {
+            self.record_checked_inaugural_terminal(
+                InauguralHostV1 {
+                    session: "session-start-1",
+                    participant: "participant-start-1",
+                    backend: "cli:codex",
+                    run: "run-start-1",
+                    registration,
+                },
+                ReplAttachedNativeTerminalV1 {
+                    thread_id: registration.internal_uaa_session_id.clone(),
+                    turn_id: "turn-1".into(),
+                    provider_event_kind: "turn.completed".into(),
+                    raw_event_sha256: digest.repeat(64),
+                },
+            )
+        }
+
         pub(crate) fn observe_attached_repl_host_run_v1<'authority>(
             &'authority self,
             session: &str,
@@ -339,37 +466,6 @@ mod linux {
 
         pub(crate) fn run_id(&self) -> &str {
             &self.source.run_id
-        }
-
-        pub(crate) async fn record_inaugural_terminal(
-            &self,
-            terminal: &NativeTerminalObservation,
-            evidence: ReplAttachedNativeTerminalV1,
-        ) -> Result<()> {
-            let terminal = self.checked_terminal(terminal, evidence).await?;
-            ensure!(
-                terminal.exit_code == 0,
-                "attached REPL inaugural turn failed"
-            );
-            let root = self.read_current()?;
-            if let Some(existing) = root.attached_repl_turns.get(&self.session) {
-                ensure!(
-                    existing.source == self.source && existing.inaugural_terminal == terminal,
-                    "attached REPL inaugural terminal conflicts with its durable record"
-                );
-                return Ok(());
-            }
-            let mut next = root.clone();
-            next.attached_repl_turns.insert(
-                self.session.clone(),
-                AttachedReplTurnLedgerV1 {
-                    parked_selection_sha256: None,
-                    source: self.source.clone(),
-                    inaugural_terminal: terminal,
-                    inputs: BTreeMap::new(),
-                },
-            );
-            self.publish(&root, next)
         }
 
         /// Park only the original, idle Host. Independently accepted World
@@ -573,34 +669,56 @@ mod linux {
             observation: &NativeTerminalObservation,
             evidence: ReplAttachedNativeTerminalV1,
         ) -> Result<CheckedReplTerminalV1> {
-            ensure!(
-                evidence.thread_id == self.native_session_id
-                    && !evidence.turn_id.is_empty()
-                    && (self.source.backend_kind != RuntimeBackendKindV1::ClaudeCode
-                        || evidence.turn_id == evidence.thread_id),
-                "attached REPL native terminal substituted its registered continuation"
-            );
-            let observed = observation.wait().await;
-            observed.require_checked()?;
-            let completion = observed
-                .raw
-                .as_ref()
-                .map_err(|err| anyhow::anyhow!("{err}"))?;
-            let terminal = CheckedReplTerminalV1 {
-                turn_id_sha256: commitment(
-                    b"substrate.repl-attached.turn-id.v1",
-                    &evidence.turn_id,
-                ),
-                provider_event_kind: evidence.provider_event_kind,
-                raw_event_sha256: evidence.raw_event_sha256,
-                exit_code: completion
-                    .status
-                    .code()
-                    .context("attached REPL native status unknown")?,
-            };
-            terminal.validate(self.source.backend_kind)?;
-            Ok(terminal)
+            validate_native_thread(&evidence, &self.native_session_id, self.source.backend_kind)?;
+            checked_evidence(
+                evidence,
+                checked_exit_code(observation).await?,
+                self.source.backend_kind,
+            )
         }
+    }
+
+    fn validate_native_thread(
+        evidence: &ReplAttachedNativeTerminalV1,
+        session: &str,
+        backend: RuntimeBackendKindV1,
+    ) -> Result<()> {
+        ensure!(
+            evidence.thread_id == session
+                && !evidence.turn_id.is_empty()
+                && (backend != RuntimeBackendKindV1::ClaudeCode
+                    || evidence.turn_id == evidence.thread_id),
+            "attached REPL native terminal substituted its registered continuation"
+        );
+        Ok(())
+    }
+
+    async fn checked_exit_code(observation: &NativeTerminalObservation) -> Result<i32> {
+        let observed = observation.wait().await;
+        observed.require_checked()?;
+        let completion = observed
+            .raw
+            .as_ref()
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
+        completion
+            .status
+            .code()
+            .context("attached REPL native status unknown")
+    }
+
+    fn checked_evidence(
+        evidence: ReplAttachedNativeTerminalV1,
+        exit_code: i32,
+        backend: RuntimeBackendKindV1,
+    ) -> Result<CheckedReplTerminalV1> {
+        let terminal = CheckedReplTerminalV1 {
+            turn_id_sha256: commitment(b"substrate.repl-attached.turn-id.v1", &evidence.turn_id),
+            provider_event_kind: evidence.provider_event_kind,
+            raw_event_sha256: evidence.raw_event_sha256,
+            exit_code,
+        };
+        terminal.validate(backend)?;
+        Ok(terminal)
     }
 
     impl FreshAttachedReplInputV1<'_, '_> {
@@ -667,6 +785,32 @@ mod linux {
         let run = gateway.current_run();
         let start = gateway.original_start();
         let descriptor = gateway.original_descriptor();
+        validate_original_host(run, start, descriptor)?;
+        let VersionedStateRoot::V3(root) =
+            store::read_opened_root_v2_or_v3(authority.trusted_root())?
+        else {
+            anyhow::bail!("attached REPL requires an existing V3 authority");
+        };
+        let (source, native_session_id) =
+            registered_source_from_gateway(run, descriptor, &root, None, |reference| {
+                Ok(store::read_typed_object_v2_or_v3_opened(
+                    authority.trusted_root(),
+                    root.root_revision,
+                    reference,
+                    None,
+                )?)
+            })?;
+        let workspace = TrustedWorkspaceRoot::open_exact(&start.workspace_binding.workspace_root)?;
+        gateway.revalidate()?;
+        workspace.revalidate()?;
+        Ok((*root, source, native_session_id, workspace))
+    }
+
+    fn validate_original_host(
+        run: &AuthenticatedCurrentHostRunV1<'_>,
+        start: &HostSessionTransitionIntentV2,
+        descriptor: &AgentDescriptorV1,
+    ) -> Result<()> {
         ensure!(
             run.transition_mode() == HostSessionTransitionModeV1::Start
                 && run.intent_id() == run.original_start_intent_id()
@@ -676,11 +820,20 @@ mod linux {
                 && descriptor.execution_scope == AgentExecutionScopeV1::Host,
             "follow-up requires the original current attached REPL Host"
         );
-        let VersionedStateRoot::V3(root) =
-            store::read_opened_root_v2_or_v3(authority.trusted_root())?
-        else {
-            anyhow::bail!("attached REPL requires an existing V3 authority");
-        };
+        Ok(())
+    }
+
+    fn registered_source_from_gateway(
+        run: &AuthenticatedCurrentHostRunV1<'_>,
+        descriptor: &AgentDescriptorV1,
+        root: &StateRootV3,
+        original: Option<&StartContinuationRegistrationV1>,
+        read: impl FnOnce(&AuthorityObjectRefV1) -> Result<Vec<u8>>,
+    ) -> Result<(RegisteredReplSourceV1, String)> {
+        let session = run.orchestration_session_id();
+        let participant = run.participant_id();
+        let backend = run.backend_id();
+        let applied_run = run.run_id();
         ensure!(
             run.observation().root_revision == root.root_revision,
             "attached REPL root moved during capture"
@@ -704,17 +857,21 @@ mod linux {
         else {
             anyhow::bail!("attached REPL requires a durable native continuation registration");
         };
-        let bytes = store::read_typed_object_v2_or_v3_opened(
-            authority.trusted_root(),
-            root.root_revision,
-            registration_ref,
-            None,
-        )?;
+        let bytes = read(registration_ref)?;
         let DecodedStartContinuationHandleV1::V2(handle) =
             decode_start_continuation_handle(registration_ref, &bytes)?
         else {
             anyhow::bail!("attached REPL native continuation has the wrong type");
         };
+        if let Some(original) = original {
+            ensure!(
+                registration_ref == &original.resume_handle_ref
+                    && *authority_revision_after == original.authority_revision_after
+                    && handle.internal_uaa_session_id == original.internal_uaa_session_id
+                    && registered_at == &original.registered_at,
+                "attached REPL inaugural registration changed"
+            );
+        }
         let current = match root.session_namespace_map.get(session) {
             Some(SessionNamespaceRecordV1::Authority(record)) => record,
             _ => anyhow::bail!("attached REPL durable owner disappeared"),
@@ -752,10 +909,7 @@ mod linux {
                     if observed_at == registered_at),
             "attached REPL native registration does not join the exact current Host"
         );
-        let workspace = TrustedWorkspaceRoot::open_exact(&start.workspace_binding.workspace_root)?;
-        gateway.revalidate()?;
-        workspace.revalidate()?;
-        Ok((*root, source, handle.internal_uaa_session_id, workspace))
+        Ok((source, handle.internal_uaa_session_id))
     }
 }
 

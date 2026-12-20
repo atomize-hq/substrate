@@ -595,6 +595,20 @@ impl OrdinarySelectionReadSourceV1<'_, '_> {
         })
     }
 
+    /// Extend an accepted-control read with admission custody only. The inbox
+    /// already holds the original E2, receipt and supervisor guards. Capturing
+    /// those twice under the same lock would invalidate the transaction.
+    pub(crate) fn with_fork_admission<R>(
+        &self,
+        operation: impl FnOnce(Option<&[u8]>, &[(String, Vec<u8>)]) -> R,
+    ) -> Result<R, AuthorityFacadeError> {
+        self.source
+            .with_admission(|_, admission, keys| operation(admission, &keys))
+            .map_err(|error| {
+                AuthorityFacadeError(format!("Fork admission custody refused: {error:?}"))
+            })
+    }
+
     /// Authenticate the existing R0 immutable graph in this original read.
     /// Registration and runtime/native observations retain their own meaning.
     pub(crate) fn retained_target_graph(
@@ -754,11 +768,10 @@ impl ResolvedSessionAuthorityV1 {
     }
 }
 
-pub(crate) fn validate_locked_post_hsa_authority_binding(
+pub(super) fn locked_session_observation(
     root: &VersionedStateRoot,
-    expected_observation: &AuthorityObservationV1,
-    expected_router_auto_attach_intent: Option<&HostSessionTransitionIntentV3>,
-) -> Result<(), AuthorityFacadeError> {
+    session: &str,
+) -> Result<AuthorityObservationV1, AuthorityFacadeError> {
     let (authority_store_id, bootstrap_home, root_revision, session_namespace_map) = match root {
         VersionedStateRoot::V1(_) => {
             return Err(AuthorityFacadeError(
@@ -778,8 +791,7 @@ pub(crate) fn validate_locked_post_hsa_authority_binding(
             &root.session_namespace_map,
         ),
     };
-    let Some(SessionNamespaceRecordV1::Authority(authority)) =
-        session_namespace_map.get(&expected_observation.orchestration_session_id)
+    let Some(SessionNamespaceRecordV1::Authority(authority)) = session_namespace_map.get(session)
     else {
         return Err(AuthorityFacadeError(
             "locked post-HSA root does not contain the exact durable session authority".into(),
@@ -792,7 +804,7 @@ pub(crate) fn validate_locked_post_hsa_authority_binding(
             orchestration_session_id: authority.orchestration_session_id.clone(),
             participant_ids: authority.authoritative_participant_lineage.clone(),
         })?;
-    let locked_observation = AuthorityObservationV1 {
+    Ok(AuthorityObservationV1 {
         authority_store_id: authority_store_id.clone(),
         bootstrap_home: bootstrap_home.clone(),
         orchestration_session_id: authority.orchestration_session_id.clone(),
@@ -800,7 +812,16 @@ pub(crate) fn validate_locked_post_hsa_authority_binding(
         authority_revision: authority.authority_revision,
         authority_record_commitment,
         authoritative_lineage_commitment,
-    };
+    })
+}
+
+pub(crate) fn validate_locked_post_hsa_authority_binding(
+    root: &VersionedStateRoot,
+    expected_observation: &AuthorityObservationV1,
+    expected_router_auto_attach_intent: Option<&HostSessionTransitionIntentV3>,
+) -> Result<(), AuthorityFacadeError> {
+    let locked_observation =
+        locked_session_observation(root, &expected_observation.orchestration_session_id)?;
     if &locked_observation != expected_observation {
         return Err(AuthorityFacadeError(
             "locked post-HSA authority observation is stale or mismatched".into(),
@@ -2449,6 +2470,41 @@ impl HostSessionAuthority {
                 "historical authority session identity is empty".into(),
             ));
         }
+        // Do not release the preflight lock between selecting the root and
+        // authenticating its typed history. First Host turn closeout is a legal
+        // publisher even when the retained Worker has already claimed transport.
+        #[cfg(target_os = "linux")]
+        return store::with_selected_history_root(&self.root, None, |snapshot| {
+            match snapshot.captured_root() {
+                VersionedStateRoot::V3(root) => exact_v3_authority_history_with_reader(
+                    root,
+                    orchestration_session_id,
+                    |reference| {
+                        snapshot
+                            .read_typed_object(
+                                &root.authority_store_id,
+                                root.root_revision,
+                                reference,
+                                None,
+                            )
+                            .map_err(|error| format!("{error:?}"))
+                    },
+                )
+                .map(Some),
+                VersionedStateRoot::V2(_) => Ok(None),
+                VersionedStateRoot::V1(_) => Err(AuthorityFacadeError(
+                    "historical authority requires strict StateRootV2 or StateRootV3".into(),
+                )),
+            }
+        })
+        .map_err(|error| match error {
+            store::CurrentAuthoritySnapshotErrorV1::Semantic(error) => store_error(error),
+            store::CurrentAuthoritySnapshotErrorV1::Custody(error) => {
+                AuthorityFacadeError(format!("selected history custody: {error:?}"))
+            }
+        })?;
+
+        #[cfg(not(target_os = "linux"))]
         match store::read_opened_root_v2_or_v3(&self.root).map_err(store_error)? {
             VersionedStateRoot::V3(root) => exact_v3_authority_history_from_root(
                 self.trusted_root(),
@@ -6919,6 +6975,64 @@ mod e3_e_authenticated_read_tests {
                 assert!(
                     tree(parent.path()) == *mutated.borrow().as_ref().unwrap(),
                     "finalizer repaired negative fixture"
+                );
+            }
+        }
+
+        #[test]
+        fn test_selected_history_holds_root_through_verification() {
+            use crate::execution::agent_runtime::host_session_authority::trusted_fs::OWNED_LOCK_ACQUISITIONS;
+            use std::{cell::Cell, rc::Rc};
+            let (_parent, authority) = started_authority();
+            let root = authority.read_a12a_root().unwrap();
+            publish_continuation(&authority, &root.transition_intent_map["e2-start-intent"]);
+            let lock =
+                fs::File::open(home(&authority).join("authority-v1/lock/root.lock")).unwrap();
+            let observed = Rc::new(Cell::new(false));
+            let held = Rc::clone(&observed);
+            store::set_reconciling_current_before_final_verify_hook(move || {
+                // A competing Host closeout must still be excluded after the typed read.
+                assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+                held.set(true);
+            });
+            let before = store::semantic_preflight_count_for_test();
+            let locks = OWNED_LOCK_ACQUISITIONS.with(Cell::get);
+            let history = authority
+                .resolve_exact_typed_history("e2-session")
+                .unwrap()
+                .unwrap();
+            assert!(
+                observed.get(),
+                "selected history escaped the original reconciling read"
+            );
+            assert_eq!(store::semantic_preflight_count_for_test() - before, 1);
+            assert_eq!(OWNED_LOCK_ACQUISITIONS.with(Cell::get) - locks, 1);
+            assert_eq!(history.keys().copied().collect::<Vec<_>>(), [1, 2]);
+            let lock =
+                fs::File::open(home(&authority).join("authority-v1/lock/root.lock")).unwrap();
+            lock.try_lock().unwrap();
+        }
+
+        #[test]
+        fn test_selected_history_rejects_physical_substitution() {
+            for session in ["e2-session", "absent-session"] {
+                let (parent, authority) = started_authority();
+                let root = authority.read_a12a_root().unwrap();
+                publish_continuation(&authority, &root.transition_intent_map["e2-start-intent"]);
+                let path = home(&authority).join("authority-v1/state-root-v1.json");
+                let held = parent.path().join("original-root");
+                store::set_reconciling_current_before_final_verify_hook(move || {
+                    fs::rename(&path, &held).unwrap();
+                    fs::copy(&held, &path).unwrap();
+                });
+                let error = authority.resolve_exact_typed_history(session).unwrap_err();
+                assert!(
+                    error.to_string().contains("AuthorityRootReplaced")
+                        || error.to_string().contains("SnapshotEntryChanged")
+                        || error
+                            .to_string()
+                            .contains(r#"NamespaceChanged { namespace: "authority-v1" }"#),
+                    "{error}"
                 );
             }
         }

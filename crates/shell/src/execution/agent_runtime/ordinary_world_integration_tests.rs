@@ -2099,6 +2099,123 @@ fn test_ordinary_readonly_snapshot_authenticates_interleaved_start_history() {
     assert!(attacked.borrow().as_ref().unwrap() == &component_tree_snapshot(&fixture.home));
 }
 #[test]
+fn test_world_publication_serializes_start_progress() {
+    use super::super::host_session_authority::{store, world_bound_controller::*};
+    use std::sync::mpsc;
+
+    let fixture = fixture_for_start_caller(
+        true,
+        true,
+        false,
+        false,
+        HostSessionTransitionCallerKindV1::Repl,
+    );
+    let tx = begin_ordinary_world_start_transaction(&fixture);
+    let selected = OrdinarySelectionAuthorityV1::from_ordinary_configured_accepted_home(
+        Arc::clone(&fixture.configured),
+    )
+    .unwrap()
+    .authenticate(&fixture.context.orchestration_session_id)
+    .unwrap();
+    let path = fixture.home.join("authority-v1/state-root-v1.json");
+    let old = std::fs::read(&path).unwrap();
+    let lock = std::fs::File::open(fixture.home.join("authority-v1/lock/root.lock")).unwrap();
+    let (start, ready) = mpsc::channel();
+    let (send, observed) = mpsc::channel();
+    let authority = Arc::clone(&fixture.authority);
+    let writer = std::thread::spawn(move || {
+        ready.recv().unwrap();
+        let held = matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock));
+        drop(lock);
+        send.send(held).unwrap();
+        let now = TimestampV1::parse(
+            chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+        )
+        .unwrap();
+        authority
+            .mark_start_prompt_submission_no_replay_barrier(
+                &tx.transaction_id,
+                &tx.request_key_sha256,
+                now,
+            )
+            .unwrap();
+    });
+    store::before_world_publication_finalize_for_test(move || {
+        start.send(()).unwrap();
+        assert!(observed
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap());
+    });
+    let proof = authenticate_ordinary_world_publication(&selected).unwrap();
+    writer.join().unwrap();
+    let new = std::fs::read(&path).unwrap();
+    assert_ne!(new, old);
+    // Root-only progress does not revoke the controller. The old proof still
+    // cannot admit an effect against the writer's newer physical preimage.
+    let storage = store::WorldWorkReceiptRegistryStorageV1::bind_ordinary(
+        &fixture.home,
+        &fixture.context.workspace_binding.authority_store_root,
+        &fixture.context.workspace_binding.authority_store_id,
+        &fixture.context.orchestration_session_id,
+    )
+    .unwrap();
+    assert!(storage
+        .begin_transaction_with_ordinary_publication(&proof)
+        .is_err());
+    let fresh = authenticate_ordinary_world_publication(&selected).unwrap();
+    drop(
+        storage
+            .begin_transaction_with_ordinary_publication(&fresh)
+            .unwrap(),
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), new);
+}
+
+#[test]
+fn test_world_publication_rejects_replaced_root() {
+    use super::super::host_session_authority::{store, world_bound_controller::*};
+    let fixture = fixture_for_generation(true, true);
+    let selected = OrdinarySelectionAuthorityV1::from_ordinary_configured_accepted_home(
+        Arc::clone(&fixture.configured),
+    )
+    .unwrap()
+    .authenticate(&fixture.context.orchestration_session_id)
+    .unwrap();
+    let path = fixture.home.join("authority-v1/state-root-v1.json");
+    let bytes = std::fs::read(&path).unwrap();
+    let held = fixture.home.join("original-root");
+    let original = path.clone();
+    store::before_world_publication_finalize_for_test(move || {
+        std::fs::rename(&original, &held).unwrap();
+        std::fs::copy(&held, &original).unwrap();
+    });
+    assert!(authenticate_ordinary_world_publication(&selected).is_err());
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+}
+
+#[test]
+fn test_world_publication_rejects_workspace_replacement() {
+    use super::super::host_session_authority::{store, world_bound_controller::*};
+    let fixture = fixture_for_generation(true, true);
+    let selected = OrdinarySelectionAuthorityV1::from_ordinary_configured_accepted_home(
+        Arc::clone(&fixture.configured),
+    )
+    .unwrap()
+    .authenticate(&fixture.context.orchestration_session_id)
+    .unwrap();
+    let workspace = PathBuf::from(selected.workspace_root());
+    assert!(workspace.starts_with(fixture._temp.path()));
+    let path = fixture.home.join("authority-v1/state-root-v1.json");
+    let bytes = std::fs::read(&path).unwrap();
+    store::before_world_publication_finalize_for_test(move || {
+        std::fs::rename(&workspace, workspace.with_extension("held")).unwrap();
+        std::fs::create_dir(&workspace).unwrap();
+    });
+    assert!(authenticate_ordinary_world_publication(&selected).is_err());
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+}
+
+#[test]
 fn test_ordinary_world_publication_capture_preserves_original_v2_root() {
     use crate::execution::agent_runtime::host_session_authority::world_bound_controller;
     let fixture = fixture_for_generation(true, true);

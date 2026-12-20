@@ -351,6 +351,11 @@ impl PrivateHomeError {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+std::thread_local! {
+    pub(super) static OWNED_LOCK_ACQUISITIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod platform {
     use std::ffi::{CStr, CString, OsStr};
@@ -2927,6 +2932,8 @@ mod platform {
             if unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_EX) } != 0 {
                 return Err(io_error_value("acquire owned trusted file lock"));
             }
+            #[cfg(all(test, target_os = "linux"))]
+            super::OWNED_LOCK_ACQUISITIONS.with(|count| count.set(count.get() + 1));
             let perf = started.map(|(started, stack)| {
                 let acquired = std::time::Instant::now();
                 (acquired, acquired.duration_since(started), stack)

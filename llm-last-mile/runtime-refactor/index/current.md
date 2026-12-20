@@ -21,21 +21,22 @@ reached `542d7cf75`. Hosted CI, merge and release remain separate.
 | Ordinary Linux developer gate | PASS at `540938d9f` on 2026-11-27. The [L1 closeout evidence](../evidence/l1-540938d9f/README.md) records the complete verified run and the earlier unseparated failure. |
 | Source installer and installed product | [L2 passed](../evidence/l2-67fb4b351/README.md) at `67fb4b351`. [L3 accepted](../linux-first-codex-release/VERIFICATION-20261215.md#l3-installed-product) at `1083a998b`. |
 | Live provider/model | [L4 accepted locally](../linux-first-codex-release/L4-CLOSEOUT.md) using the December 1 and 15 evidence. The [canonical install](../linux-first-codex-release/VERIFICATION-20261215.md#installation-and-cleanup) at `5f353d279` completed four live sessions. |
-| Local preview | [L5.3 passed locally](../linux-first-codex-release/L5.3-QUALIFICATION.md) at `c43c94bde`, including automatic continuation and the fresh default installation. Worker-requested child creation remains unqualified. The [installed retry check](../linux-first-codex-release/L5.3-QUALIFICATION.md#retained-worker-exact-retry) used simulated providers. |
+| Local preview | [L5.3 passed locally](../linux-first-codex-release/L5.3-QUALIFICATION.md) at `c43c94bde`, including automatic continuation and the fresh default installation. Worker-requested child creation has separate local fixture coverage. Live qualification remains open. The [installed retry check](../linux-first-codex-release/L5.3-QUALIFICATION.md#retained-worker-exact-retry) used simulated providers. |
 | Protected E3 | A–E preserved; E3-F/R11–R13/R18/F1–F14 DEFERRED, unaccepted/unclosed; [E3 owner](../slices/e3-agent-config-projection-and-gateway-adoption.md) |
 | B-track / larger goal | [B2.2 present historical acceptance](../slices/b2-2-foreground-receipt-return.md#terminal-closure--2026-10-27) and completed E2-RM work reused; [B3.2 shipping qualification](../slices/b3-2-retained-receipt-messaging-and-lifecycle.md#linux-preview-applicability-2026-11-05)/[B4 shipping qualification](../slices/b4-receipt-targeted-cancel-inspect-stop.md#linux-preview-applicability-2026-11-05) covered within L3 limits, with later ordinary checks recorded in L5.3. Historical terminal gaps remain distinct; original nine-obligation checkpoint incomplete |
 
 ### What follows ordinary Linux qualification
 
-The next milestone is [UAA crate migration](../linux-first-codex-release/CODEX-UPGRADES.md#upstream-handoff)
-with the CLI and helper pinned at 0.156.1 through registry cutover. The remaining
-sequence is proposed. The [slice dependencies](../slices/README.md#sequencing-rules)
+The current sequence is Worker-requested Fork, C2 durable orchestration recovery,
+then C3 reattachment and ownership recovery. Hold [UAA publication and registry cutover](../linux-first-codex-release/CODEX-UPGRADES.md#upstream-handoff)
+separately. Keep both Codex binaries pinned at 0.156.1 and retain the vendor overrides.
+The [slice dependencies](../slices/README.md#sequencing-rules)
 and individual acceptance gates still apply.
 
 | Area | Current scope and remaining work |
 | --- | --- |
 | Foundations | Track A, C1, E1 and E2 are complete. Reuse their evidence. |
-| [Worker-requested Fork](../host-world-orchestration/evidence/TYPED-FORK-20261204.md#latest-checked-boundary-and-settlement) | Direct Host Fork has prior live evidence. Prove the Worker request through authorized child launch, inherited context, independent control and cleanup. |
+| [Worker-requested Fork](../host-world-orchestration/evidence/WORKER-FORK-LOCAL-20261219.md) | Local fixtures cover registration, settlement, inheritance, independent control and cleanup. Spawn history, first Host terminal publication and [World publication](../host-world-orchestration/evidence/WORKER-FORK-LOCAL-20261219.md#world-publication-during-spawn) passed local overlap tests. The [active sibling refusal](../host-world-orchestration/evidence/WORKER-FORK-LOCAL-20261219.md#active-sibling-investigation) occurs after native startup. Review earlier rejection before live qualification or C2. |
 | [C2](../slices/c2-inbox-and-auto-attach-projections.md) and [C3](../slices/c3-router-ownership-restoration.md) | Partially implemented. Reconcile the B4 prerequisite, prove inbox and attachment eligibility can be rebuilt, then prove the router restores a single owner alongside manual reattachment. L5.2 separately governs inference. |
 | [E3-F](../slices/e3-agent-config-projection-and-gateway-adoption.md) and [Track D](../slices/track-d-uaa-execution-envelope-and-side-effect-mediation.md) | Protected execution remains deferred. D1 execution envelopes, D2 side-effect mediation and D3 integrated enforcement proof remain outstanding. |
 | [E4](../slices/e4-host-visible-write-sync-contract.md) | After E3, establish how World writes become visible to the Host, stay isolated or require explicit reconciliation. |

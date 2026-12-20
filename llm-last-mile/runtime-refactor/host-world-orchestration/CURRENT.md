@@ -1,4 +1,4 @@
-# Current state · Host–World v3.1 · 2026-12-17
+# Current state · Host–World v3.1 · 2026-12-19
 
 ## Canonical checkout
 
@@ -24,6 +24,16 @@ on `c43c94bde`. Both a one-shot Task and a retained Worker triggered exactly
 one authorized Host review and both Worlds retired. The default remains
 inbox-only. The [branch push and next milestone](../linux-first-codex-release/ROADMAP.md#current-status-and-sequence)
 are recorded separately from the earlier observations below.
+
+## Worker-requested Fork · 2026-12-19
+
+[Authenticated local checks](evidence/WORKER-FORK-LOCAL-20261219.md) on the
+ordinary Linux candidate cover checked registration, request settlement,
+independent control and recovery without a second native send. Spawn now reads
+selected history under one lock. The first Host terminal now publishes under
+one lock after native completion. [World publication during Spawn](evidence/WORKER-FORK-LOCAL-20261219.md#world-publication-during-spawn)
+passed local overlap and substitution tests. The [active sibling investigation](evidence/WORKER-FORK-LOCAL-20261219.md#active-sibling-investigation)
+traced the refusal to late slot registration. Review earlier rejection before live qualification or C2. Preserve the original failed attempts.
 
 ## Managed Codex defaults · 2026-12-15
 

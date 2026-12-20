@@ -78,6 +78,11 @@ pub(crate) fn with_fresh_host_gateway_cut<T>(
 }
 
 impl AuthenticatedCurrentHostRunV1<'_> {
+    pub(super) fn into_checked_workspace(self) -> Result<TrustedWorkspaceRoot> {
+        self.workspace.revalidate()?;
+        Ok(self.workspace)
+    }
+
     pub(super) fn observation(&self) -> &AuthorityObservationV1 {
         &self.facts.observation
     }
@@ -1399,6 +1404,101 @@ fn authenticate_current_host_run(
     run: &str,
     held: &AuthorityObservationV1,
 ) -> Result<(CurrentHostRunFactsV1, TrustedWorkspaceRoot)> {
+    authenticate_current_host_run_with_descriptor(
+        facade,
+        snapshot,
+        session,
+        participant,
+        backend,
+        run,
+        held,
+    )
+    .map(|(facts, workspace, _)| (facts, workspace))
+}
+
+impl HostSessionAuthority {
+    /// The writer owns the root lock through publication. Derive the observation
+    /// here and verify it against the complete typed chain in the same view.
+    pub(super) fn authenticate_inaugural_host(
+        &self,
+        snapshot: &CurrentHostRunReadViewV1<'_, '_>,
+        session: &str,
+        participant: &str,
+        backend: &str,
+        run: &str,
+    ) -> Result<(AuthenticatedCurrentHostRunV1<'_>, AgentDescriptorV1)> {
+        ensure!(
+            matches!(snapshot.captured_root(), VersionedStateRoot::V3(_)),
+            "inaugural Host requires V3 authority"
+        );
+        self.authenticate_locked_host_run(snapshot, session, participant, backend, run)
+    }
+
+    /// Authenticate the original Start and the current run without reopening
+    /// the store or accepting a caller-supplied observation.
+    pub(super) fn authenticate_locked_host_run(
+        &self,
+        snapshot: &CurrentHostRunReadViewV1<'_, '_>,
+        session: &str,
+        participant: &str,
+        backend: &str,
+        run: &str,
+    ) -> Result<(AuthenticatedCurrentHostRunV1<'_>, AgentDescriptorV1)> {
+        let held = super::facade::locked_session_observation(snapshot.captured_root(), session)?;
+        ensure!(
+            [session, participant, backend, run]
+                .iter()
+                .all(|id| !id.is_empty())
+                && held.orchestration_session_id == session
+                && &held.bootstrap_home == self.trusted_root().identity(),
+            "current Host claim does not match the configured authority"
+        );
+        let (facts, workspace, descriptor) = authenticate_current_host_run_with_descriptor(
+            self,
+            snapshot,
+            session,
+            participant,
+            backend,
+            run,
+            &held,
+        )?;
+        let starts = match snapshot.captured_root() {
+            VersionedStateRoot::V2(root) => &root.transition_intent_map,
+            VersionedStateRoot::V3(root) => &root.transition_intent_map,
+            VersionedStateRoot::V1(_) => bail!("current Host requires V2 or V3 authority"),
+        };
+        ensure!(
+            starts
+                .get(&facts.original_start_intent_id)
+                .is_some_and(|start| start.workspace_binding == facts.workspace_binding
+                    && start.descriptor_ref == facts.descriptor_ref),
+            "current Host workspace or descriptor differs from Start"
+        );
+        Ok((
+            AuthenticatedCurrentHostRunV1 {
+                authority: self,
+                facts,
+                workspace,
+            },
+            descriptor,
+        ))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn authenticate_current_host_run_with_descriptor(
+    facade: &HostSessionAuthority,
+    snapshot: &CurrentHostRunReadViewV1<'_, '_>,
+    session: &str,
+    participant: &str,
+    backend: &str,
+    run: &str,
+    held: &AuthorityObservationV1,
+) -> Result<(
+    CurrentHostRunFactsV1,
+    TrustedWorkspaceRoot,
+    AgentDescriptorV1,
+)> {
     let captured = snapshot.captured_root();
     ensure!(
         captured.authority_store_id() == held.authority_store_id,
@@ -1624,7 +1724,7 @@ fn authenticate_current_host_run(
     let workspace = TrustedWorkspaceRoot::open_exact(&facts.workspace_binding.workspace_root)
         .map_err(|e| anyhow!("{e}"))?;
     workspace.revalidate().map_err(|e| anyhow!("{e}"))?;
-    Ok((facts, workspace))
+    Ok((facts, workspace, descriptor.descriptor))
 }
 
 fn verify_original_start_application_v3_with_reader<F>(
@@ -2669,7 +2769,9 @@ mod tests {
                 .as_ref()
                 .map(|binding| binding.world_generation),
             public_backend_id: registration.backend_id.clone(),
-            public_scope: if request.world_binding.is_some() {
+            public_scope: if request.world_binding.is_some()
+                && request.caller.kind != HostSessionTransitionCallerKindV1::Repl
+            {
                 "world".into()
             } else {
                 "host".into()
@@ -2708,6 +2810,138 @@ mod tests {
             )
             .unwrap();
         registration
+    }
+
+    fn inaugural_fixture() -> (
+        tempfile::TempDir,
+        HostSessionAuthority,
+        super::super::start_continuity::StartContinuationRegistrationV1,
+    ) {
+        let (parent, authority, binding) = authority();
+        let mut request = start_request(binding);
+        request.caller.kind = HostSessionTransitionCallerKindV1::Repl;
+        request.world_binding = Some(WorldBindingV1 {
+            world_id: "verifier-world".into(),
+            world_generation: 1,
+        });
+        let apply = issue_and_claim_start(&authority, &request);
+        let TransitionApplicationOutcomeV1::Applied(intent) = authority
+            .apply_start_at(&apply, timestamp("2026-07-14T12:01:10.000000000Z"))
+            .unwrap()
+        else {
+            panic!("expected fresh Start")
+        };
+        let exchange = prepare_start_continuity_transaction(&authority, &request, &intent);
+        let StartContinuationOutcomeV1::Applied(registration) =
+            authority.establish_start_continuation(&exchange).unwrap()
+        else {
+            panic!("expected fresh continuation")
+        };
+        (parent, authority, registration)
+    }
+
+    #[test]
+    fn test_inaugural_publication_serializes_registration() {
+        use super::super::trusted_fs::OWNED_LOCK_ACQUISITIONS;
+        use store::{set_current_host_run_read_hook as hook, CurrentHostRunReadPhaseV1 as Phase};
+        for worker_first in [false, true] {
+            let (parent, authority, registration) = inaugural_fixture();
+            let session = "session-start-1";
+            let home = parent.path().join("home");
+            let register = move || {
+                let writer = HostSessionAuthority::open(&home).unwrap();
+                register_world_fixture_retained_at(
+                    &writer,
+                    session,
+                    "overlap",
+                    timestamp("2026-07-14T12:02:00.000000000Z"),
+                )
+                .unwrap();
+            };
+            let mut task = None;
+            if worker_first {
+                register();
+            } else {
+                let (start, ready) = std::sync::mpsc::channel();
+                let (send, observed) = std::sync::mpsc::channel();
+                let lock =
+                    fs::File::open(parent.path().join("home/authority-v1/lock/root.lock")).unwrap();
+                task = Some(std::thread::spawn(move || {
+                    ready.recv().unwrap();
+                    let held = matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock));
+                    drop(lock);
+                    send.send(held).unwrap();
+                    register();
+                }));
+                hook(Phase::BeforeCustodyFinalize, move || {
+                    start.send(()).unwrap();
+                    assert!(observed
+                        .recv_timeout(std::time::Duration::from_secs(10))
+                        .unwrap());
+                });
+            }
+            let locks = OWNED_LOCK_ACQUISITIONS.with(std::cell::Cell::get);
+            authority
+                .inaugural_terminal_for_test(&registration, "a")
+                .unwrap();
+            assert_eq!(
+                OWNED_LOCK_ACQUISITIONS.with(std::cell::Cell::get) - locks,
+                1
+            );
+            if let Some(task) = task {
+                task.join().unwrap();
+            }
+            let root = store::read_opened_root_v2_or_v3(authority.trusted_root()).unwrap();
+            let VersionedStateRoot::V3(root) = root else {
+                panic!("expected V3")
+            };
+            assert_eq!(root.attached_repl_turns.len(), 1);
+            assert!(root.attached_repl_turns.contains_key(session));
+            assert_eq!(
+                observe(&authority, session).authority_revision,
+                registration.authority_revision_after + 1
+            );
+        }
+    }
+
+    #[test]
+    fn test_inaugural_joins_exact_terminal_only() {
+        let (parent, authority, registration) = inaugural_fixture();
+        let home = parent.path().join("home");
+        let mut wrong = registration.clone();
+        wrong.authority_revision_after += 1;
+        unchanged(&home, || {
+            assert!(authority.inaugural_terminal_for_test(&wrong, "a").is_err())
+        });
+        authority
+            .inaugural_terminal_for_test(&registration, "a")
+            .unwrap();
+        unchanged(&home, || {
+            authority
+                .inaugural_terminal_for_test(&registration, "a")
+                .unwrap();
+            assert!(authority
+                .inaugural_terminal_for_test(&registration, "b")
+                .is_err());
+        });
+    }
+
+    #[test]
+    fn test_inaugural_rejects_substitution() {
+        use store::{set_current_host_run_read_hook as hook, CurrentHostRunReadPhaseV1 as Phase};
+        let (parent, authority, registration) = inaugural_fixture();
+        let path = parent.path().join("home/authority-v1/state-root-v1.json");
+        let before = fs::read(&path).unwrap();
+        let held = parent.path().join("held-root");
+        let original = path.clone();
+        hook(Phase::BeforeCustodyFinalize, move || {
+            fs::rename(&original, &held).unwrap();
+            fs::copy(&held, &original).unwrap();
+        });
+        assert!(authority
+            .inaugural_terminal_for_test(&registration, "a")
+            .is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
     }
 
     fn clean_start_settlement_request(

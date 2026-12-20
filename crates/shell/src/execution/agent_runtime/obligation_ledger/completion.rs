@@ -48,15 +48,41 @@ pub(crate) fn read_inbox(
     selection: &crate::execution::agent_runtime::native_launch_context::AuthenticatedOrdinarySelectionV1,
     authorize: impl Fn(&WorldWorkAcceptanceRecordV1, &str) -> Result<()>,
 ) -> Result<Vec<WorldCompletionInboxRowV1>> {
-    read_selected_inbox(store, selection, None, authorize)
+    read_selected_inbox(
+        store,
+        selection,
+        None,
+        authorize,
+        |_, _, obligation, detail| {
+            let source = obligation
+                .source_journal_event
+                .as_ref()
+                .context("inbox receipt absent")?;
+            Ok(WorldCompletionInboxRowV1 {
+                obligation_id: obligation.obligation_id,
+                kind: obligation.kind,
+                review_state: obligation.review_state,
+                summary: obligation.summary,
+                acceptance_record_id: source.acceptance_record_id.clone(),
+                accepted_work_identity: source.accepted_work_identity.clone(),
+                detail,
+            })
+        },
+    )
 }
 
-fn read_selected_inbox(
+fn read_selected_inbox<T>(
     store: &AgentRuntimeStateStore,
     selection: &crate::execution::agent_runtime::native_launch_context::AuthenticatedOrdinarySelectionV1,
     obligation_id: Option<&str>,
     authorize: impl Fn(&WorldWorkAcceptanceRecordV1, &str) -> Result<()>,
-) -> Result<Vec<WorldCompletionInboxRowV1>> {
+    project: impl Fn(
+        &crate::execution::agent_runtime::host_session_authority::facade::OrdinarySelectionReadSourceV1,
+        &crate::execution::agent_runtime::host_session_authority::store::AcceptedWorkAuthorityPhysicalSnapshotV1,
+        OrchestrationObligationRecord,
+        InboxEventV1,
+    ) -> Result<T>,
+) -> Result<Vec<T>> {
     use crate::execution::agent_runtime::{
         state_store::authenticate_ordinary_world_work_session_cut_v1,
         world_work_execution_supervisor::decode_ordinary_accepted_observation,
@@ -109,15 +135,7 @@ fn read_selected_inbox(
                 let observation =
                     decode_ordinary_accepted_observation(snapshot, supervisor, receipt)?;
                 let detail = checked_inbox_event(&obligation, receipt, &observation, source)?;
-                rows.push(WorldCompletionInboxRowV1 {
-                    obligation_id: obligation.obligation_id,
-                    kind: obligation.kind,
-                    review_state: obligation.review_state,
-                    summary: obligation.summary,
-                    acceptance_record_id: source.acceptance_record_id.clone(),
-                    accepted_work_identity: source.accepted_work_identity.clone(),
-                    detail,
-                });
+                rows.push(project(facts, snapshot, obligation, detail)?);
             }
             verify().map_err(|e| anyhow::anyhow!("World inbox source changed: {e:?}"))?;
             Ok(rows)
@@ -125,26 +143,126 @@ fn read_selected_inbox(
     })
 }
 
+pub(crate) const REVIEW_NOTE_PREFIX: &str = "Host accepted worker Fork and created ";
+
 pub(crate) fn require_reviewed_fork_source(
     store: &AgentRuntimeStateStore,
     selection: &crate::execution::agent_runtime::native_launch_context::AuthenticatedOrdinarySelectionV1,
     obligation_id: &str,
     target_participant_id: &str,
 ) -> Result<()> {
-    let mut rows = read_selected_inbox(store, selection, Some(obligation_id), |_, _| Ok(()))?;
-    let row = rows.pop().context("exact worker Fork obligation absent")?;
-    anyhow::ensure!(
-        rows.is_empty()
-            && matches!(row.detail, InboxEventV1::ForkIntent { .. })
-            && row.review_state != OrchestrationObligationReviewState::Dismissed
-            && matches!(
-                &row.accepted_work_identity,
-                AcceptedWorldWorkIdentityV1::RetainedTurn { target_participant_id: target, .. }
-                    if target == target_participant_id
-            ),
-        "worker Fork obligation belongs to a different source or review"
-    );
-    Ok(())
+    store.verify_or_settle_worker_fork_request(
+        selection,
+        obligation_id,
+        target_participant_id,
+        None,
+    )
+}
+
+// Resolve the journal event and (for settlement or an exact retry) the registered
+// Fork from one original selection. A resolution note is never proof of a child.
+pub(crate) fn checked_worker_fork_request(
+    store: &AgentRuntimeStateStore,
+    selection: &crate::execution::agent_runtime::native_launch_context::AuthenticatedOrdinarySelectionV1,
+    obligation_id: &str,
+    source: &str,
+    outcome: Option<&crate::execution::agent_runtime::dispatch_contract::ForkWorldWorkerOutcomeV1>,
+) -> Result<(AuthorityObservationV1, OrchestrationObligationRecord)> {
+    let mut rows = read_selected_inbox(
+        store,
+        selection,
+        Some(obligation_id),
+        |_, _| Ok(()),
+        |facts, snapshot, row, detail| {
+            // list_obligations already validated each record and refused duplicate
+            // IDs across the session. The selected row has not been mutated.
+            let current = &facts.current;
+            let world = current
+                .authority
+                .world_binding
+                .as_ref()
+                .context("Fork World absent")?;
+            anyhow::ensure!(
+                row.kind == OrchestrationObligationKind::ForkRequest
+                    && matches!(detail, InboxEventV1::ForkIntent { .. })
+                    && row.authority_store_id.as_ref()
+                        == Some(&current.observation.authority_store_id)
+                    && row.source_participant_id.as_deref() == Some(source)
+                    && row.world_id.as_ref() == Some(&world.world_id)
+                    && row.world_generation == Some(world.world_generation)
+                    && row
+                        .source_journal_event
+                        .as_ref()
+                        .is_some_and(|event| matches!(
+                            &event.accepted_work_identity,
+                            AcceptedWorldWorkIdentityV1::RetainedTurn { target_participant_id, .. }
+                                if target_participant_id == source
+                        )),
+                "worker Fork obligation belongs to a different source or review"
+            );
+            let mut child = outcome.map(|fork| fork.child_participant_id.as_str());
+            if !row.is_pending() {
+                let settled = row
+                    .resolution_note
+                    .as_deref()
+                    .and_then(|s| s.strip_prefix(REVIEW_NOTE_PREFIX))
+                    .context("worker Fork review already has a different disposition")?;
+                anyhow::ensure!(
+                    row.review_state == OrchestrationObligationReviewState::Resolved
+                        && !row.attention_required
+                        && child.is_none_or(|id| id == settled),
+                    "worker Fork review already has a different disposition"
+                );
+                child = Some(settled);
+            }
+            if let Some(child) = child {
+                use crate::execution::agent_runtime::retained_worker_runtime::{
+                    read_ordinary_retained_worker_from_sources_v1, OrdinaryRetainedWorkerReadV1,
+                };
+                let session = selection.original_session_id();
+                use crate::execution::orchestrator_world_dispatch::ordinary_start_selection_carrier;
+                let start = ordinary_start_selection_carrier(selection)?;
+                facts.with_fork_admission(|admission, keys| -> Result<()> {
+                    let worker = read_ordinary_retained_worker_from_sources_v1(
+                        snapshot, admission, keys, session, world, child, &start,
+                    )?;
+                    let OrdinaryRetainedWorkerReadV1::Fork {
+                        ref record,
+                        registration: Some(ref registration),
+                        native_bootstrap_completed: true,
+                        ..
+                    } = worker
+                    else {
+                        anyhow::bail!("worker Fork lacks checked completion or registration");
+                    };
+                    let activation = &record.activation;
+                    anyhow::ensure!(
+                        activation.request_id
+                            == format!("{REVIEWED_FORK_REQUEST_PREFIX}{obligation_id}")
+                            && activation.idempotency_key == activation.request_id
+                            && activation.source_participant_id.as_deref() == Some(source)
+                            && activation.caller_participant_id == current.caller.participant_id
+                            && activation.retained_participant_id == child
+                            && outcome.is_none_or(|fork| fork.orchestration_session_id == session
+                                && fork.orchestrator_participant_id
+                                    == activation.caller_participant_id
+                                && fork.target_backend_id == activation.target_backend_id
+                                && fork.world_id == world.world_id
+                                && fork.world_generation == world.world_generation),
+                        "worker Fork registration differs from the reviewed request"
+                    );
+                    let graph =
+                        facts.retained_target_graph(&registration.registration_id, child)?;
+                    worker.validate_inspected_graph(&graph)?;
+                    Ok(())
+                })??;
+            }
+            Ok((current.observation.clone(), row))
+        },
+    )?;
+    let result = rows.pop().context("exact worker Fork obligation absent")?;
+    anyhow::ensure!(rows.is_empty(), "ambiguous worker Fork obligation");
+    Ok(result)
 }
 
 fn is_world_inbox_row(row: &OrchestrationObligationRecord) -> bool {

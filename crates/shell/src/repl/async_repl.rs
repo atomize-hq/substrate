@@ -9499,6 +9499,7 @@ async fn start_host_orchestrator_runtime_with_prepared_prompt_and_toolbox_reques
                                             match attached_host_turn::record_inaugural_terminal(
                                                 resolved,
                                                 &run_id_for_tasks,
+                                                registration,
                                                 terminal,
                                                 &terminal_for_events,
                                             )
@@ -13661,13 +13662,13 @@ async fn handle_internal_toolbox_world_dispatch_request(
                 )
                 .await?;
                 if let WorldDispatchOutcomeV1::ForkWorldWorker(fork) = &outcome {
-                    if startup_context
+                    startup_context
                         .store
-                        .settle_accepted_worker_fork_intent(fork)
-                        .is_err()
-                    {
-                        tracing::warn!("accepted worker Fork review remains unresolved");
-                    }
+                        .settle_accepted_worker_fork_intent(&selection, fork)
+                        .with_context(|| format!(
+                            "Fork child {} registered but review settlement is unconfirmed. Retry only the identical request {} to reconcile without another native launch",
+                            fork.child_participant_id, fork.request_id
+                        ))?;
                 }
                 return Ok(outcome);
             }
@@ -17299,7 +17300,9 @@ async fn start_remote_member_runtime_with_prepared_and_ordinary_selection(
                             );
                         }
                         let _ = publish_agent_event(event);
-                        if startup_became_live {
+                        // Fork's session handle identifies a provisional child. Only
+                        // its checked Exit can publish readiness to the Host.
+                        if startup_became_live && !ordinary_fork_for_events {
                             let _ = publish_agent_event(build_runtime_message_event(
                                 &manifest_snapshot,
                                 &orchestration_snapshot,
@@ -17514,6 +17517,29 @@ async fn start_remote_member_runtime_with_prepared_and_ordinary_selection(
                                 &startup_signal_for_events,
                                 RuntimeStartupSignal::Failed(reason),
                             );
+                        } else if ordinary_fork_for_events {
+                            #[cfg(target_os = "linux")]
+                            let signal = if durable_bootstrap_observed
+                                && terminal_observation.exact_terminal_observed()
+                                && clean_bootstrap_exited_parked_member_ready(
+                                    &manifest_snapshot,
+                                    &runtime_role_for_events,
+                                ) {
+                                let _ = publish_agent_event(build_runtime_message_event(
+                                    &manifest_snapshot,
+                                    &orchestration_snapshot,
+                                    run_id_for_events.clone(),
+                                    MessageEventKind::Status,
+                                    runtime_ready_message(&runtime_role_for_events),
+                                ));
+                                RuntimeStartupSignal::Running
+                            } else {
+                                RuntimeStartupSignal::Failed(
+                                    "ordinary Fork ended without a ready registered child".into(),
+                                )
+                            };
+                            #[cfg(target_os = "linux")]
+                            signal_runtime_startup(&startup_signal_for_events, signal);
                         }
                         break 'stream;
                     }
@@ -17606,7 +17632,7 @@ async fn start_remote_member_runtime_with_prepared_and_ordinary_selection(
                 manifest_guard.handle.state == AgentRuntimeSessionState::Allocating;
             let was_live = manifest_guard.is_authoritative_live();
             manifest_guard.set_event_stream_active(false);
-            if was_allocating {
+            if was_allocating || ordinary_fork_for_events {
                 let reason = protocol_interruption.clone().unwrap_or_else(|| {
                     "attached control turn ended before ownership could be established".to_string()
                 });

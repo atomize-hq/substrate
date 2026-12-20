@@ -2941,24 +2941,40 @@ pub(in crate::execution::agent_runtime::host_session_authority) fn with_matching
     expected: &StateRootV3,
     operation: impl FnOnce(&ReadOnlyVersionedAuthorityTransactionV1<'_>) -> T,
 ) -> Result<T, CurrentAuthoritySnapshotErrorV1> {
-    let (transaction, pending) = open_existing_versioned_captured_transaction(
-        opened,
-        CurrentSnapshotPreflightV1::MatchingHistory,
-    )?;
+    with_selected_history_root(opened, Some(expected), operation)
+}
+
+/// A caller without a previously selected root must perform the full semantic
+/// preflight under this very lock. An already selected V3 cut stays exact.
+#[cfg(target_os = "linux")]
+pub(in crate::execution::agent_runtime::host_session_authority) fn with_selected_history_root<T>(
+    opened: &TrustedAuthorityRoot,
+    expected: Option<&StateRootV3>,
+    operation: impl FnOnce(&ReadOnlyVersionedAuthorityTransactionV1<'_>) -> T,
+) -> Result<T, CurrentAuthoritySnapshotErrorV1> {
+    let mode = if expected.is_some() {
+        CurrentSnapshotPreflightV1::MatchingHistory
+    } else {
+        CurrentSnapshotPreflightV1::ReconcilingHistory
+    };
+    let (transaction, pending) = open_existing_versioned_captured_transaction(opened, mode)?;
     let result = (|| {
         if let Some(error) = pending {
             return Err(error);
         }
-        if !matches!(transaction.captured_root(), VersionedStateRoot::V3(root) if root.as_ref() == expected)
-        {
-            return Err(ReadOnlyAuthoritySnapshotErrorV1::AuthorityRootReplaced);
-        }
+        let root = match transaction.captured_root() {
+            VersionedStateRoot::V3(root) if expected.is_none_or(|prior| prior == root.as_ref()) => {
+                root
+            }
+            VersionedStateRoot::V2(_) if expected.is_none() => return Ok(operation(&transaction)),
+            _ => return Err(ReadOnlyAuthoritySnapshotErrorV1::AuthorityRootReplaced),
+        };
         let layout = StoreLayoutLockScope::open_existing_activated(opened.directory())
             .and_then(|scope| scope.finish())
             .map_err(|error| typed_object_read_error(error.0))?;
         layout
             .validate_closed_layout()
-            .and_then(|()| layout.validate_matching_marker_if_present_v3(expected))
+            .and_then(|()| layout.validate_matching_marker_if_present_v3(root))
             .map_err(|error| typed_object_read_error(error.0))?;
         let legacy = LegacyObservation::capture(layout.bootstrap)
             .map_err(|error| typed_object_read_error(error.0))?;
@@ -2973,6 +2989,10 @@ pub(in crate::execution::agent_runtime::host_session_authority) fn with_matching
             .map_err(|error| typed_object_read_error(error.0))?;
         Ok(output)
     })();
+    #[cfg(test)]
+    if expected.is_none() {
+        run_reconciling_current_before_final_verify_hook();
+    }
     transaction.verify_scope()?;
     result.map_err(Into::into)
 }
@@ -2981,6 +3001,7 @@ pub(in crate::execution::agent_runtime::host_session_authority) fn with_matching
 #[derive(Clone, Copy)]
 enum CurrentSnapshotPreflightV1 {
     MatchingHistory,
+    ReconcilingHistory,
     Nonreconciling,
     ReconcilingCurrent,
 }
@@ -3045,7 +3066,8 @@ fn open_existing_versioned_captured_transaction(
     let semantic_root = match preflight {
         CurrentSnapshotPreflightV1::Nonreconciling
         | CurrentSnapshotPreflightV1::MatchingHistory => None,
-        CurrentSnapshotPreflightV1::ReconcilingCurrent => {
+        CurrentSnapshotPreflightV1::ReconcilingCurrent
+        | CurrentSnapshotPreflightV1::ReconcilingHistory => {
             // Join every reopened anchor to the actual inode whose flock we
             // retain before the existing owner performs any reconciliation.
             reopened
@@ -3274,9 +3296,14 @@ fn open_existing_versioned_captured_transaction(
         // object graph before capture. Only the selected reader is exposed
         // here. Its typed objects and key guards close over the callback.
         Ok(())
-    } else if matches!(preflight, CurrentSnapshotPreflightV1::MatchingHistory) {
-        // Only with_matching_history_root can request this mode. It binds
-        // the complete root before exposing a selected object reader.
+    } else if matches!(
+        preflight,
+        CurrentSnapshotPreflightV1::MatchingHistory
+            | CurrentSnapshotPreflightV1::ReconcilingHistory
+    ) {
+        // The history owner either matches a previously admitted root in full
+        // or ran semantic preflight under this lock. It authenticates the selected
+        // chain with guarded objects, without a second all-session history walk.
         Ok(())
     } else {
         transaction.validate_captured_exact_history()
@@ -7583,7 +7610,7 @@ pub(in crate::execution::agent_runtime::host_session_authority::store) fn with_l
     root: &TrustedAuthorityRoot,
     operation: impl FnOnce(&mut DirectHostInboxTransactionV1<'_, '_>) -> Result<T, BootstrapError>,
 ) -> Result<T, BootstrapError> {
-    with_direct_host_inbox_scope(root, false, None, operation)
+    with_direct_host_inbox_scope(root, DirectHostScopeV1::Writer, None, operation)
 }
 
 #[cfg(target_os = "linux")]
@@ -7593,19 +7620,29 @@ pub(in crate::execution::agent_runtime::host_session_authority::store) fn with_e
     root: &TrustedAuthorityRoot,
     operation: impl FnOnce(&mut DirectHostInboxTransactionV1<'_, '_>) -> Result<T, BootstrapError>,
 ) -> Result<T, BootstrapError> {
-    with_direct_host_inbox_scope(root, true, None, operation)
+    with_direct_host_inbox_scope(root, DirectHostScopeV1::Snapshot, None, operation)
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+enum DirectHostScopeV1 {
+    Snapshot,
+    Writer,
+    InauguralHost,
 }
 
 #[cfg(target_os = "linux")]
 fn with_direct_host_inbox_scope<T>(
     root: &TrustedAuthorityRoot,
-    read_only: bool,
+    mode: DirectHostScopeV1,
     recovery_lock: Option<&DirectHostResumeRecoveryReadV1<'_>>,
     operation: impl FnOnce(&mut DirectHostInboxTransactionV1<'_, '_>) -> Result<T, BootstrapError>,
 ) -> Result<T, BootstrapError> {
     root.revalidate()
         .map_err(|_| BootstrapError("revalidate direct-host inbox physical root"))?;
-    let scope = if read_only {
+    let read_only = matches!(mode, DirectHostScopeV1::Snapshot);
+    let existing = !matches!(mode, DirectHostScopeV1::Writer);
+    let scope = if existing {
         StoreLayoutLockScope::open_existing_activated(root.directory())
     } else {
         StoreLayoutLockScope::open(root.directory())
@@ -7662,7 +7699,7 @@ fn with_direct_host_inbox_scope<T>(
     let activated = scope
         .authority_activated()
         .map_err(|_| BootstrapError("inspect direct-host inbox authority activation"))?;
-    if read_only && !activated {
+    if existing && !activated {
         return Err(BootstrapError(
             "existing direct-host snapshot authority disappeared",
         ));
@@ -8155,7 +8192,12 @@ pub(in crate::execution::agent_runtime::host_session_authority::store) fn with_d
     match result? {
         Some(value) => Ok(value),
         None => {
-            let result = with_direct_host_inbox_scope(root, false, Some(&recovery), active);
+            let result = with_direct_host_inbox_scope(
+                root,
+                DirectHostScopeV1::Writer,
+                Some(&recovery),
+                active,
+            );
             recovery.verify_lock()?;
             result
         }
@@ -8531,6 +8573,111 @@ impl CurrentHostRunReadViewV1<'_, '_> {
             Ok(object.bytes.clone())
         })()
     }
+}
+
+/// Acquire the existing writer lock *before* capturing Host custody. No
+/// observation escapes to a later transaction and no native wait runs here.
+#[cfg(target_os = "linux")]
+pub(in crate::execution::agent_runtime::host_session_authority) fn with_inaugural_host_publication(
+    opened: &TrustedAuthorityRoot,
+    prepare: impl FnOnce(
+        &CurrentHostRunReadViewV1<'_, '_>,
+    ) -> anyhow::Result<
+        Option<(
+            StateRootV3,
+            super::super::super::trusted_fs::TrustedWorkspaceRoot,
+        )>,
+    >,
+) -> anyhow::Result<()> {
+    with_direct_host_inbox_scope(
+        opened,
+        DirectHostScopeV1::InauguralHost,
+        None,
+        |transaction| {
+            let custody = CurrentHostRunReadCustodyV1::capture(opened)
+                .map_err(|_| BootstrapError("capture inaugural Host custody"))?;
+            let verify = || {
+                custody
+                    .verify()
+                    .map_err(|_| BootstrapError("inaugural Host custody changed"))
+            };
+            let prepared = (|| -> anyhow::Result<_> {
+                verify()?;
+                let Some(root @ VersionedStateRoot::V3(_)) = transaction.authority_root() else {
+                    anyhow::bail!("inaugural Host requires existing V3 authority");
+                };
+                anyhow::ensure!(
+                    transaction.mutation_predecessor.as_deref()
+                        == Some(custody.root_file.bytes.as_slice()),
+                    "inaugural Host predecessor differs from captured root"
+                );
+                prepare(&CurrentHostRunReadViewV1 {
+                    decoded_root: root,
+                    custody: &custody,
+                })
+            })();
+            #[cfg(test)]
+            run_current_host_run_read_hook(CurrentHostRunReadPhaseV1::BeforeCustodyFinalize);
+            // The writer invokes its guard on entry and at both publication
+            // boundaries. Exact joins and refusals also require final custody.
+            let (next, workspace) = match prepared {
+                Ok(Some(publication)) => publication,
+                other => {
+                    verify()?;
+                    return Ok(other.map(|_| ()));
+                }
+            };
+            let Some(VersionedStateRoot::V3(current)) = transaction.authority_root() else {
+                return Err(BootstrapError("inaugural Host lost its predecessor"));
+            };
+            let current = current.clone();
+            transaction.commit_authority_root(&current, &next, || {
+                verify()?;
+                workspace
+                    .revalidate()
+                    .map_err(|_| BootstrapError("inaugural Host workspace changed"))
+            })?;
+            Ok(Ok(()))
+        },
+    )?
+}
+
+/// No predecessor is supplied for new ordinary work. Lock before observing
+/// the root so a completed publication cannot split selection from run proof.
+/// The returned proof still has to match the effect owner's exact preimage.
+#[cfg(target_os = "linux")]
+pub(in crate::execution::agent_runtime::host_session_authority) fn with_locked_world_publication_snapshot<
+    T,
+>(
+    opened: &TrustedAuthorityRoot,
+    operation: impl FnOnce(&CurrentHostRunReadViewV1<'_, '_>) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    with_existing_direct_host_inbox_snapshot_opened(opened, |transaction| {
+        let custody = CurrentHostRunReadCustodyV1::capture(opened)
+            .map_err(|_| BootstrapError("capture World publication custody"))?;
+        let result = (|| {
+            anyhow::ensure!(
+                transaction.read_only_root_bytes.as_deref()
+                    == Some(custody.root_file.bytes.as_slice()),
+                "World publication predecessor differs from captured root"
+            );
+            let root = transaction.authority_root().ok_or(BootstrapError(
+                "World publication requires existing authority",
+            ))?;
+            operation(&CurrentHostRunReadViewV1 {
+                decoded_root: root,
+                custody: &custody,
+            })
+        })();
+        #[cfg(test)]
+        run_current_host_run_read_hook(CurrentHostRunReadPhaseV1::BeforeCustodyFinalize);
+        // Keep semantic refusals inside the scope. Physical integrity takes
+        // precedence and the outer read-only finalizer also runs on error.
+        custody
+            .verify()
+            .map_err(|_| BootstrapError("World publication custody changed"))?;
+        Ok(result)
+    })?
 }
 
 /// Root bytes are captured before entering the existing scope, then physically
