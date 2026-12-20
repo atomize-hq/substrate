@@ -323,8 +323,9 @@ impl OrdinaryForkRegistryV1 {
             else {
                 return Err(conflict());
             };
-            if &graph.current_exact_authority.authority != current.as_ref()
-                || graph.current_exact_authority.authority_store_id != preserved.authority_store_id
+            if &graph.session.current_exact_authority.authority != current.as_ref()
+                || graph.session.current_exact_authority.authority_store_id
+                    != preserved.authority_store_id
                 || graph.registered_graph.result.registration_id != registration.registration_id
                 || graph.registered_graph.result.retained_worker_ref
                     != registration.retained_worker_ref
@@ -721,16 +722,23 @@ impl RetainedWorkerRuntime {
                     let mut forks = registry.ordinary_forks_v1.clone().unwrap_or_else(|| OrdinaryForkRegistryV1::new(&key));
                     let result = operation(&mut forks, &registry, transaction.authority_root(), &population)?;
                     if registry.ordinary_forks_v1.is_none() && forks.body.records_by_session.is_empty() { return Ok(result); }
-                    forks.body.revision = forks.body.records_by_session.values().flat_map(BTreeMap::values)
-                        .try_fold(0u64, |sum, record| sum.checked_add(record.record_revision).ok_or_else(conflict))?;
-                    forks.mac_hex = forks.expected_mac(&key)?;
-                    registry.ordinary_forks_v1 = Some(forks);
-                    validate_admission_registry(&registry, transaction.authority_root())?;
-                    validate_admission_e2_population(&registry, &population)?;
-                    registry.ordinary_forks_v1.as_ref().ok_or_else(conflict)?.verify_mac(&key)?;
+                    // Lookups and exact retries can leave the entire authenticated
+                    // value unchanged. Only a changed value needs a new seal and
+                    // publication checks. Both paths recheck the physical sources.
+                    let unchanged = registry.ordinary_forks_v1.as_ref() == Some(&forks);
+                    if !unchanged {
+                        forks.body.revision = forks.body.records_by_session.values().flat_map(BTreeMap::values)
+                            .try_fold(0u64, |sum, record| sum.checked_add(record.record_revision).ok_or_else(conflict))?;
+                        forks.mac_hex = forks.expected_mac(&key)?;
+                        registry.ordinary_forks_v1 = Some(forks);
+                        validate_admission_registry(&registry, transaction.authority_root())?;
+                        validate_admission_e2_population(&registry, &population)?;
+                        registry.ordinary_forks_v1.as_ref().ok_or_else(conflict)?.verify_mac(&key)?;
+                    }
                     verify_population().map_err(|error| RetainedWorkerRuntimeError(error.to_string()))?;
                     if transaction.read_registry().map_err(|e|RetainedWorkerRuntimeError(e.to_string()))?.as_deref()!=Some(original)
                         || transaction.read_keys().map_err(|e|RetainedWorkerRuntimeError(e.to_string()))?!=keys {return Err(conflict());}
+                    if unchanged { return Ok(result); }
                     let published = encode_canonical(&registry, "encode ordinary Fork registry")?;
                     if published != original {
                         #[cfg(test)]

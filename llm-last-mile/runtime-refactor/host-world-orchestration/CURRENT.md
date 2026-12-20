@@ -25,6 +25,15 @@ one authorized Host review and both Worlds retired. The default remains
 inbox-only. The [branch push and next milestone](../linux-first-codex-release/ROADMAP.md#current-status-and-sequence)
 are recorded separately from the earlier observations below.
 
+## Local Fork scaling · 2026-12-20
+
+The [matched Fork and Task measurements](evidence/FORK-SCALING-20261220.md)
+cover up to 20 stopped children, five live siblings and two concurrent
+Host Tasks alongside Worker-requested Forks. The median next Fork with
+20 earlier Stops fell from 2.48 to 2.32 seconds. Fresh Forks remained
+near 0.71 seconds. Growing history still adds cost. The Host owns Task
+dispatch. No Worker-owned Task capability was added.
+
 ## Ordinary capacity · 2026-12-20
 
 [Local and isolated subscription qualification](evidence/CAPACITY-20261220.md#isolated-subscription-qualification)

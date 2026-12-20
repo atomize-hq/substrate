@@ -61,9 +61,15 @@ writes to the same store can overlap. Sending Stop does not by itself free
 a place. Wait for checked retirement. Never retry ambiguous native work as
 a new request solely to reclaim capacity.
 
-A World Task runs once and has a separate concurrency limit. Use its
-`task_run_id` for Inspect or Cancel. Task results remain inspectable after
-the Task finishes without occupying retained capacity.
+The Host starts one-shot World Tasks under a separate concurrency limit
+for the orchestration session. Use the Host's `task_run_id` for Inspect or
+Cancel. Task results remain inspectable after the Task finishes without
+occupying retained capacity.
+
+When policy allows, a retained Worker can request or recommend a Fork of
+itself. The Host decides whether to create that child. Workers cannot start
+or own World Tasks. If a Worker suggests a Task in a message, the Host can
+dispatch it and pass the result back to the Worker.
 
 ### Worker Fork requests on Linux
 

@@ -51,6 +51,7 @@ pub(crate) fn run_ordinary_population_before_publication_hook() {
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::Arc;
 
 use rand::RngCore;
 use serde::de::DeserializeOwned;
@@ -592,9 +593,13 @@ struct ResolvedPostR0RegisteredGraphV1 {
     resolved_target: ResolvedRetainedTargetV1,
 }
 
-struct ResolvedPostR0RegistryGraphV1 {
+struct ResolvedPostR0SessionV1 {
     current_exact_authority: CanonicalExactCurrentAuthorityV1,
     typed_authority_history: Option<BTreeMap<u64, ResolvedSessionAuthorityV1>>,
+}
+
+struct ResolvedPostR0RegistryGraphV1 {
+    session: Arc<ResolvedPostR0SessionV1>,
     registered_graph: ResolvedPostR0RegisteredGraphV1,
 }
 
@@ -2677,16 +2682,10 @@ impl RetainedWorkerRuntime {
         // One session snapshot per graph assembly. Each registration still
         // resolves its own immutable target. The caller joins every graph to
         // the locked current root before use. Nothing survives this operation.
-        let mut sessions = BTreeMap::<
-            String,
-            (
-                CanonicalExactCurrentAuthorityV1,
-                Option<BTreeMap<u64, ResolvedSessionAuthorityV1>>,
-            ),
-        >::new();
+        let mut sessions = BTreeMap::<String, Arc<ResolvedPostR0SessionV1>>::new();
         let mut session_facts = |session: &str| -> Result<_, RetainedWorkerRuntimeError> {
             if let Some(facts) = sessions.get(session) {
-                return Ok(facts.clone());
+                return Ok(Arc::clone(facts));
             }
             let current = authority
                 .resolve_current_exact(session, None)
@@ -2694,19 +2693,17 @@ impl RetainedWorkerRuntime {
             let history = authority
                 .resolve_exact_typed_history(session)
                 .map_err(|error| RetainedWorkerRuntimeError(error.to_string()))?;
-            let facts = (
-                CanonicalExactCurrentAuthorityV1::from_resolved(&current),
-                history,
-            );
-            sessions.insert(session.to_owned(), facts.clone());
+            let facts = Arc::new(ResolvedPostR0SessionV1 {
+                current_exact_authority: CanonicalExactCurrentAuthorityV1::from_resolved(&current),
+                typed_authority_history: history,
+            });
+            sessions.insert(session.to_owned(), Arc::clone(&facts));
             Ok(facts)
         };
         let mut graphs = BTreeMap::new();
         for (record, registration) in registrations {
             let registered_graph =
                 self.resolve_admission_registration_graph(authority, &registration)?;
-            let (current_exact_authority, typed_authority_history) =
-                session_facts(&record.orchestration_session_id)?;
             let key = (
                 record.orchestration_session_id.clone(),
                 record.retained_participant_id.clone(),
@@ -2715,8 +2712,7 @@ impl RetainedWorkerRuntime {
                 .insert(
                     key,
                     ResolvedPostR0RegistryGraphV1 {
-                        current_exact_authority,
-                        typed_authority_history,
+                        session: session_facts(&record.orchestration_session_id)?,
                         registered_graph,
                     },
                 )
@@ -2732,7 +2728,6 @@ impl RetainedWorkerRuntime {
                 self.resolve_admission_registration_graph(authority, &registration)?;
             ordinary_fork::validate_fork_target(&record, &registered_graph.resolved_target)?;
             let session = &record.activation.orchestration_session_id;
-            let (current_exact_authority, typed_authority_history) = session_facts(session)?;
             if graphs
                 .insert(
                     (
@@ -2740,8 +2735,7 @@ impl RetainedWorkerRuntime {
                         record.activation.retained_participant_id.clone(),
                     ),
                     ResolvedPostR0RegistryGraphV1 {
-                        current_exact_authority,
-                        typed_authority_history,
+                        session: session_facts(session)?,
                         registered_graph,
                     },
                 )
@@ -3974,12 +3968,9 @@ fn decode_canonical<T: DeserializeOwned + Serialize>(
     bytes: &[u8],
     reason: &'static str,
 ) -> Result<T, RetainedWorkerRuntimeError> {
-    let value =
-        canonical_json::from_slice(bytes).map_err(|_| RetainedWorkerRuntimeError(reason.into()))?;
-    if encode_canonical(&value, reason)? != bytes {
-        return Err(RetainedWorkerRuntimeError(reason.into()));
-    }
-    Ok(value)
+    // CanonicalJsonV1 already re-encodes the typed value and compares every
+    // byte with the input. Keep that check in the codec, once per decode.
+    canonical_json::from_slice(bytes).map_err(|_| RetainedWorkerRuntimeError(reason.into()))
 }
 
 fn retain_semantic_error<T>(
@@ -6313,14 +6304,14 @@ fn validate_complete_post_r0_registry_graphs(
         validate_post_r0_registered_graph_against_expectation(
             root.as_ref(),
             record,
-            &resolved.current_exact_authority,
+            &resolved.session.current_exact_authority,
             &resolved.registered_graph.resolved_target.descriptor,
             &record.current_policy_ref,
             &resolved.registered_graph.resolved_target.current_policy,
             &registration,
             &resolved.registered_graph.result,
             &resolved.registered_graph.resolved_target,
-            resolved.typed_authority_history.as_ref(),
+            resolved.session.typed_authority_history.as_ref(),
         )?;
         validated_count = validated_count.checked_add(1).ok_or_else(|| {
             RetainedWorkerRuntimeError("complete post-R0 graph count overflow".into())
@@ -8986,6 +8977,28 @@ mod tests {
         IssueHostSessionTransitionRequestV1, StartContractMaterialV1,
         TransitionApplicationOutcomeV1, TransitionClaimOutcomeV1, TransitionIssueOutcomeV1,
     };
+
+    #[test]
+    fn test_admission_decode_checks_exact_bytes_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static ENCODINGS: AtomicUsize = AtomicUsize::new(0);
+        fn counted<S: Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+            ENCODINGS.fetch_add(1, Ordering::Relaxed);
+            serializer.serialize_u64(*value)
+        }
+        #[derive(Deserialize, Serialize)]
+        struct Probe {
+            #[serde(alias = "legacy", serialize_with = "counted")]
+            value: u64,
+        }
+
+        let probe: Probe = decode_canonical(br#"{"value":7}"#, "decode probe").unwrap();
+        assert_eq!(probe.value, 7);
+        assert_eq!(ENCODINGS.load(Ordering::Relaxed), 1);
+        // The alias parses as the same typed value but fails the exact byte check.
+        assert!(decode_canonical::<Probe>(br#"{"legacy":7}"#, "decode probe").is_err());
+    }
 
     fn timestamp(value: &str) -> TimestampV1 {
         TimestampV1::parse(value).unwrap()
