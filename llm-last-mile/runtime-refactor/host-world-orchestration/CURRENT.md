@@ -27,6 +27,11 @@ are recorded separately from the earlier observations below.
 
 ## Long Fork histories · 2026-12-20
 
+The [follow-up source comparison](evidence/REGISTRY-REFERENCES-20261220.md)
+identifies a way to test incremental updates against a full rebuild
+offline. An isolated Orca SQL experiment confirmed that a normal append
+can leave an older index entry missing. Keep all V1 authority checks.
+
 The [scaling study and proposed plan](evidence/REGISTRY-SCALING-20261220.md)
 extended the local fixture to 100 prior checked Stops. The standalone
 Direct Fork rose from 0.71 to 10.04 seconds with one source still live.

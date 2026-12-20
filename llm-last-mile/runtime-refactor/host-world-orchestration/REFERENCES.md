@@ -1,6 +1,7 @@
 # Host–World v3.1 · Reference library
 
-See [later findings](RESEARCH.md#later-source-findings) and [serial brief](SERIAL.md) for current priorities. Original discovery catalog follows.
+For long Fork histories, start with the [registry comparison and local index experiment](evidence/REGISTRY-REFERENCES-20261220.md).
+See [later findings](RESEARCH.md#later-source-findings) and the [serial brief](SERIAL.md) for historical context. Original discovery catalog follows.
 
 ## Local research library
 
