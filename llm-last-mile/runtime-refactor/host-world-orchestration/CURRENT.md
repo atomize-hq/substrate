@@ -25,6 +25,17 @@ one authorized Host review and both Worlds retired. The default remains
 inbox-only. The [branch push and next milestone](../linux-first-codex-release/ROADMAP.md#current-status-and-sequence)
 are recorded separately from the earlier observations below.
 
+## Long Fork histories · 2026-12-20
+
+The [scaling study and proposed plan](evidence/REGISTRY-SCALING-20261220.md)
+extended the local fixture to 100 prior checked Stops. The standalone
+Direct Fork rose from 0.71 to 10.04 seconds with one source still live.
+Each stopped child added about 27 KB. A separate timing build spent 45%
+of the deep Fork in registry decoding and committed-key verification.
+Test a byte-compatible V1 optimization and profile other authority reads
+before considering a new format. This investigation changed no product
+code or recovery prerequisites.
+
 ## Registry decoding and seals · 2026-12-20
 
 The [transaction profile](evidence/REGISTRY-SEALS-20261220.md) found 53
