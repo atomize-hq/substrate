@@ -27,6 +27,16 @@ are recorded separately from the earlier observations below.
 
 ## Long Fork histories · 2026-12-20
 
+The [V1 optimization and offline projection](evidence/REGISTRY-V1-20261220.md)
+preserved the canonical bytes and validation counts. Across 500 matched
+nonzero history depths the median paired reductions were 14.3% for Direct
+Fork and 16.7% for checked Stop. At 100 prior Stops the five concurrent
+pairs missed the latency target. An alternating repeat at that depth
+reduced Fork from 10.10 to 8.34 seconds and Stop from 2.77 to 2.21
+seconds. All 203 observed history transitions matched a full reconstruction.
+Keep the storage split experimental.
+The C2 prerequisite and protected execution deferral are unchanged.
+
 The [follow-up source comparison](evidence/REGISTRY-REFERENCES-20261220.md)
 identifies a way to test incremental updates against a full rebuild
 offline. An isolated Orca SQL experiment confirmed that a normal append
@@ -37,9 +47,8 @@ extended the local fixture to 100 prior checked Stops. The standalone
 Direct Fork rose from 0.71 to 10.04 seconds with one source still live.
 Each stopped child added about 27 KB. A separate timing build spent 45%
 of the deep Fork in registry decoding and committed-key verification.
-Test a byte-compatible V1 optimization and profile other authority reads
-before considering a new format. This investigation changed no product
-code or recovery prerequisites.
+The V1 follow-up above measures the proposed changes. The original study
+changed no product code or recovery prerequisites.
 
 ## Registry decoding and seals · 2026-12-20
 

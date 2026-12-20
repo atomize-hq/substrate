@@ -30,6 +30,27 @@ fn test_mixed_control() {
     exercise_fork("mixed_control");
 }
 
+#[test]
+#[ignore = "requires the authenticated Linux loopback fixture, 101 Fork and Stop pairs"]
+#[serial]
+fn test_long_stopped_history() {
+    exercise_fork("long_history");
+}
+
+#[test]
+#[ignore = "offline projection over 101 authenticated Fork and Stop pairs"]
+#[serial]
+fn test_projection_history() {
+    exercise_fork("projection");
+}
+
+#[test]
+#[ignore = "offline projection over authenticated retained ancestry"]
+#[serial]
+fn test_projection_lineage() {
+    exercise_fork("lineage");
+}
+
 fn measure<T>(action: &str, retained: usize, stopped: usize, operation: impl FnOnce() -> T) -> T {
     let at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -50,9 +71,20 @@ pub(super) fn exercise(host: &Host<'_>, source: &str, mode: &str) {
         return;
     }
     host.turn(source, "SOURCE_AGAIN", "SEPARATE_SOURCE");
-    let history = mode == "history";
+    if mode == "lineage" {
+        projection::lineage(host, source);
+        return;
+    }
+    let mut shadow = (mode == "projection").then(|| projection::Shadow::start(host, source));
+    let history = mode != "siblings";
+    let count = match mode {
+        "long_history" | "projection" => 101,
+        "history" => 21,
+        "siblings" => 5,
+        _ => unreachable!(),
+    };
     let mut live = vec![source.to_owned()];
-    for n in 0..if history { 21 } else { 5 } {
+    for n in 0..count {
         let stopped = if history { n } else { 0 };
         let args = json!({"participant_id":source, "payload":{"prompt":"CHILD_FIRST"}});
         let reply = measure("direct", live.len(), stopped, || {
@@ -67,13 +99,22 @@ pub(super) fn exercise(host: &Host<'_>, source: &str, mode: &str) {
             n + 1
         );
         if history {
+            if let Some(shadow) = &mut shadow {
+                shadow.fork(host, source, &child);
+            }
             measure("stop", 2, n, || host.stop(&child));
+            if let Some(shadow) = &mut shadow {
+                shadow.stop(host, &child);
+            }
         } else {
             live.push(child);
         }
     }
     for id in live.iter().rev() {
         host.stop(id);
+        if let Some(shadow) = &mut shadow {
+            shadow.stop(host, id);
+        }
     }
 }
 

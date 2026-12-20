@@ -108,9 +108,7 @@ mod records_codec {
     use super::*;
     type Records = BTreeMap<String, BTreeMap<String, OrdinaryForkRecordV1>>;
     pub fn serialize<S: Serializer>(records: &Records, serializer: S) -> Result<S::Ok, S::Error> {
-        serde_json::to_value(records)
-            .map_err(serde::ser::Error::custom)?
-            .serialize(serializer)
+        canonical_json::serialize_transport(records, serializer)
     }
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Records, D::Error> {
         let value = serde_json::Value::deserialize(deserializer)?;

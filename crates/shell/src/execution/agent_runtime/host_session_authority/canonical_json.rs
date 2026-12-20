@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::de::{DeserializeOwned, IntoDeserializer, MapAccess, SeqAccess, Visitor};
@@ -13,7 +12,7 @@ enum CanonicalValue {
     U64(u64),
     String(String),
     Array(Vec<CanonicalValue>),
-    Object(BTreeMap<String, CanonicalValue>),
+    Object(Vec<(String, CanonicalValue)>),
     EnumTag(String),
 }
 
@@ -47,7 +46,28 @@ impl serde::de::Error for CanonicalJsonError {
 }
 
 pub(crate) fn to_vec<T: Serialize>(value: &T) -> Result<Vec<u8>, CanonicalJsonError> {
-    let value = value.serialize(ValueSerializer)?;
+    encode_checked(value.serialize(ValueSerializer)?)
+}
+
+// Build the same unsigned object as clearing the seal on a cloned registry.
+// Only the top-level string may be replaced. Nested seals remain bound.
+pub(crate) fn to_vec_with_empty_string<T: Serialize>(
+    value: &T,
+    field: &str,
+) -> Result<Vec<u8>, CanonicalJsonError> {
+    let mut tree = value.serialize(ValueSerializer)?;
+    if let CanonicalValue::Object(fields) = &mut tree {
+        if let Some((_, CanonicalValue::String(seal))) =
+            fields.iter_mut().find(|(key, _)| key == field)
+        {
+            seal.clear();
+            return encode_checked(tree);
+        }
+    }
+    Err(CanonicalJsonError::new("missing canonical string field"))
+}
+
+fn encode_checked(value: CanonicalValue) -> Result<Vec<u8>, CanonicalJsonError> {
     if contains_unbound_enum_tag(&value) {
         return Err(CanonicalJsonError::new(
             "A1 enum tags are valid only inside a kind field",
@@ -77,6 +97,50 @@ pub(crate) fn from_slice<T: DeserializeOwned + Serialize>(
         ));
     }
     Ok(decoded)
+}
+
+// Only explicit transport fields have JSON enum semantics. As in the original
+// bridge, run the closed transport serializer first. Move its keys and strings
+// into A1 instead of serializing the entire intermediate tree a second time.
+// This marker carries a typed value, never caller-supplied encoded bytes.
+const TRANSPORT_JSON: &str = "$substrate::canonical_json::transport_v1";
+
+pub(crate) fn serialize_transport<S: serde::Serializer, T: Serialize>(
+    value: &T,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_newtype_struct(TRANSPORT_JSON, value)
+}
+
+fn take_transport_value(value: serde_json::Value) -> Result<CanonicalValue, CanonicalJsonError> {
+    use serde_json::Value;
+    Ok(match value {
+        Value::Null => CanonicalValue::Null,
+        Value::Bool(b) => CanonicalValue::Bool(b),
+        Value::Number(n) => n
+            .as_u64()
+            .map(CanonicalValue::U64)
+            .or_else(|| n.as_i64().map(CanonicalValue::I64))
+            .ok_or_else(|| {
+                CanonicalJsonError::new("CanonicalJsonV1 rejects floating-point values")
+            })?,
+        Value::String(s) => CanonicalValue::String(s),
+        Value::Array(items) => CanonicalValue::Array(
+            items
+                .into_iter()
+                .map(take_transport_value)
+                .collect::<Result<_, _>>()?,
+        ),
+        Value::Object(fields) => {
+            // serde_json can be built with insertion order enabled.
+            let mut entries = fields
+                .into_iter()
+                .map(|(k, v)| Ok((k, take_transport_value(v)?)))
+                .collect::<Result<Vec<_>, CanonicalJsonError>>()?;
+            entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            CanonicalValue::Object(entries)
+        }
+    })
 }
 
 struct ValueSerializer;
@@ -193,9 +257,13 @@ impl serde::Serializer for ValueSerializer {
 
     fn serialize_newtype_struct<T: ?Sized + Serialize>(
         self,
-        _name: &'static str,
+        name: &'static str,
         value: &T,
     ) -> Result<Self::Ok, Self::Error> {
+        if name == TRANSPORT_JSON {
+            let json = serde_json::to_value(value).map_err(serde::ser::Error::custom)?;
+            return take_transport_value(json);
+        }
         value.serialize(self)
     }
 
@@ -239,16 +307,19 @@ impl serde::Serializer for ValueSerializer {
         ))
     }
 
-    fn serialize_map(self, _length: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
-        Ok(ObjectSerializer::default())
+    fn serialize_map(self, length: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
+        Ok(ObjectSerializer {
+            values: Vec::with_capacity(length.unwrap_or(0).min(4096)),
+            next_key: None,
+        })
     }
 
     fn serialize_struct(
         self,
         _name: &'static str,
-        _length: usize,
+        length: usize,
     ) -> Result<Self::SerializeStruct, Self::Error> {
-        Ok(ObjectSerializer::default())
+        self.serialize_map(Some(length))
     }
 
     fn serialize_struct_variant(
@@ -306,9 +377,8 @@ impl serde::ser::SerializeTupleStruct for SequenceSerializer {
     }
 }
 
-#[derive(Default)]
 struct ObjectSerializer {
-    values: BTreeMap<String, CanonicalValue>,
+    values: Vec<(String, CanonicalValue)>,
     next_key: Option<String>,
 }
 
@@ -327,17 +397,17 @@ impl SerializeMap for ObjectSerializer {
             .take()
             .ok_or_else(|| CanonicalJsonError::new("map value is missing its string key"))?;
         let value = bind_enum_tag(&key, value.serialize(ValueSerializer)?)?;
-        if self.values.insert(key.clone(), value).is_some() {
-            return Err(CanonicalJsonError::new(format!(
-                "duplicate object key {key}"
-            )));
-        }
+        self.values.push((key, value));
         Ok(())
     }
 
-    fn end(self) -> Result<Self::Ok, Self::Error> {
+    fn end(mut self) -> Result<Self::Ok, Self::Error> {
         if self.next_key.is_some() {
             return Err(CanonicalJsonError::new("map key is missing its value"));
+        }
+        self.values.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        if self.values.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            return Err(CanonicalJsonError::new("duplicate object key"));
         }
         Ok(CanonicalValue::Object(self.values))
     }
@@ -353,16 +423,12 @@ impl serde::ser::SerializeStruct for ObjectSerializer {
         value: &T,
     ) -> Result<(), Self::Error> {
         let value = bind_enum_tag(key, value.serialize(ValueSerializer)?)?;
-        if self.values.insert(key.to_string(), value).is_some() {
-            return Err(CanonicalJsonError::new(format!(
-                "duplicate struct field {key}"
-            )));
-        }
+        self.values.push((key.to_owned(), value));
         Ok(())
     }
 
     fn end(self) -> Result<Self::Ok, Self::Error> {
-        Ok(CanonicalValue::Object(self.values))
+        SerializeMap::end(self)
     }
 }
 
@@ -529,7 +595,7 @@ fn contains_unbound_enum_tag(value: &CanonicalValue) -> bool {
     match value {
         CanonicalValue::EnumTag(_) => true,
         CanonicalValue::Array(values) => values.iter().any(contains_unbound_enum_tag),
-        CanonicalValue::Object(values) => values.values().any(contains_unbound_enum_tag),
+        CanonicalValue::Object(values) => values.iter().any(|(_, v)| contains_unbound_enum_tag(v)),
         _ => false,
     }
 }
@@ -647,24 +713,24 @@ impl Parser<'_> {
 
     fn parse_object(&mut self) -> Result<CanonicalValue, CanonicalJsonError> {
         self.offset += 1;
-        let mut values = BTreeMap::new();
-        let mut previous: Option<String> = None;
+        // The wire already requires strict order. Preserve it directly and
+        // compare with the last key without cloning or building another index.
+        let mut values: Vec<(String, CanonicalValue)> = Vec::new();
         if self.take(b'}') {
             return Ok(CanonicalValue::Object(values));
         }
         loop {
             let key = self.parse_string()?;
-            if previous
-                .as_ref()
-                .is_some_and(|previous| previous.as_bytes() >= key.as_bytes())
+            if values
+                .last()
+                .is_some_and(|(previous, _)| previous.as_bytes() >= key.as_bytes())
             {
                 return Err(CanonicalJsonError::new(
                     "CanonicalJsonV1 object keys must be unique and byte-sorted",
                 ));
             }
-            previous = Some(key.clone());
             self.expect(b':')?;
-            values.insert(key, self.parse_value()?);
+            values.push((key, self.parse_value()?));
             if self.take(b'}') {
                 return Ok(CanonicalValue::Object(values));
             }
@@ -919,7 +985,7 @@ impl<'de> SeqAccess<'de> for CanonicalSeqAccess {
 }
 
 struct CanonicalMapAccess {
-    values: std::collections::btree_map::IntoIter<String, CanonicalValue>,
+    values: std::vec::IntoIter<(String, CanonicalValue)>,
     next_value: Option<CanonicalValue>,
 }
 
@@ -978,6 +1044,77 @@ mod tests {
     enum ForbiddenSerdeEnum {
         Unit,
         Newtype(u8),
+    }
+
+    #[test]
+    fn test_unsigned_projection_clears_only_the_top_level_string() {
+        let original = serde_json::json!({
+            "claims_mac_v31": "outer",
+            "other": [{"claims_mac_v31":"inner"}, null, "雪\n"],
+        });
+        let mut old = original.clone();
+        old["claims_mac_v31"] = "".into();
+        assert_eq!(
+            to_vec_with_empty_string(&original, "claims_mac_v31").unwrap(),
+            to_vec(&old).unwrap()
+        );
+        assert_eq!(original["claims_mac_v31"], "outer");
+        assert!(to_vec_with_empty_string(&original, "other").is_err());
+        assert!(to_vec_with_empty_string(&original, "missing").is_err());
+        assert!(to_vec_with_empty_string(&vec![original], "claims_mac_v31").is_err());
+    }
+
+    #[test]
+    fn test_transport_matches_previous_json_bridge() {
+        #[derive(Serialize)]
+        struct Bridge<T: Serialize>(#[serde(serialize_with = "serialize_transport")] T);
+        #[derive(Serialize)]
+        struct Record {
+            z: ForbiddenSerdeEnum,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            legacy: Option<bool>,
+            a: Vec<serde_json::Value>,
+        }
+        let records = vec![
+            Record {
+                z: ForbiddenSerdeEnum::Newtype(42),
+                legacy: Some(false),
+                a: vec![serde_json::json!({"雪": i64::MIN, "a": u64::MAX, "x": "\n\u{0001}\\\""})],
+            },
+            Record {
+                z: ForbiddenSerdeEnum::Unit,
+                legacy: None,
+                a: vec![serde_json::Value::Null],
+            },
+        ];
+        let previous = serde_json::to_value(&records).unwrap();
+        let bytes = to_vec(&Bridge(&records)).unwrap();
+        assert_eq!(bytes, to_vec(&previous).unwrap());
+        assert_eq!(from_slice::<serde_json::Value>(&bytes).unwrap(), previous);
+        assert!(to_vec(&records).is_err());
+        assert!(to_vec(&Bridge(serde_json::json!({"f": 1.5}))).is_err());
+    }
+
+    #[test]
+    fn test_duplicate_keys_rejected_even_when_non_adjacent() {
+        struct Duplicate;
+        impl Serialize for Duplicate {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut map = serializer.serialize_map(None)?;
+                for key in ["x", "y", "x"] {
+                    map.serialize_entry(key, &0)?;
+                }
+                map.end()
+            }
+        }
+        assert!(to_vec(&Duplicate).is_err());
+        for bytes in [
+            br#"{"a":{"x":1,"x":1}}"#.as_slice(),
+            br#"{"a":{"y":1,"x":2}}"#,
+            br#"{"a":1,"b":2,"a":3}"#,
+        ] {
+            assert!(from_slice::<serde_json::Value>(bytes).is_err());
+        }
     }
 
     #[test]

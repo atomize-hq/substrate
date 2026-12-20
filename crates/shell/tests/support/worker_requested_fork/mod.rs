@@ -3,6 +3,7 @@
 //! network, plus a verified Codex 0.156.1 CLI and helper under /bin-fixture/pinned.
 //! No installed service, account credentials or external provider are needed.
 use super::*;
+mod projection;
 mod scaling;
 use serde_json::json;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -118,7 +119,8 @@ printf '%s\n' "$SUBSTRATE_AGENT_TOOLBOX_ENDPOINT" > "${0%/*}/fake-claude-toolbox
         dispatch["fork"]["requests_allowed"] = true.into();
         dispatch["fork"]["recommendations_allowed"] = true.into();
         dispatch["max_live_retained_workers"] = match mode {
-            "workers" | "history" | "siblings" | "mixed" | "mixed_control" => 6,
+            "workers" | "history" | "long_history" | "projection" | "lineage" | "siblings"
+            | "mixed" | "mixed_control" => 6,
             "parallel" => 3,
             "tasks" => 1,
             _ => 2,
@@ -603,7 +605,16 @@ fn exercise_fork(mode: &str) {
         session,
         generation,
     };
-    if matches!(mode, "history" | "siblings" | "mixed" | "mixed_control") {
+    if matches!(
+        mode,
+        "history"
+            | "long_history"
+            | "projection"
+            | "lineage"
+            | "siblings"
+            | "mixed"
+            | "mixed_control"
+    ) {
         scaling::exercise(&host, src, mode);
     } else if matches!(mode, "race" | "parallel") {
         exercise_race(&host, src, &marker, mode == "parallel");

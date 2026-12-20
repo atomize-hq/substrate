@@ -18182,13 +18182,10 @@ fn claim_mac(
     registry: &RetainedWorkerAdmissionRegistryV1,
     key: &[u8; 32],
 ) -> Result<String, RetainedWorkerRuntimeError> {
-    let mut unsigned = registry.clone();
-    unsigned.claims_mac_v31.clear();
+    let unsigned = canonical_json::to_vec_with_empty_string(registry, "claims_mac_v31")
+        .map_err(|_| RetainedWorkerRuntimeError("encode admission claim bindings".into()))?;
     let mut input = b"substrate.retained-worker.claims.v31\0".to_vec();
-    append_len64(
-        &mut input,
-        &encode_canonical(&unsigned, "encode admission claim bindings")?,
-    )?;
+    append_len64(&mut input, &unsigned)?;
     Ok(lower_hex(&hmac_sha256(key, &input)))
 }
 
