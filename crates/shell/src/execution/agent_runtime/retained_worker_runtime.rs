@@ -2174,6 +2174,15 @@ impl RetainedWorkerRuntime {
         plan: &RetainedWorkerAdmissionPlanV1,
         reservation_proof: Option<&AuthenticatedFreshSpawnReservationProofV1>,
     ) -> Result<RetainedWorkerAdmissionRegistrationOutcomeV1, RetainedWorkerRuntimeError> {
+        #[cfg(all(test, target_os = "linux"))]
+        if INTERRUPT_REGISTRATION_HEAD.take() {
+            return self.register_admitted_worker_with(
+                authority,
+                plan,
+                reservation_proof,
+                Some(AdmissionRegistrationCrashPointV1::WhileRegistrationHead),
+            );
+        }
         self.register_admitted_worker_with(authority, plan, reservation_proof, None)
     }
 
@@ -4754,6 +4763,320 @@ fn record_pending_admission_cancel_delivery_in_registry(
         .insert(record.retained_participant_id.clone(), record.clone());
     validate_admission_registry(registry, authority_root)?;
     Ok((record, true))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+std::thread_local! {
+    static INTERRUPT_REGISTRATION_HEAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn b4_ordinary_exact_cancel_releases_registration_head_to_earliest_successor() {
+    use super::{
+        dispatch_contract::*,
+        native_launch_context::ordinary_world_integration_tests::OrdinaryToolboxFixture,
+    };
+    use crate::execution::orchestrator_world_dispatch::{
+        adapt_retained_spawn_preparation_failure_v1, cancel_ordinary_world_work_request,
+        prepare_ordinary_authority_bound_spawn_world_worker,
+    };
+    let fixture =
+        OrdinaryToolboxFixture::completed_spawn(&[WorldDispatchActionV1::CancelWorldWork]);
+    let source = &fixture.source;
+    let selected = Arc::new(source.selection.refresh_original_selection().unwrap());
+    let spawn = |id: &str| {
+        let mut request = source.request.clone();
+        request.request_id = format!("req_{id}");
+        request.idempotency_key = format!("idem_{id}");
+        request.caller_participant_id = selected.current_participant_id().into();
+        request.dispatch_policy_narrowing = None;
+        prepare_ordinary_authority_bound_spawn_world_worker(Arc::clone(&selected), request)
+    };
+    let pending = |id| {
+        let Err(error) = spawn(id) else {
+            panic!("expected queued admission")
+        };
+        let WorldDispatchOutcomeV1::SpawnWorldWorkerPendingAdmission(outcome) =
+            adapt_retained_spawn_preparation_failure_v1(error).unwrap()
+        else {
+            panic!("missing admission")
+        };
+        outcome
+    };
+    INTERRUPT_REGISTRATION_HEAD.set(true);
+    let head = pending("head");
+    let next = pending("next");
+    assert_eq!(head.pending_admission.category, "registration_pending");
+    assert_eq!(next.pending_admission.category, "slot_reserved");
+    let request = WorldDispatchRequestV1 {
+        request_id: Some("req_cancel_head".into()),
+        idempotency_key: Some("idem_cancel_head".into()),
+        orchestration_session_id: Some(selected.original_session_id().into()),
+        caller_participant_id: Some(selected.current_participant_id().into()),
+        action: WorldDispatchActionV1::CancelWorldWork,
+        mode: WorldDispatchModeV1::Retained,
+        target_backend_id: Some(selected.requested_selection().backend_id.clone()),
+        task_run_id: None,
+        target_participant_id: Some(format!(
+            "substrate_target_v1:{}",
+            serde_json::to_string(&head.exact_target).unwrap()
+        )),
+        world_id: Some(source.request.world_id.clone()),
+        world_generation: Some(source.request.world_generation),
+        dispatch_policy_narrowing: None,
+        payload: WorldDispatchPayloadV1::WorkerCancel(WorkerCancelPayloadV1::default()),
+    };
+    for _ in 0..2 {
+        let WorldDispatchOutcomeV1::CancelWorldWork(result) =
+            cancel_ordinary_world_work_request(&selected, request.clone())
+                .await
+                .unwrap()
+        else {
+            panic!("missing Cancel result")
+        };
+        assert_eq!(
+            result.state,
+            CancelWorldWorkTerminalStateV1::CancelledBeforeTransport
+        );
+        assert_eq!(result.cancel_request_id, request.request_id);
+        assert_eq!(
+            result.pending_admission.unwrap().category,
+            "cancelled_before_registration"
+        );
+    }
+    let promoted = spawn("next").unwrap();
+    assert_eq!(
+        promoted.e2_launch_activation.retained_participant_id,
+        next.pending_admission.target_participant_id
+    );
+}
+
+#[cfg(target_os = "linux")]
+impl RetainedWorkerRuntime {
+    /// Only an exact Spawn with no transport claim may finish here. Hold the
+    /// same original sources and publication guard as initial receiver control.
+    pub(crate) fn cancel_ordinary_unclaimed_spawn(
+        &self,
+        selection: &super::native_launch_context::AuthenticatedOrdinarySelectionV1,
+        request: &super::dispatch_contract::ValidatedWorldDispatchRequestV1,
+    ) -> anyhow::Result<Option<RetainedWorkerAdmissionRecordV1>> {
+        use super::dispatch_contract::*;
+        use super::host_session_authority::schema::{
+            AgentExecutionScopeV1, HostSessionPostureV1, RuntimeBackendKindV1,
+        };
+        use crate::execution::orchestrator_world_dispatch::{
+            enforce_world_dispatch_read_or_effect_policy,
+            resolve_orchestrator_world_dispatch_exact_target_v1,
+        };
+        use anyhow::Context as _;
+        use transport_api_types::{AgentHarnessFamilyV1, AgentSelectionPlacementV1};
+        if request.mode != WorldDispatchModeV1::Retained
+            || request.action != WorldDispatchActionV1::CancelWorldWork
+        {
+            return Ok(None);
+        }
+        let Some(WorldDispatchControlTargetV1::PendingRetainedAdmission {
+            issuer_request_id,
+            target_participant_id: target,
+        }) = resolve_orchestrator_world_dispatch_exact_target_v1(request)?
+        else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            request.dispatch_policy_narrowing.is_none(),
+            "initial control cannot narrow original admission"
+        );
+        selection.with_ordinary_lifecycle_control_sources_v1(&target, |context, source, verify_sources, record_publication| {
+            let current = &source.facts.current;
+            let Some(world) = current.authority.world_binding.as_ref().filter(|w| {
+                w.world_id == request.world_id && w.world_generation == request.world_generation
+            }) else {
+                return Ok(None);
+            };
+            let session = &request.orchestration_session_id;
+            anyhow::ensure!(
+                context.selections.native.placement == AgentSelectionPlacementV1::Host
+                    && context.selections.requested.placement
+                        == AgentSelectionPlacementV1::World
+                    && session == &context.orchestration_session_id
+                    && current.authority.lifecycle_posture
+                        == HostSessionPostureV1::ActiveAttached
+                    && current.caller.participant_id == request.caller_participant_id
+                    && current.caller.participant_id == selection.current_participant_id()
+                    && current.caller.descriptor.execution_scope == AgentExecutionScopeV1::Host
+                    && current.caller.descriptor.backend_id
+                        == context.selections.native.backend_id
+                    && current.caller.descriptor.agent_id
+                        == context.selections.native.realized_agent_id
+                    && current.caller.descriptor.protocol == context.descriptor.protocol
+                    && current.caller.descriptor.backend_kind
+                        == context.descriptor.backend_kind
+                    && request.target_backend_id == context.selections.requested.backend_id,
+                "initial cancellation current actor or selection differs"
+            );
+            let policy_at_effect = |temp| -> anyhow::Result<_> {
+                verify_sources(temp)?;
+                let policy = crate::execution::policy_model::resolve_effective_policy_for_bootstrap_home(
+                            std::path::Path::new(selection.workspace_root()), &selection.held_authority().bootstrap_home())?;
+                enforce_world_dispatch_read_or_effect_policy(request, &policy)?;
+                Ok(policy)
+            };
+            policy_at_effect(None)?;
+            let keys = source.admission_key_files();
+            let (_, registry) = decode_held_retained_admission_source(
+                source.snapshot(),
+                Some(source.admission_registry_bytes()),
+                &keys,
+                session,
+                world,
+            )?;
+            let mut registry =
+                registry.context("initial cancellation admission registry absent")?;
+            let Some(record) = registry
+                .records_by_session
+                .get(session)
+                .and_then(|rows| rows.get(&target))
+            else {
+                return Ok(None);
+            };
+            use RetainedWorkerAdmissionStateV1 as State;
+            if !matches!(
+                record.state,
+                State::SlotReserved { .. }
+                    | State::AuthorityRegistrationHead { .. }
+                    | State::PreTransportNonterminal { .. }
+                    | State::RejectedBeforeRegistration { .. }
+                    | State::CancelledBeforeRegistration { .. }
+                    | State::CancelledBeforeTransport { .. }
+            ) || record.issuer_request_id != issuer_request_id
+            {
+                return Ok(None);
+            }
+            anyhow::ensure!(
+                record.world_binding == *world
+                    && record.backend_id == request.target_backend_id,
+                "initial cancellation World or worker backend differs"
+            );
+            // An R0 advance changes the observed authority revision without
+            // transferring the caller. Refresh only from the original Start.
+            let refreshed = selection.refresh_original_selection()?;
+            let verify = |temp| -> anyhow::Result<()> {
+                let policy = policy_at_effect(temp)?;
+                refreshed.revalidate_requested_account_for_retained_receiver(
+                    &policy,
+                    source,
+                    &|_| verify_sources(temp),
+                    |_| {},
+                )
+            };
+            verify(None)?;
+            let root = VersionedStateRoot::decode(source.snapshot().hsa_state_root_bytes())
+                .map_err(|_| anyhow::anyhow!("initial cancellation authority root invalid"))?;
+            let history = selection
+                .held_authority()
+                .resolve_exact_typed_history(session)?;
+            let mut graphs = BTreeMap::new();
+            let registration = match &record.state {
+                State::AuthorityRegistrationHead { .. }
+                | State::CancelledBeforeRegistration {
+                    registration_head: Some(_),
+                    ..
+                } => admission_registration_from_hsa(&root, record)?,
+                state => admission_registration(state).cloned(),
+            };
+            if let Some(registration) = registration {
+                let graph = source
+                    .target_graph
+                    .as_ref()
+                    .context("initial cancellation missing registered target")?;
+                let kind = match context.selections.requested.selection.harness {
+                    AgentHarnessFamilyV1::Codex => RuntimeBackendKindV1::Codex,
+                    AgentHarnessFamilyV1::ClaudeCode => RuntimeBackendKindV1::ClaudeCode,
+                };
+                anyhow::ensure!(
+                    graph.descriptor.agent_id == context.selections.requested.realized_agent_id
+                        && graph.descriptor.backend_kind == kind,
+                    "initial cancellation registered role differs"
+                );
+                let view = preserved_start_root_view(&root)?;
+                Self::assemble_session_graphs(
+                    session,
+                    vec![PostR0GraphTarget {
+                        participant: &target,
+                        registration: &registration,
+                        fork: None,
+                    }],
+                    current,
+                    history.clone(),
+                    &mut graphs,
+                    |registration, _| {
+                        Ok(ResolvedPostR0RegisteredGraphV1 {
+                            result: Self::registration_from_root(view.as_ref(), registration)?,
+                            resolved_target: graph.clone(),
+                        })
+                    },
+                )?;
+            }
+            let (_, key) =
+                load_committed_admission_key(selection.authority_store_id(), &registry, &keys)?;
+            let cancel = RetainedWorkerAdmissionCancelRequestV1 {
+                schema_version: 1,
+                cancel_request_id: request.request_id.clone(),
+                authority_store_id: selection.authority_store_id().to_owned(),
+                issuer_request_id,
+                orchestration_session_id: session.clone(),
+                caller_participant_id: request.caller_participant_id.clone(),
+                retained_participant_id: target.clone(),
+                bootstrap_run_id: record.bootstrap_run_id.clone(),
+                backend_id: record.backend_id.clone(),
+                protocol: record.protocol.clone(),
+                world_binding: world.clone(),
+                current_policy_ref: record.current_policy_ref.clone(),
+                current_policy_revision: record.current_policy_revision.clone(),
+                expected_record_revision: record.record_revision,
+                expected_state: record.state.clone(),
+            };
+            let now = TimestampV1::parse(
+                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+            )
+            .map_err(|_| anyhow::anyhow!("invalid initial cancellation time"))?;
+            // No delivery claim is possible for the bounded state set above.
+            let (outcome, changed) = cancel_pending_admission_in_registry(
+                &mut registry,
+                &root,
+                &CanonicalExactCurrentAuthorityV1::from_resolved(current),
+                &cancel,
+                &now,
+                &[0; 16],
+                history.as_ref(),
+                &graphs,
+            )?;
+            if !changed {
+                verify(None)?;
+                return Ok(Some(outcome.record().clone()));
+            }
+            let bytes = encode_control_candidate(
+                &registry,
+                &key,
+                "encode early admission cancellation",
+            )?;
+            let storage = source.existing_admission_storage(selection.held_authority())?;
+            let temp = format!("admission-registry--{}.tmp", uuid::Uuid::now_v7().simple());
+            let guard_error = super::host_session_authority::store::BootstrapError::ordinary_control_source_guard;
+            storage.transaction_existing_control(&|| verify(None).map_err(|_| guard_error()), |transaction| {
+                        if transaction.read_registry()?.as_deref() != Some(source.admission_registry_bytes()) { return Err(guard_error()); }
+                        transaction.with_existing_e2_population_source(|physical, verify_e2| {
+                            let population = super::dispatch_policy_commitment::decode_ordinary_bootstrap_population(physical, selection.authority_store_id()).map_err(|_| guard_error())?;
+                            validate_admission_e2_population(&registry, &population).map_err(|_| guard_error())?;
+                            decode_held_retained_admission_source(source.snapshot(), Some(&bytes), &keys, session, world).map_err(|_| guard_error())?;
+                            transaction.replace_registry_with_source_guard(&temp, &bytes, &|| { verify_e2()?; verify(Some(&temp)).map_err(|_| guard_error()) })?;
+                            record_publication(&bytes).map_err(|_| guard_error())
+                        })
+                    }).map_err(|error| anyhow::anyhow!("initial cancellation source changed before publication: {error:?}"))?;
+            Ok(Some(outcome.record().clone()))
+        })
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

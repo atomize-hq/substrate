@@ -540,9 +540,9 @@ fn retained_worker_admission_state_label_v1(
 #[cfg(target_os = "linux")]
 fn pending_admission_category_v1(record: &RetainedWorkerAdmissionRecordV1) -> &'static str {
     match &record.state {
-        RetainedWorkerAdmissionStateV1::SlotReserved { .. }
-        | RetainedWorkerAdmissionStateV1::AuthorityRegistrationHead { .. }
-        | RetainedWorkerAdmissionStateV1::PreTransportNonterminal { .. } => {
+        RetainedWorkerAdmissionStateV1::SlotReserved { .. } => "slot_reserved",
+        RetainedWorkerAdmissionStateV1::AuthorityRegistrationHead { .. } => "registration_pending",
+        RetainedWorkerAdmissionStateV1::PreTransportNonterminal { .. } => {
             "registered_before_transport"
         }
         RetainedWorkerAdmissionStateV1::TransportClaimedNonterminal { .. }
@@ -556,11 +556,13 @@ fn pending_admission_category_v1(record: &RetainedWorkerAdmissionRecordV1) -> &'
             if cancel_world_work_policy_denied_message(reason) {
                 "policy_denied"
             } else {
-                "cancelled_before_registration"
+                "rejected_before_registration"
             }
         }
-        RetainedWorkerAdmissionStateV1::CancelledBeforeRegistration { .. }
-        | RetainedWorkerAdmissionStateV1::CancelledBeforeTransport { .. } => {
+        RetainedWorkerAdmissionStateV1::CancelledBeforeRegistration { .. } => {
+            "cancelled_before_registration"
+        }
+        RetainedWorkerAdmissionStateV1::CancelledBeforeTransport { .. } => {
             "cancelled_before_transport"
         }
     }
@@ -570,7 +572,26 @@ fn pending_admission_category_v1(record: &RetainedWorkerAdmissionRecordV1) -> &'
 fn project_pending_admission_inspect_projection_v1(
     record: &RetainedWorkerAdmissionRecordV1,
 ) -> PendingAdmissionInspectProjectionV1 {
-    let category = pending_admission_category_v1(record).to_string();
+    project_pending_admission_with_registration_v1(record, false)
+}
+
+#[cfg(target_os = "linux")]
+fn project_pending_admission_with_registration_v1(
+    record: &RetainedWorkerAdmissionRecordV1,
+    registration_observed: bool,
+) -> PendingAdmissionInspectProjectionV1 {
+    // R0 may already have committed while the admission still holds the head.
+    // Choose once so the structured category and its summary always agree.
+    let category = if registration_observed
+        && matches!(
+            record.state,
+            RetainedWorkerAdmissionStateV1::AuthorityRegistrationHead { .. }
+        ) {
+        "registered_before_transport"
+    } else {
+        pending_admission_category_v1(record)
+    }
+    .to_owned();
     let admission_state = retained_worker_admission_state_label_v1(&record.state).to_string();
     PendingAdmissionInspectProjectionV1 {
         authority_store_id: record.authority_store_id.clone(),
@@ -13613,6 +13634,44 @@ pub(crate) async fn cancel_ordinary_world_work_request(
         validated.action == WorldDispatchActionV1::CancelWorldWork,
         "ordinary cancel route requires Cancel"
     );
+    if let Some(record) =
+        RetainedWorkerRuntime.cancel_ordinary_unclaimed_spawn(selection, &validated)?
+    {
+        let projection = project_pending_admission_inspect_projection_v1(&record);
+        let state = match &record.state {
+            RetainedWorkerAdmissionStateV1::RejectedBeforeRegistration { reason, .. }
+                if cancel_world_work_policy_denied_message(reason) =>
+            {
+                CancelWorldWorkTerminalStateV1::PolicyDenied
+            }
+            RetainedWorkerAdmissionStateV1::RejectedBeforeRegistration { .. } => {
+                CancelWorldWorkTerminalStateV1::AlreadyTerminal
+            }
+            RetainedWorkerAdmissionStateV1::CancelledBeforeRegistration { .. }
+            | RetainedWorkerAdmissionStateV1::CancelledBeforeTransport { .. } => {
+                CancelWorldWorkTerminalStateV1::CancelledBeforeTransport
+            }
+            _ => anyhow::bail!("early cancellation did not confirm terminal admission"),
+        };
+        let summary = format!(
+            "Retained Spawn {} for {} ended before transport ({})",
+            record.issuer_request_id, record.retained_participant_id, projection.category
+        );
+        return Ok(build_cancel_world_work_outcome_v1(
+            &validated,
+            record.orchestration_session_id,
+            validated.caller_participant_id.clone(),
+            record.retained_participant_id,
+            record.backend_id,
+            record.world_binding.world_id,
+            record.world_binding.world_generation,
+            state,
+            resolve_orchestrator_world_dispatch_exact_target_v1(&validated)?,
+            None,
+            Some(projection),
+            summary,
+        ));
+    }
     if let Some(outcome) = control_ordinary_initial_bootstrap_request(selection, &validated).await?
     {
         return Ok(outcome);
@@ -13861,7 +13920,7 @@ pub(crate) fn inspect_ordinary_world_worker_request(
             let (issuer, completed, family, pending) = match &row {
                 OrdinaryRetainedWorkerReadV1::Spawn { record, native_bootstrap_completed, .. } => (
                     record.issuer_request_id.as_str(), *native_bootstrap_completed, "Spawn",
-                    Some(project_pending_admission_inspect_projection_v1(record))),
+                    Some(project_pending_admission_with_registration_v1(record, registration.is_some()))),
                 OrdinaryRetainedWorkerReadV1::Fork { record, native_bootstrap_completed, .. } => {
                     if record.start != ordinary_start_selection_carrier(selection)? {
                         anyhow::bail!("ordinary inspection Fork original Start differs");
@@ -13876,9 +13935,18 @@ pub(crate) fn inspect_ordinary_world_worker_request(
                 OrdinaryRetainedWorkerReadV1::Spawn { initial_control, .. } | OrdinaryRetainedWorkerReadV1::Fork { initial_control, .. } =>
                     initial_control.as_ref().is_some_and(|control| control.retirement_id.is_some()),
             };
-            let summary = format!("retained {family} worker {target}: R0 {}, native bootstrap {}; current liveness requires its own evidence",
+            let summary = match (&row, pending.as_ref()) {
+                (OrdinaryRetainedWorkerReadV1::Spawn { record, .. }, Some(admission))
+                    if matches!(record.state, RetainedWorkerAdmissionStateV1::RejectedBeforeRegistration { .. }
+                        | RetainedWorkerAdmissionStateV1::CancelledBeforeRegistration { .. }
+                        | RetainedWorkerAdmissionStateV1::CancelledBeforeTransport { .. }) => {
+                    let registration = if registration.is_some() { "R0 registration preserved" } else { "no R0 registration" };
+                    format!("{}. Admission closed before transport with {registration}.", admission.summary)
+                }
+                _ => format!("retained {family} worker {target}: R0 {}, native bootstrap {}; current liveness requires its own evidence",
                 if registration.is_some() { "registered" } else { "pending" },
-                if completed { "checked complete" } else if initial_retired { "retired before completion" } else { "unresolved" });
+                if completed { "checked complete" } else if initial_retired { "retired before completion" } else { "unresolved" }),
+            };
             let mut outcome = build_inspect_world_worker_outcome_v1(&request, request.orchestration_session_id.clone(),
                 request.caller_participant_id.clone(), target.to_owned(), request.target_backend_id.clone(),
                 world.world_id.clone(), world.world_generation, exact_target.clone(), None, pending, summary);
