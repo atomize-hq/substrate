@@ -6271,6 +6271,14 @@ fn validate_registry_and_key(
             ));
         }
     }
+    validate_registry_graph(registry)?;
+    Ok(envelope)
+}
+
+fn validate_registry_graph(
+    registry: &DispatchPolicyCommitmentRegistryV1,
+) -> Result<(), DispatchPolicyCommitmentError> {
+    // Check every record before following any index, including unindexed records.
     for (id, record) in &registry.commitments_by_id {
         if id != &record.commitment_id {
             return Err(DispatchPolicyCommitmentError::new(
@@ -6279,13 +6287,22 @@ fn validate_registry_and_key(
         }
         validate_commitment(record, None)?;
     }
-    validate_registry_graph(registry)?;
-    Ok(envelope)
-}
 
-fn validate_registry_graph(
-    registry: &DispatchPolicyCommitmentRegistryV1,
-) -> Result<(), DispatchPolicyCommitmentError> {
+    // Both indexes borrow this same immutable map. Each edge must still match
+    // the full reference, but its target's hash, policy and patch are checked above.
+    let resolve = |reference: &DispatchPolicyCommitmentRefV1, missing: &'static str| {
+        let record = registry
+            .commitments_by_id
+            .get(&reference.commitment_id)
+            .ok_or_else(|| DispatchPolicyCommitmentError::new(missing))?;
+        if commitment_ref(record) != *reference {
+            return Err(DispatchPolicyCommitmentError::new(
+                "dispatch policy commitment identity or hash mismatch",
+            ));
+        }
+        Ok(record)
+    };
+
     let mut indexed_reservations = std::collections::BTreeSet::new();
     let mut indexed_commitments = std::collections::BTreeSet::new();
     for (digest, index) in &registry.request_subject_index {
@@ -6318,13 +6335,7 @@ fn validate_registry_graph(
                 fresh_spawn_validated_request_commitment,
                 commitment_ref,
             } => {
-                let record = registry
-                    .commitments_by_id
-                    .get(&commitment_ref.commitment_id)
-                    .ok_or_else(|| {
-                        DispatchPolicyCommitmentError::new("E2 committed index is torn")
-                    })?;
-                validate_commitment(record, Some(commitment_ref))?;
+                let record = resolve(commitment_ref, "E2 committed index is torn")?;
                 if commitment_lookup_key(record) != index.lookup_key
                     || !indexed_commitments.insert(commitment_ref.commitment_id.clone())
                 {
@@ -6378,11 +6389,7 @@ fn validate_registry_graph(
         ));
     }
     for (participant_id, reference) in &registry.retained_worker_caps_by_participant_id {
-        let record = registry
-            .commitments_by_id
-            .get(&reference.commitment_id)
-            .ok_or_else(|| DispatchPolicyCommitmentError::new("E2 worker-cap index is torn"))?;
-        validate_commitment(record, Some(reference))?;
+        let record = resolve(reference, "E2 worker-cap index is torn")?;
         let record_participant = match &record.subject {
             DispatchPolicyCommitmentSubjectV1::RetainedWorkerLaunch {
                 retained_participant_id,
@@ -6695,10 +6702,18 @@ fn validate_reservation(
     Ok(())
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static COMMITMENT_VALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn validate_commitment(
     record: &DispatchPolicyCommitmentV1,
     reference: Option<&DispatchPolicyCommitmentRefV1>,
 ) -> Result<(), DispatchPolicyCommitmentError> {
+    #[cfg(test)]
+    COMMITMENT_VALIDATIONS.with(|count| count.set(count.get() + 1));
+
     if record.schema_version != 1
         || record.created_revision != 1
         || record.application_revision == 0
@@ -9707,6 +9722,81 @@ mod tests {
             &changed_admission,
         )
         .is_err());
+    }
+
+    #[test]
+    fn test_registry_checks_each_commitment_once_per_observation_and_every_reference() {
+        let (parent, authority) = started_authority();
+        let (source, _) = publish_test_source_worker_cap(&authority);
+        let input = fork_commitment_input(&authority, &source, "child");
+        publish_fork_commitment(&authority, input).expect("publish child cap");
+        let directory = parent
+            .path()
+            .join("home/authority-v1/dispatch-policy-commitment-v1");
+        let registry: DispatchPolicyCommitmentRegistryV1 =
+            decode_canonical(&fs::read(directory.join("registry-v1.json")).unwrap()).unwrap();
+        let keys = fs::read_dir(directory.join("keys"))
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (
+                    entry.file_name().into_string().unwrap(),
+                    fs::read(entry.path()).unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let check = |snapshot: &DispatchPolicyCommitmentRegistryV1| {
+            validate_registry_and_key(snapshot, &registry.authority_store_id, &keys).map(drop)
+        };
+        assert_eq!(registry.commitments_by_id.len(), 2);
+        for _ in 0..2 {
+            COMMITMENT_VALIDATIONS.set(0);
+            check(&registry).unwrap();
+            assert_eq!(
+                COMMITMENT_VALIDATIONS.get(),
+                registry.commitments_by_id.len()
+            );
+        }
+
+        // Both indexes must authenticate the whole reference even after a valid read.
+        for cap_index in [false, true] {
+            for field in ["store", "hash", "target"] {
+                let mut changed = registry.clone();
+                let reference = if cap_index {
+                    changed
+                        .retained_worker_caps_by_participant_id
+                        .get_mut(&source)
+                        .unwrap()
+                } else {
+                    let entry = &mut changed
+                        .request_subject_index
+                        .values_mut()
+                        .next()
+                        .unwrap()
+                        .entry;
+                    let DispatchPolicyCommitmentIndexEntryV1::Committed { commitment_ref, .. } =
+                        entry
+                    else {
+                        panic!("expected committed index");
+                    };
+                    commitment_ref
+                };
+                match field {
+                    "store" => reference.authority_store_id.push('x'),
+                    "hash" => reference.exact_linkage_hash.push('x'),
+                    _ => reference.commitment_id.push('x'),
+                }
+                let expected = match (field, cap_index) {
+                    ("target", true) => "E2 worker-cap index is torn",
+                    ("target", false) => "E2 committed index is torn",
+                    _ => "dispatch policy commitment identity or hash mismatch",
+                };
+                assert_eq!(
+                    check(&changed),
+                    Err(DispatchPolicyCommitmentError::new(expected))
+                );
+            }
+        }
     }
 
     #[test]

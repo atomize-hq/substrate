@@ -27,6 +27,13 @@ are recorded separately from the earlier observations below.
 
 ## Long Fork histories · 2026-12-20
 
+The [dispatch commitment validation pass](evidence/REGISTRY-COMMITMENT-VALIDATION-20261220.md)
+checks each immutable record once per registry validation and matches every
+index reference. Across five synchronized pairs at depths 1–100, Direct Fork
+improved 3.56% and checked Stop improved 0.95% by median paired latency.
+The initial Task startup slowdown did not recur in either repeat. The
+128 KiB root parse cache remains unchanged.
+
 The [V1 optimization and offline projection](evidence/REGISTRY-V1-20261220.md)
 preserved the canonical bytes and validation counts. Across 500 matched
 nonzero history depths the median paired reductions were 14.3% for Direct
