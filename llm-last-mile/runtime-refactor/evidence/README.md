@@ -56,6 +56,7 @@ historical paths and do not resolve from this relocated owner):
 | Committed retained support and historical provenance | [committed retained-support review](../milestones/retained-test-support-review-2026-11-05.md) |
 | Verified L1 ordinary Linux developer gate | [L1 closeout for `540938d9f`](l1-540938d9f/README.md) |
 | Verified L2 Linux source install and Codex provisioning | [L2 closeout for `67fb4b351`](l2-67fb4b351/README.md) |
+| B3.2 and B4 · ordinary Linux | [Present acceptance](b32-b4-present-decision-20261221.md), [earlier assessment and repairs](b32-b4-acceptance-20261221.md) and [historical evidence](b4-eligibility-20261221.md) |
 | Current ordinary developer/installed/catalog/PF/control/account/publication obligations | [scoped preview gate ledger](../linux-first-codex-release/ROADMAP.md#scoped-gate-ledger); [complete L1 developer coverage](../linux-first-codex-release/ROADMAP.md#complete-developer-coverage-map) |
 
 These are navigation pointers only. Source correspondence, installed proof and provider response remain separate; exact extracted reading text and raw receipt ownership above are unchanged.

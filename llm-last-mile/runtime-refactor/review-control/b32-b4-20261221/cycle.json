@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "packet_id": "ordinary-linux-b32-b4-present-acceptance-20261221",
+  "status": "complete",
+  "stop_reason": null,
+  "cycles": [
+    {
+      "cycle_id": "discovery-1",
+      "kind": "discovery",
+      "subject_fingerprint": "sha256:8c5e6c912e6f784e2accca34c1e9aeb97ef31e0736123e420fa3c177be58ac97",
+      "trigger_cycle_id": null,
+      "trigger_finding_ids": [],
+      "causal_evidence_refs": [],
+      "review_refs": [
+        "discovery.md",
+        "source.sha256",
+        "../../evidence/b32-b4-present-decision-20261221.md"
+      ],
+      "verdict": "clean",
+      "findings": []
+    }
+  ]
+}

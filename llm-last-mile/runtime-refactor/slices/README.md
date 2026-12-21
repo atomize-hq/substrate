@@ -19,6 +19,15 @@ Earlier E3-F/Workspace-opening/August/October priority and component-HOLD paragr
 
 <!-- linux-preview-overlay:A17:end -->
 
+## B3.2 and B4 present acceptance · 2026-12-21
+
+[The current ordinary Linux decision](../evidence/b32-b4-present-decision-20261221.md) closes B3.2, then B4.
+It resolves the B4 dependency for C2 on that source. The September
+receipt uncertainty in the extracted sequencing rules remains historical.
+The [November E2-RM decision](../evidence/b4-eligibility-20261221.md#source-and-acceptance)
+and October B2.2 acceptance retain their separate scopes. No successor
+work starts here.
+
 > **Authority boundary:** This file owns only the extracted shared sequencing/dependency and slice-closeout bodies plus non-authoritative Track A–E navigation. Schedule and dispatch authority remain with the controlling decision, packet, gate, and review owners together with [`../index/current.md`](../index/current.md); this file creates none.
 
 ## Sequencing rules

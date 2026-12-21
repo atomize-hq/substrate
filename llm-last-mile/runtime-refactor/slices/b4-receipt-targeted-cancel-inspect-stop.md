@@ -21,6 +21,11 @@ Map every applicable preserved-row clause to valid proof or bounded gap through 
 
 > **Authority boundary:** This file owns only the extracted B4 Track B row. It preserves the exact row text below, does not widen C-track or unrelated lifecycle authority, and does not dispatch B4.
 
+## Present acceptance · 2026-12-21
+
+**Terminally complete on the [reviewed ordinary Linux working tree](../evidence/b32-b4-present-decision-20261221.md#b4).** B2.2 and B3.2 satisfy the prerequisites. The B4 dependency for C2 is met. This decision starts no C2 or C3 work.
+The following September record preserves the original evidence gap.
+
 ## Landed-source status (2026-09-17)
 
 B4 source landed at `5e972add652224b97323f6abd496e94440d72242` in the product lineage.

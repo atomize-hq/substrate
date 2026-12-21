@@ -1,4 +1,4 @@
-# Current state · Host–World v3.1 · 2026-12-20
+# Current state · Host–World v3.1 · 2026-12-21
 
 ## Canonical checkout
 
@@ -25,14 +25,57 @@ one authorized Host review and both Worlds retired. The default remains
 inbox-only. The [branch push and next milestone](../linux-first-codex-release/ROADMAP.md#current-status-and-sequence)
 are recorded separately from the earlier observations below.
 
-## Long Fork histories · 2026-12-20
+## B4 and C2 eligibility · 2026-12-21
+
+The [B4 evidence check](../evidence/b4-eligibility-20261221.md) confirmed
+ordinary Linux acceptance and 307 passing current tests plus one supplemental
+control. The [present decision](../evidence/b32-b4-present-decision-20261221.md)
+reuses E2-RM and B2.2, accepts B3.2 and then B4, and satisfies the B4
+prerequisite for C2. It covers the reviewed ordinary Linux working tree.
+No C2 or C3 implementation started here.
+
+The [assessment and corrective proof](../evidence/b32-b4-acceptance-20261221.md)
+cover the observer recovery gap, delayed Spawn cancellation and the two
+subsequent corrections. Ordinary Host Continue supports four explicit
+policy-gated message types. Exact pre-claim Spawn cancellation preserves
+registration and releases its slot on durable closeout. Claimed work stays
+charged pending checked closeout. The correction passed 187 focused tests,
+nine socket cases and independent review, including the Inspect summary
+repair. The [service fixture](../../../docs/BACKLOG.md#ordinary-world-service-test-fixture)
+remains separate. The whole-slice review covered 381 distinct passing
+tests on the same binary and two additional Host socket scenarios.
+It returned CLEAN with no findings.
+
+## Live Codex Host and World qualification · 2026-12-21
+
+[Phase 2](evidence/HOST-LIVE-20261221.md) passed both complete workloads,
+including six retained participants, concurrent Tasks, Worker-requested
+Fork and checked retirement. A separate [six-session Host repeat](evidence/HOST-LIVE-20261221.md#host-only-repeat)
+measured median Start at 2.119 s and Resume at 2.548 s. Neither earlier
+slow observation recurred. [Monitor the unexplained variation](../../../docs/BACKLOG.md#monitor-live-codex-host-start-and-resume-latency)
+during the next authorized live run. The 24-turn and additional 12-turn
+budgets are exhausted. The [B4 prerequisite](../slices/README.md#sequencing-rules)
+and protected execution deferral remain unchanged.
+
+## Long Fork histories · 2026-12-21
+
+The [combined Linux qualification](evidence/REGISTRY-COMBINED-CACHE-20261221.md)
+raises the per-thread root parse limit to 384 KiB and retains single-pass
+commitment validation. Across five paired histories at depths 1–100,
+median paired Direct Fork improved 9.64% and Fork plus checked Stop improved
+7.55%. At 38–100 prior Stops the median paired increase in mean Host and
+World Service RSS was 0.81 MiB. A three-pair repeat with natural Stop
+timing improved the cycle 9.19% at those depths but made checked Stop
+2.86% slower. The [final 60–90 Stop comparison](evidence/REGISTRY-COMBINED-CACHE-20261221.md#decision-and-limits)
+found schedule sensitivity even with identical binaries. All 93 matched
+cycles improved. Keep both optimizations and close local Stop profiling.
 
 The [dispatch commitment validation pass](evidence/REGISTRY-COMMITMENT-VALIDATION-20261220.md)
 checks each immutable record once per registry validation and matches every
 index reference. Across five synchronized pairs at depths 1–100, Direct Fork
 improved 3.56% and checked Stop improved 0.95% by median paired latency.
-The initial Task startup slowdown did not recur in either repeat. The
-128 KiB root parse cache remains unchanged.
+The initial Task startup slowdown did not recur in either repeat. That
+earlier comparison used the 128 KiB root parse limit in both arms.
 
 The [V1 optimization and offline projection](evidence/REGISTRY-V1-20261220.md)
 preserved the canonical bytes and validation counts. Across 500 matched
@@ -63,8 +106,8 @@ The [transaction profile](evidence/REGISTRY-SEALS-20261220.md) found 53
 registry decodes and 54 committed-key checks per Direct Fork at every
 history depth tested. Their total rose from 35 to 807 ms after 20 Stops.
 Most checks belonged to separate observations. Keep the current checks
-and close this performance pass. C2 remains next, starting with the
-[B4 eligibility question](../slices/README.md#sequencing-rules).
+and close this performance pass. The [B4 eligibility decision](../evidence/b32-b4-present-decision-20261221.md)
+is recorded separately.
 
 ## Shared registration reads · 2026-12-20
 

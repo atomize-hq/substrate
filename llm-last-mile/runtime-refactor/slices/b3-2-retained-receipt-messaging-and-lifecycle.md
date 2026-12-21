@@ -21,6 +21,11 @@ Map **every relevant promised clause** in the preserved row below—retained rec
 
 > **Authority boundary:** This file owns only the extracted B3.2 Track B row. It preserves the exact row text below, does not reopen the completed B3.1/C1 family, and does not dispatch B3.2.
 
+## Present acceptance · 2026-12-21
+
+**Terminally complete on the [reviewed ordinary Linux working tree](../evidence/b32-b4-present-decision-20261221.md#b32).** The decision covers retained receipts, messaging, lifecycle and durable admission recovery. The full manifest still requires D1 and E3.
+The following September record preserves the original evidence gap.
+
 ## Landed-source status (2026-09-17)
 
 B3.2 source landed at `1026f495fdaf18b26a163b4eac569ff9a9d257bf` in the product lineage.

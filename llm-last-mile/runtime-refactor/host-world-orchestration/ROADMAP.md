@@ -19,10 +19,17 @@ verification. The first Host terminal passed both publication orders locally.
 passed the corresponding local checks. The [capacity decision and evidence](evidence/CAPACITY-20261220.md)
 supersede the proposed [one-child guard](evidence/WORKER-FORK-LOCAL-20261219.md#active-sibling-investigation).
 [Isolated live qualification](evidence/CAPACITY-20261220.md#isolated-subscription-qualification)
-passed with 14 subscription turns and a scripted Host. C2 durable orchestration
-recovery is next, followed by C3 reattachment and ownership recovery.
+passed with 14 subscription turns and a scripted Host.
+[B3.2 and B4 are accepted on the reviewed ordinary Linux source](../evidence/b32-b4-present-decision-20261221.md).
+C2 durable orchestration recovery is eligible for separate work, followed
+by C3 reattachment and ownership recovery.
 Protected execution stays deferred. Keep the Codex pair at 0.156.1 and retain
 the vendor overrides pending a separate [UAA cutover](../linux-first-codex-release/CODEX-UPGRADES.md#upstream-handoff).
+
+Plan [Workspace storage across Lanes and Worlds](../../../docs/ideas/multi-world-workspace-cache.md)
+now. Keep C2 and C3 recovery independent of cache residency. After C3,
+measure storage from the first multi-World prototype and prove private
+writes before sharing immutable dependencies or build outputs.
 
 [Worker-owned World Tasks](../../../docs/BACKLOG.md#deferred--worker-owned-world-tasks)
 remain a separate design proposal. The current Host owns Task dispatch and
