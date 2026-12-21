@@ -30,8 +30,11 @@ reached `542d7cf75`. Hosted CI, merge and release remain separate.
 [Worker-requested Fork and capacity](../host-world-orchestration/evidence/CAPACITY-20261220.md#isolated-subscription-qualification)
 passed isolated subscription qualification with a scripted Host. The
 [December 21 decision](../evidence/b32-b4-present-decision-20261221.md)
-closes B3.2 and B4 on the reviewed ordinary Linux working tree. C2 is eligible
-for separate work. C3 follows C2. The October status table below predates these decisions.
+closes B3.2 and B4 on the reviewed ordinary Linux working tree.
+The [C2 product plan](../host-world-orchestration/C2-RECOVERY.md) and
+[C2.1 inventory](../host-world-orchestration/evidence/C2-INVENTORY-20261221.md)
+cover the next recovery work. C3 follows C2. The October status table below
+predates these decisions.
 Hold [UAA publication and registry cutover](../linux-first-codex-release/CODEX-UPGRADES.md#upstream-handoff)
 separately. Keep both Codex binaries pinned at 0.156.1 and retain the vendor overrides.
 The [slice dependencies](../slices/README.md#sequencing-rules)

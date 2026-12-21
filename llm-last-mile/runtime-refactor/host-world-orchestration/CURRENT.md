@@ -25,6 +25,14 @@ one authorized Host review and both Worlds retired. The default remains
 inbox-only. The [branch push and next milestone](../linux-first-codex-release/ROADMAP.md#current-status-and-sequence)
 are recorded separately from the earlier observations below.
 
+## C2 recovery · 2026-12-21
+
+The [product plan](C2-RECOVERY.md) records the expected behavior after a
+disconnect. [C2.1](evidence/C2-INVENTORY-20261221.md) traces the published
+ordinary Linux source at `c7dcfd5eb` and identifies the remaining proof.
+The first implementation target is inbox reconstruction. C2 acceptance
+and C3 ownership restoration remain open.
+
 ## B4 and C2 eligibility · 2026-12-21
 
 The [B4 evidence check](../evidence/b4-eligibility-20261221.md) confirmed
@@ -32,7 +40,7 @@ ordinary Linux acceptance and 307 passing current tests plus one supplemental
 control. The [present decision](../evidence/b32-b4-present-decision-20261221.md)
 reuses E2-RM and B2.2, accepts B3.2 and then B4, and satisfies the B4
 prerequisite for C2. It covers the reviewed ordinary Linux working tree.
-No C2 or C3 implementation started here.
+The B4 decision covered neither C2 nor C3 implementation.
 
 The [assessment and corrective proof](../evidence/b32-b4-acceptance-20261221.md)
 cover the observer recovery gap, delayed Spawn cancellation and the two
