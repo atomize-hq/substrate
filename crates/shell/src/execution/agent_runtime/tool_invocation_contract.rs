@@ -2385,6 +2385,29 @@ pub(crate) fn translate_ordinary_host_tool_invocation_request_v1(
         }
     }
     let (handle, payload, dispatch_policy_narrowing) = match tool_name {
+        HostToolNameV1::ContinueWorldWorker
+            if request
+                .arguments
+                .get("payload")
+                .and_then(|p| p.get("payload_kind"))
+                .is_some() =>
+        {
+            let decoded = decode_follow_up_arguments_v1(
+                tool_name,
+                request.arguments,
+                |p: WorldDispatchPayloadV1| p,
+            )?;
+            if !matches!(
+                decoded.1,
+                WorldDispatchPayloadV1::WorkerContinueApprovalResponse(_)
+                    | WorldDispatchPayloadV1::WorkerContinueClarificationResponse(_)
+                    | WorldDispatchPayloadV1::WorkerContinueProgressAck(_)
+                    | WorldDispatchPayloadV1::WorkerContinueControlDirective(_)
+            ) {
+                bail!("invalid_tool_arguments: unsupported ordinary Continue message");
+            }
+            decoded
+        }
         HostToolNameV1::ContinueWorldWorker => decode_follow_up_arguments_v1(
             tool_name,
             request.arguments,

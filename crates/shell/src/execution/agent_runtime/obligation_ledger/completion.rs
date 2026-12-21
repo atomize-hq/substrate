@@ -111,7 +111,15 @@ fn read_selected_inbox<T>(
             let mut rows = Vec::new();
             for obligation in obligations.into_iter().filter(|obligation| {
                 obligation_id.is_none_or(|id| obligation.obligation_id == id)
-                    && is_world_inbox_row(obligation)
+                    && (is_world_inbox_row(obligation)
+                        || (obligation_id.is_some()
+                            && !obligation.is_pending()
+                            && obligation.ingress_source_kind.as_deref() == Some(WORKER_SOURCE)
+                            && matches!(
+                                obligation.kind,
+                                OrchestrationObligationKind::ApprovalRequired
+                                    | OrchestrationObligationKind::FollowUpRequired
+                            )))
             }) {
                 let source = obligation
                     .source_journal_event
@@ -141,6 +149,147 @@ fn read_selected_inbox<T>(
             Ok(rows)
         })?
     })
+}
+
+// A typed reply is a single B1 submission for one journal-backed obligation.
+// A resolution note alone never authorizes replay or a new submission.
+pub(crate) fn check_worker_reply(
+    store: &AgentRuntimeStateStore,
+    selection: &crate::execution::agent_runtime::native_launch_context::AuthenticatedOrdinarySelectionV1,
+    request: &super::super::dispatch_contract::ValidatedWorldDispatchRequestV1,
+    accepted: Option<&WorldWorkAcceptanceRecordV1>,
+) -> Result<Option<(String, String, bool)>> {
+    use super::super::dispatch_contract::{ApprovalResponseDecisionV1, WorldDispatchPayloadV1};
+    let (id, thread, kind, disposition) = match &request.payload {
+        WorldDispatchPayloadV1::WorkerContinueApprovalResponse(reply) => (
+            &reply.approval_obligation_id,
+            &reply.thread_id,
+            OrchestrationObligationKind::ApprovalRequired,
+            Some(match reply.decision {
+                ApprovalResponseDecisionV1::Approve => {
+                    ApprovalObligationCloseoutDisposition::Resolve
+                }
+                ApprovalResponseDecisionV1::Deny => ApprovalObligationCloseoutDisposition::Dismiss,
+            }),
+        ),
+        WorldDispatchPayloadV1::WorkerContinueClarificationResponse(reply) => (
+            &reply.follow_up_obligation_id,
+            &reply.thread_id,
+            OrchestrationObligationKind::FollowUpRequired,
+            None,
+        ),
+        _ => return Ok(None),
+    };
+    let target = request
+        .target_participant_id
+        .as_deref()
+        .context("worker reply target absent")?;
+    let mut rows = read_selected_inbox(
+        store,
+        selection,
+        Some(id),
+        |receipt, caller| {
+            anyhow::ensure!(
+                caller == request.caller_participant_id
+                    && receipt.caller_participant_id == caller
+                    && receipt.target_backend_id == request.target_backend_id
+                    && matches!(&receipt.work_identity, AcceptedWorldWorkIdentityV1::RetainedTurn {
+                    target_participant_id, ..} if target_participant_id == target),
+                "worker reply belongs to another caller or worker"
+            );
+            Ok(())
+        },
+        |facts, _, row, detail| {
+            let observation = &facts.current.observation;
+            let source_thread = row
+                .payload
+                .as_ref()
+                .and_then(|p| p.get("thread_id"))
+                .and_then(Value::as_str)
+                .context("missing worker reply thread")?
+                .to_owned();
+            anyhow::ensure!(
+                matches!(detail, InboxEventV1::Attention { .. })
+                    && row.kind == kind
+                    && row.source_participant_id.as_deref() == Some(target)
+                    && row.authority_store_id.as_ref() == Some(&observation.authority_store_id)
+                    && row.world_id.as_ref() == Some(&request.world_id)
+                    && row.world_generation == Some(request.world_generation)
+                    && thread.as_ref().is_none_or(|t| t == &source_thread),
+                "worker reply does not match its obligation, World or thread"
+            );
+            Ok((observation.clone(), row, source_thread))
+        },
+    )?;
+    let (observation, mut row, source_thread) =
+        rows.pop().context("worker reply obligation absent")?;
+    anyhow::ensure!(rows.is_empty(), "ambiguous worker reply obligation");
+    let pending = row.is_pending();
+    let storage = store.bind_post_hsa_obligation_ledger_storage(&observation)?;
+    let mut transaction = storage.begin_transaction()?;
+    transaction.verify_post_hsa_authority_binding(&observation, None)?;
+    let session = &observation.orchestration_session_id;
+    let source = row
+        .source_journal_event
+        .as_ref()
+        .context("missing reply source")?
+        .acceptance_record_id
+        .clone();
+    let filename = format!("{id}.json");
+    let path = &["acceptances", source.as_str(), "obligations", &filename];
+    let expected = serde_json::to_vec_pretty(&row)?;
+    let prefix = "Host reply accepted by ";
+    let note = accepted.map(|record| format!("{prefix}{}", record.acceptance_record_id));
+    if !pending {
+        let previous = row
+            .resolution_note
+            .as_deref()
+            .context("worker obligation already closed")?;
+        anyhow::ensure!(
+            row.state == OrchestrationObligationState::Resolved
+                && row.review_state
+                    == disposition.map_or(OrchestrationObligationReviewState::Resolved, |d| d
+                        .review_state())
+                && !row.attention_required
+                && previous.starts_with(prefix)
+                && note.as_deref().is_none_or(|value| previous == value),
+            "worker obligation already has a different disposition"
+        );
+    }
+    if let Some(note) = note.filter(|_| pending) {
+        let now = Utc::now();
+        if matches!(
+            row.attach_state,
+            OrchestrationObligationAttachState::Eligible
+                | OrchestrationObligationAttachState::Claimed
+        ) {
+            row.mark_attach_superseded("Host reply accepted", now);
+        }
+        match disposition {
+            Some(d) => row.mark_approval_response_closed(d, Some(note), now),
+            None => row.mark_clarification_response_closed(Some(note), now),
+        }
+        row.validate()?;
+        transaction.replace_post_hsa_obligation_ledger_file(
+            observation.root_revision,
+            session,
+            path,
+            &expected,
+            &serde_json::to_vec_pretty(&row)?,
+        )?;
+    } else {
+        let actual = transaction.read_post_hsa_obligation_ledger_file(
+            observation.root_revision,
+            session,
+            path,
+        )?;
+        anyhow::ensure!(
+            actual.as_ref() == Some(&expected),
+            "worker obligation absent or changed"
+        );
+    }
+    transaction.finish()?;
+    Ok(Some((format!("reply-to-{id}"), source_thread, pending)))
 }
 
 pub(crate) const REVIEW_NOTE_PREFIX: &str = "Host accepted worker Fork and created ";
@@ -347,7 +496,8 @@ fn checked_inbox_event(
             | OrchestrationObligationKind::Blocked
     ) {
         anyhow::ensure!(
-            expected.attention_required && obligation.attention_required,
+            expected.attention_required
+                && (obligation.attention_required || !obligation.is_pending()),
             "worker message is not checked attention"
         );
         return Ok(InboxEventV1::Attention {

@@ -11057,31 +11057,64 @@ async fn world_lane_continue_ordinary_world_worker_inner(
 ) -> Result<WorldDispatchOutcomeV1> {
     let selection = authenticate_refreshed_ordinary_world_dispatch(&selection)?;
     selection.require_ordinary_configured_authority()?;
-    let request = request.validate_ordinary_representation()?;
+    use crate::execution::agent_runtime::obligation_ledger::completion::check_worker_reply;
+    let mut request = request.validate_ordinary_representation()?;
     if request.action != WorldDispatchActionV1::ContinueWorldWorker
         || request.mode != WorldDispatchModeV1::Retained
     {
         anyhow::bail!("ordinary retained continuation requires exact Continue action");
     }
-    if !matches!(&request.payload, WorldDispatchPayloadV1::WorkerContinue(_)) {
+    let typed = !matches!(&request.payload, WorldDispatchPayloadV1::WorkerContinue(_));
+    if typed
+        && !(matches!(
+            world_lane_policy,
+            WorldLaneOrdinaryContinuePolicyV1::Compatibility
+        ) && !matches!(
+            continue_world_worker_turn_kind(&request.payload),
+            ContinueWorldWorkerTurnKind::GenericContinue
+        ))
+    {
         anyhow::bail!("ordinary Continue payload requires its independently authenticated control/fork operation; later Fork Resume R0Routable dependency remains");
     }
     let terminal_input = world_lane_policy.verify_request_origin(&selection, &request)?;
-    let inputs = authenticate_ordinary_world_dispatch(&selection, &request)?;
+    let mut inputs = authenticate_ordinary_world_dispatch(&selection, &request)?;
     let seal = inputs.selection.require_ordinary_configured_authority()?;
     if store.substrate_home() != Path::new(&seal.accepted_home().physical_path)
         || install_context.context.host_substrate_home != seal.accepted_home().physical_path
     {
         anyhow::bail!("ordinary Continue lost original store/install carrier");
     }
-    let prepared = PreparedOrchestratorWorldDispatch {
+    let mut prepared = PreparedOrchestratorWorldDispatch {
         store: store.clone(),
         request: request.clone(),
         b_owned_authority: Some(inputs.registry_authority.clone()),
         compatibility: None,
     };
-    let base_policy = inputs.context.base_policy.clone();
+    let mut base_policy = inputs.context.base_policy.clone();
     enforce_ordinary_continue_steering(&prepared, &base_policy, terminal_input.as_ref())?;
+    let mut closed_reply = false;
+    if let Some((issuer, thread, pending)) =
+        check_worker_reply(store, &inputs.selection, &request, None)?
+    {
+        closed_reply = !pending;
+        request.request_id = issuer.clone();
+        request.idempotency_key = issuer;
+        match &mut request.payload {
+            WorldDispatchPayloadV1::WorkerContinueApprovalResponse(reply) => {
+                reply.thread_id = Some(thread)
+            }
+            WorldDispatchPayloadV1::WorkerContinueClarificationResponse(reply) => {
+                reply.thread_id = Some(thread)
+            }
+            _ => unreachable!("checked response"),
+        }
+        // Bind the canonical response identity and source thread to E2 as well as B1.
+        inputs = authenticate_ordinary_world_dispatch(&selection, &request)?;
+        prepared.request = request.clone();
+        prepared.b_owned_authority = Some(inputs.registry_authority.clone());
+        base_policy = inputs.context.base_policy.clone();
+        enforce_ordinary_continue_steering(&prepared, &base_policy, None)?;
+    }
     let registry = &inputs.registry_authority;
     let target = registry
         .retained_target
@@ -11256,6 +11289,7 @@ async fn world_lane_continue_ordinary_world_worker_inner(
                     }
                     return Ok(existing.clone());
                 }
+                anyhow::ensure!(!closed_reply, "closed reply has no accepted submission");
                 let mut context = world_work_acceptance_context(
                     &allocation,
                     &request.request_id,
@@ -11352,12 +11386,17 @@ async fn world_lane_continue_ordinary_world_worker_inner(
         let AcceptedForegroundReceiptV1::Retained(receipt) = receipt else {
             anyhow::bail!("ordinary retained accepted receipt family mismatch");
         };
+        check_worker_reply(store, &inputs.selection, &request, Some(record))?;
         let receipt = project_ordinary_native_parked_v1(receipt, record).await?;
         inputs.selection.revalidate()?;
         return Ok(WorldDispatchOutcomeV1::AcceptedForeground(Box::new(
             AcceptedForegroundReceiptV1::Retained(receipt),
         )));
     }
+    anyhow::ensure!(
+        !typed || (!closed_reply && world_lane_fresh_proposal == Some(true)),
+        "submission_outcome_unknown: typed Continue will not be resubmitted"
+    );
     let proposal = resolve_retained_acceptance_proposal(
         &registry.receipt_registry,
         &request.request_id,
@@ -11454,7 +11493,7 @@ async fn world_lane_continue_ordinary_world_worker_inner(
         store.clone(),
         submit,
         base_policy,
-        ContinueWorldWorkerTurnKind::GenericContinue,
+        continue_world_worker_turn_kind(&request.payload),
         registry.receipt_registry.clone(),
         registry.execution_supervisor.clone(),
         proposal,
@@ -11558,6 +11597,33 @@ async fn execute_ordinary_continue_world_worker_stream_for_turn_kind_impl(
         inputs.selection.held_authority(),request,&snapshot.snapshot,
     ).map_err(|e|anyhow::anyhow!("{e}"))?;
     let policy = &inputs.context.base_policy;
+    use crate::execution::agent_runtime::obligation_ledger::completion::check_worker_reply;
+    let typed_store = if matches!(
+        validated_dispatch_request.payload,
+        WorldDispatchPayloadV1::WorkerContinue(_)
+    ) {
+        None
+    } else {
+        let store = store.context("typed ordinary Continue requires the original store")?;
+        enforce_continue_world_worker_payload_policy(
+            &PreparedOrchestratorWorldDispatch {
+                store: store.clone(),
+                request: validated_dispatch_request.clone(),
+                b_owned_authority: Some(inputs.registry_authority.clone()),
+                compatibility: None,
+            },
+            policy,
+        )?;
+        if let Some((issuer, _, pending)) =
+            check_worker_reply(store, &inputs.selection, validated_dispatch_request, None)?
+        {
+            anyhow::ensure!(
+                pending && issuer == validated_dispatch_request.request_id,
+                "worker reply lost pending source"
+            );
+        }
+        Some(store)
+    };
     if let Some(origin) = terminal_input.as_ref() {
         crate::execution::repl_terminal_world_policy::terminal_world_steering(policy, origin)?;
     }
@@ -11652,8 +11718,12 @@ async fn execute_ordinary_continue_world_worker_stream_for_turn_kind_impl(
                 return Err(error);
             }
         };
+        // Settlement belongs to the observer even if the foreground caller left.
+        // Keep journaling accepted work on closeout failure. An exact retry can finish it.
+        let result = typed_store.map_or(Ok(()), |store|
+            check_worker_reply(store, &inputs.selection, validated_dispatch_request, Some(accepted)).map(|_| ()));
         if let Some(receipt_tx) = receipt_tx.take() {
-            let _ = receipt_tx.send(Ok(receipt));
+            let _ = receipt_tx.send(result.map(|_|receipt));
         }
         Ok(())
     };
@@ -23125,6 +23195,235 @@ config:
         substrate_common::agent_events::AgentEvent {
             run_id: run_id.to_string(),
             ..sample_continue_stream_event(data)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn ordinary_host_typed_continue_checks_source_delivery_and_retry() {
+        use crate::execution::agent_runtime::{
+            native_launch_context::ordinary_world_integration_tests::OrdinaryToolboxFixture,
+            obligation_ledger::OrchestrationObligationKind as Kind, tool_invocation_contract::*,
+        };
+        use transport_api_types::ExecuteStreamFrame;
+        for (approval, fail_delivery) in [(true, false), (false, false), (true, true)] {
+            let fixture = OrdinaryToolboxFixture::completed_spawn(&[
+                WorldDispatchActionV1::InspectWorldWorker,
+            ]);
+            let source = &fixture.source;
+            let store = AgentRuntimeStateStore::new().unwrap();
+            let target = source.e2_launch_activation.retained_participant_id.clone();
+            let session = source.selection.original_session_id();
+            let socket = fixture.home().join("reply.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let _socket = EnvVarGuard::set_path("SUBSTRATE_WORLD_SOCKET", &socket);
+            let translate = |id: &str, payload: serde_json::Value| {
+                translate_ordinary_host_tool_invocation_request_v1(
+                    &store,
+                    &HostToolRuntimeDispatchMetadataV1 {
+                        request_id: format!("req_{id}"),
+                        idempotency_key: format!("idem_{id}"),
+                        orchestration_session_id: session.into(),
+                        caller_participant_id: source.selection.current_participant_id().into(),
+                    },
+                    &HostToolRuntimeWorldBindingV1 {
+                        world_id: source.request.world_id.clone(),
+                        world_generation: source.request.world_generation,
+                    },
+                    &source.selection,
+                    HostToolInvocationRequestEnvelopeV1 {
+                        version: 1,
+                        tool_name: "continue_world_worker".into(),
+                        tool_call_id: None,
+                        arguments: json!({"participant_id":target,"payload":payload}),
+                    },
+                )
+                .map(|call| call.dispatch_request)
+            };
+            let send = |request| {
+                continue_ordinary_world_worker(
+                    &store,
+                    std::sync::Arc::clone(&source.selection),
+                    fixture.carrier.clone(),
+                    request,
+                )
+            };
+            let control = if approval {
+                json!({"payload_kind":"worker_continue_progress_ack","thread_id":"thread-direct"})
+            } else {
+                json!({"payload_kind":"worker_continue_control_directive","directive_kind":"checkpoint","thread_id":"thread-direct"})
+            };
+            let mut mixed = control.clone();
+            mixed["prompt"] = json!("approve");
+            assert!(translate("mixed", mixed).is_err());
+            let request = translate("control", control).unwrap();
+            let before = fixture.physical_snapshot();
+            let Err(denied) = send(request.clone()).await else {
+                panic!("policy must deny by default")
+            };
+            assert!(denied.to_string().contains("does not allow"), "{denied:#}");
+            assert!(before == fixture.physical_snapshot());
+            let policy = fixture.home().join("policy.yaml");
+            std::fs::write(&policy, std::fs::read_to_string(&policy).unwrap().replace(
+                "allowed_modes: [retained]", "allowed_modes: [retained]\n    obligations: {approval_allowed: true, follow_up_allowed: true, approval_response_allowed: true, clarification_response_allowed: true}\n    control: {progress_acks_allowed: true, control_directives_allowed: true}")).unwrap();
+            let worker = target.clone();
+            let peer = tokio::spawn(async move {
+                let mut messages = Vec::new();
+                for turn in 0..2 {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let (header, body) = read_http_request(&mut stream).await.unwrap();
+                    assert!(header.starts_with("POST /v1/ordinary/member_turn/stream "));
+                    let submitted = serde_json::from_slice::<
+                        transport_api_types::OrdinaryMemberTurnSubmitRequestV1,
+                    >(&body)
+                    .unwrap()
+                    .into_request();
+                    assert_eq!(submitted.participant_id, worker);
+                    let context = submitted.acceptance_context.as_ref().unwrap();
+                    messages.push((
+                        context.message_id.clone().unwrap(),
+                        submitted.prompt.clone(),
+                    ));
+                    if fail_delivery && turn == 1 {
+                        // Disconnect after the request, before a Start acknowledgement.
+                        break;
+                    }
+                    let span = format!("typed_span_{turn}");
+                    let frame = |n| transport_api_types::RuntimeFrameIdentityV1 {
+                        stream_id: format!("rts_typed_{turn}"),
+                        ..test_runtime_frame_identity(n)
+                    };
+                    write_http_stream_start(&mut stream).await;
+                    write_chunked_frame(
+                        &mut stream,
+                        &ExecuteStreamFrame::Start {
+                            frame_identity: frame(1),
+                            span_id: span.clone(),
+                        },
+                    )
+                    .await;
+                    let mut terminal = b21_test_exit_frame(&frame(1).stream_id, &span);
+                    if turn == 0 {
+                        let class = if approval {
+                            "approval_request"
+                        } else {
+                            "follow_up_question"
+                        };
+                        let mut event = sample_typed_continue_stream_event_for_request(
+                            &submitted,
+                            frame(2),
+                            test_runtime_event_identity(1),
+                            json!({"event_class":class,"payload":{"question":"Proceed?"}}),
+                        );
+                        event.span_id = Some(span);
+                        write_chunked_frame(
+                            &mut stream,
+                            &ExecuteStreamFrame::Event {
+                                frame_identity: frame(2),
+                                event,
+                            },
+                        )
+                        .await;
+                        let ExecuteStreamFrame::Exit {
+                            frame_identity,
+                            event_identity,
+                            terminal_identity,
+                            ..
+                        } = &mut terminal
+                        else {
+                            unreachable!()
+                        };
+                        *frame_identity = frame(3);
+                        *event_identity = test_runtime_event_identity(2);
+                        *terminal_identity = test_runtime_terminal_identity(2);
+                    }
+                    write_chunked_frame(&mut stream, &terminal).await;
+                    finish_chunked_stream(&mut stream).await;
+                }
+                (listener, messages)
+            });
+            let control_prompt =
+                render_continue_world_worker_transport_prompt(&request.payload).unwrap();
+            send(request).await.unwrap();
+            let kind = if approval {
+                Kind::ApprovalRequired
+            } else {
+                Kind::FollowUpRequired
+            };
+            let read = || {
+                store
+                    .list_obligations(session)
+                    .unwrap()
+                    .into_iter()
+                    .find(|r| r.kind == kind)
+            };
+            let row = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    if let Some(row) = read() {
+                        break row;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(row.is_pending());
+            let reply = if approval {
+                json!({"payload_kind":"worker_continue_approval_response","approval_obligation_id":row.obligation_id,"decision":"deny","thread_id":"thread-direct"})
+            } else {
+                json!({"payload_kind":"worker_continue_clarification_response","follow_up_obligation_id":row.obligation_id,"clarification_text":"Use Rust","thread_id":"thread-direct"})
+            };
+            let mut wrong = reply.clone();
+            wrong["thread_id"] = json!("other");
+            assert!(send(translate("wrong", wrong).unwrap()).await.is_err());
+            assert!(read().unwrap().is_pending());
+            let response = translate("answer", reply.clone()).unwrap();
+            let prompt = render_continue_world_worker_transport_prompt(&response.payload).unwrap();
+            let delivery = send(response).await;
+            let (listener, messages) = peer.await.unwrap();
+            assert_eq!(messages[0].1, control_prompt);
+            assert_eq!(messages[1].1, prompt);
+            assert_ne!(messages[0].0, messages[1].0);
+            assert!(messages[1].1.contains(&row.obligation_id));
+            let settled = read().unwrap();
+            assert_eq!(settled.is_pending(), fail_delivery);
+            if fail_delivery {
+                assert!(delivery.is_err());
+                assert!(send(translate("uncertain", reply).unwrap()).await.is_err());
+                assert_eq!(read().unwrap(), row);
+                assert!(tokio::time::timeout(
+                    std::time::Duration::from_millis(50),
+                    listener.accept()
+                )
+                .await
+                .is_err());
+                continue;
+            }
+            delivery.unwrap();
+            let mut conflict = reply.clone();
+            if approval {
+                conflict["decision"] = json!("approve");
+            } else {
+                conflict["clarification_text"] = json!("Other answer");
+            }
+            assert!(send(translate("conflict", conflict).unwrap())
+                .await
+                .is_err());
+            let retry = send(translate("retry", reply).unwrap()).await;
+            // A clean Exit alone cannot attest to native release in this fixture.
+            let Err(error) = retry else {
+                panic!("missing historical release witness")
+            };
+            assert!(
+                error.to_string().contains("release witness unavailable"),
+                "{error:#}"
+            );
+            assert_eq!(read().unwrap(), settled);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
+                    .await
+                    .is_err()
+            );
         }
     }
 
