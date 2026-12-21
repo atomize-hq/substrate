@@ -273,7 +273,7 @@ pub(crate) enum VersionedStateRoot {
 // of the expected length makes a root eligible, never authenticated. The
 // caller still opens the current sources and verifies the MAC and custody.
 #[cfg(target_os = "linux")]
-const MAX_CACHED_ROOT_BYTES: usize = 128 * 1024;
+const MAX_CACHED_ROOT_BYTES: usize = 384 * 1024;
 
 #[cfg(target_os = "linux")]
 std::thread_local! {
@@ -5755,6 +5755,28 @@ mod tests {
             issuer_request_index: BTreeMap::new(),
             application_journal: BTreeMap::new(),
             object_index: BTreeMap::new(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_wire_cache_limit_applies_to_exact_encoded_length() {
+        let v2 = StateRootV2::try_from_greenfield_v1(&root()).unwrap();
+        let mut v3 = StateRootV3::try_from_v2(&v2).unwrap();
+        v3.current_v31.seal = vec![9; 32];
+        // Pad a string for parser-only coverage, independent of authority validation.
+        v3.authority_store_id.clear();
+        let overhead = canonical_json::to_vec(&v3).unwrap().len();
+        let limit = 384 * 1024;
+        for size in [128 * 1024 + 1, limit - 1, limit, limit + 1] {
+            v3.authority_store_id = "a".repeat(size - overhead);
+            let bytes = canonical_json::to_vec(&v3).unwrap();
+            assert_eq!(bytes.len(), size);
+            assert_eq!(*parse_current_wire(&bytes).unwrap(), v3);
+            LAST_WIRE.with(|slot| {
+                let cached_len = slot.borrow().as_ref().map(|(wire, _)| wire.len());
+                assert_eq!(cached_len, (size <= limit).then_some(size));
+            });
         }
     }
 

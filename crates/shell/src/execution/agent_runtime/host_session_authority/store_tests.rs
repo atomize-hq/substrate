@@ -1252,6 +1252,53 @@ fn strict_v3_upgrade_preserves_v2_maps_and_joins_exact_retry_only() {
     assert_eq!(reopened_root.as_ref(), &upgraded);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn test_warm_wire_cache_rechecks_current_key_and_seal() {
+    let home = root();
+    platform::bootstrap_test(home.path(), material(0x45), None).unwrap();
+    let RootUpgradeOutcomeV1::Upgraded(v2) =
+        platform::upgrade_greenfield_root_test(home.path(), [0x46; 16], None).unwrap()
+    else {
+        panic!("expected a fresh V2 upgrade")
+    };
+    let v3 = platform::upgrade_v2_root_to_v3_test(home.path(), &v2).unwrap();
+    let authority = TrustedAuthorityRoot::open(home.path()).unwrap();
+    let read = || read_opened_root_v2_or_v3(&authority);
+    let path = home.path().join("authority-v1/state-root-v1.json");
+    let original = fs::read(&path).unwrap();
+    let key = home
+        .path()
+        .join("authority-v1/keys")
+        .join(format!("{}.key", v3.active_commitment_key_id));
+    let held = home.path().join("withheld-key");
+
+    read().unwrap();
+    fs::rename(&key, &held).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert!(read().is_err());
+    fs::rename(&held, &key).unwrap();
+    read().unwrap();
+
+    // Keep the encoded length and seal shape eligible for caching.
+    let VersionedStateRoot::V3(mut wire) = VersionedStateRoot::decode(&original).unwrap() else {
+        panic!("expected V3")
+    };
+    let byte = &mut wire.current_v31.seal[0];
+    *byte = match *byte {
+        9 | 99 | 255 => *byte - 1,
+        _ => *byte + 1,
+    };
+    let tampered = canonical_json::to_vec(&wire).unwrap();
+    assert_eq!(tampered.len(), original.len());
+    fs::write(&path, &tampered).unwrap();
+    VersionedStateRoot::decode(&tampered).unwrap();
+    assert!(read().is_err());
+    assert!(read().is_err());
+    fs::write(&path, original).unwrap();
+    read().unwrap();
+}
+
 #[test]
 fn strict_v3_validation_rejects_no_successor_runtime_authority_drift() {
     let root = root();
