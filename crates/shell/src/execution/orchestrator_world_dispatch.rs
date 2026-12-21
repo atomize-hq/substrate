@@ -11087,10 +11087,10 @@ async fn world_lane_continue_ordinary_world_worker_inner(
     }
     let typed = !matches!(&request.payload, WorldDispatchPayloadV1::WorkerContinue(_));
     if typed
-        && !(matches!(
+        && (!matches!(
             world_lane_policy,
             WorldLaneOrdinaryContinuePolicyV1::Compatibility
-        ) && !matches!(
+        ) || matches!(
             continue_world_worker_turn_kind(&request.payload),
             ContinueWorldWorkerTurnKind::GenericContinue
         ))
