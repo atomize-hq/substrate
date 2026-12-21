@@ -13579,7 +13579,7 @@ where
     }
     let exact = resolve_orchestrator_world_dispatch_exact_target_v1(&request)?;
     let target = world_dispatch_outcome_target_identity_v1(&request, exact.as_ref());
-    let build = |state, summary| {
+    let build_with_admission = |state, summary, admission| {
         build_cancel_world_work_outcome_v1(
             &request,
             request.orchestration_session_id.clone(),
@@ -13591,10 +13591,11 @@ where
             state,
             exact.clone(),
             None,
-            None,
+            admission,
             summary,
         )
     };
+    let build = |state, summary| build_with_admission(state, summary, None);
     let decision = match WorldWorkExecutionSupervisor::accept_or_join_ordinary_cancellation(
         selection, &request,
     ) {
@@ -13611,6 +13612,11 @@ where
         }
     };
     let prepared = match decision {
+        OrdinaryCancellationDecisionV1::AlreadyRoutable(record) => return Ok(build_with_admission(
+            CancelWorldWorkTerminalStateV1::AlreadyRoutable,
+            "Spawn admission already completed. No cancellation was sent.".into(),
+            Some(project_pending_admission_inspect_projection_v1(&record)),
+        )),
         OrdinaryCancellationDecisionV1::NoActiveCancelableWork => return Ok(build(CancelWorldWorkTerminalStateV1::NoActiveCancelableWork,
             "ordinary retained target has no accepted nonterminal work; worker lifecycle is unchanged".into())),
         OrdinaryCancellationDecisionV1::AmbiguousTarget => return Ok(build(CancelWorldWorkTerminalStateV1::AmbiguousTarget,

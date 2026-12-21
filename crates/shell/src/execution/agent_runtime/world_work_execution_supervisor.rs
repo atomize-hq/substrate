@@ -338,6 +338,7 @@ pub(crate) struct WorldWorkCancellationAcceptanceOutcomeV1 {
 
 #[cfg(target_os = "linux")]
 pub(crate) enum OrdinaryCancellationDecisionV1 {
+    AlreadyRoutable(Box<super::retained_worker_runtime::RetainedWorkerAdmissionRecordV1>),
     NoActiveCancelableWork,
     AmbiguousTarget,
     OwnerUnreachable(&'static str),
@@ -1376,7 +1377,7 @@ impl WorldWorkExecutionSupervisor {
                 let row = read_ordinary_retained_worker_from_sources_v1(source.snapshot(), source.admission_registry_bytes(),
                     &source.admission_key_files(), &request.orchestration_session_id, world, target, &ordinary_start_selection_carrier(selection)?)
                     .map_err(|error| anyhow::anyhow!("{error}"))?;
-                use super::retained_worker_runtime::OrdinaryRetainedWorkerReadV1;
+                use super::retained_worker_runtime::{OrdinaryRetainedWorkerReadV1, RetainedWorkerAdmissionStateV1};
                 let (issuer, bootstrap_complete) = match &row {
                     OrdinaryRetainedWorkerReadV1::Spawn { record, native_bootstrap_completed, .. } => (record.issuer_request_id.as_str(), *native_bootstrap_completed),
                     OrdinaryRetainedWorkerReadV1::Fork { record, native_bootstrap_completed, .. } => (record.activation.request_id.as_str(), *native_bootstrap_completed),
@@ -1398,6 +1399,13 @@ impl WorldWorkExecutionSupervisor {
                     return Ok(OrdinaryCancellationDecisionV1::OwnerUnreachable("retained bootstrap has no applied registration; original bootstrap closeout is unresolved"));
                 }
                 if matches!(exact, Some(WorldDispatchControlTargetV1::PendingRetainedAdmission { .. })) {
+                    // Registration can precede native completion. Only the verified pair
+                    // settles this Spawn selector, independently of any subsequent turn.
+                    if let OrdinaryRetainedWorkerReadV1::Spawn { record, .. } = row {
+                        if matches!(record.state, RetainedWorkerAdmissionStateV1::Routable { .. }) {
+                            return Ok(OrdinaryCancellationDecisionV1::AlreadyRoutable(record));
+                        }
+                    }
                     return Ok(OrdinaryCancellationDecisionV1::OwnerUnreachable("admission resolution requires its original bootstrap owner"));
                 }
             }

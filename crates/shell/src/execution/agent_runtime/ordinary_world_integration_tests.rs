@@ -8936,6 +8936,43 @@ async fn ordinary_retained_producer_control_case(stop_first: bool) {
     control.idempotency_key = Some("idem_exact_retained_cancel_source".into());
     control.action = WorldDispatchActionV1::CancelWorldWork;
     control.payload = WorldDispatchPayloadV1::WorkerCancel(WorkerCancelPayloadV1::default());
+    // A delayed Spawn cancellation must leave the later accepted turn and Stop intent alone.
+    if !stop_first {
+        let admission = inspect.pending_admission.as_ref().unwrap();
+        let pending = WorldDispatchControlTargetV1::PendingRetainedAdmission {
+            issuer_request_id: admission.issuer_request_id.clone(),
+            target_participant_id: admission.target_participant_id.clone(),
+        };
+        let mut delayed = control.clone();
+        delayed.task_run_id = None;
+        delayed.target_participant_id = Some(format!(
+            "substrate_target_v1:{}",
+            serde_json::to_string(&pending).unwrap()
+        ));
+        for attempt in 1..=2 {
+            delayed.request_id = Some(format!("req_delayed_spawn_cancel_{attempt}"));
+            delayed.idempotency_key = Some(format!("idem_delayed_spawn_cancel_{attempt}"));
+            let WorldDispatchOutcomeV1::CancelWorldWork(result) =
+                crate::execution::orchestrator_world_dispatch::cancel_ordinary_world_work_request_using(
+                    &source.selection,
+                    delayed.clone(),
+                    |_| async { panic!("completed Spawn reached turn cancellation transport") },
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("delayed admission cancellation changed family")
+            };
+            assert_eq!(
+                result.state,
+                CancelWorldWorkTerminalStateV1::AlreadyRoutable
+            );
+            assert_eq!(result.exact_target.as_ref(), Some(&pending));
+            assert_eq!(result.pending_admission.as_ref(), Some(admission));
+            assert!(result.cancel_request_id.is_none());
+            assert_eq!(before, component_physical_tree_snapshot(&fixture.home));
+        }
+    }
     let cancel_control = if stop_first {
         control.clone()
     } else {
