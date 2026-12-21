@@ -9,12 +9,67 @@ Keep concise, actionable, and security-focused.
 passed. Complete the [UAA migration](../llm-last-mile/runtime-refactor/linux-first-codex-release/CODEX-UPGRADES.md#upstream-handoff)
 on the pinned 0.156.1 pair first. L5.2c remains a separate follow-up.
 
-- Reconcile the full vendored delta with UAA staging, including changes after
-  the saved patch. Validate the published crate transition on the same CLI.
+- Bootstrap commit `774cad751` vendors all three crates from
+  [UAA staging at `e76e1acc`](https://github.com/atomize-hq/unified-agent-api/commit/e76e1acc81fa3676009e94b1476f34ac7085cba7).
+  Keep the overrides until the published 0.4.0 crates pass installed
+  qualification on the same CLI and helper. Verify registry resolution and
+  rerun qualification on the final tree without the overrides or copies.
 - Extend UAA's release checks to model metadata, tool formats and event handling.
   Keep Gateway diagnostics and installed qualification in Substrate.
 - Isolate the 0.167.1 live transport failure. Require a separately authorized
   comparison with verified settlement and cleanup before promoting a candidate.
+
+## Ordinary World Service test fixture
+
+**Open · 2026-12-21 · Shell and World Service integration tests.** Repair
+`test_ordinary_configured_current_effect_revocations_and_returned_control_cancel`
+before relying on its combined revocation and returned-control assertions.
+The [B3.2/B4 assessment](../llm-last-mile/runtime-refactor/evidence/b32-b4-acceptance-20261221.md#separate-service-fixture)
+excludes this test from passing coverage.
+
+- Both the original and repaired subjects stopped before Cancel. The default
+  run reported `custody producer unsupported`. The separate parked-worker
+  diagnostic reported `ordinary historical release witness unavailable`
+  on retry. See `.codex/b32-b4-qualification-20261221/repair/logs/effects*.log`.
+- Trace the [shell setup](../crates/shell/src/execution/agent_runtime/ordinary_world_integration_tests.rs#L2449)
+  and [private service setup](../crates/world-service/src/ordinary_world_integration_tests.rs#L55).
+  Establish the exact cached World for custody in the default case and
+  trace the release witness for the accepted work on retry. Keep parked
+  mode separate. Escalate any production failure reproduced with valid setup.
+- Verify with matching candidate service and helper binaries in isolation.
+  Require valid execution, exact retry without duplicate work, the intended
+  revocation checks, returned-control cancellation and checked cleanup.
+  Preserve custody, policy and release validation throughout.
+
+## Runtime-state retention and garbage collection
+
+Successor launch locks accumulate per intent. Public attach and resume
+requests retain a JSON record and lock per participating session. Interrupted
+launches can also leave plans containing prompts or lease tokens. Establish
+what must survive for recovery and bound growth across repeated sessions,
+World Workers and Tasks.
+
+- Inventory `runtime-control/`, `authority-v1/`, `host-continuations/`,
+  `obligation-ledger/` and `run/agent-hub/`, including session ledgers,
+  histories, receipts and native homes. Trace references between stores
+  before deciding when a record can be retired.
+- Audit all files and directories Substrate creates or manages across
+  supported platforms. Cover configured homes, workspace `.substrate/`,
+  system and service paths, temporary directories and World storage. Include
+  installation, upgrades and uninstall, shims, configuration, credentials,
+  logs, traces, replay data, caches, sockets, locks and failed writes.
+  Record each writer, owner, readers, sensitivity, growth, existing cleanup
+  and recovery needs. Distinguish user files from disposable runtime data.
+- Define retention and cleanup triggers per artifact. Evaluate a seven-day
+  grace period for completed requests against retry and recovery guarantees.
+  Keep active, parked, recoverable, unresolved and shared state intact.
+  Verify ownership and terminal state under the relevant locks. Age alone
+  cannot prove abandonment. Never unlink a lock another process can still use.
+- Provide a dry run with redacted reasons, file counts and bytes. Test
+  concurrent launch and closeout, crash recovery, exact retries, symlink
+  substitution and repeated cleanup. Demonstrate bounded file and byte
+  counts for expired data under sustained use, no duplicate launches and
+  no loss of required history, outstanding obligations or unrelated files.
 
 ## Linux developer installs — validate shim targets across checkouts
 
@@ -78,6 +133,21 @@ proposal is separate from C2 and C3 recovery.
   callers for the last place, unauthorized control, result delivery, checked
   capacity release and cleanup. Benchmark first and subsequent Task startup
   against the [Host baseline](../llm-last-mile/runtime-refactor/host-world-orchestration/evidence/TASK-REGISTRY-20261220.md#first-task-startup).
+
+## Monitor live Codex Host Start and Resume latency
+
+The [December 21 live comparison](../llm-last-mile/runtime-refactor/host-world-orchestration/evidence/HOST-LIVE-20261221.md#host-only-repeat)
+did not reproduce the 5.182 s Start or 9.328 s Resume. Six fresh sessions
+had medians of 2.119 s and 2.548 s respectively. The earlier cause remains
+unknown. Keep both registry optimizations.
+
+- During the next authorized live qualification, retain timing from input
+  to CLI launch, native task start and completion, upstream connection and
+  checked delivery. Use the same short recall prompts and pin the route.
+- If slow turns recur, compare the affected stages against the recorded
+  ranges. Reproduce any sustained local overhead on matched fixtures before
+  changing validation, caching or ownership checks. Keep prompts and
+  credentials out of timing evidence.
 
 ## Deferred — profile longer Host and worker sessions
 
@@ -157,11 +227,16 @@ default](CONFIGURATION.md#managed-codex-launches-linux) and keep metrics export 
 
 ## Required Research — Multi-World State and Environment
 
-- **Research required before mechanism selection — execution not started**
+- **Multi-World design review before mechanism selection**
+  - October research and the November selected-sync prototype are available. The [storage and sequencing review](ideas/multi-world-workspace-cache.md#sequence-and-evidence) records their limits. Resolve B3.2/B4, then C2 and C3 before general multi-World implementation.
   - Confirmed multi-World Lanes require stable project baselines, V1 per-World dependency/configuration overrides, stateful transitions, independent promotion, and optional sibling synchronization.
   - Use the [bounded research and experiment brief](ideas/world-state-environment-research.md) for existing inputs, comparison criteria, experiment acceptance, and the later planning handoff. This entry is a discovery pointer, not a second progress ledger.
   - Reconcile ADR-0009/0010, historical guest-rootfs planning, workspace sync, and internal Git plans rather than adopt or recreate them wholesale. Guest OS/image isolation does not itself prove a frozen project baseline. Keep older guest-rootfs scope/delivery distinct from newly deferred alternative-Lane backing.
   - Exit: evidence-backed recommendation plus reviewed contract deltas and an implementation plan. Semantic B01–B05 work may continue; mechanism selection and runtime-guarantee claims wait for evidence. No experiment or implementation is dispatched by this entry.
+
+- **Workspace-wide dependency and build reuse across Lanes**
+  - Include [storage accounting and private write isolation](ideas/multi-world-workspace-cache.md) in the first multi-World prototype. Keep project promotion, cache publication and recovery separate.
+  - Before scaling, qualify verified package and base-layer reuse across two real Worlds. Evaluate compiled outputs separately. Measure peak physical bytes as well as rebuild time with [Cargo, npm and pnpm workloads](ideas/multi-world-workspace-cache.md#qualification-matrix). Require safe eviction, low-space behavior and isolation from sibling writes.
 
 ## Current Investigation
 

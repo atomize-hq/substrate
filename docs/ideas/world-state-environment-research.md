@@ -1,6 +1,6 @@
 # World state and environment: research and experiment brief
 
-**Status:** Required follow-up recorded on 2026-09-20; research execution and experiments not started or dispatched. This is a proposed research scope and acceptance rubric, not a selected mechanism, implementation plan, or authority to alter runtime/security configuration.
+**Status as of 2026-12-21.** This September brief records the original scope and acceptance rubric. The [Workspace storage review](multi-world-workspace-cache.md#sequence-and-evidence) locates the October research and November prototype and describes the remaining qualification work. Mechanism selection remains open.
 **Intent:** [Core architecture dossier, SCA-12](../../SUBSTRATE_CORE_ARCHITECTURE_SESSION_DECISIONS_2026-09-20.md#sca-12--explicit-research-and-experiments-before-mechanism-selection).
 **Discovery entry:** [Backlog](../BACKLOG.md#required-research--multi-world-state-and-environment).
 **Consumers:** [B03 binding](../contracts/draft/lane-world-binding.md) and [B01–B05 handoff](../contracts/draft/collider-b01-b05-handoff.md).
