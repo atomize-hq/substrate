@@ -20,6 +20,15 @@ Ledger-wide RG-CONFIG/UAA/OBS and D2/E3/D3 acceptance stay open. [B2.2 present h
 
 <!-- linux-preview-overlay:A06:end -->
 
+## RG-OBL-02 projection evidence · 2026-12-21
+
+[C2.2](../host-world-orchestration/evidence/C2-INBOX-20261221.md) reproduced
+a successful partial World inbox when one required obligation was missing.
+The corrected ordinary Linux reader refused the incomplete set and again
+showed the full set after restoration. Cold display reconstruction preserved
+review state and pending inputs. Integrated verification and independent
+review remain open. This evidence does not close the ledger-wide issue.
+
 ## Current completed-slice gate disposition
 
 The exact extracted ledger body below remains byte-stable. Under the terminal

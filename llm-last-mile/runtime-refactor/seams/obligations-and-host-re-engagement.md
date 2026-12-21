@@ -18,6 +18,11 @@
 
 ## InboxProjection
 
+**Ordinary Linux · 2026-12-21.** The [C2.2 reader and evidence](../host-world-orchestration/evidence/C2-INBOX-20261221.md)
+cover the public list in `obligation_ledger/completion.rs`. It checks the
+complete set against C1 before displaying ledger review states. Compatibility
+ingress remains intact. The historical row below retains its original status.
+
 Table-column projection: the repeated seam-table header below is a projection of the canonical shared column definitions in [`README.md#shared-crosswalk-table-columns`](README.md#shared-crosswalk-table-columns).
 
 | Seam | Current code artifacts | Current semantic status | Authority boundary correct? | Enforcement point correct? | Proven by smoke/e2e? | Refactor action | Sibling seams that must stay in context |

@@ -108,6 +108,61 @@ fn read_selected_inbox<T>(
         facts.with_accepted_control_sources(|snapshot, supervisor, verify| -> Result<_> {
             let accepted =
                 authenticate_ordinary_world_work_session_cut_v1(snapshot, session, world)?;
+            let inspect = |receipt: &WorldWorkAcceptanceRecordV1| {
+                anyhow::ensure!(
+                    current
+                        .authority
+                        .authoritative_participant_lineage
+                        .contains(&receipt.caller_participant_id)
+                        && receipt.caller_backend_id == current.caller.descriptor.backend_id
+                        && receipt.target_backend_id == context.selections.requested.backend_id,
+                    "inbox receipt is outside this Host lineage or selected backend"
+                );
+                authorize(receipt, &current.caller.participant_id)?;
+                decode_ordinary_accepted_observation(snapshot, supervisor, receipt)
+            };
+
+            // Full listings must also account for missing rows. Reuse C1's
+            // classification, keeping only display details between receipts.
+            // Exact replies and Forks remain scoped to their selected record.
+            let mut details = std::collections::BTreeMap::new();
+            if obligation_id.is_none() {
+                let mut stored: std::collections::BTreeMap<_, _> = obligations
+                    .iter()
+                    .filter(|row| row.has_c1_materialization_identity())
+                    .map(|row| (row.obligation_id.as_str(), row))
+                    .collect();
+                for receipt in accepted.acceptances() {
+                    let observation = inspect(receipt)?;
+                    let expected = expected_retained_obligation_materialization_from_observation(
+                        receipt,
+                        &observation,
+                    )?;
+                    for notice in expected.projected_obligations {
+                        let row = stored
+                            .remove(notice.obligation_id.as_str())
+                            .context("World inbox incomplete: missing ledger obligation")?;
+                        anyhow::ensure!(
+                            row.matches_c1_materialization_projection(&notice),
+                            "World inbox obligation differs from its journal"
+                        );
+                        if is_world_inbox_row(row) {
+                            let source = row
+                                .source_journal_event
+                                .as_ref()
+                                .context("inbox receipt absent")?;
+                            let detail = checked_inbox_event(row, receipt, &observation, source)?;
+                            details.insert(notice.obligation_id, detail);
+                        }
+                    }
+                }
+                anyhow::ensure!(
+                    stored.is_empty(),
+                    "World inbox has unmatched ledger obligations"
+                );
+            }
+
+            // Preserve ledger order and the recorded review disposition.
             let mut rows = Vec::new();
             for obligation in obligations.into_iter().filter(|obligation| {
                 obligation_id.is_none_or(|id| obligation.obligation_id == id)
@@ -121,28 +176,22 @@ fn read_selected_inbox<T>(
                                     | OrchestrationObligationKind::FollowUpRequired
                             )))
             }) {
-                let source = obligation
-                    .source_journal_event
-                    .as_ref()
-                    .context("inbox receipt absent")?;
-                let receipt = accepted
-                    .acceptances()
-                    .iter()
-                    .find(|record| record.acceptance_record_id == source.acceptance_record_id)
-                    .context("inbox receipt is outside this exact session")?;
-                anyhow::ensure!(
-                    current
-                        .authority
-                        .authoritative_participant_lineage
-                        .contains(&receipt.caller_participant_id)
-                        && receipt.caller_backend_id == current.caller.descriptor.backend_id
-                        && receipt.target_backend_id == context.selections.requested.backend_id,
-                    "inbox receipt is outside this Host lineage or selected backend"
-                );
-                authorize(receipt, &current.caller.participant_id)?;
-                let observation =
-                    decode_ordinary_accepted_observation(snapshot, supervisor, receipt)?;
-                let detail = checked_inbox_event(&obligation, receipt, &observation, source)?;
+                let detail = if obligation_id.is_some() {
+                    let source = obligation
+                        .source_journal_event
+                        .as_ref()
+                        .context("inbox receipt absent")?;
+                    let receipt = accepted
+                        .acceptances()
+                        .iter()
+                        .find(|record| record.acceptance_record_id == source.acceptance_record_id)
+                        .context("inbox receipt is outside this exact session")?;
+                    checked_inbox_event(&obligation, receipt, &inspect(receipt)?, source)?
+                } else {
+                    details
+                        .remove(&obligation.obligation_id)
+                        .context("inbox notice outside checked ledger")?
+                };
                 rows.push(project(facts, snapshot, obligation, detail)?);
             }
             verify().map_err(|e| anyhow::anyhow!("World inbox source changed: {e:?}"))?;

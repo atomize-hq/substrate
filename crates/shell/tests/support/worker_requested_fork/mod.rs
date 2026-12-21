@@ -4,6 +4,7 @@
 //! No installed service, account credentials or external provider are needed.
 use super::*;
 mod projection;
+mod recovery;
 mod scaling;
 use serde_json::json;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -605,7 +606,9 @@ fn exercise_fork(mode: &str) {
         session,
         generation,
     };
-    if matches!(
+    if mode == "recovery" {
+        recovery::exercise_inbox_reconstruction(&host, src);
+    } else if matches!(
         mode,
         "history"
             | "long_history"

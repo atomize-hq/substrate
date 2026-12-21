@@ -30,8 +30,10 @@ are recorded separately from the earlier observations below.
 The [product plan](C2-RECOVERY.md) records the expected behavior after a
 disconnect. [C2.1](evidence/C2-INVENTORY-20261221.md) traces the published
 ordinary Linux source at `c7dcfd5eb` and identifies the remaining proof.
-The first implementation target is inbox reconstruction. C2 acceptance
-and C3 ownership restoration remain open.
+[C2.2](evidence/C2-INBOX-20261221.md) reproduced and corrected a partial
+inbox after loss of a ledger record. The next step is C2.3, checking
+claim eligibility before any durable attempt. C2 acceptance and C3
+ownership restoration remain open.
 
 ## B4 and C2 eligibility · 2026-12-21
 

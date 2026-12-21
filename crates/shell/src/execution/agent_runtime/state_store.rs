@@ -19589,6 +19589,70 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn test_rebuild_attention_from_ledger_after_display_loss() {
+        with_store(|store| {
+            let session = "sess_rebuild";
+            let owner = detached_orchestrator("codex", session, "ash_rebuild");
+            let mut parent = parked_parent(&owner);
+            store.persist_orchestration_session(&parent).unwrap();
+            let incoming = pending_host_inbox_record(
+                session,
+                "not_materialized",
+                OrchestrationObligationKind::RuntimeAlert,
+            );
+            store.persist_host_inbox_record(&incoming).unwrap();
+            assert!(store.list_obligations(session).unwrap().is_empty());
+
+            let mut blocker =
+                pending_obligation(session, "blocker", OrchestrationObligationKind::Blocked);
+            blocker.review_state = OrchestrationObligationReviewState::Acknowledged;
+            let mut approval = pending_obligation(
+                session,
+                "approval",
+                OrchestrationObligationKind::ApprovalRequired,
+            );
+            approval.mark_approval_response_closed(
+                ApprovalObligationCloseoutDisposition::Dismiss,
+                None,
+                chrono::Utc::now(),
+            );
+            for row in [&blocker, &approval] {
+                store.persist_obligation(row).unwrap();
+                fs::remove_file(store.canonical_inbox_item_path(session, &row.obligation_id))
+                    .unwrap();
+            }
+            // Neither a stale summary nor the absence of a legacy display
+            // artifact may change the obligation-derived attention set.
+            for stale in [0, 99] {
+                parent.apply_detached_pending_inbox_count(stale);
+                store.persist_orchestration_session(&parent).unwrap();
+                let before = compatibility_tree_bytes(store.substrate_home());
+                let reopened = AgentRuntimeStateStore::new().unwrap();
+                let rows = reopened.list_obligations(session).unwrap();
+                assert_eq!(rows.len(), 2);
+                assert!(rows.contains(&blocker) && rows.contains(&approval));
+                assert_eq!(
+                    projected_pending_inbox_count_from_obligations(&rows).unwrap(),
+                    1
+                );
+                assert!(reopened
+                    .list_obligations("other_session")
+                    .unwrap()
+                    .is_empty());
+                assert_eq!(
+                    reopened
+                        .load_host_inbox_record(&incoming.record_id)
+                        .unwrap()
+                        .as_ref(),
+                    Some(&incoming)
+                );
+                assert_eq!(compatibility_tree_bytes(store.substrate_home()), before);
+            }
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn resolving_obligation_updates_detached_projection_and_keeps_compatibility_artifact() {
         with_store(|store| {
             let participant =

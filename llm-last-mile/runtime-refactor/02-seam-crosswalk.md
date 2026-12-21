@@ -81,6 +81,9 @@ Recorded B3.1 result: canonical content moved to [`b3-1-c1/crosswalk.md#recorded
 
 ## C. Obligations and host re-engagement
 
+See the [ordinary Linux InboxProjection update](seams/obligations-and-host-re-engagement.md#inboxprojection)
+for the C2.2 completeness check and its verification limits.
+
 | Seam | Current code artifacts | Current semantic status | Authority boundary correct? | Enforcement point correct? | Proven by smoke/e2e? | Refactor action | Sibling seams that must stay in context |
 |---|---|---|---|---|---|---|---|
 | ObligationLedger | [Canonical B3.1/C1 family row](b3-1-c1/crosswalk.md#obligationledger) | canonical family row moved | — | — | — | See canonical family row. | RuntimeEventTransport; WorldWorkReceiptRegistry; WorldWorkExecutionSupervisor; WorldWorkerMessagingProtocol; InboxProjection; AutoAttachProjection; HostSessionAuthority |
