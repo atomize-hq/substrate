@@ -29,7 +29,10 @@ reconstruction, parked continuity and eligibility for one claim per session.
 [C3.2](evidence/C3-RESTORATION-20261222.md) adds opt-in restoration of
 the original conversation through a separately verified router claim.
 [C3.3](evidence/C3-RECONCILIATION-20261222.md) reconciles interrupted
-launches and manual recovery. C3.4 covers integration and performance.
+launches and manual recovery.
+[C3.4](evidence/C3-INTEGRATED-20261222.md) compares recovery against C2.
+Late delivery after REPL exit remains unresolved on both builds.
+C3.5 independent review and acceptance remain open.
 Protected execution stays deferred. Keep the Codex pair at 0.156.1 and retain
 the vendor overrides pending a separate [UAA cutover](../linux-first-codex-release/CODEX-UPGRADES.md#upstream-handoff).
 

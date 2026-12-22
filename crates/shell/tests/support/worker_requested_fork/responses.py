@@ -35,6 +35,12 @@ def respond(items):
         assert "CHILD_FIRST" not in str(users) and "CHILD_AGAIN" not in str(users)
         answer = "SEPARATE_SOURCE"
     elif "PROPOSE_ONCE" in last:
+        if Path("await-park").exists() and not Path("release").exists():
+            Path("held").touch(exist_ok=False)
+            deadline = time.monotonic() + 55
+            while not Path("release").exists():
+                assert time.monotonic() < deadline
+                time.sleep(0.02)
         seen = {x.get("call_id") for x in items if x.get("type") == "function_call_output"}
         for verb in ("request", "recommend"):
             call_id = "call_" + verb

@@ -3,6 +3,7 @@
 //! network, plus a verified Codex 0.156.1 CLI and helper under /bin-fixture/pinned.
 //! No installed service, account credentials or external provider are needed.
 use super::*;
+mod disconnected;
 mod projection;
 mod recovery;
 mod scaling;
@@ -106,6 +107,9 @@ printf '%s\n' "$SUBSTRATE_AGENT_TOOLBOX_ENDPOINT" > "${0%/*}/fake-claude-toolbox
     )
     .unwrap();
     update_fixture_policy(prefix, |p| {
+        if mode.starts_with("disconnect_") {
+            p["workflow"]["router"]["enabled"] = (mode != "disconnect_manual").into();
+        }
         let dispatch = &mut p["agents"]["world_dispatch"];
         for name in [
             "inspect_world_worker",
@@ -606,6 +610,9 @@ fn exercise_fork(mode: &str) {
         session,
         generation,
     };
+    if mode.starts_with("disconnect_") {
+        return disconnected::exercise_disconnected_router(&host, src, &count, scoped, mode);
+    }
     if mode == "recovery" {
         recovery::exercise_inbox_reconstruction(&host, src);
     } else if matches!(
