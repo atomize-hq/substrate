@@ -36,11 +36,13 @@ saved conversation under explicit opt-in. The manual verifier remains
 strict. A fresh client has no independent grant.
 [C3.3](evidence/C3-RECONCILIATION-20261222.md) covers manual and router
 competition, interrupted launches and incomplete settlement.
-[C3.4](evidence/C3-INTEGRATED-20261222.md) remains open. An accepted
-Worker can lose its observer when the REPL exits first. This also
-occurred without an added delay. Both published C2 and C3 showed
-the gap. Resolve late delivery before C3.5 independent review and
-acceptance. Review the extra cost of checking settled requests as well.
+[C3.4](evidence/C3-INTEGRATED-20261222.md) exposed missing Worker
+results during REPL exit on both builds. The [repair and repeat
+verification](evidence/C3-DELIVERY-20261222.md) preserve observation
+after parking even when automatic review is disabled. Graceful exit
+can wait for accepted work. C3.5 independent review and acceptance
+remain open, including exit latency and the cost of checking settled
+requests.
 
 ## C2 recovery · 2026-12-21
 

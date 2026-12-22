@@ -8,9 +8,11 @@ remains off by default. The [C3.2 verification](evidence/C3-RESTORATION-20261222
 covers the opt-in continuity path. [C3.3](evidence/C3-RECONCILIATION-20261222.md)
 covers competing owners and interrupted recovery.
 [C3.4](evidence/C3-INTEGRATED-20261222.md) found a gap when the REPL
-exits before a retained Worker delivers its request. The gap also
-occurs on published C2. Resolve it before independent review and
-acceptance. The cost of checking settled sessions also needs review.
+exits before a retained Worker delivers its request. The
+[repaired REPL](evidence/C3-DELIVERY-20261222.md) waits for those
+results after parking. Independent review and acceptance remain open,
+including the effect on exit time and the cost of checking settled
+sessions.
 
 ## What you should experience
 

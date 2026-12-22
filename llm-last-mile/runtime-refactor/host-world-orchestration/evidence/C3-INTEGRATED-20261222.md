@@ -2,7 +2,9 @@
 
 **Ordinary Linux · December 22, 2026** · [Product plan](../C3-RECOVERY.md) · [Interruption tests](C3-RECONCILIATION-20261222.md)
 
-**C3.4 remains open.** In successful runs the router restored one Host
+**Original run, before the shutdown repair.** See the
+[repeat verification](C3-DELIVERY-20261222.md) for the current results.
+In successful runs the router restored one Host
 on the original session and World after the Host parked. The Fork still
 needed a decision. With automatic attachment disabled, the user
 could reattach manually.
