@@ -65,7 +65,7 @@ pub(super) async fn stop_on_exit(
             "current Host differs from the exiting REPL owner"
         );
         if current.authority.lifecycle_posture == HostSessionPostureV1::Terminal {
-            return Ok(false);
+            return Ok(None);
         }
         ensure!(
             current.authority.lifecycle_posture == HostSessionPostureV1::ActiveAttached
@@ -100,16 +100,16 @@ pub(super) async fn stop_on_exit(
                     super::write_best_effort_stderr_line(&format!(
                         "substrate: retained work preserved. Resume control with substrate agent reattach --session {session}"
                     ));
-                    return Ok(true);
+                    return Ok(Some(current));
                 }
         }
         if !handoff_only {
             crate::execution::stop_hsa_session(&authority, &current)?;
         }
-        Ok(false)
+        Ok(None)
     })
     .await??;
-    if parked {
+    if let Some(before) = parked {
         if let Some(selection) = context.and_then(|ctx| ctx.ordinary_selection.as_ref()) {
             // Parking closes ingress, but this runtime still owns the observers
             // for accepted work, even when no Host continuation is permitted.
@@ -121,9 +121,56 @@ pub(super) async fn stop_on_exit(
                 tracing::warn!("parked World observation unresolved: {error:#}");
             }
             wake_on_observation(selection);
+            // The last Worker notification may have been consumed while
+            // attached. Check once after draining owned observers. A winner
+            // or a changed caller invalidates the original parked cut.
+            let original = Arc::clone(selection);
+            let check = tokio::task::spawn_blocking(move || -> Result<()> {
+                use crate::execution::{
+                    agent_runtime::state_store::AgentRuntimeStateStore,
+                    install_bootstrap::checked_install_bootstrap_context_from_projections,
+                    orchestrator_world_dispatch::run_ordinary_router_auto_attach_discovery_once,
+                };
+                let carrier = checked_install_bootstrap_context_from_projections()?;
+                let current =
+                    crate::execution::agent_runtime::control::recover_ordinary_public_selection(
+                        &carrier,
+                        original.original_session_id(),
+                    )?;
+                let resolved = current.revalidate_current()?;
+                if resolved.authority.lifecycle_posture == HostSessionPostureV1::ParkedResumable
+                    && current.authority_store_id() == original.authority_store_id()
+                    && current.original_start_intent_id() == original.original_start_intent_id()
+                    && resolved.caller == before.caller
+                    && resolved.authority.world_binding == before.authority.world_binding
+                    && resolved.authority.authoritative_participant_lineage
+                        == before.authority.authoritative_participant_lineage
+                    && resolved.current_policy == before.current_policy
+                    && before.observation.authority_revision.checked_add(1)
+                        == Some(resolved.observation.authority_revision)
+                {
+                    run_ordinary_router_auto_attach_discovery_once(
+                        &AgentRuntimeStateStore::new()?,
+                        &current,
+                        &carrier,
+                        "park",
+                    )?;
+                }
+                Ok(())
+            })
+            .await;
+            if !matches!(check, Ok(Ok(()))) {
+                tracing::warn!(
+                    session = selection.original_session_id(),
+                    stage = "park",
+                    reason = "check_unconfirmed",
+                    "parked router check deferred"
+                );
+            }
         }
+        return Ok(true);
     }
-    Ok(parked)
+    Ok(false)
 }
 
 pub(super) struct NativeStopOwner {

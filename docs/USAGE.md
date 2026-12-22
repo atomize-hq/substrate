@@ -84,6 +84,24 @@ follow-ups. Keep the exact orchestration session ID and worker receipts.
 | Resume and reattach | A prompt-bearing Host turn can resume an eligible parked session. `agent reattach` restores eligible ownership without a prompt. It cannot replace an owner still recorded as attached. |
 | Fork | `agent fork` creates a parked Host successor. Direct worker Fork is a separate policy-gated toolbox operation with its own capacity requirement. It was disabled in the tested one-worker configuration. Worker-initiated child creation is unqualified. |
 
+**To retry automatic attachment after an interruption**, use the following
+command in the original workspace on an ordinary Linux source build with
+router recovery support.
+
+```bash
+substrate agent recover-attach --session <id> --json
+```
+
+This checks one session once. Automatic attachment is
+[off by default](CONFIGURATION.md). It requires permission for the
+request kind and a verified continuation of the original conversation.
+The command can finish an interrupted attachment or its receipt. It
+doesn't submit a prompt, grant approval or act on Worker requests.
+The JSON `restored` flag reports a confirmed attachment from this call.
+A false value can also mean the Host was already attached. Read `reason`
+and check `agent status` and `agent inbox` before taking further action.
+Use `agent reattach` for an explicit manual request.
+
 **For automatic review**, configure [Host continuation](CONFIGURATION.md#automatic-host-continuation-on-linux)
 before dispatch. A checked Task or retained Worker result can then start
 another model turn, including after a successful park. An attached REPL

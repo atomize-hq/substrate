@@ -495,6 +495,8 @@ pub(crate) struct Turn {
 }
 impl Turn {
     pub(crate) fn permit_submission(&self, s: &std::sync::Arc<Selection>) -> Result<()> {
+        #[cfg(all(target_os = "linux", test))]
+        crate::execution::agent_runtime::auto_attach::record_router_effect_attempt("continuation");
         ensure!(
             self.owner == s.current_participant_id()
                 && self.queue.scope == Queue::for_selection(s)?.scope,

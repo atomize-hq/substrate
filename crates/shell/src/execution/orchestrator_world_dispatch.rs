@@ -1434,6 +1434,15 @@ pub(crate) fn prepare_orchestrator_world_dispatch(
     store: &AgentRuntimeStateStore,
     request: WorldDispatchRequestV1,
 ) -> Result<PreparedOrchestratorWorldDispatch> {
+    #[cfg(all(target_os = "linux", test))]
+    crate::execution::agent_runtime::auto_attach::record_router_effect_attempt(
+        match &request.payload {
+            WorldDispatchPayloadV1::WorkerContinueApprovalResponse(_) => "approval",
+            WorldDispatchPayloadV1::WorkerContinueClarificationResponse(_) => "answer",
+            WorldDispatchPayloadV1::WorkerContinueForkCommand(_) => "fork",
+            _ => request.action.as_str(),
+        },
+    );
     let request = request.validate()?;
     #[cfg(target_os = "linux")]
     let exact_target = resolve_orchestrator_world_dispatch_exact_target_v1(&request)?;
@@ -2033,6 +2042,15 @@ pub(crate) async fn dispatch_run_world_task_request_with_started_task_run_id_tx_
 pub(crate) async fn dispatch_prepared_orchestrator_world_request(
     prepared: PreparedOrchestratorWorldDispatch,
 ) -> Result<WorldDispatchOutcomeV1> {
+    #[cfg(all(target_os = "linux", test))]
+    crate::execution::agent_runtime::auto_attach::record_router_effect_attempt(
+        match &prepared.request.payload {
+            WorldDispatchPayloadV1::WorkerContinueApprovalResponse(_) => "approval",
+            WorldDispatchPayloadV1::WorkerContinueClarificationResponse(_) => "answer",
+            WorldDispatchPayloadV1::WorkerContinueForkCommand(_) => "fork",
+            _ => prepared.request.action.as_str(),
+        },
+    );
     match prepared.request.action {
         WorldDispatchActionV1::RunWorldTask => {
             run_world_task(
@@ -2077,6 +2095,15 @@ pub(crate) async fn dispatch_prepared_orchestrator_world_request_for_principal(
     prepared: PreparedOrchestratorWorldDispatch,
     intended_host_principal: PlatformPrincipalV1,
 ) -> Result<WorldDispatchOutcomeV1> {
+    #[cfg(all(target_os = "linux", test))]
+    crate::execution::agent_runtime::auto_attach::record_router_effect_attempt(
+        match &prepared.request.payload {
+            WorldDispatchPayloadV1::WorkerContinueApprovalResponse(_) => "approval",
+            WorldDispatchPayloadV1::WorkerContinueClarificationResponse(_) => "answer",
+            WorldDispatchPayloadV1::WorkerContinueForkCommand(_) => "fork",
+            _ => prepared.request.action.as_str(),
+        },
+    );
     match prepared.request.action {
         WorldDispatchActionV1::RunWorldTask => {
             run_world_task(prepared, Some(&intended_host_principal)).await
@@ -11540,8 +11567,13 @@ fn spawn_ordinary_router_auto_attach_discovery_trigger(
     // before any claim. Do not reject that transition on the async thread.
     let observer_owner = std::sync::Arc::clone(&selection);
     let observation = tokio::task::spawn_blocking(move || {
-        if run_ordinary_router_auto_attach_discovery_once(&store, &selection, &install_context)
-            .is_err()
+        if run_ordinary_router_auto_attach_discovery_once(
+            &store,
+            &selection,
+            &install_context,
+            "worker",
+        )
+        .is_err()
         {
             tracing::warn!(session = %selection.original_session_id(),
                 "ordinary router could not confirm Host restoration");
@@ -11552,14 +11584,16 @@ fn spawn_ordinary_router_auto_attach_discovery_trigger(
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn run_ordinary_router_auto_attach_discovery_once(
+pub(crate) fn run_ordinary_router_auto_attach_discovery_once(
     store: &AgentRuntimeStateStore,
     selection: &std::sync::Arc<
         crate::execution::agent_runtime::native_launch_context::AuthenticatedOrdinarySelectionV1,
     >,
     install_context: &transport_api_types::InstallBootstrapContextCarrierV1,
+    trigger: &'static str,
 ) -> Result<crate::execution::agent_runtime::auto_attach::RouterAutoAttachSessionExecution> {
     let ordinary = crate::execution::agent_runtime::auto_attach::OrdinaryAutoAttachAuthorityV1 {
+        trigger,
         selection: std::sync::Arc::clone(selection),
         install_context: install_context.clone(),
     };

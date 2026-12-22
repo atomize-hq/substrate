@@ -236,6 +236,7 @@ pub(crate) const ORDINARY_ROUTER: &str = "ordinary-retained-router";
 #[cfg(target_os = "linux")]
 #[derive(Clone)]
 pub(crate) struct OrdinaryAutoAttachAuthorityV1 {
+    pub(crate) trigger: &'static str,
     pub(crate) selection: Arc<AuthenticatedOrdinarySelectionV1>,
     pub(crate) install_context: transport_api_types::InstallBootstrapContextCarrierV1,
 }
@@ -249,6 +250,14 @@ fn ordinary_router_policy(selection: &AuthenticatedOrdinarySelectionV1) -> Resul
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Default)]
+struct RouterAttempt {
+    stage: &'static str,
+    obligation: Option<String>,
+    successor: Option<String>,
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn execute_ordinary_router_auto_attach_for_session(
     store: &AgentRuntimeStateStore,
     ordinary: &OrdinaryAutoAttachAuthorityV1,
@@ -257,34 +266,42 @@ pub(crate) fn execute_ordinary_router_auto_attach_for_session(
     world: bool,
     no_world: bool,
 ) -> Result<RouterAutoAttachSessionExecution> {
-    // A retained turn may finish after the original Host parked. Accept
-    // only the typed same-caller park transition, never a generic stale cut.
-    let original = &ordinary.selection;
-    let refreshed;
-    let (ordinary, resolved) = match original.revalidate_current() {
-        Ok(current) => (ordinary, current),
-        Err(error) if error.is::<super::native_launch_context::OrdinaryCurrentCutParkedV1>() => {
-            let (selected, current) = original.refresh_original_selection_with_current()?;
-            anyhow::ensure!(
-                selected.current_participant_id() == original.current_participant_id()
-                    && selected.current_backend_id() == original.current_backend_id()
-                    && selected.current_policy_snapshot_sha256()
-                        == original.current_policy_snapshot_sha256()
-                    && selected.current_world_binding() == original.current_world_binding(),
-                "ordinary parked source changed during refresh"
-            );
-            refreshed = OrdinaryAutoAttachAuthorityV1 {
-                selection: Arc::new(selected),
-                install_context: ordinary.install_context.clone(),
-            };
-            (&refreshed, current)
-        }
-        Err(error) => return Err(error),
+    let mut attempt = RouterAttempt {
+        stage: "identity",
+        ..Default::default()
     };
-    let selection = &ordinary.selection;
-    let configured = selection.require_ordinary_configured_authority()?;
-    let home = Path::new(&configured.accepted_home().physical_path);
-    anyhow::ensure!(
+    let result: Result<RouterAutoAttachSessionExecution> = (|| {
+        // A retained turn may finish after the original Host parked. Accept
+        // only the typed same-caller park transition, never a generic stale cut.
+        let original = &ordinary.selection;
+        let refreshed;
+        let (ordinary, resolved) = match original.revalidate_current() {
+            Ok(current) => (ordinary, current),
+            Err(error)
+                if error.is::<super::native_launch_context::OrdinaryCurrentCutParkedV1>() =>
+            {
+                let (selected, current) = original.refresh_original_selection_with_current()?;
+                anyhow::ensure!(
+                    selected.current_participant_id() == original.current_participant_id()
+                        && selected.current_backend_id() == original.current_backend_id()
+                        && selected.current_policy_snapshot_sha256()
+                            == original.current_policy_snapshot_sha256()
+                        && selected.current_world_binding() == original.current_world_binding(),
+                    "ordinary parked source changed during refresh"
+                );
+                refreshed = OrdinaryAutoAttachAuthorityV1 {
+                    trigger: ordinary.trigger,
+                    selection: Arc::new(selected),
+                    install_context: ordinary.install_context.clone(),
+                };
+                (&refreshed, current)
+            }
+            Err(error) => return Err(error),
+        };
+        let selection = &ordinary.selection;
+        let configured = selection.require_ordinary_configured_authority()?;
+        let home = Path::new(&configured.accepted_home().physical_path);
+        anyhow::ensure!(
         router_identity == ORDINARY_ROUTER && orchestration_session_id == selection.original_session_id()
         && !world && !no_world && store.substrate_home() == home
         && ordinary.install_context == crate::execution::install_bootstrap::checked_install_bootstrap_context_from_projections()?
@@ -292,18 +309,64 @@ pub(crate) fn execute_ordinary_router_auto_attach_for_session(
         && &ordinary.install_context.context.intended_host_principal == selection.native_principal(),
         "ordinary router identity, installation or placement changed"
     );
-    let policy = ordinary_router_policy(selection)?;
-    let execution = if policy.workflow_router_enabled() {
-        execute_ordinary_session_auto_attach(store, ordinary, &policy, resolved)?
-    } else {
-        SessionAutoAttachExecution::NoCandidate {
-            reason: "router_auto_attach_disabled",
+        attempt.stage = "policy";
+        let policy = ordinary_router_policy(selection)?;
+        let execution = if policy.workflow_router_enabled() {
+            execute_ordinary_session_auto_attach(store, ordinary, &policy, resolved, &mut attempt)?
+        } else {
+            SessionAutoAttachExecution::NoCandidate {
+                reason: "router_auto_attach_disabled",
+            }
+        };
+        Ok(RouterAutoAttachSessionExecution {
+            orchestration_session_id: orchestration_session_id.to_owned(),
+            execution,
+        })
+    })();
+    let (status, reason) = match &result {
+        Ok(outcome) => {
+            let status = match &outcome.execution {
+                SessionAutoAttachExecution::Attached { receipt, .. } => {
+                    attempt.successor = Some(receipt.participant_id.clone());
+                    "restored"
+                }
+                SessionAutoAttachExecution::FailedClosed { reason, .. }
+                    if reason == "request_resolved" =>
+                {
+                    "cancelled"
+                }
+                SessionAutoAttachExecution::FailedClosed { .. } => "failed",
+                SessionAutoAttachExecution::NoCandidate {
+                    reason: "session_not_detached" | "no_eligible_obligations",
+                } => "idle",
+                SessionAutoAttachExecution::NoCandidate { .. } => "refused",
+                SessionAutoAttachExecution::AlreadyClaimed { .. } => "pending",
+            };
+            if let Some(id) = outcome.execution.obligation_id() {
+                attempt.obligation = Some(id.to_owned());
+            }
+            (status, outcome.execution.completion_reason())
         }
+        Err(_) => match attempt.stage {
+            "startup" => ("uncertain", "startup_unconfirmed"),
+            "settlement" => ("uncertain", "settlement_unconfirmed"),
+            "policy" => ("refused", "permission_unconfirmed"),
+            "identity" => ("refused", "selection_unconfirmed"),
+            "continuity" => ("refused", "continuity_unconfirmed"),
+            "claim" => ("refused", "claim_unconfirmed"),
+            _ => ("refused", "authority_unconfirmed"),
+        },
     };
-    Ok(RouterAutoAttachSessionExecution {
-        orchestration_session_id: orchestration_session_id.to_owned(),
-        execution,
-    })
+    let selection = &ordinary.selection;
+    let world = selection.current_world_binding();
+    // Only emit bounded dispositions and verified identifiers. Never render
+    // an error chain, message body, transport address or continuation handle.
+    tracing::info!(target: "substrate::ordinary_router", trigger = ordinary.trigger, session = %selection.original_session_id(), stage = attempt.stage, status, reason,
+        obligation = attempt.obligation.as_deref(), owner = ORDINARY_ROUTER,
+        participant = selection.current_participant_id(), successor = attempt.successor.as_deref(),
+        backend = selection.current_backend_id(), world = world.map(|w| w.0),
+        generation = world.map(|w| w.1), mode = "continuity", "ordinary router outcome");
+    result
 }
 
 #[cfg(target_os = "linux")]
@@ -330,11 +393,16 @@ fn execute_ordinary_session_auto_attach(
     ordinary: &OrdinaryAutoAttachAuthorityV1,
     policy: &Policy,
     resolved: ResolvedCurrentAuthorityV1,
+    attempt: &mut RouterAttempt,
 ) -> Result<SessionAutoAttachExecution> {
     let selection = &ordinary.selection;
     let session = selection.original_session_id();
+    attempt.stage = "claim";
+    if let Some(outcome) = reconcile_terminal_router_claim(store, selection, &resolved, attempt)? {
+        return Ok(outcome);
+    }
     if resolved.authority.lifecycle_posture == HostSessionPostureV1::ActiveAttached {
-        return reconcile_ordinary_active_attach(store, ordinary, &resolved);
+        return reconcile_ordinary_active_attach(store, ordinary, &resolved, attempt);
     }
     if !matches!(
         resolved.authority.lifecycle_posture,
@@ -346,6 +414,7 @@ fn execute_ordinary_session_auto_attach(
     }
     let context = ordinary_router_context(&resolved);
     super::control::revalidate_ordinary_public_reattach_permission(selection)?;
+    attempt.stage = "continuity";
     // Do not reserve a claim or change ownership for an unusable conversation.
     let authority = selection.held_authority();
     let root = authority
@@ -356,6 +425,7 @@ fn execute_ordinary_session_auto_attach(
         "router continuity disabled"
     );
     crate::execution::agents_cmd::exact_settled_start_continuation(authority, &root, &resolved)?;
+    attempt.stage = "claim";
     let obligation_id = match claim_post_hsa_session_auto_attach(
         store,
         session,
@@ -380,10 +450,130 @@ fn execute_ordinary_session_auto_attach(
             obligation_id
         }
     };
+    attempt.obligation = Some(obligation_id.clone());
+    attempt.stage = "authorization";
     maybe_inject_auto_attach_producer_crash("after_reservation")?;
     let plan = build_ordinary_auto_attach_launch_plan(store, ordinary, &obligation_id)
         .context("authorize ordinary router successor")?;
-    launch_or_join_ordinary_router(store, ordinary, obligation_id, plan)
+    launch_or_join_ordinary_router(store, ordinary, obligation_id, plan, attempt)
+}
+
+/// A missing reply alone cannot end a claim. For startup failure the exact
+/// applied intent and the current detached authority must agree. A resolved
+/// request on the original parked owner needs no startup at all.
+#[cfg(target_os = "linux")]
+fn reconcile_terminal_router_claim(
+    store: &AgentRuntimeStateStore,
+    selection: &AuthenticatedOrdinarySelectionV1,
+    resolved: &ResolvedCurrentAuthorityV1,
+    attempt: &mut RouterAttempt,
+) -> Result<Option<SessionAutoAttachExecution>> {
+    use super::obligation_ledger::OrchestrationObligationAttachState as State;
+    let posture = resolved.authority.lifecycle_posture;
+    if !matches!(
+        posture,
+        HostSessionPostureV1::DetachedReconciled
+            | HostSessionPostureV1::ParkedResumable
+            | HostSessionPostureV1::AwaitingAttention
+    ) {
+        return Ok(None);
+    }
+    let snapshot = capture_post_hsa_auto_attach_ledger_snapshot(store, &resolved.observation)?;
+    let Some(row) = snapshot
+        .obligations
+        .iter()
+        .filter(|row| {
+            row.attach_claim_owner.as_deref() == Some(ORDINARY_ROUTER)
+                && (row.attach_state == State::Claimed || row.attach_state == State::FailedClosed)
+                && (posture == HostSessionPostureV1::DetachedReconciled || !row.is_pending())
+                && (posture == HostSessionPostureV1::DetachedReconciled
+                    || row.authoritative_participant_id.as_deref()
+                        == Some(&resolved.caller.participant_id))
+        })
+        .min_by_key(|row| row.attach_state != State::Claimed)
+    else {
+        return Ok(None);
+    };
+    if row.attach_state == State::FailedClosed {
+        let observation = &resolved.observation;
+        let storage = store.bind_post_hsa_obligation_ledger_storage(observation)?;
+        let mut transaction = storage.begin_transaction()?;
+        transaction.verify_post_hsa_authority_binding(observation, None)?;
+        let finished = transaction
+            .read_post_hsa_obligation_ledger_file(
+                observation.root_revision,
+                selection.original_session_id(),
+                &[
+                    "auto-attach-settlements",
+                    &format!("{}.json", row.obligation_id),
+                ],
+            )?
+            .is_some();
+        transaction.finish()?;
+        if finished {
+            return Ok(None);
+        }
+    }
+    let id = row.obligation_id.clone();
+    let session = selection.original_session_id();
+    let identity = auto_attach_successor_identity(
+        selection.authority_store_id(),
+        session,
+        &id,
+        ORDINARY_ROUTER,
+    );
+    let world = selection.current_world_binding();
+    anyhow::ensure!(
+        check_attach_binding(row, world.map(|w| w.0), world.map(|w| w.1)).is_ok(),
+        "terminal router placement changed"
+    );
+    let reason = if posture == HostSessionPostureV1::DetachedReconciled {
+        let root = selection.held_authority().read_a12b_root()?;
+        let Some(intent) =
+            find_exact_auto_attach_successor(&root, &identity, session, &id, ORDINARY_ROUTER)?
+        else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            intent.mode == HostSessionTransitionModeV1::Attach
+                && intent.source_authoritative_participant_id == row.authoritative_participant_id
+                && intent.target_authoritative_participant_id == resolved.caller.participant_id
+                && matches!(&intent.state, HostSessionTransitionIntentStateV3::Applied {
+                claim_id, claimant_attempt_id, active_authoritative_participant_id, startup_ownership, ..
+            } if *claim_id == identity.claim_id && *claimant_attempt_id == identity.claimant_attempt_id
+              && active_authoritative_participant_id == &resolved.caller.participant_id
+              && matches!(startup_ownership.as_ref(), HostSessionStartupOwnershipApplicationV1::TerminalReconciled {
+                  authority_revision_after, resulting_posture, ..
+              } if *authority_revision_after == resolved.observation.authority_revision && *resulting_posture == posture)),
+            "terminal startup identity changed"
+        );
+        attempt.successor = Some(identity.target_participant_id);
+        "startup_terminal_failure"
+    } else {
+        "request_resolved"
+    };
+    attempt.stage = "settlement";
+    attempt.obligation = Some(id.clone());
+    let outcome = settle_post_hsa_auto_attach_obligation(
+        store,
+        &PostHsaAutoAttachSettlementRequestV1 {
+            expected_ledger: snapshot,
+            obligation_id: id.clone(),
+            claim_owner: ORDINARY_ROUTER.into(),
+            completion_reason: reason.into(),
+            settlement_kind: PostHsaAutoAttachSettlementKindV1::FailedClosed,
+            router_auto_attach_intent: None,
+            settled_at: chrono::Utc::now(),
+        },
+    )?;
+    let (PostHsaAutoAttachSettlementOutcomeV1::Settled(result)
+    | PostHsaAutoAttachSettlementOutcomeV1::Joined(result)) = outcome;
+    Ok(Some(SessionAutoAttachExecution::FailedClosed {
+        obligation_id: id,
+        attach_claim_owner: Some(ORDINARY_ROUTER.into()),
+        reason: reason.into(),
+        settled: session_auto_attach_settle_result_from_post_hsa(result),
+    }))
 }
 
 /// A recorded transition may precede process creation or outlive the
@@ -393,6 +583,7 @@ fn reconcile_ordinary_active_attach(
     store: &AgentRuntimeStateStore,
     ordinary: &OrdinaryAutoAttachAuthorityV1,
     resolved: &ResolvedCurrentAuthorityV1,
+    attempt: &mut RouterAttempt,
 ) -> Result<SessionAutoAttachExecution> {
     let idle = SessionAutoAttachExecution::NoCandidate {
         reason: "session_not_detached",
@@ -401,7 +592,7 @@ fn reconcile_ordinary_active_attach(
     let authority = selection.held_authority();
     let snapshot = capture_post_hsa_auto_attach_ledger_snapshot(store, &resolved.observation)?;
     let Some(id) = claimed_obligation_id(&snapshot.obligations)? else {
-        recover_partial_router_settlement(store, selection, resolved, &snapshot)?;
+        recover_partial_router_settlement(store, selection, resolved, &snapshot, attempt)?;
         if snapshot
             .obligations
             .iter()
@@ -427,6 +618,9 @@ fn reconcile_ordinary_active_attach(
         supersede_manual_attach_requests(store, selection)?;
         return Ok(idle);
     };
+    attempt.stage = "authorization";
+    attempt.obligation = Some(id.to_owned());
+    attempt.successor = Some(intent.target_authoritative_participant_id.clone());
     // A live request cannot authorize a different transition on restart.
     super::control::revalidate_ordinary_public_reattach_permission(selection)?;
     verify_ordinary_router_claim(selection, &resolved.observation, &intent)?;
@@ -439,7 +633,7 @@ fn reconcile_ordinary_active_attach(
         id,
         ORDINARY_ROUTER,
     )?;
-    launch_or_join_ordinary_router(store, ordinary, id.to_owned(), plan)
+    launch_or_join_ordinary_router(store, ordinary, id.to_owned(), plan, attempt)
 }
 
 /// The target is durable before its siblings and receipt. Once it is
@@ -450,6 +644,7 @@ fn recover_partial_router_settlement(
     selection: &AuthenticatedOrdinarySelectionV1,
     resolved: &ResolvedCurrentAuthorityV1,
     snapshot: &super::obligation_ledger::PostHsaAutoAttachLedgerSnapshotV1,
+    attempt: &mut RouterAttempt,
 ) -> Result<()> {
     use super::obligation_ledger::OrchestrationObligationAttachState;
     let session = selection.original_session_id();
@@ -468,6 +663,9 @@ fn recover_partial_router_settlement(
         if identity.target_participant_id != resolved.caller.participant_id {
             continue;
         }
+        attempt.stage = "settlement";
+        attempt.obligation = Some(id.to_owned());
+        attempt.successor = Some(identity.target_participant_id.clone());
         let root = selection.held_authority().read_a12b_root()?;
         let intent =
             find_exact_auto_attach_successor(&root, &identity, session, id, ORDINARY_ROUTER)?
@@ -489,35 +687,13 @@ fn recover_partial_router_settlement(
                } if *authority_revision == observation.authority_revision)),
             "router settlement requires the current accepted owner"
         );
-        let storage = store.bind_post_hsa_obligation_ledger_storage(observation)?;
-        let mut tx = storage.begin_transaction()?;
-        tx.verify_post_hsa_authority_binding(observation, Some(&intent))?;
-        let present = tx
-            .read_post_hsa_obligation_ledger_file(
-                observation.root_revision,
-                session,
-                &["auto-attach-settlements", &format!("{id}.json")],
-            )?
-            .is_some();
-        tx.finish()?;
-        if present {
-            return Ok(());
-        }
-        // The settlement transaction compares the complete snapshot again
-        // under lock. Never fold in later work or a different placement.
+        // A receipt must join through the same validation as a repair.
+        // The ledger owns the frozen membership, including partial writes.
         let world = selection.current_world_binding();
-        for row in snapshot
-            .obligations
-            .iter()
-            .filter(|r| r.obligation_id == *id || r.is_auto_attach_eligible())
-        {
-            anyhow::ensure!(
-                row.authoritative_participant_id.as_deref() == Some(source)
-                    && row.created_at <= target.updated_at
-                    && check_attach_binding(row, world.map(|w| w.0), world.map(|w| w.1)).is_ok(),
-                "router settlement scope changed"
-            );
-        }
+        anyhow::ensure!(
+            check_attach_binding(target, world.map(|w| w.0), world.map(|w| w.1)).is_ok(),
+            "router settlement placement changed"
+        );
         settle_post_hsa_auto_attach_obligation(
             store,
             &PostHsaAutoAttachSettlementRequestV1 {
@@ -627,9 +803,16 @@ fn launch_or_join_ordinary_router(
     ordinary: &OrdinaryAutoAttachAuthorityV1,
     obligation_id: String,
     plan: AuthorityManagedSuccessorLaunchPlanV1,
+    attempt: &mut RouterAttempt,
 ) -> Result<SessionAutoAttachExecution> {
     let selection = &ordinary.selection;
     let session = selection.original_session_id();
+    attempt.successor = Some(
+        plan.applied_transition
+            .target_authoritative_participant_id
+            .clone(),
+    );
+    attempt.stage = "startup";
     let applied = Arc::new(selection.refresh_original_selection()?);
     let permit = acquire_authority_managed_successor_launch_permit(&plan)?;
     maybe_inject_auto_attach_producer_crash("before_spawn")?;
@@ -644,7 +827,15 @@ fn launch_or_join_ordinary_router(
     maybe_inject_auto_attach_producer_crash("after_spawn")?;
     // Keep the launch guard through confirmation and settlement. Unknown
     // outcomes retain the claim for reconciliation, never a blind retry.
-    wait_for_authority_managed_successor_completion(&plan)?;
+    if let Err(error) = wait_for_authority_managed_successor_completion(&plan) {
+        let (current, resolved) = applied.refresh_original_selection_with_current()?;
+        if let Some(outcome) = reconcile_terminal_router_claim(store, &current, &resolved, attempt)?
+        {
+            return Ok(outcome);
+        }
+        return Err(error);
+    }
+    attempt.stage = "settlement";
     let receipt = launched.launch_receipt.clone();
     let completion = ensure_auto_attach_restored_session(
         store,
@@ -1637,7 +1828,7 @@ fn list_router_auto_attach_candidate_session_ids(
 }
 
 #[cfg(target_os = "linux")]
-fn check_attach_binding(
+pub(super) fn check_attach_binding(
     row: &OrchestrationObligationRecord,
     world_id: Option<&str>,
     world_generation: Option<u64>,
@@ -2793,8 +2984,29 @@ fn validate_auto_attach_launch_plan(
     Ok(())
 }
 
+// The private router witnesses run alone in a fresh libtest process.
+// Count before validation, including attempts rejected without durable effects.
+#[cfg(all(target_os = "linux", test))]
+static ROUTER_EFFECT_ATTEMPTS: std::sync::Mutex<Vec<&'static str>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(all(target_os = "linux", test))]
+pub(crate) fn record_router_effect_attempt(kind: &'static str) {
+    ROUTER_EFFECT_ATTEMPTS.lock().unwrap().push(kind);
+}
+
+#[cfg(all(target_os = "linux", test))]
+fn check_router_effect_attempts() {
+    let attempts = ROUTER_EFFECT_ATTEMPTS.lock().unwrap();
+    assert!(
+        attempts.is_empty(),
+        "unexpected router effects: {attempts:?}"
+    );
+}
+
 #[cfg(all(target_os = "linux", test))]
 thread_local! {
+    static ROUTER_TEST_HELPER: std::cell::RefCell<Option<std::sync::mpsc::Receiver<std::process::Child>>> = const { std::cell::RefCell::new(None) };
     static ROUTER_TEST_BARRIER: std::cell::RefCell<Option<(String, PathBuf)>> = const { std::cell::RefCell::new(None) };
     static AUTO_ATTACH_PRODUCER_FAULT: std::cell::Cell<Option<&'static str>> =
         const { std::cell::Cell::new(None) };
@@ -2806,10 +3018,17 @@ fn inject_auto_attach_producer_fault_for_test(stage: &'static str) {
 }
 
 #[cfg(all(target_os = "linux", test))]
-fn maybe_inject_auto_attach_producer_crash(stage: &str) -> Result<()> {
+pub(super) fn maybe_inject_auto_attach_producer_crash(stage: &str) -> Result<()> {
     ROUTER_TEST_BARRIER.with_borrow(|barrier| {
         if let Some((expected, release)) = barrier {
             if expected == stage {
+                if let Some(receiver) = ROUTER_TEST_HELPER.take() {
+                    let mut child = receiver.try_recv().expect("actual owner helper");
+                    child.kill().unwrap();
+                    assert!(!child.wait().unwrap().success());
+                    eprintln!("C35 killed and reaped helper at {stage}");
+                }
+                check_router_effect_attempts();
                 println!("ROUTER_PAUSED={stage}");
                 std::io::Write::flush(&mut std::io::stdout()).unwrap();
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
@@ -3222,6 +3441,30 @@ mod tests {
         authority_revision_observed: u64,
         obligations: &[(&str, OrchestrationObligationKind)],
     ) {
+        seed_router_acceptance(
+            store,
+            orchestration_session_id,
+            participant_id,
+            authority_revision_observed,
+            obligations,
+            1,
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn seed_router_acceptance(
+        store: &AgentRuntimeStateStore,
+        orchestration_session_id: &str,
+        participant_id: String,
+        authority_revision_observed: u64,
+        obligations: &[(&str, OrchestrationObligationKind)],
+        revision: u64,
+    ) {
+        let suffix = if revision == 1 {
+            String::new()
+        } else {
+            format!("-{revision}")
+        };
         use crate::execution::agent_runtime::obligation_ledger::{
             obligation_payload_commitment, obligation_snapshot_record_commitment,
             ObligationLedgerRevisionCursorV1, ObligationLedgerSessionStateV1,
@@ -3240,22 +3483,22 @@ mod tests {
                     .authority_store_id
             }
         };
-        let acceptance_record_id = format!("acceptance-{orchestration_session_id}");
-        let stream_id = format!("stream-{orchestration_session_id}");
+        let acceptance_record_id = format!("acceptance-{orchestration_session_id}{suffix}");
+        let stream_id = format!("stream-{orchestration_session_id}{suffix}");
         use crate::execution::agent_runtime::obligation_ledger::MaterializedObligationLedgerEventV1;
         use substrate_common::agent_events::WorldWorkerEventClassV1;
         let accepted_work_identity = AcceptedWorldWorkIdentityV1::RetainedTurn {
-            active_run_id: format!("run-{orchestration_session_id}"),
+            active_run_id: format!("run-{orchestration_session_id}{suffix}"),
             message_id: format!("wwm_{}", uuid::Uuid::now_v7()),
             target_participant_id: "worker".into(),
         };
 
         for (index, (obligation_id, kind)) in obligations.iter().enumerate() {
             let sequence = (index + 1) as u64;
-            let event_id = format!("event-{orchestration_session_id}-{sequence}");
+            let event_id = format!("event-{orchestration_session_id}{suffix}-{sequence}");
             let source_journal_event = SupervisorJournalEventRefV1 {
                 schema_version: 1,
-                journal_entry_id: format!("journal-{orchestration_session_id}-{sequence}"),
+                journal_entry_id: format!("journal-{orchestration_session_id}{suffix}-{sequence}"),
                 acceptance_record_id: acceptance_record_id.clone(),
                 acceptance_record_revision: 1,
                 accepted_work_identity: accepted_work_identity.clone(),
@@ -3365,7 +3608,7 @@ mod tests {
             stream_id,
             host_transition_correlation: None,
             authority_revision_observed,
-            session_ledger_revision: 1,
+            session_ledger_revision: revision,
             materialized_through_event_sequence: obligations.len() as u64,
             terminal_event_id: None,
             terminal_event_sequence: None,
@@ -3390,7 +3633,7 @@ mod tests {
             &cursor_path,
             serde_json::to_vec_pretty(&ObligationLedgerRevisionCursorV1 {
                 schema_version: 1,
-                current_session_ledger_revision: 1,
+                current_session_ledger_revision: revision,
             })
             .expect("serialize cursor fixture"),
         )

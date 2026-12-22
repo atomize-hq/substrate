@@ -22,7 +22,11 @@ World are separate events.
   World replacement needs a committed history from the original World to the
   current producer and matching policy. If the handoff cannot be verified,
   interactive exit is deferred. A parked session preserves outstanding work
-  and receipts. Use [reattach](USAGE.md#ordinary-codex-controls-on-linux)
+  and receipts. On source builds with automatic Host attachment, the
+  REPL finishes observing accepted work, then checks once for requests
+  that arrived while the Host was still attached. Recovery can restore
+  ownership before exit returns. The inbox keeps the original reviews.
+  Use [reattach](USAGE.md#ordinary-codex-controls-on-linux)
   for control. The [qualification record](../llm-last-mile/runtime-refactor/linux-first-codex-release/L5.3-QUALIFICATION.md)
   distinguishes simulated replacement from live Worker recovery.
 - **Let the REPL finish exiting.** On the current Linux source build, the

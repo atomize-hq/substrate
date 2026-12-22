@@ -5524,6 +5524,8 @@ pub(crate) async fn submit_host_prompt_turn<F>(
 where
     F: FnMut(SubmittedPromptStreamEvent),
 {
+    #[cfg(all(target_os = "linux", test))]
+    crate::execution::agent_runtime::auto_attach::record_router_effect_attempt("host_inference");
     #[cfg(target_os = "linux")]
     require_prompt_submit_authority_before_effect(runtime)?;
     #[cfg(target_os = "linux")]
@@ -6029,6 +6031,8 @@ pub(crate) async fn submit_world_prompt_turn<F>(
 where
     F: FnMut(SubmittedPromptStreamEvent),
 {
+    #[cfg(all(target_os = "linux", test))]
+    crate::execution::agent_runtime::auto_attach::record_router_effect_attempt("world_inference");
     use http_body_util::BodyExt as _;
     require_prompt_submit_authority_before_effect(runtime)?;
 
@@ -6240,6 +6244,8 @@ pub(crate) fn run_public_prompt_command(
     _cli_world: bool,
     _cli_no_world: bool,
 ) -> Result<()> {
+    #[cfg(all(target_os = "linux", test))]
+    super::auto_attach::record_router_effect_attempt("prompt");
     let (orchestration_session_id, backend_id) = validate_public_prompt_command_request(&request)?;
 
     #[cfg(target_os = "linux")]

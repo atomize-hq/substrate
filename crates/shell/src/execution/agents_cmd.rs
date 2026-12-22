@@ -233,6 +233,18 @@ pub(crate) fn handle_agent_command(
             install_context,
         )),
         #[cfg(target_os = "linux")]
+        AgentAction::RecoverAttach(args) => {
+            match run_ordinary_router_recovery(args, install_context) {
+                Ok(()) => 0,
+                Err(_) => {
+                    eprintln!(
+                        "Host attachment unconfirmed. Check the session and inbox before retrying."
+                    );
+                    1
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
         AgentAction::HostContinuation(args) => {
             match run_host_continuations(args, cli, install_context) {
                 Ok(()) => 0,
@@ -1813,6 +1825,41 @@ pub(crate) fn verify_public_world_turn_completion(
     })
 }
 
+/// Reopen one original selection. This entry never opens a continuation
+/// queue or falls back to public manual Attach when router policy refuses.
+#[cfg(target_os = "linux")]
+fn run_ordinary_router_recovery(
+    args: &AgentSessionControlArgs,
+    carrier: &InstallBootstrapContextCarrierV1,
+) -> Result<()> {
+    use super::agent_runtime::{
+        auto_attach::SessionAutoAttachExecution, control::recover_ordinary_public_selection,
+    };
+    let selection = recover_ordinary_public_selection(carrier, &args.session)?;
+    let outcome =
+        super::orchestrator_world_dispatch::run_ordinary_router_auto_attach_discovery_once(
+            &AgentRuntimeStateStore::new()?,
+            &selection,
+            carrier,
+            "recovery",
+        )?;
+    let reason = outcome.execution.completion_reason();
+    if args.json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "orchestration_session_id": outcome.orchestration_session_id,
+                "obligation_id": outcome.execution.obligation_id(),
+                "reason": reason,
+                "restored": matches!(outcome.execution, SessionAutoAttachExecution::Attached { .. }),
+            })
+        );
+    } else {
+        println!("{reason}");
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn run_host_continuations(
     args: &AgentSessionControlArgs,
@@ -1894,6 +1941,8 @@ fn run_coordinated_turn(
         &crate::execution::agent_runtime::host_continuation::Turn,
     >,
 ) -> Result<()> {
+    #[cfg(all(target_os = "linux", test))]
+    crate::execution::agent_runtime::auto_attach::record_router_effect_attempt("input");
     let prompt = load_public_prompt_source(&PublicPromptInput {
         prompt: args.prompt_source.prompt.clone(),
         prompt_file: args.prompt_source.prompt_file.clone(),

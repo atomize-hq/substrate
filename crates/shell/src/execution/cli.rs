@@ -612,6 +612,9 @@ pub enum AgentAction {
     /// Read checked World completion notices for an exact Host session
     #[cfg(target_os = "linux")]
     Inbox(AgentSessionControlArgs),
+    /// Check pending automatic Host attachment once, without submitting input
+    #[cfg(target_os = "linux")]
+    RecoverAttach(AgentSessionControlArgs),
     /// Reconcile pending automatic Host work for one exact session
     #[cfg(target_os = "linux")]
     #[command(name = "continue-pending")]

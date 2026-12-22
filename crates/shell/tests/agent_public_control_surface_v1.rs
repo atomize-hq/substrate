@@ -5605,6 +5605,62 @@ fn test_ordinary_router_partial_settlement() {
 }
 
 #[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn test_ordinary_router_uncertain_startup() {
+    exercise_ordinary_router("race:uncertain");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn test_ordinary_router_historical() {
+    exercise_ordinary_router("race:historical");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn test_ordinary_router_later_arrival() {
+    exercise_ordinary_router("race:later_arrival");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn test_ordinary_router_terminal_failure() {
+    exercise_ordinary_router("race:terminal_failure");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn test_ordinary_router_resolution() {
+    exercise_ordinary_router("race:resolution");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn test_ordinary_router_helper_loss() {
+    exercise_ordinary_router("race:helper_loss");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn test_ordinary_router_accepted_loss() {
+    exercise_ordinary_router("race:accepted_loss");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn test_ordinary_router_restart() {
+    exercise_ordinary_router("race:restart");
+}
+
+#[cfg(target_os = "linux")]
 fn exercise_ordinary_router(mode: &str) {
     let build = std::process::Command::new("cargo")
         .current_dir(env!("CARGO_MANIFEST_DIR"))
@@ -5827,6 +5883,17 @@ fn exercise_ordinary_router(mode: &str) {
             assert!(manual.status.success(), "{}", stderr_text(&manual));
             assert_eq!(parse_json_output(&manual)["state"], "active");
         }
+        writeln!(child.stdin.as_mut().unwrap(), "{session}").unwrap();
+    }
+    if mode == "race:restart" {
+        assert!(lines
+            .by_ref()
+            .any(|line| line.unwrap().contains("ROUTER_REOPEN_READY")));
+        let recovery = fixture.run(&["agent", "recover-attach", "--session", session, "--json"]);
+        assert!(recovery.status.success(), "{}", stderr_text(&recovery));
+        let record = parse_json_output(&recovery);
+        assert_eq!(record["restored"], true);
+        assert_eq!(record["obligation_id"], "blocker");
         writeln!(child.stdin.as_mut().unwrap(), "{session}").unwrap();
     }
     drop(child.stdin.take());

@@ -5,6 +5,13 @@ use super::*;
 #[test]
 #[ignore = "requires the authenticated Linux loopback fixture"]
 #[serial]
+fn test_disconnected_router_early_delivery() {
+    exercise_fork("disconnect_early");
+}
+
+#[test]
+#[ignore = "requires the authenticated Linux loopback fixture"]
+#[serial]
 fn test_disconnected_router_restores_host() {
     exercise_fork("disconnect_auto");
 }
@@ -103,15 +110,29 @@ pub(super) fn exercise_disconnected_router(
     let initial = current();
     assert_eq!(initial["lifecycle_posture"]["kind"], "ActiveAttached");
     let mut owner = scoped.0.take().unwrap();
-    owner.send_line("exit");
-    let until = Instant::now() + Duration::from_secs(15);
-    while current()["lifecycle_posture"]["kind"] == "ActiveAttached" {
-        assert!(Instant::now() < until, "Host did not park");
-        std::thread::sleep(Duration::from_millis(40));
+    let early = mode == "disconnect_early";
+    if early {
+        fs::write(host.project.join("release"), b"ready").unwrap();
+        wait_for_worker_delivery(host, &receipt, false);
+        assert_eq!(host.inbox()["notices"].as_array().unwrap().len(), 4);
+        std::thread::sleep(Duration::from_secs(2));
+        assert_eq!(current()["lifecycle_posture"]["kind"], "ActiveAttached");
+        eprintln!("C35 Worker delivery and four notices preceded park");
     }
-    let parked = current();
-    assert_eq!(parked["lifecycle_posture"]["kind"], "ParkedResumable");
-    assert_eq!(parked["world_binding"], initial["world_binding"]);
+    owner.send_line("exit");
+    let parked = if early {
+        initial.clone()
+    } else {
+        let until = Instant::now() + Duration::from_secs(15);
+        while current()["lifecycle_posture"]["kind"] == "ActiveAttached" {
+            assert!(Instant::now() < until, "Host did not park");
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        let parked = current();
+        assert_eq!(parked["lifecycle_posture"]["kind"], "ParkedResumable");
+        assert_eq!(parked["world_binding"], initial["world_binding"]);
+        parked
+    };
     let policy_path = host.prefix.join("policy.yaml");
     let policy = fs::read(&policy_path).unwrap();
     if revoke {
@@ -143,13 +164,25 @@ pub(super) fn exercise_disconnected_router(
         );
     }
     let start = Instant::now();
-    fs::write(host.project.join("release"), b"ready").unwrap();
-    let (status, _) = owner.shutdown_graceful(Duration::from_secs(60));
+    if !early {
+        fs::write(host.project.join("release"), b"ready").unwrap();
+    }
+    let (status, output) = owner.shutdown_graceful(Duration::from_secs(60));
+    if early {
+        eprintln!(
+            "C35 post-exit posture={} intents={} deferred={}",
+            current()["lifecycle_posture"]["kind"],
+            read_repl_authority_root(host.prefix)["successor_transition_intent_map"]
+                .as_object()
+                .map_or(0, serde_json::Map::len),
+            output.contains("parked router check deferred")
+        );
+    }
     assert_eq!(status, 0);
     let elapsed = start.elapsed().as_micros();
     let auto = matches!(
         mode,
-        "disconnect_auto" | "disconnect_pair" | "disconnect_late_auto"
+        "disconnect_early" | "disconnect_auto" | "disconnect_pair" | "disconnect_late_auto"
     );
     let record = wait_for_worker_delivery(host, &receipt, auto);
     let after = current();

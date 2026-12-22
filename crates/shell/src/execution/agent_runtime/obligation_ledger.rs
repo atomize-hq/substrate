@@ -857,6 +857,10 @@ impl OrchestrationObligationRecord {
         resolution_note: Option<String>,
         resolved_at: DateTime<Utc>,
     ) {
+        #[cfg(all(target_os = "linux", test))]
+        crate::execution::agent_runtime::auto_attach::record_router_effect_attempt(
+            "resolve_approval",
+        );
         self.state = OrchestrationObligationState::Resolved;
         self.review_state = disposition.review_state();
         self.attention_required = false;
@@ -871,6 +875,10 @@ impl OrchestrationObligationRecord {
         resolution_note: Option<String>,
         resolved_at: DateTime<Utc>,
     ) {
+        #[cfg(all(target_os = "linux", test))]
+        crate::execution::agent_runtime::auto_attach::record_router_effect_attempt(
+            "resolve_answer",
+        );
         self.state = OrchestrationObligationState::Resolved;
         self.review_state = OrchestrationObligationReviewState::Resolved;
         self.attention_required = false;
@@ -1852,6 +1860,17 @@ fn validate_post_hsa_settlement_result_against_ledger(
     Ok(())
 }
 
+/// Written before the first row replacement. Only the final receipt proves
+/// completion. Commitments cover the exact post-images, including provenance,
+/// placement and review state, without copying message bodies to this file.
+#[cfg(target_os = "linux")]
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct PreparedAttachSettlement {
+    receipt: PostHsaAutoAttachSettlementReceiptV1,
+    row_commitments: std::collections::BTreeMap<String, String>,
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn settle_post_hsa_auto_attach_obligation(
     store: &AgentRuntimeStateStore,
@@ -1873,6 +1892,17 @@ pub(crate) fn settle_post_hsa_auto_attach_obligation(
     ensure_exact_obligation_set(&current, &request.expected_ledger)?;
 
     let receipt_name = format!("{}.json", request.obligation_id);
+    let observation = &request.expected_ledger.authority_observation;
+    let preparation_path = ["auto-attach-preparations", &receipt_name];
+    let prepared = transaction
+        .read_post_hsa_obligation_ledger_file(
+            observation.root_revision,
+            &observation.orchestration_session_id,
+            &preparation_path,
+        )?
+        .map(|bytes| serde_json::from_slice::<PreparedAttachSettlement>(&bytes))
+        .transpose()
+        .context("decode post-HSA settlement preparation")?;
     if let Some(bytes) = transaction
         .read_post_hsa_obligation_ledger_file(
             request.expected_ledger.authority_observation.root_revision,
@@ -1887,6 +1917,12 @@ pub(crate) fn settle_post_hsa_auto_attach_obligation(
         let receipt: PostHsaAutoAttachSettlementReceiptV1 = serde_json::from_slice(&bytes)
             .context("decode post-HSA auto-attach settlement receipt")?;
         validate_post_hsa_settlement_receipt_matches_request(&receipt, request)?;
+        if let Some(plan) = &prepared {
+            anyhow::ensure!(
+                plan.receipt == receipt,
+                "post-HSA receipt differs from prepared membership"
+            );
+        }
         validate_post_hsa_settlement_result_against_ledger(
             &receipt.result,
             request,
@@ -1935,61 +1971,108 @@ pub(crate) fn settle_post_hsa_auto_attach_obligation(
         anyhow::bail!("post-HSA settlement observed a conflicting sibling claim");
     }
 
-    let mut proposed = current.obligations.clone();
-    for obligation in &mut proposed {
-        if obligation.obligation_id == request.obligation_id {
-            if obligation.attach_state != target_terminal_state {
-                match request.settlement_kind {
-                    PostHsaAutoAttachSettlementKindV1::Satisfied => {
-                        obligation.mark_attach_satisfied(&request.completion_reason, settled_at)
-                    }
-                    PostHsaAutoAttachSettlementKindV1::FailedClosed => {
-                        obligation.mark_attach_failed_closed(&request.completion_reason, settled_at)
-                    }
-                }
-            }
-            continue;
-        }
-        if request.settlement_kind == PostHsaAutoAttachSettlementKindV1::Satisfied
-            && obligation.attach_state == OrchestrationObligationAttachState::Eligible
-            && obligation.is_pending()
-        {
-            obligation.mark_attach_superseded(&request.completion_reason, settled_at);
-        } else if obligation.attach_state == OrchestrationObligationAttachState::Superseded
-            && obligation.attach_completion_reason.as_deref()
-                == Some(request.completion_reason.as_str())
-            && obligation.updated_at != settled_at
-        {
-            anyhow::bail!("partially settled post-HSA sibling used a conflicting result identity");
-        }
-    }
+    let settled_at = if let Some(plan) = &prepared {
+        validate_post_hsa_settlement_receipt_matches_request(&plan.receipt, request)?;
+        plan.receipt.settled_at
+    } else {
+        settled_at
+    };
 
     let mut result = PostHsaAutoAttachSettlementResultV1::default();
     match request.settlement_kind {
-        PostHsaAutoAttachSettlementKindV1::Satisfied => {
-            result
-                .satisfied_obligation_ids
-                .push(request.obligation_id.clone());
-            result.superseded_obligation_ids = proposed
-                .iter()
-                .filter(|obligation| {
-                    obligation.obligation_id != request.obligation_id
-                        && obligation.attach_state == OrchestrationObligationAttachState::Superseded
-                        && obligation.attach_completion_reason.as_deref()
-                            == Some(request.completion_reason.as_str())
-                        && obligation.updated_at == settled_at
-                })
-                .map(|obligation| obligation.obligation_id.clone())
-                .collect();
-        }
+        PostHsaAutoAttachSettlementKindV1::Satisfied => result
+            .satisfied_obligation_ids
+            .push(request.obligation_id.clone()),
         PostHsaAutoAttachSettlementKindV1::FailedClosed => result
             .failed_closed_obligation_ids
             .push(request.obligation_id.clone()),
     }
-    result.satisfied_obligation_ids.sort();
+    let mut proposed = current.obligations.clone();
+    let mut row_commitments = std::collections::BTreeMap::new();
+    for row in &mut proposed {
+        if row.obligation_id == request.obligation_id {
+            if row.attach_state != target_terminal_state {
+                match request.settlement_kind {
+                    PostHsaAutoAttachSettlementKindV1::Satisfied => {
+                        row.mark_attach_satisfied(&request.completion_reason, settled_at)
+                    }
+                    PostHsaAutoAttachSettlementKindV1::FailedClosed => {
+                        row.mark_attach_failed_closed(&request.completion_reason, settled_at)
+                    }
+                }
+            }
+        } else {
+            let member = match &prepared {
+                Some(plan) => plan.row_commitments.contains_key(&row.obligation_id),
+                // Legacy target-first interruptions have no persisted set.
+                // Never attribute historical terminal rows to a new attempt.
+                None => {
+                    request.settlement_kind == PostHsaAutoAttachSettlementKindV1::Satisfied
+                        && row.is_auto_attach_eligible()
+                        && (target.attach_state != target_terminal_state
+                            || row.created_at <= settled_at)
+                        && row.authoritative_participant_id == target.authoritative_participant_id
+                        && super::auto_attach::check_attach_binding(
+                            row,
+                            target.world_id.as_deref(),
+                            target.world_generation,
+                        )
+                        .is_ok()
+                }
+            };
+            if !member {
+                continue;
+            }
+            if row.is_auto_attach_eligible() {
+                row.mark_attach_superseded(&request.completion_reason, settled_at);
+            }
+            result
+                .superseded_obligation_ids
+                .push(row.obligation_id.clone());
+        }
+        row.validate()?;
+        row_commitments.insert(
+            row.obligation_id.clone(),
+            format!("{:x}", Sha256::digest(serde_json::to_vec_pretty(row)?)),
+        );
+    }
     result.superseded_obligation_ids.sort();
-    result.failed_closed_obligation_ids.sort();
-    result.validate_exact_target(&request.obligation_id, request.settlement_kind)?;
+    validate_post_hsa_settlement_result_against_ledger(&result, request, &proposed)?;
+    let receipt = PostHsaAutoAttachSettlementReceiptV1 {
+        schema_version: 1,
+        authority_observation: PostHsaAuthorityObservationBindingV1::from_observation(
+            &request.expected_ledger.authority_observation,
+        ),
+        orchestration_session_id: request
+            .expected_ledger
+            .authority_observation
+            .orchestration_session_id
+            .clone(),
+        obligation_id: request.obligation_id.clone(),
+        claim_owner: request.claim_owner.clone(),
+        completion_reason: request.completion_reason.clone(),
+        settlement_kind: request.settlement_kind,
+        router_auto_attach_intent: request.router_auto_attach_intent.clone(),
+        result: result.clone(),
+        settled_at,
+    };
+    let plan = PreparedAttachSettlement {
+        receipt,
+        row_commitments,
+    };
+    if let Some(original) = prepared {
+        anyhow::ensure!(
+            original == plan,
+            "post-HSA settlement membership or disposition changed"
+        );
+    } else {
+        transaction.publish_post_hsa_obligation_ledger_file(
+            observation.root_revision,
+            &observation.orchestration_session_id,
+            &preparation_path,
+            &serde_json::to_vec_pretty(&plan)?,
+        )?;
+    }
 
     let mut mutations = current
         .obligations
@@ -2027,28 +2110,13 @@ pub(crate) fn settle_post_hsa_auto_attach_obligation(
                 &proposed_bytes,
             )
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        #[cfg(test)]
+        if proposed.obligation_id == request.obligation_id {
+            super::auto_attach::maybe_inject_auto_attach_producer_crash("after_target")?;
+        }
     }
 
-    validate_post_hsa_settlement_result_against_ledger(&result, request, &proposed)?;
-    let receipt = PostHsaAutoAttachSettlementReceiptV1 {
-        schema_version: 1,
-        authority_observation: PostHsaAuthorityObservationBindingV1::from_observation(
-            &request.expected_ledger.authority_observation,
-        ),
-        orchestration_session_id: request
-            .expected_ledger
-            .authority_observation
-            .orchestration_session_id
-            .clone(),
-        obligation_id: request.obligation_id.clone(),
-        claim_owner: request.claim_owner.clone(),
-        completion_reason: request.completion_reason.clone(),
-        settlement_kind: request.settlement_kind,
-        router_auto_attach_intent: request.router_auto_attach_intent.clone(),
-        result: result.clone(),
-        settled_at,
-    };
-    let receipt_bytes = serde_json::to_vec_pretty(&receipt)
+    let receipt_bytes = serde_json::to_vec_pretty(&plan.receipt)
         .context("serialize post-HSA auto-attach settlement receipt")?;
     transaction
         .publish_post_hsa_obligation_ledger_file(
