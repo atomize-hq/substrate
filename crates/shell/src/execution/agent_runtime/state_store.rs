@@ -11181,6 +11181,63 @@ impl AgentRuntimeStateStore {
         })
     }
 
+    /// Recheck the entire observed record at its C1 key under the caller's
+    /// inspection lock. C1 requires explicit review evidence even though the
+    /// shared legacy decoder supplies a default.
+    #[cfg(target_os = "linux")]
+    pub(super) fn validate_world_inbox_row(
+        &self,
+        observed: &OrchestrationObligationRecord,
+    ) -> Result<()> {
+        #[derive(serde::Deserialize)]
+        struct StoredReview {
+            review_state: OrchestrationObligationReviewState,
+            #[serde(flatten)]
+            row: OrchestrationObligationRecord,
+        }
+
+        let source = observed
+            .source_journal_event
+            .as_ref()
+            .context("inbox receipt absent")?;
+        for component in [
+            &observed.orchestration_session_id,
+            &source.acceptance_record_id,
+            &observed.obligation_id,
+        ] {
+            FilesystemCompatibilityReadSource::validate_identity_component(
+                component,
+                "inbox identity",
+            )?;
+        }
+        let path = self.canonical_obligation_ledger_obligation_path(
+            &observed.orchestration_session_id,
+            &source.acceptance_record_id,
+            &observed.obligation_id,
+        );
+        let StoredReview {
+            review_state,
+            mut row,
+        } = read_regular_json_if_exists(&path)
+            .context("World inbox incomplete: invalid review evidence")?
+            .context("World inbox incomplete: missing canonical obligation")?;
+        row.review_state = review_state;
+        anyhow::ensure!(
+            row.is_pending()
+                == matches!(
+                    review_state,
+                    OrchestrationObligationReviewState::Unread
+                        | OrchestrationObligationReviewState::Acknowledged
+                ),
+            "World inbox incomplete: inconsistent review evidence"
+        );
+        anyhow::ensure!(
+            &row == observed,
+            "World inbox source changed: obligation was updated"
+        );
+        Ok(())
+    }
+
     #[allow(dead_code)]
     pub(crate) fn list_obligations(
         &self,
@@ -12106,7 +12163,7 @@ impl AgentRuntimeStateStore {
         &self,
         orchestration_session_id: &str,
         completion_reason: &str,
-        preview: Option<(&OrchestrationObligationRecord, bool)>,
+        preview: Option<(&[OrchestrationObligationRecord], Option<&str>)>,
     ) -> Result<SessionAutoAttachSettleResult> {
         if completion_reason.trim().is_empty() {
             anyhow::bail!(
@@ -12119,15 +12176,15 @@ impl AgentRuntimeStateStore {
             let claimed = claimed_obligation_id(&obligations)?;
             let mut result = SessionAutoAttachSettleResult::default();
             // A refusal made before claiming must not settle a concurrent
-            // manual or automatic claim, or a replacement of the preview.
+            // manual or automatic claim, a new arrival or a changed review.
             if let Some((expected, _)) = preview {
-                if claimed.is_some() || !obligations.contains(expected) {
+                if claimed.is_some() || obligations != expected {
                     return Ok(result);
                 }
             }
             let settled_at = Utc::now();
             for mut obligation in obligations {
-                if matches!(preview, Some((expected, true)) if expected != &obligation) {
+                if matches!(preview, Some((_, Some(id))) if id != obligation.obligation_id) {
                     continue;
                 }
                 if !obligation.is_pending() {

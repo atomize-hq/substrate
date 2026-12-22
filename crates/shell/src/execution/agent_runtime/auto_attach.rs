@@ -385,7 +385,7 @@ pub(crate) fn execute_session_auto_attach(
     let post_hsa_context =
         resolve_post_hsa_auto_attach_authority_context(store, orchestration_session_id)?;
     #[cfg(not(target_os = "linux"))]
-    if let Some(candidate) =
+    if let Some((candidate, _)) =
         preview_router_auto_attach_claim_candidate(store, orchestration_session_id, policy)?
     {
         if let Err(err) = ensure_router_auto_attach_targets_local_host(&candidate) {
@@ -420,12 +420,12 @@ pub(crate) fn execute_session_auto_attach(
                 orchestration_session_id,
                 policy,
             )?;
-            if let Some(row) = &candidate {
+            if let Some((row, rows)) = &candidate {
                 if let Err(err) = ensure_router_auto_attach_targets_local_host(row) {
-                    return refuse_legacy_auto_attach(store, row, true, &err.to_string());
+                    return refuse_legacy_auto_attach(store, row, rows, true, &err.to_string());
                 }
                 if let Err(err) = ensure_router_auto_attach_allowed(policy, row) {
-                    return refuse_legacy_auto_attach(store, row, false, &err.to_string());
+                    return refuse_legacy_auto_attach(store, row, rows, false, &err.to_string());
                 }
             }
             // A preview can become stale while waiting for the store lock.
@@ -434,7 +434,9 @@ pub(crate) fn execute_session_auto_attach(
                 orchestration_session_id,
                 router_identity,
                 |session, row| {
-                    candidate.as_ref() == Some(row)
+                    candidate
+                        .as_ref()
+                        .is_some_and(|(selected, _)| selected == row)
                         && check_attach_binding(
                             row,
                             session.world_id.as_deref(),
@@ -654,7 +656,12 @@ fn preview_router_auto_attach_claim_candidate(
     store: &AgentRuntimeStateStore,
     orchestration_session_id: &str,
     policy: &Policy,
-) -> Result<Option<OrchestrationObligationRecord>> {
+) -> Result<
+    Option<(
+        OrchestrationObligationRecord,
+        Vec<OrchestrationObligationRecord>,
+    )>,
+> {
     if !store
         .list_router_auto_attach_candidate_session_ids()?
         .iter()
@@ -667,7 +674,8 @@ fn preview_router_auto_attach_claim_candidate(
     Ok(
         select_policy_eligible_attach_candidate(&obligations, policy)
             .or_else(|| select_attach_candidate(&obligations))
-            .cloned(),
+            .cloned()
+            .map(|row| (row, obligations)),
     )
 }
 
@@ -675,13 +683,14 @@ fn preview_router_auto_attach_claim_candidate(
 fn refuse_legacy_auto_attach(
     store: &AgentRuntimeStateStore,
     row: &OrchestrationObligationRecord,
+    rows: &[OrchestrationObligationRecord],
     exact_only: bool,
     reason: &str,
 ) -> Result<SessionAutoAttachExecution> {
     let settled = store.settle_auto_attach_failure_if_current(
         &row.orchestration_session_id,
         reason,
-        Some((row, exact_only)),
+        Some((rows, exact_only.then_some(row.obligation_id.as_str()))),
     )?;
     if settled.failed_closed_obligation_ids.is_empty() {
         return Ok(SessionAutoAttachExecution::NoCandidate {
@@ -720,12 +729,12 @@ fn fail_closed_auto_attach_policy_resolution(
                     SessionAutoAttachClaim::AlreadyClaimed {
                         obligation_id: id.to_string(),
                     }
-                } else if let Some(row) = preview_router_auto_attach_claim_candidate(
+                } else if let Some((row, rows)) = preview_router_auto_attach_claim_candidate(
                     store,
                     orchestration_session_id,
                     fallback_policy,
                 )? {
-                    return refuse_legacy_auto_attach(store, &row, false, reason);
+                    return refuse_legacy_auto_attach(store, &row, &rows, false, reason);
                 } else {
                     return Ok(SessionAutoAttachExecution::NoCandidate {
                         reason: "failed to resolve router auto-attach policy",
@@ -2641,8 +2650,12 @@ mod tests {
         let participant_id = format!("participant-start-{orchestration_session_id}");
         let acceptance_record_id = format!("acceptance-{orchestration_session_id}");
         let stream_id = format!("stream-{orchestration_session_id}");
-        let accepted_work_identity = AcceptedWorldWorkIdentityV1::EphemeralTask {
-            task_run_id: format!("task-{orchestration_session_id}"),
+        use crate::execution::agent_runtime::obligation_ledger::MaterializedObligationLedgerEventV1;
+        use substrate_common::agent_events::WorldWorkerEventClassV1;
+        let accepted_work_identity = AcceptedWorldWorkIdentityV1::RetainedTurn {
+            active_run_id: format!("run-{orchestration_session_id}"),
+            message_id: format!("wwm_{}", uuid::Uuid::now_v7()),
+            target_participant_id: "worker".into(),
         };
 
         for (index, (obligation_id, kind)) in obligations.iter().enumerate() {
@@ -2663,6 +2676,41 @@ mod tests {
                         digest_hex: format!("{sequence:064x}"),
                     },
             };
+            let event = MaterializedObligationLedgerEventV1 {
+                schema_version: 1,
+                authority_store_id: authority_store_id.clone(),
+                orchestration_session_id: orchestration_session_id.to_owned(),
+                authoritative_participant_id: participant_id.clone(),
+                acceptance_record_id: acceptance_record_id.clone(),
+                acceptance_record_revision: 1,
+                accepted_work_identity: accepted_work_identity.clone(),
+                stream_id: stream_id.clone(),
+                source_journal_event: source_journal_event.clone(),
+                event_class: match kind {
+                    OrchestrationObligationKind::ApprovalRequired => {
+                        WorldWorkerEventClassV1::ApprovalRequest
+                    }
+                    OrchestrationObligationKind::FollowUpRequired => {
+                        WorldWorkerEventClassV1::FollowUpQuestion
+                    }
+                    OrchestrationObligationKind::ForkRequest => {
+                        WorldWorkerEventClassV1::ForkRequest
+                    }
+                    _ => WorldWorkerEventClassV1::Blocked,
+                },
+                attention_required: true,
+                emitted_at: chrono::Utc::now(),
+                obligation_id: Some(obligation_id.to_string()),
+            };
+            event.validate().unwrap();
+            let event_path = store.canonical_obligation_ledger_event_path(
+                orchestration_session_id,
+                &acceptance_record_id,
+                sequence,
+            );
+            fs::create_dir_all(event_path.parent().unwrap()).unwrap();
+            fs::write(&event_path, serde_json::to_vec_pretty(&event).unwrap()).unwrap();
+            fs::set_permissions(&event_path, fs::Permissions::from_mode(0o600)).unwrap();
             let payload = serde_json::json!({
                 "obligation_id": obligation_id,
                 "sequence": sequence,

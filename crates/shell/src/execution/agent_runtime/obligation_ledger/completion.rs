@@ -146,6 +146,9 @@ fn read_selected_inbox<T>(
                             row.matches_c1_materialization_projection(&notice),
                             "World inbox obligation differs from its journal"
                         );
+                        // The preview predates inspection custody. Verify mutable review
+                        // state here too, including rows the visibility filter hides.
+                        store.validate_world_inbox_row(row)?;
                         if is_world_inbox_row(row) {
                             let source = row
                                 .source_journal_event
@@ -186,6 +189,12 @@ fn read_selected_inbox<T>(
                         .iter()
                         .find(|record| record.acceptance_record_id == source.acceptance_record_id)
                         .context("inbox receipt is outside this exact session")?;
+                    let review = store.validate_world_inbox_row(&obligation);
+                    if obligation.kind == OrchestrationObligationKind::ForkRequest {
+                        review.context("canonical worker Fork request is absent or changed")?;
+                    } else {
+                        review?;
+                    }
                     checked_inbox_event(&obligation, receipt, &inspect(receipt)?, source)?
                 } else {
                     details

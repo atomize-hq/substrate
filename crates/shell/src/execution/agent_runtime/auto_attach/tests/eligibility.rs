@@ -316,7 +316,7 @@ fn test_legacy_denial_does_not_settle_an_intervening_claim() {
             SessionAutoAttachClaim::Claimed { .. }
         ));
         let before = store.list_obligations(SESSION).unwrap();
-        let _ = refuse_legacy_auto_attach(store, &preview, false, "denied");
+        let _ = refuse_legacy_auto_attach(store, &preview.0, &preview.1, false, "denied");
         assert_eq!(store.list_obligations(SESSION).unwrap(), before);
     });
 }
@@ -451,5 +451,103 @@ fn test_legacy_retry_rechecks_the_workspace_before_continuing() {
             }
         ));
         assert_eq!(before, store.list_obligations(SESSION).unwrap());
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn test_claim_refuses_missing_claimed_sibling() {
+    with_store(|store| {
+        seed_post_hsa_auto_attach_ledger(store, SESSION, &[("a", Blocked), ("b", Blocked)]);
+        seed_settled_auto_attach_authority(store, SESSION, None);
+        let ctx = context(store);
+        write_workspace_policy(Path::new(&ctx.workspace_root), ALLOW_BLOCKED);
+        let policy = router_auto_attach_policy(Blocked);
+        let first =
+            claim_post_hsa_session_auto_attach(store, SESSION, OWNER, Some(&policy), &ctx).unwrap();
+        let SessionAutoAttachClaim::Claimed { obligation_id, .. } = first else {
+            panic!("{first:?}")
+        };
+        let path = store.canonical_obligation_ledger_obligation_path(
+            SESSION,
+            &format!("acceptance-{SESSION}"),
+            &obligation_id,
+        );
+        let before = store.list_obligations(SESSION).unwrap();
+        let held = store.substrate_home().join("held-claim");
+        fs::rename(&path, &held).unwrap();
+        let reader = AgentRuntimeStateStore::new().unwrap();
+        let retry = claim_post_hsa_session_auto_attach(
+            &reader,
+            SESSION,
+            "router::other",
+            Some(&policy),
+            &context(&reader),
+        );
+        fs::rename(held, path).unwrap();
+        assert!(retry.is_err(), "{retry:?}");
+        assert_eq!(store.list_obligations(SESSION).unwrap(), before);
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn test_legacy_denial_preserves_new_arrival() {
+    with_store(|store| {
+        let (session, participant) = detached_orchestrator(SESSION, "ash_claim");
+        store.persist_orchestration_session(&session).unwrap();
+        store.persist_participant(&participant).unwrap();
+        store
+            .persist_obligation(&eligible_obligation(SESSION, "approval", ApprovalRequired))
+            .unwrap();
+        let policy = router_auto_attach_policy(Blocked);
+        let preview = preview_router_auto_attach_claim_candidate(store, SESSION, &policy)
+            .unwrap()
+            .unwrap();
+        let blocker = eligible_obligation(SESSION, "blocker", Blocked);
+        store.persist_obligation(&blocker).unwrap();
+        let _ = refuse_legacy_auto_attach(store, &preview.0, &preview.1, false, "denied").unwrap();
+        assert_eq!(
+            store.load_obligation(SESSION, "blocker").unwrap(),
+            Some(blocker)
+        );
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn test_inbox_requires_current_review() {
+    with_store(|store| {
+        seed_post_hsa_auto_attach_ledger(
+            store,
+            SESSION,
+            &[("a", ApprovalRequired), ("b", ApprovalRequired)],
+        );
+        let before = store.list_obligations(SESSION).unwrap();
+        for row in &before {
+            store.validate_world_inbox_row(row).unwrap();
+            let mut updated = row.clone();
+            updated.mark_approval_response_closed(
+                crate::execution::agent_runtime::obligation_ledger::ApprovalObligationCloseoutDisposition::Resolve,
+                None,
+                chrono::Utc::now(),
+            );
+            let path = store.canonical_obligation_ledger_obligation_path(
+                SESSION,
+                &format!("acceptance-{SESSION}"),
+                &row.obligation_id,
+            );
+            fs::write(path, serde_json::to_vec_pretty(&updated).unwrap()).unwrap();
+        }
+        let after = store.list_obligations(SESSION).unwrap();
+        // A reader that saw A before both writes and B afterwards must retry.
+        assert!(store
+            .validate_world_inbox_row(&before[0])
+            .unwrap_err()
+            .to_string()
+            .contains("source changed"));
+        for row in &after {
+            store.validate_world_inbox_row(row).unwrap();
+        }
     });
 }

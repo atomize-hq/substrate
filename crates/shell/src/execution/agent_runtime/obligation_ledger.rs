@@ -1618,6 +1618,54 @@ macro_rules! load_locked_post_hsa_auto_attach_snapshot {
     }};
 }
 
+/// The files that survived a restart cannot by themselves prove that no
+/// other request owns this session. Match the retained event prefix to its
+/// obligation rows while the claim transaction still holds the ledger.
+#[cfg(target_os = "linux")]
+fn check_claim_event_coverage(
+    state: &ObligationLedgerSessionStateV1,
+    events: Vec<(String, Vec<u8>)>,
+    obligations: &[OrchestrationObligationRecord],
+) -> Result<()> {
+    let event_count = state
+        .materialized_through_event_sequence
+        .checked_sub(u64::from(state.terminal_event_sequence.is_some()))
+        .context("invalid retained ledger watermark")?;
+    anyhow::ensure!(
+        events.len() as u64 == event_count,
+        "incomplete retained event prefix"
+    );
+    for (index, (name, bytes)) in events.into_iter().enumerate() {
+        let sequence = index as u64 + 1;
+        let event: MaterializedObligationLedgerEventV1 = serde_json::from_slice(&bytes)?;
+        event.validate()?;
+        anyhow::ensure!(
+            name == format!("{sequence:020}.json")
+                && event.source_journal_event.event_sequence == sequence
+                && event.authority_store_id == state.authority_store_id
+                && event.authoritative_participant_id == state.authoritative_participant_id
+                && event.orchestration_session_id == state.orchestration_session_id
+                && event.acceptance_record_id == state.acceptance_record_id
+                && event.acceptance_record_revision == state.acceptance_record_revision
+                && event.accepted_work_identity == state.accepted_work_identity
+                && event.stream_id == state.stream_id,
+            "retained event outside the claim ledger cut"
+        );
+        if let Some(id) = event.obligation_id {
+            let index = obligations
+                .binary_search_by(|row| row.obligation_id.cmp(&id))
+                .ok()
+                .context("claim ledger incomplete: missing retained obligation")?;
+            anyhow::ensure!(
+                obligations[index].source_journal_event.as_ref()
+                    == Some(&event.source_journal_event),
+                "claim obligation has a different source event"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn ensure_exact_obligation_set(
     current: &PostHsaAutoAttachLedgerSnapshotV1,
     expected: &PostHsaAutoAttachLedgerSnapshotV1,
@@ -1647,6 +1695,21 @@ pub(crate) fn claim_post_hsa_auto_attach_obligation(
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     let current = load_locked_post_hsa_auto_attach_snapshot!(transaction, &request.expected_ledger);
     ensure_exact_obligation_set(&current, &request.expected_ledger)?;
+    for state in &current.acceptance_states {
+        if matches!(
+            state.accepted_work_identity,
+            AcceptedWorldWorkIdentityV1::RetainedTurn { .. }
+        ) {
+            let events = transaction
+                .list_post_hsa_obligation_ledger_files(
+                    current.authority_observation.root_revision,
+                    &state.orchestration_session_id,
+                    &["acceptances", &state.acceptance_record_id, "events"],
+                )
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            check_claim_event_coverage(state, events, &current.obligations)?;
+        }
+    }
     if current.obligations.iter().any(|obligation| {
         obligation.obligation_id != request.obligation_id && obligation.is_auto_attach_claimed()
     }) {

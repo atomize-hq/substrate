@@ -184,6 +184,75 @@ pub(super) fn exercise_inbox_reconstruction(host: &Host<'_>, source: &str) {
         );
         assert_eq!(rows(), reviewed);
     }
+    // A stale copy must not supply the review decision of a missing C1 row.
+    let query = || {
+        repl_agent_command(host.project, host.prefix.parent().unwrap(), host.prefix)
+            .args(["inbox", "--session", &host.session, "--json"])
+            .output()
+            .unwrap()
+    };
+    let mut accepted = Vec::new();
+    let canonical = &resolved.0;
+    let restored = fs::read(canonical).unwrap();
+    let legacy = display.parent().unwrap().join("obligations");
+    let mut created = Vec::new();
+    for dir in legacy.ancestors().take_while(|p| !p.exists()) {
+        created.push(dir.to_owned());
+    }
+    fs::create_dir_all(&legacy).unwrap();
+    for (case, copy) in [
+        ("legacy", legacy.join(canonical.file_name().unwrap())),
+        ("misnamed", canonical.with_file_name("other.json")),
+    ] {
+        assert!(!copy.exists());
+        fs::remove_file(canonical).unwrap();
+        fs::write(&copy, &resolved.1).unwrap();
+        let result = query();
+        assert!(!canonical.exists());
+        assert_eq!(fs::read(&copy).unwrap(), resolved.1);
+        fs::remove_file(copy).unwrap();
+        for dir in created.drain(..) {
+            fs::remove_dir(dir).unwrap();
+        }
+        fs::write(canonical, &restored).unwrap();
+        if result.status.success() || !result.stdout.is_empty() {
+            accepted.push(case);
+        } else {
+            let diagnostic = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                diagnostic.contains("World inbox incomplete")
+                    || (case == "legacy" && diagnostic.contains("legacy state is incompatible")),
+                "{case}: {diagnostic}"
+            );
+        }
+    }
+    for (case, replacement) in [("absent", None), ("reopened", Some(json!("unread")))] {
+        let mut row: Value = serde_json::from_slice(&restored).unwrap();
+        row.as_object_mut().unwrap().remove("review_state");
+        if let Some(value) = replacement {
+            row["review_state"] = value;
+        }
+        let bytes = serde_json::to_vec_pretty(&row).unwrap();
+        fs::write(canonical, &bytes).unwrap();
+        let result = query();
+        assert_eq!(fs::read(canonical).unwrap(), bytes);
+        fs::write(canonical, &restored).unwrap();
+        if result.status.success() || !result.stdout.is_empty() {
+            accepted.push(case);
+        } else {
+            let diagnostic = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                diagnostic.contains("World inbox incomplete")
+                    || (case == "legacy" && diagnostic.contains("legacy state is incompatible")),
+                "{case}: {diagnostic}"
+            );
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "unverified reviews returned for {accepted:?}"
+    );
+    assert_eq!(rows(), reviewed);
     check(8);
     for (path, bytes, _) in [acknowledged, resolved, dismissed] {
         fs::write(path, bytes).unwrap();
