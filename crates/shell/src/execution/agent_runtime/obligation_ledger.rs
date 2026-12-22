@@ -1310,7 +1310,16 @@ impl PostHsaAuthorityObservationBindingV1 {
     }
 
     fn matches(&self, observation: &AuthorityObservationV1) -> bool {
-        self == &Self::from_observation(observation)
+        // The caller checked the full current cut under the store lock.
+        // A different session can advance the shared root after preparation.
+        // Only that counter may differ from the original session evidence.
+        self.root_revision > 0
+            && self.root_revision <= observation.root_revision
+            && self
+                == &Self {
+                    root_revision: self.root_revision,
+                    ..Self::from_observation(observation)
+                }
     }
 }
 
@@ -2040,8 +2049,10 @@ pub(crate) fn settle_post_hsa_auto_attach_obligation(
     validate_post_hsa_settlement_result_against_ledger(&result, request, &proposed)?;
     let receipt = PostHsaAutoAttachSettlementReceiptV1 {
         schema_version: 1,
-        authority_observation: PostHsaAuthorityObservationBindingV1::from_observation(
-            &request.expected_ledger.authority_observation,
+        // Keep the original preparation byte-for-byte on a retry.
+        authority_observation: prepared.as_ref().map_or_else(
+            || PostHsaAuthorityObservationBindingV1::from_observation(observation),
+            |plan| plan.receipt.authority_observation.clone(),
         ),
         orchestration_session_id: request
             .expected_ledger

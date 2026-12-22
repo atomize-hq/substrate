@@ -5866,6 +5866,30 @@ fn exercise_ordinary_router(mode: &str) {
     };
     let initial = inputs();
     writeln!(child.stdin.as_mut().unwrap(), "{session}").unwrap();
+    let extra_inputs = if mode == "race:later_arrival" {
+        assert!(lines
+            .by_ref()
+            .any(|line| line.unwrap().contains("ROUTER_OTHER_START_READY")));
+        let other = fixture.run(&[
+            "agent",
+            "start",
+            "--backend",
+            "cli:codex-host",
+            "--prompt",
+            "unrelated session",
+            "--json",
+        ]);
+        assert!(other.status.success(), "{}", stderr_text(&other));
+        let records = parse_ndjson_output(&other);
+        assert_ne!(
+            find_ndjson_record(&records, "completed")["orchestration_session_id"],
+            session
+        );
+        writeln!(child.stdin.as_mut().unwrap(), "{session}").unwrap();
+        1
+    } else {
+        0
+    };
     if matches!(
         mode,
         "race:manual_first" | "race:manual_wins" | "race:manual_during_issue" | "race:router_wins"
@@ -5904,6 +5928,7 @@ fn exercise_ordinary_router(mode: &str) {
     assert!(child.wait().unwrap().success(), "{output}");
     assert!(output.contains("1 passed"), "{output}");
     assert_eq!(initial, inputs());
+    let count = count + extra_inputs;
     assert!(!fixture.fake_codex_args_path(count + 1).exists());
     assert!(!fixture.fake_codex_stdin_path(count + 1).exists());
 }

@@ -479,41 +479,68 @@ fn reconcile_terminal_router_claim(
         return Ok(None);
     }
     let snapshot = capture_post_hsa_auto_attach_ledger_snapshot(store, &resolved.observation)?;
-    let Some(row) = snapshot
+    let mut candidates = snapshot
         .obligations
         .iter()
         .filter(|row| {
             row.attach_claim_owner.as_deref() == Some(ORDINARY_ROUTER)
-                && (row.attach_state == State::Claimed || row.attach_state == State::FailedClosed)
-                && (posture == HostSessionPostureV1::DetachedReconciled || !row.is_pending())
+                && matches!(row.attach_state, State::Claimed | State::FailedClosed)
                 && (posture == HostSessionPostureV1::DetachedReconciled
-                    || row.authoritative_participant_id.as_deref()
-                        == Some(&resolved.caller.participant_id))
+                    || (!row.is_pending()
+                        && row.authoritative_participant_id.as_deref()
+                            == Some(&resolved.caller.participant_id)))
         })
-        .min_by_key(|row| row.attach_state != State::Claimed)
-    else {
+        .peekable();
+    if candidates.peek().is_none() {
         return Ok(None);
-    };
-    if row.attach_state == State::FailedClosed {
+    }
+    let row = if let Some(claimed) = candidates
+        .clone()
+        .find(|row| row.attach_state == State::Claimed)
+    {
+        claimed
+    } else {
+        // Ledger order is by ID. Completed failures can precede a newer
+        // target whose write committed just before receipt publication.
         let observation = &resolved.observation;
         let storage = store.bind_post_hsa_obligation_ledger_storage(observation)?;
         let mut transaction = storage.begin_transaction()?;
         transaction.verify_post_hsa_authority_binding(observation, None)?;
-        let finished = transaction
-            .read_post_hsa_obligation_ledger_file(
-                observation.root_revision,
-                selection.original_session_id(),
-                &[
-                    "auto-attach-settlements",
-                    &format!("{}.json", row.obligation_id),
-                ],
-            )?
-            .is_some();
-        transaction.finish()?;
-        if finished {
-            return Ok(None);
+        let mut unfinished = None;
+        for row in candidates {
+            if posture == HostSessionPostureV1::DetachedReconciled
+                && auto_attach_successor_identity(
+                    selection.authority_store_id(),
+                    selection.original_session_id(),
+                    &row.obligation_id,
+                    ORDINARY_ROUTER,
+                )
+                .target_participant_id
+                    != resolved.caller.participant_id
+            {
+                continue;
+            }
+            if transaction
+                .read_post_hsa_obligation_ledger_file(
+                    observation.root_revision,
+                    selection.original_session_id(),
+                    &[
+                        "auto-attach-settlements",
+                        &format!("{}.json", row.obligation_id),
+                    ],
+                )?
+                .is_none()
+            {
+                unfinished = Some(row);
+                break;
+            }
         }
-    }
+        transaction.finish()?;
+        let Some(row) = unfinished else {
+            return Ok(None);
+        };
+        row
+    };
     let id = row.obligation_id.clone();
     let session = selection.original_session_id();
     let identity = auto_attach_successor_identity(

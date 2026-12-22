@@ -808,6 +808,17 @@ fn exercise_router_interruption(
         assert!(dir.join("auto-attach-preparations/blocker.json").is_file());
         assert!(!dir.join("auto-attach-settlements/blocker.json").exists());
         if mode == "later_arrival" {
+            println!("ROUTER_OTHER_START_READY");
+            std::io::stdout().flush()?;
+            let mut done = String::new();
+            std::io::stdin().read_line(&mut done)?;
+            assert_eq!(done.trim(), session);
+            let advanced = snapshot()?.0.observation;
+            assert!(advanced.root_revision > cut.observation.root_revision);
+            assert_eq!(
+                advanced.authority_revision,
+                cut.observation.authority_revision
+            );
             seed_router_acceptance(
                 store,
                 session,
@@ -908,11 +919,10 @@ fn exercise_router_interruption(
             return Ok(());
         }
     }
-    if mode == "resolution" {
+    let resolve = |row: &OrchestrationObligationRecord, acceptance: &str| -> Result<()> {
         use crate::execution::agent_runtime::obligation_ledger::{
             OrchestrationObligationReviewState, OrchestrationObligationState,
         };
-        let row = &interrupted.obligations[0];
         assert!(row.is_auto_attach_claimed());
         let mut closed = row.clone();
         closed.state = OrchestrationObligationState::Resolved;
@@ -929,14 +939,21 @@ fn exercise_router_interruption(
             session,
             &[
                 "acceptances",
-                &format!("acceptance-{session}"),
+                acceptance,
                 "obligations",
-                "blocker.json",
+                &format!("{}.json", row.obligation_id),
             ],
             &serde_json::to_vec_pretty(row)?,
             &serde_json::to_vec_pretty(&closed)?,
         )?;
         tx.finish()?;
+        Ok(())
+    };
+    if mode == "resolution" {
+        resolve(
+            &interrupted.obligations[0],
+            &format!("acceptance-{session}"),
+        )?;
     }
     let retry = || {
         execute_ordinary_router_auto_attach_for_session(
@@ -1001,6 +1018,49 @@ fn exercise_router_interruption(
                 .join(session)
                 .join("auto-attach-settlements/blocker.json")
                 .is_file());
+        }
+        if mode == "resolution" {
+            // A completed failure sorting first must not hide an interrupted one.
+            let receipts = home
+                .join("obligation-ledger")
+                .join(session)
+                .join("auto-attach-settlements");
+            let earlier = fs::read(receipts.join("blocker.json"))?;
+            seed_router_acceptance(
+                store,
+                session,
+                cut.caller.participant_id.clone(),
+                cut.observation.authority_revision,
+                &[("second", OrchestrationObligationKind::Blocked)],
+                2,
+            );
+            let request = PostHsaAutoAttachClaimRequestV1 {
+                expected_ledger: snapshot()?.1,
+                obligation_id: "second".into(),
+                claim_owner: ORDINARY_ROUTER.into(),
+                claimed_at: chrono::Utc::now(),
+            };
+            assert!(matches!(
+                claim_post_hsa_auto_attach_obligation(store, &request, |_| Ok(()))?,
+                PostHsaAutoAttachClaimOutcomeV1::Claimed(_)
+            ));
+            resolve(
+                &snapshot()?.1.obligations[1],
+                &format!("acceptance-{session}-2"),
+            )?;
+            inject_auto_attach_producer_fault_for_test("after_target");
+            assert!(retry().unwrap_err().to_string().contains("after_target"));
+            let partial = snapshot()?.1;
+            assert!(!receipts.join("second.json").exists());
+            assert_eq!(retry()?.execution.completion_reason(), expected);
+            assert!(receipts.join("second.json").is_file());
+            assert_eq!(fs::read(receipts.join("blocker.json"))?, earlier);
+            assert_eq!(snapshot()?.1, partial);
+            assert!(matches!(
+                retry()?.execution,
+                SessionAutoAttachExecution::NoCandidate { .. }
+            ));
+            assert!(launched.try_recv().is_err());
         }
         if let Some((selected, plan)) = stale_plan {
             // This is a protocol fixture, not a product fallback to a
@@ -1200,6 +1260,10 @@ fn exercise_router_interruption(
         assert_eq!(sibling.updated_at, row.updated_at);
         if mode == "later_arrival" {
             let original = fs::read(&receipt_file)?;
+            assert_eq!(
+                receipt["authority_observation"]["root_revision"],
+                cut.observation.root_revision
+            );
             let mut changed = receipt;
             changed["result"]["superseded_obligation_ids"] = serde_json::json!([]);
             fs::write(&receipt_file, serde_json::to_vec_pretty(&changed)?)?;
