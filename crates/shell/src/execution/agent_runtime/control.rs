@@ -1841,6 +1841,30 @@ pub(crate) fn authenticate_ordinary_public_helper_run(
     plan: &HiddenOwnerHelperLaunchPlan,
     applied_successor: Option<&HostSessionTransitionIntentV3>,
 ) -> Result<super::native_launch_context::OrdinaryHostGatewayAdmissionV1> {
+    authenticate_selected_helper_run(selection, plan, applied_successor, None)
+}
+
+/// Select the proof, never the permission, from the asserted caller.
+/// Both proofs compare the entire assertion against the stored operation.
+#[cfg(target_os = "linux")]
+pub(crate) fn authenticate_ordinary_helper_runtime(
+    selection: &Arc<super::native_launch_context::AuthenticatedOrdinarySelectionV1>,
+    plan: &HiddenOwnerHelperLaunchPlan,
+    applied_successor: Option<&HostSessionTransitionIntentV3>,
+) -> Result<super::native_launch_context::OrdinaryHostGatewayAdmissionV1> {
+    use super::host_session_authority::schema::HostSessionTransitionCallerKindV1;
+    let router = applied_successor
+        .filter(|intent| intent.caller.kind == HostSessionTransitionCallerKindV1::RouterAutoAttach);
+    authenticate_selected_helper_run(selection, plan, applied_successor, router)
+}
+
+#[cfg(target_os = "linux")]
+fn authenticate_selected_helper_run(
+    selection: &Arc<super::native_launch_context::AuthenticatedOrdinarySelectionV1>,
+    plan: &HiddenOwnerHelperLaunchPlan,
+    applied_successor: Option<&HostSessionTransitionIntentV3>,
+    router: Option<&HostSessionTransitionIntentV3>,
+) -> Result<super::native_launch_context::OrdinaryHostGatewayAdmissionV1> {
     if !matches!(
         plan.mode,
         OwnerHelperMode::Start | OwnerHelperMode::Attach | OwnerHelperMode::ResumeOneTurn
@@ -1889,7 +1913,11 @@ pub(crate) fn authenticate_ordinary_public_helper_run(
     }
     // The accepted comparison binds shell trace, current intent placement,
     // lease/input/source/native identity and the exact supplied application.
-    proof.verify_selected_helper_launch_v1(plan, applied_successor, selection)?;
+    let verify = || match router {
+        Some(intent) => proof.verify_router_helper_launch_v1(plan, intent, selection),
+        None => proof.verify_selected_helper_launch_v1(plan, applied_successor, selection),
+    };
+    verify()?;
     let mode = match plan.mode {
         OwnerHelperMode::Start => {
             super::host_session_authority::schema::HostSessionTransitionModeV1::Start
@@ -1929,7 +1957,7 @@ pub(crate) fn authenticate_ordinary_public_helper_run(
     let admission = verifier.authenticate_host_gateway_v1(&claim)?;
     observation.revalidate()?;
     admission.revalidate_before_effect()?;
-    proof.verify_selected_helper_launch_v1(plan, applied_successor, selection)?;
+    verify()?;
     Ok(admission)
 }
 
@@ -2052,7 +2080,7 @@ pub(crate) fn encode_ordinary_successor_helper_envelope(
     plan: &AuthorityManagedSuccessorLaunchPlanV1,
 ) -> Result<Vec<u8>> {
     plan.validate_transport_shape()?;
-    let admission = authenticate_ordinary_public_helper_run(
+    let admission = authenticate_ordinary_helper_runtime(
         selection,
         &plan.helper_plan,
         Some(&plan.applied_transition),
@@ -2104,7 +2132,11 @@ pub(crate) fn authenticate_ordinary_successor_helper(
     let plan = validate_ordinary_successor_helper_envelope(&envelope)?;
     // The inherited lock is checked independently of the serialized request.
     validate_inherited_authority_successor_launch_guard(&plan)?;
-    let admission = authenticate_ordinary_public_helper_run(
+    use super::host_session_authority::schema::HostSessionTransitionCallerKindV1;
+    if plan.applied_transition.caller.kind == HostSessionTransitionCallerKindV1::RouterAutoAttach {
+        revalidate_ordinary_public_reattach_permission(&selection)?;
+    }
+    let admission = authenticate_ordinary_helper_runtime(
         &selection,
         &plan.helper_plan,
         Some(&plan.applied_transition),
@@ -2149,6 +2181,19 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(all(target_os = "linux", test))]
+pub(super) fn capture_ordinary_router_child(
+    executable: PathBuf,
+) -> std::sync::mpsc::Receiver<std::process::Child> {
+    let (child, receiver) = std::sync::mpsc::channel();
+    ORDINARY_OWNER_LOSS_WITNESS.with(|slot| {
+        assert!(slot
+            .replace(Some(OrdinaryOwnerLossWitness { executable, child }))
+            .is_none());
+    });
+    receiver
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn launch_ordinary_successor_owner_helper(
     selection: &Arc<super::native_launch_context::AuthenticatedOrdinarySelectionV1>,
@@ -2159,7 +2204,7 @@ pub(crate) fn launch_ordinary_successor_owner_helper(
     no_world: bool,
 ) -> Result<AuthorityManagedSuccessorLaunchReceiptV1> {
     plan.validate_transport_shape()?;
-    let admission = authenticate_ordinary_public_helper_run(
+    let admission = authenticate_ordinary_helper_runtime(
         selection,
         &plan.helper_plan,
         Some(&plan.applied_transition),
@@ -2275,6 +2320,16 @@ pub(crate) fn launch_ordinary_successor_owner_helper(
             Ok::<_, anyhow::Error>(stream)
         })
         .transpose()?;
+    use super::host_session_authority::schema::HostSessionTransitionCallerKindV1;
+    if plan.applied_transition.caller.kind == HostSessionTransitionCallerKindV1::RouterAutoAttach {
+        revalidate_ordinary_public_reattach_permission(selection)?;
+        authenticate_ordinary_helper_runtime(
+            selection,
+            &plan.helper_plan,
+            Some(&plan.applied_transition),
+        )?
+        .revalidate_before_effect()?;
+    }
     let child = command.spawn().with_context(|| {
         format!(
             "failed to spawn authority-managed owner-helper for orchestration session {}",
@@ -2692,11 +2747,10 @@ fn authority_managed_successor_completion(
             .authority_store_root
             .physical_path,
     );
-    let authority = HostSessionAuthority::from_trusted_root(
-        TrustedAuthorityRoot::open(substrate_home)
-            .map_err(|error| anyhow::anyhow!(error.to_string()))?,
-    )
-    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    let authority = super::auto_attach::auto_attach_authority_for_session(
+        substrate_home,
+        &plan.applied_transition,
+    )?;
     let root = authority
         .read_a12b_root()
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;

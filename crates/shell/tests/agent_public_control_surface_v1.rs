@@ -5447,6 +5447,60 @@ fn public_start_omitted_scope_prefers_workspace_defaults_before_global_defaults(
 #[test]
 #[serial]
 fn test_ordinary_router_attach_boundary() {
+    exercise_ordinary_router("boundary");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn test_ordinary_router_restores_owner() {
+    exercise_ordinary_router("restore");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn test_ordinary_router_restores_successor() {
+    exercise_ordinary_router("resumed");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn test_ordinary_router_restores_world() {
+    exercise_ordinary_router("world");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn test_ordinary_router_disabled() {
+    exercise_ordinary_router("disabled");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn test_ordinary_router_policy_revoked() {
+    exercise_ordinary_router("revoked");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn test_ordinary_router_preclaimed() {
+    exercise_ordinary_router("claimed");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn test_ordinary_router_parked_observer() {
+    exercise_ordinary_router("observer");
+}
+
+#[cfg(target_os = "linux")]
+fn exercise_ordinary_router(mode: &str) {
     let build = std::process::Command::new("cargo")
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .args([
@@ -5474,20 +5528,30 @@ fn test_ordinary_router_attach_boundary() {
                 .flatten()
         })
         .expect("same-crate router witness");
-    let mut fixture = AgentControlFixture::new_with_fake_codex(
-        write_fake_codex_script_with_held_stop_transport_turn,
-    );
+    let mut fixture =
+        AgentControlFixture::new_with_fake_codex(write_fake_codex_script_with_finite_start);
     fs::rename(
         &fixture.substrate_home,
         fixture.substrate_home.with_file_name("unused"),
     )
     .unwrap();
+    let socket = fixture.fake_codex.parent().unwrap().join("world.sock");
+    let world = matches!(mode, "world" | "resumed");
+    let _server = world.then(|| {
+        ReplWorldAgentStub::start_with_member_dispatch_scripts(
+            &socket,
+            StreamBehavior::Normal,
+            vec![],
+        )
+    });
     let mut child = std::process::Command::new(executable)
         .args(["execution::agent_runtime::auto_attach::tests::ordinary::test_ordinary_router_claim_witness",
             "--ignored", "--exact", "--nocapture", "--test-threads=1"])
         .current_dir(&fixture.workspace_root)
         .env("HOME", &fixture.home).env("USERPROFILE", &fixture.home)
         .env("SUBSTRATE_MANAGER_MANIFEST", manager_manifest_path())
+        .env("SUBSTRATE_TEST_ROUTER_MODE", mode)
+        .env("SUBSTRATE_TEST_ROUTER_CLI", binary_path())
         .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
     let home = lines
@@ -5508,34 +5572,136 @@ fn test_ordinary_router_attach_boundary() {
     fs::create_dir_all(fixture.substrate_home.join("shims")).unwrap();
     fs::write(fixture.trace_path(), "").unwrap();
     fixture.init_workspace();
-    fixture.write_runtime_inventory(false);
+    if world {
+        fixture.write_runtime_inventory_with_member_backend(Some("codex-world"));
+    } else {
+        fixture.write_runtime_inventory(false);
+    }
     admit_controlled_gateway_fixture(&fixture, true);
     let path = fixture.substrate_home.join("policy.yaml");
     let mut policy: serde_yaml::Value = serde_yaml::from_slice(&fs::read(&path).unwrap()).unwrap();
-    policy["workflow"]["router"]["enabled"] = true.into();
+    policy["workflow"]["router"]["enabled"] = (mode != "disabled").into();
     policy["agents"]["world_dispatch"]["obligations"]["blocked_allowed"] = true.into();
     fs::write(path, serde_yaml::to_string(&policy).unwrap()).unwrap();
-    let start = fixture.run(&[
-        "agent",
-        "start",
-        "--backend",
-        "cli:codex-host",
-        "--prompt",
-        "park for router verification",
-        "--json",
-    ]);
+    let start = if mode == "observer" {
+        // Retain the active selection while the scripted Start is held.
+        let script = fs::read_to_string(&fixture.fake_codex).unwrap();
+        let terminal = script
+            .lines()
+            .find(|line| line.contains("turn.completed"))
+            .unwrap();
+        let hold = format!("  n=0\n  until [ -f '{}/release' ]; do n=$((n+1)); [ $n -lt 600 ] || exit 72; sleep .05; done\n", fixture.substrate_home.display());
+        fs::write(
+            &fixture.fake_codex,
+            script.replacen(terminal, &format!("{hold}{terminal}"), 1),
+        )
+        .unwrap();
+        let mut start = fixture.spawn(&[
+            "agent",
+            "start",
+            "--backend",
+            "cli:codex-host",
+            "--prompt",
+            "park for router verification",
+            "--json",
+        ]);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !fixture.fake_codex_stdin_path(1).exists() {
+            assert!(start.try_wait().unwrap().is_none() && Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(20));
+        }
+        let root = read_json_file(
+            &fixture
+                .substrate_home
+                .join("authority-v1/state-root-v1.json"),
+        );
+        let sessions = root["session_namespace_map"].as_object().unwrap();
+        assert_eq!(sessions.len(), 1);
+        let session = sessions.keys().next().unwrap();
+        // Provider input can appear before the native thread registration
+        // commits. Hold the observer at that registered, still-active cut.
+        while fixture.load_hsa_authority(session)["internal_resume_handle_refs"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+        {
+            assert!(start.try_wait().unwrap().is_none() && Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(20));
+        }
+        writeln!(child.stdin.as_mut().unwrap(), "{session}").unwrap();
+        start.wait_with_output().unwrap()
+    } else if world {
+        fixture
+            .command()
+            .current_dir(&fixture.workspace_root)
+            .env("SUBSTRATE_WORLD_SOCKET", &socket)
+            .args([
+                "agent",
+                "start",
+                "--backend",
+                "cli:codex-world",
+                "--scope",
+                "world",
+                "--prompt",
+                "park for router verification",
+                "--json",
+            ])
+            .output()
+            .unwrap()
+    } else {
+        fixture.run(&[
+            "agent",
+            "start",
+            "--backend",
+            "cli:codex-host",
+            "--prompt",
+            "park for router verification",
+            "--json",
+        ])
+    };
     assert!(start.status.success(), "{}", stderr_text(&start));
     let records = parse_ndjson_output(&start);
     let session = find_ndjson_record(&records, "completed")["orchestration_session_id"]
         .as_str()
         .unwrap();
-    let parked = fixture.load_hsa_authority(session);
-    assert_eq!(parked["lifecycle_posture"]["kind"], "ParkedResumable");
+    let count = if mode == "resumed" {
+        writeln!(child.stdin.as_mut().unwrap(), "{session}").unwrap();
+        assert!(lines
+            .by_ref()
+            .any(|line| line.unwrap().contains("ROUTER_REGISTERED")));
+        let turn = fixture
+            .command()
+            .current_dir(&fixture.workspace_root)
+            .env("SUBSTRATE_WORLD_SOCKET", &socket)
+            .args([
+                "agent",
+                "turn",
+                "--session",
+                session,
+                "--backend",
+                "cli:codex-host",
+                "--prompt",
+                "second turn",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(turn.status.success(), "{}", stderr_text(&turn));
+        2
+    } else {
+        1
+    };
+    // Resume can archive the inline session map. The child authenticates
+    // the parked participant from the current HSA view in every case.
     let inputs = || {
-        (
-            fs::read(fixture.fake_codex_args_path(1)).unwrap(),
-            fs::read(fixture.fake_codex_stdin_path(1)).unwrap(),
-        )
+        (1..=count)
+            .map(|n| {
+                (
+                    fs::read(fixture.fake_codex_args_path(n)).unwrap(),
+                    fs::read(fixture.fake_codex_stdin_path(n)).unwrap(),
+                )
+            })
+            .collect::<Vec<_>>()
     };
     let initial = inputs();
     writeln!(child.stdin.take().unwrap(), "{session}").unwrap();
@@ -5546,8 +5712,8 @@ fn test_ordinary_router_attach_boundary() {
     assert!(child.wait().unwrap().success(), "{output}");
     assert!(output.contains("1 passed"), "{output}");
     assert_eq!(initial, inputs());
-    assert!(!fixture.fake_codex_args_path(2).exists());
-    assert!(!fixture.fake_codex_stdin_path(2).exists());
+    assert!(!fixture.fake_codex_args_path(count + 1).exists());
+    assert!(!fixture.fake_codex_stdin_path(count + 1).exists());
 }
 
 #[cfg(target_os = "linux")]

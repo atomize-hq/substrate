@@ -38,8 +38,9 @@ and acceptance of the ordinary Linux projections. The
 [C3 plan](../host-world-orchestration/C3-RECOVERY.md) and
 [source inventory](../host-world-orchestration/evidence/C3-INVENTORY-20261221.md)
 identify the remaining ownership and recovery checks.
-[C3.2](../host-world-orchestration/evidence/C3-ATTACH-20261221.md) records
-the verified manual boundary and proposed router-only authority check.
+[C3.2](../host-world-orchestration/evidence/C3-RESTORATION-20261222.md)
+covers opt-in router restoration and the separate manual boundary.
+C3.3 covers competition and interruption.
 The October status table below predates these decisions.
 Hold [UAA publication and registry cutover](../linux-first-codex-release/CODEX-UPGRADES.md#upstream-handoff)
 separately. Keep both Codex binaries pinned at 0.156.1 and retain the vendor overrides.

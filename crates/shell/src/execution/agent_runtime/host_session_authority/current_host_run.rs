@@ -233,6 +233,42 @@ impl AuthenticatedCurrentHostRunV1<'_> {
         applied_successor: Option<&HostSessionTransitionIntentV3>,
         original_selection: &crate::execution::agent_runtime::native_launch_context::AuthenticatedOrdinarySelectionV1,
     ) -> Result<()> {
+        self.verify_selected_launch(helper, applied_successor, original_selection, None)
+    }
+
+    /// Router Attach is a distinct, input-free caller. A serialized intent
+    /// cannot grant a claim. Rejoin the locked ledger before opening the
+    /// read-only run snapshot, which must still name this exact observation.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn verify_router_helper_launch_v1(
+        &self,
+        helper: &HiddenOwnerHelperLaunchPlan,
+        applied: &HostSessionTransitionIntentV3,
+        selection: &std::sync::Arc<crate::execution::agent_runtime::native_launch_context::AuthenticatedOrdinarySelectionV1>,
+    ) -> Result<()> {
+        ensure!(
+            self.facts.mode == HostSessionTransitionModeV1::Attach
+                && applied.mode == HostSessionTransitionModeV1::Attach
+                && applied.caller.kind == HostSessionTransitionCallerKindV1::RouterAutoAttach
+                && helper.mode == OwnerHelperMode::Attach,
+            "router helper requires Attach"
+        );
+        let claim = super::super::auto_attach::verify_ordinary_router_claim(
+            selection,
+            self.observation(),
+            applied,
+        )?;
+        self.verify_selected_launch(helper, Some(applied), selection, Some(&claim))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn verify_selected_launch(
+        &self,
+        helper: &HiddenOwnerHelperLaunchPlan,
+        applied_successor: Option<&HostSessionTransitionIntentV3>,
+        original_selection: &crate::execution::agent_runtime::native_launch_context::AuthenticatedOrdinarySelectionV1,
+        router_claim: Option<&super::super::obligation_ledger::OrchestrationObligationRecord>,
+    ) -> Result<()> {
         self.workspace
             .revalidate()
             .map_err(|_| anyhow!("helper launch workspace custody refused"))?;
@@ -264,6 +300,7 @@ impl AuthenticatedCurrentHostRunV1<'_> {
                                 &fresh,
                                 helper,
                                 applied_successor,
+                                router_claim,
                                 context,
                             )
                         })();
@@ -456,6 +493,7 @@ fn compare_selected_helper_launch_snapshot(
     facts: &CurrentHostRunFactsV1,
     helper: &HiddenOwnerHelperLaunchPlan,
     supplied: Option<&HostSessionTransitionIntentV3>,
+    router_claim: Option<&super::super::obligation_ledger::OrchestrationObligationRecord>,
     context: &crate::execution::agent_runtime::native_launch_context::NativeLaunchContextV1,
 ) -> Result<()> {
     let VersionedStateRoot::V3(root) = snapshot.captured_root() else {
@@ -528,10 +566,25 @@ fn compare_selected_helper_launch_snapshot(
                 .ok_or_else(|| anyhow!("current helper Attach absent"))?;
             let supplied = supplied.ok_or_else(|| anyhow!("Applied Attach assertion absent"))?;
             compare_helper_successor_intent(intent, supplied)?;
+            let caller_matches = match router_claim {
+                None => {
+                    intent.caller.kind == HostSessionTransitionCallerKindV1::PublicCli
+                        && intent.caller.auto_attach_obligation_id.is_none()
+                        && intent.caller.auto_attach_claim_owner.is_none()
+                }
+                Some(row) => {
+                    intent.caller.kind == HostSessionTransitionCallerKindV1::RouterAutoAttach
+                        && intent.caller.caller_participant_id.is_none()
+                        && intent.caller.auto_attach_obligation_id.as_deref()
+                            == Some(row.obligation_id.as_str())
+                        && intent.caller.auto_attach_claim_owner == row.attach_claim_owner
+                        && intent.source_authoritative_participant_id
+                            == row.authoritative_participant_id
+                        && intent.orchestration_session_id == row.orchestration_session_id
+                }
+            };
             ensure!(
-                intent.caller.kind == HostSessionTransitionCallerKindV1::PublicCli
-                    && intent.caller.auto_attach_obligation_id.is_none()
-                    && intent.caller.auto_attach_claim_owner.is_none()
+                caller_matches
                     && intent.resume_handle_ref.is_none()
                     && intent.transition_input_ref.is_none()
                     && intent.post_turn_disposition.is_none()

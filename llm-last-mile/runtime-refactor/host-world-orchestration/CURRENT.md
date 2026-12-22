@@ -1,4 +1,4 @@
-# Current state · Host–World v3.1 · 2026-12-21
+# Current state · Host–World v3.1 · 2026-12-22
 
 ## Canonical checkout
 
@@ -25,16 +25,16 @@ one authorized Host review and both Worlds retired. The default remains
 inbox-only. The [branch push and next milestone](../linux-first-codex-release/ROADMAP.md#current-status-and-sequence)
 are recorded separately from the earlier observations below.
 
-## C3 Host restoration · 2026-12-21
+## C3 Host restoration · 2026-12-22
 
 The [C3 plan](C3-RECOVERY.md) starts from the published C2 revision
 `1637a4e46`. The [C3.1 inventory](evidence/C3-INVENTORY-20261221.md)
-maps 58 existing tests. [C3.2 verification](evidence/C3-ATTACH-20261221.md)
-reproduced the early refusal on a genuine parked Host with a seeded
-blocker. The internal producer preserved its conversation, but the manual
-helper rejected the router caller. A separate router verifier in
-HostSessionAuthority awaits a scope decision. Automatic launch stays
-disabled. Fresh attachment and manual races remain unproven.
+maps 58 existing tests. The [initial refusal](evidence/C3-ATTACH-20261221.md)
+led to a separate HostSessionAuthority check for the router.
+[C3.2](evidence/C3-RESTORATION-20261222.md) covers restoration of the
+saved conversation under explicit opt-in. The manual verifier remains
+strict. A fresh client has no independent grant. C3.3 covers competing
+owners, interruption and retries. C3 acceptance remains open.
 
 ## C2 recovery · 2026-12-21
 

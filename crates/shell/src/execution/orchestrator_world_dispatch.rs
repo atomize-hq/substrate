@@ -11535,13 +11535,16 @@ fn spawn_ordinary_router_auto_attach_discovery_trigger(
     >,
     install_context: transport_api_types::InstallBootstrapContextCarrierV1,
 ) -> Result<()> {
-    selection.require_ordinary_configured_authority()?;
+    // The Host can park before the notification or while it is queued.
+    // The ordinary entry validates the configured home on the exact cut
+    // before any claim. Do not reject that transition on the async thread.
     let observer_owner = std::sync::Arc::clone(&selection);
     let observation = tokio::task::spawn_blocking(move || {
-        if let Err(error) =
-            run_ordinary_router_auto_attach_discovery_once(&store, &selection, &install_context)
+        if run_ordinary_router_auto_attach_discovery_once(&store, &selection, &install_context)
+            .is_err()
         {
-            tracing::warn!("ordinary auto-attach refused: {error:#}");
+            tracing::warn!(session = %selection.original_session_id(),
+                "ordinary router could not confirm Host restoration");
         }
     });
     observer_owner.retain_issued_world_observer(observation);
@@ -11549,27 +11552,35 @@ fn spawn_ordinary_router_auto_attach_discovery_trigger(
 }
 
 #[cfg(target_os = "linux")]
-fn run_ordinary_router_auto_attach_discovery_once(
+pub(super) fn run_ordinary_router_auto_attach_discovery_once(
     store: &AgentRuntimeStateStore,
     selection: &std::sync::Arc<
         crate::execution::agent_runtime::native_launch_context::AuthenticatedOrdinarySelectionV1,
     >,
     install_context: &transport_api_types::InstallBootstrapContextCarrierV1,
-) -> Result<()> {
-    selection.require_ordinary_configured_authority()?;
+) -> Result<crate::execution::agent_runtime::auto_attach::RouterAutoAttachSessionExecution> {
     let ordinary = crate::execution::agent_runtime::auto_attach::OrdinaryAutoAttachAuthorityV1 {
         selection: std::sync::Arc::clone(selection),
         install_context: install_context.clone(),
     };
-    crate::execution::agent_runtime::auto_attach::execute_ordinary_router_auto_attach_for_session(
+    let outcome = crate::execution::agent_runtime::auto_attach::execute_ordinary_router_auto_attach_for_session(
         store,
         &ordinary,
         selection.original_session_id(),
-        "ordinary-retained-router",
+        crate::execution::agent_runtime::auto_attach::ORDINARY_ROUTER,
         false,
         false,
     )?;
-    Ok(())
+    if let crate::execution::agent_runtime::auto_attach::SessionAutoAttachExecution::Attached {
+        receipt,
+        ..
+    } = &outcome.execution
+    {
+        tracing::info!(session = %outcome.orchestration_session_id, participant = %receipt.participant_id,
+            backend = %receipt.backend_id, mode = "continuity", "ordinary router restored Host ownership");
+    }
+    emit_router_owned_auto_attach_execution_outcomes(store, std::slice::from_ref(&outcome));
+    Ok(outcome)
 }
 
 #[cfg(target_os = "linux")]

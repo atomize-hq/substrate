@@ -7094,7 +7094,7 @@ fn prepare_ordinary_public_helper_runtime(
     install_context: &transport_api_types::InstallBootstrapContextCarrierV1,
 ) -> Result<PreparedAgentRuntime> {
     use crate::execution::agent_runtime::control::{
-        authenticate_ordinary_public_helper_run, PromptSubmitAuthorityV1,
+        authenticate_ordinary_helper_runtime, PromptSubmitAuthorityV1,
     };
     if let Some(successor) = successor {
         if successor.schema_version != 1
@@ -7104,7 +7104,7 @@ fn prepare_ordinary_public_helper_runtime(
             anyhow::bail!("ordinary received helper outer application changed");
         }
     }
-    let admission = authenticate_ordinary_public_helper_run(
+    let admission = authenticate_ordinary_helper_runtime(
         &selection,
         plan,
         successor.map(|value| &value.applied_transition),
@@ -7139,7 +7139,7 @@ fn prepare_ordinary_public_helper_runtime(
     let startup_extensions =
         owner_helper_startup_extensions(plan).map_err(|f| anyhow!(f.message))?;
     admission.revalidate_before_effect()?;
-    authenticate_ordinary_public_helper_run(
+    authenticate_ordinary_helper_runtime(
         &selection,
         plan,
         successor.map(|value| &value.applied_transition),

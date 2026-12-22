@@ -29,7 +29,61 @@ fn test_ordinary_router_claim_witness() -> Result<()> {
         &std::env::current_dir()?,
     )?;
     install_bootstrap::install_bootstrap_projections(&install_context)?;
-    let selection = control::recover_ordinary_public_selection(&install_context, session)?;
+    let selection = control::recover_ordinary_public_selection(&install_context, session)
+        .context("recover original selection")?;
+    let mode = std::env::var("SUBSTRATE_TEST_ROUTER_MODE")?;
+    if mode == "resumed" {
+        // A genuine retained registration keeps the producer current across
+        // Turn. A settled session without retained work is archived instead.
+        use crate::execution::agent_runtime::{
+            host_session_authority::facade::RetainedWorkerAuthorityPreconditionV1,
+            retained_worker_runtime::{RetainedWorkerRegistrationPlanV1, RetainedWorkerRuntime},
+        };
+        let current = selection.revalidate_current()?;
+        let before = current.observation;
+        let plan = RetainedWorkerRegistrationPlanV1 {
+            registration_request_id: "router-retained-registration".into(),
+            orchestration_session_id: session.into(),
+            expected_authority: RetainedWorkerAuthorityPreconditionV1 {
+                authority_store_id: before.authority_store_id,
+                authority_revision: before.authority_revision,
+                authority_record_commitment: before.authority_record_commitment,
+            },
+            retained_participant_id: "router-retained-worker".into(),
+            descriptor:
+                crate::execution::agent_runtime::host_session_authority::schema::AgentDescriptorV1 {
+                    schema_version: 1,
+                    agent_id: "router-retained-agent".into(),
+                    backend_id: "cli:codex-world".into(),
+                    backend_kind: RuntimeBackendKindV1::Codex,
+                    protocol: "substrate.agent.session".into(),
+                    execution_scope: AgentExecutionScopeV1::World,
+                    binary_path: "/usr/bin/codex".into(),
+                },
+            internal_uaa_session_id: "router-retained-native".into(),
+        };
+        RetainedWorkerRuntime.register_retained_target(selection.held_authority(), &plan)?;
+        println!("ROUTER_REGISTERED");
+        std::io::stdout().flush()?;
+        let mut parked = String::new();
+        std::io::stdin().read_line(&mut parked)?;
+        assert_eq!(parked.trim(), session);
+    }
+    let active = if mode == "observer" {
+        assert_eq!(
+            selection.revalidate_current()?.authority.lifecycle_posture,
+            HostSessionPostureV1::ActiveAttached
+        );
+        fs::write(home.join("release"), "")?;
+        let mut parked = String::new();
+        std::io::stdin().read_line(&mut parked)?;
+        assert_eq!(parked.trim(), session);
+        Some(selection.clone())
+    } else {
+        None
+    };
+    let original_owner = selection.current_participant_id().to_owned();
+    let selection = Arc::new(selection.refresh_original_selection()?);
     let ordinary = OrdinaryAutoAttachAuthorityV1 {
         selection,
         install_context,
@@ -37,14 +91,27 @@ fn test_ordinary_router_claim_witness() -> Result<()> {
     control::revalidate_ordinary_public_reattach_permission(&ordinary.selection)?;
     let store = AgentRuntimeStateStore::new()?;
     assert_eq!(state_store_authority_home(&store)?, home);
-    let context = resolve_post_hsa_auto_attach_authority_context(&store, session)?
-        .context("current HSA session")?;
-    assert_eq!(context.posture, HostSessionPostureV1::ParkedResumable);
+    let parked_source = ordinary.selection.revalidate_current()?;
+    use crate::execution::agent_runtime::host_session_authority::schema::HostAttachModePreferenceV1;
     assert_eq!(
-        context.observation,
-        ordinary.selection.revalidate_current()?.observation
+        parked_source
+            .host_attach_contract
+            .attach_launch_knobs
+            .attach_mode_preference,
+        HostAttachModePreferenceV1::ContinuityRequired
     );
-    assert!(context.world_binding.is_none());
+    let context = ordinary_router_context(&parked_source);
+    if mode == "resumed" {
+        assert_eq!(context.posture, HostSessionPostureV1::AwaitingAttention);
+        assert_ne!(context.active_participant_id, original_owner);
+        assert_eq!(parked_source.authority.retained_worker_refs.len(), 1);
+    } else {
+        assert_eq!(context.posture, HostSessionPostureV1::ParkedResumable);
+    }
+    assert_eq!(
+        context.world_binding.is_some(),
+        matches!(mode.as_str(), "world" | "resumed")
+    );
     seed_participant_auto_attach_ledger(
         &store,
         session,
@@ -52,6 +119,17 @@ fn test_ordinary_router_claim_witness() -> Result<()> {
         context.observation.authority_revision,
         &[(ID, OrchestrationObligationKind::Blocked)],
     );
+    let row_path = store.canonical_obligation_ledger_obligation_path(
+        session,
+        &format!("acceptance-{session}"),
+        ID,
+    );
+    if let Some(world) = &context.world_binding {
+        let mut row: OrchestrationObligationRecord = serde_json::from_slice(&fs::read(&row_path)?)?;
+        row.world_id = Some(world.world_id.clone());
+        row.world_generation = Some(world.world_generation);
+        fs::write(&row_path, serde_json::to_vec_pretty(&row)?)?;
+    }
     let snapshot = || capture_post_hsa_auto_attach_ledger_snapshot(&store, &context.observation);
     let before = snapshot()?;
     assert_eq!(before.obligations.len(), 1);
@@ -59,19 +137,36 @@ fn test_ordinary_router_claim_witness() -> Result<()> {
         Path::new(&context.workspace_root),
         &ordinary.selection.held_authority().bootstrap_home(),
     )?;
-    ensure_router_auto_attach_allowed(&policy, &before.obligations[0])?;
+
     let root = home.join("authority-v1/state-root-v1.json");
     let parked = fs::read(&root)?;
-    let refusal = execute_ordinary_router_auto_attach_for_session(
-        &store, &ordinary, session, OWNER, false, false,
+    let run = || {
+        execute_ordinary_router_auto_attach_for_session(
+            &store, &ordinary, session, OWNER, false, false,
+        )
+    };
+    if mode == "disabled" {
+        assert!(matches!(
+            run()?.execution,
+            SessionAutoAttachExecution::NoCandidate {
+                reason: "router_auto_attach_disabled"
+            }
+        ));
+        assert_eq!(before, snapshot()?);
+        assert_eq!(parked, fs::read(&root)?);
+        return Ok(());
+    }
+    ensure_router_auto_attach_allowed(&policy, &before.obligations[0])?;
+    assert!(execute_ordinary_router_auto_attach_for_session(
+        &store, &ordinary, "other", OWNER, false, false
     )
-    .unwrap_err();
-    assert!(refusal
-        .to_string()
-        .starts_with("ordinary_current_run_verifier_unavailable"));
+    .is_err());
+    assert!(execute_ordinary_router_auto_attach_for_session(
+        &store, &ordinary, session, "other", false, false
+    )
+    .is_err());
     assert_eq!(before, snapshot()?);
     assert_eq!(parked, fs::read(&root)?);
-    eprintln!("C3 parked opt-in refusal preserved authority and ledger");
 
     // Only change the local projection. Neither an absent handle nor two
     // matching handles provide evidence for a new conversation.
@@ -82,14 +177,135 @@ fn test_ordinary_router_claim_witness() -> Result<()> {
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         let mut source = ordinary.selection.revalidate_current()?;
         assert!(source.host_attach_contract.capabilities.session_resume);
-        let native = exact_settled_auto_attach_start_continuity(authority, &root, &source)?;
+        let (_, native) = crate::execution::agents_cmd::exact_settled_start_continuation(
+            authority, &root, &source,
+        )?;
         let handles = &mut source.authority.internal_resume_handle_refs;
         handles.extend_from_within(..);
-        assert!(exact_settled_auto_attach_start_continuity(authority, &root, &source).is_err());
+        assert!(
+            crate::execution::agents_cmd::exact_settled_start_continuation(
+                authority, &root, &source
+            )
+            .is_err()
+        );
         source.authority.internal_resume_handle_refs.clear();
-        assert!(exact_settled_auto_attach_start_continuity(authority, &root, &source).is_err());
+        assert!(
+            crate::execution::agents_cmd::exact_settled_start_continuation(
+                authority, &root, &source
+            )
+            .is_err()
+        );
         native
     };
+
+    if mode == "claimed" {
+        assert!(matches!(
+            claim_post_hsa_session_auto_attach(&store, session, OWNER, Some(&policy), &context)?,
+            SessionAutoAttachClaim::Claimed { .. }
+        ));
+    }
+    if matches!(
+        mode.as_str(),
+        "restore" | "resumed" | "world" | "claimed" | "observer"
+    ) {
+        let child = control::capture_ordinary_router_child(PathBuf::from(
+            std::env::var_os("SUBSTRATE_TEST_ROUTER_CLI").unwrap(),
+        ));
+        let result = if let Some(active) = active {
+            crate::execution::orchestrator_world_dispatch::run_ordinary_router_auto_attach_discovery_once(
+                &store, &active, &ordinary.install_context,
+            )
+        } else {
+            run()
+        };
+        let mut helper = match child.try_recv() {
+            Ok(child) => child,
+            Err(_) => {
+                result?;
+                anyhow::bail!("no helper launched")
+            }
+        };
+        let status = helper.try_wait()?;
+        let check = (|| -> Result<()> {
+            assert!(
+                status.is_none(),
+                "helper exited before settlement: {status:?}"
+            );
+            let outcome = result?;
+            let SessionAutoAttachExecution::Attached {
+                receipt, settled, ..
+            } = outcome.execution
+            else {
+                anyhow::bail!("claim did not settle")
+            };
+            assert_eq!(receipt.helper_pid, helper.id());
+            assert_eq!(settled.satisfied_obligation_ids, [ID]);
+            let current = ordinary.selection.refresh_original_selection()?;
+            let after = current.revalidate_current()?;
+            assert_eq!(
+                after.authority.lifecycle_posture,
+                HostSessionPostureV1::ActiveAttached
+            );
+            assert_eq!(after.caller.participant_id, receipt.participant_id);
+            assert_eq!(after.authority.world_binding, context.world_binding);
+            assert_eq!(
+                after.authority.retained_worker_refs,
+                parked_source.authority.retained_worker_refs
+            );
+            let ledger = capture_post_hsa_auto_attach_ledger_snapshot(&store, &after.observation)?;
+            let row = &ledger.obligations[0];
+            assert_eq!(
+                row.attach_state,
+                OrchestrationObligationAttachState::Satisfied
+            );
+            assert_eq!(row.attach_attempt_count, 1);
+            assert_eq!(row.review_state, before.obligations[0].review_state);
+            assert!(row.is_pending());
+            let root = current.held_authority().read_a12b_root()?;
+            let mut intents = root
+                .successor_transition_intent_map
+                .values()
+                .filter(|i| i.caller.kind == HostSessionTransitionCallerKindV1::RouterAutoAttach);
+            let intent = intents.next().context("router intent missing")?;
+            assert!(intents.next().is_none());
+            assert!(intent.transition_input_ref.is_none());
+            assert!(
+                exact_auto_attach_source_continuity(
+                    current.held_authority(),
+                    &root,
+                    &after,
+                    intent
+                )? == native
+            );
+            let attached = OrdinaryAutoAttachAuthorityV1 {
+                selection: Arc::new(current),
+                install_context: ordinary.install_context.clone(),
+            };
+            assert!(matches!(
+                execute_ordinary_router_auto_attach_for_session(
+                    &store, &attached, session, OWNER, false, false
+                )?
+                .execution,
+                SessionAutoAttachExecution::NoCandidate {
+                    reason: "session_not_detached"
+                }
+            ));
+            assert_eq!(
+                ledger,
+                capture_post_hsa_auto_attach_ledger_snapshot(
+                    &store,
+                    &attached.selection.revalidate_current()?.observation
+                )?
+            );
+            eprintln!("C3 verified one input-free router successor and settlement ({mode})");
+            Ok(())
+        })();
+        if status.is_none() {
+            helper.kill()?;
+            helper.wait()?;
+        }
+        return check;
+    }
 
     // Exercise the existing producer in isolation. Never dispatch this plan.
     assert_eq!(
@@ -104,7 +320,17 @@ fn test_ordinary_router_claim_witness() -> Result<()> {
         claimed.obligations[0].attach_claim_owner.as_deref(),
         Some(OWNER)
     );
-    let plan = build_auto_attach_launch_plan(&store, session, ID, OWNER)?;
+    if mode == "revoked" {
+        let path = home.join("policy.yaml");
+        let mut policy: serde_yaml::Value = serde_yaml::from_slice(&fs::read(&path)?)?;
+        policy["agents"]["world_dispatch"]["obligations"]["blocked_allowed"] = false.into();
+        fs::write(path, serde_yaml::to_string(&policy)?)?;
+        assert!(build_ordinary_auto_attach_launch_plan(&store, &ordinary, ID).is_err());
+        assert_eq!(parked, fs::read(root)?);
+        assert_eq!(snapshot()?, claimed);
+        return Ok(());
+    }
+    let plan = build_ordinary_auto_attach_launch_plan(&store, &ordinary, ID)?;
     assert!(ordinary.selection.revalidate().is_err());
     let current = std::sync::Arc::new(ordinary.selection.refresh_original_selection()?);
     let intent = &plan.applied_transition;
@@ -139,13 +365,16 @@ fn test_ordinary_router_claim_witness() -> Result<()> {
             candidate,
         )
     };
-    let Err(refusal) = encode(&plan) else {
+    let Err(refusal) =
+        control::authenticate_ordinary_public_helper_run(&current, &plan.helper_plan, Some(intent))
+    else {
         anyhow::bail!("manual verifier accepted a router claim")
     };
     assert_eq!(
         refusal.to_string(),
         "selected helper source comparison refused"
     );
+    encode(&plan)?;
     // Public refusal alone cannot distinguish a valid router plan from a
     // substitution. Check both against the independent router producer.
     validate_auto_attach_launch_plan(&store, &plan, ID, OWNER)?;
@@ -161,7 +390,7 @@ fn test_ordinary_router_claim_witness() -> Result<()> {
     )
     .is_err());
     for case in [
-        "caller", "claim", "owner", "session", "native", "fresh", "world", "backend",
+        "caller", "claim", "owner", "session", "native", "fresh", "world", "backend", "prompt",
     ] {
         let mut changed = plan.clone();
         let caller = &mut changed.applied_transition.caller;
@@ -175,6 +404,17 @@ fn test_ordinary_router_claim_witness() -> Result<()> {
             "owner" => caller.auto_attach_claim_owner = Some("other".into()),
             "native" => {
                 changed.helper_plan.participant.internal_uaa_session_id = Some("other".into())
+            }
+            "prompt" => {
+                changed.helper_plan.startup_prompt =
+                    Some(control::HiddenOwnerHelperStartupPromptPlan {
+                        prompt_text: "must not submit".into(),
+                        stream_path: home.join("unused"),
+                        request_key_sha256: None,
+                        prompt_sha256: None,
+                        public_backend_id: None,
+                        public_scope: None,
+                    })
             }
             "fresh" => changed.helper_plan.participant.internal_uaa_session_id = None,
             "world" => changed.helper_plan.session.world_generation = Some(1),
@@ -197,6 +437,19 @@ fn test_ordinary_router_claim_witness() -> Result<()> {
     )?;
     assert_eq!(after.obligations, claimed.obligations);
     assert_eq!(after.revision_cursor, claimed.revision_cursor);
-    eprintln!("C3 router intent and substitutions refused before transport");
+    // An already applied intent cannot override a later policy change.
+    let path = home.join("policy.yaml");
+    let original = fs::read(&path)?;
+    let mut policy: serde_yaml::Value = serde_yaml::from_slice(&original)?;
+    policy["workflow"]["router"]["enabled"] = false.into();
+    fs::write(&path, serde_yaml::to_string(&policy)?)?;
+    assert!(encode(&plan).is_err());
+    fs::write(&path, original)?;
+    encode(&plan)?;
+    let mut wrong = claimed.obligations[0].clone();
+    wrong.attach_claim_owner = Some("another-router".into());
+    fs::write(&row_path, serde_json::to_vec_pretty(&wrong)?)?;
+    assert!(encode(&plan).is_err());
+    eprintln!("C3 router verifier accepted only the exact live claim");
     Ok(())
 }

@@ -3977,7 +3977,7 @@ fn build_attach_launch_plan_with_store(
 }
 
 #[cfg(target_os = "linux")]
-fn exact_settled_start_continuation(
+pub(super) fn exact_settled_start_continuation(
     authority: &HostSessionAuthority,
     root: &crate::execution::agent_runtime::host_session_authority::store_schema::StateRootV3,
     resolved: &crate::execution::agent_runtime::host_session_authority::ResolvedCurrentAuthorityV1,
@@ -4003,7 +4003,7 @@ fn exact_settled_start_continuation(
 }
 
 #[cfg(target_os = "linux")]
-fn exact_settled_continuation_for_authority(
+pub(super) fn exact_settled_continuation_for_authority(
     authority: &HostSessionAuthority,
     root: &crate::execution::agent_runtime::host_session_authority::store_schema::StateRootV3,
     source: &crate::execution::agent_runtime::host_session_authority::store_schema::DurableSessionAuthorityV1,
