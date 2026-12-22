@@ -20,23 +20,31 @@ Ledger-wide RG-CONFIG/UAA/OBS and D2/E3/D3 acceptance stay open. [B2.2 present h
 
 <!-- linux-preview-overlay:A06:end -->
 
+## C2 projection decision · 2026-12-21
+
+The [C2.5 decision](../host-world-orchestration/evidence/C2-DECISION-20261221.md) accepts
+the ordinary Linux C2 clauses of `RG-OBL-02` and `RG-ATTACH-01` and
+the explicit parked Host witness for `RG-BASE-03`. This supersedes earlier
+open C2 status for that scope only. C3 still owns router restoration and
+convergence with manual reattachment. The extracted ledger and historical
+slice decisions are unchanged.
+
 ## C2 integrated evidence · 2026-12-21
 
 [C2.4](../host-world-orchestration/evidence/C2-INTEGRATED-20261221.md) records
 a refusal during concurrent delivery followed by a complete retry
 (`RG-OBL-02`), one recorded attempt per competing pair (`RG-ATTACH-01`)
 and an explicit Host turn on the original session and UAA thread after
-caged shell commands (`RG-BASE-03`). C2.5 owns independent review of
-these observations and the empty-inbox timing difference. No gate status
-changes here.
+caged shell commands (`RG-BASE-03`). C2.5 evaluated these observations and the
+empty-inbox timing difference.
 
 ## RG-ATTACH-01 claim evidence · 2026-12-21
 
 [C2.3](../host-world-orchestration/evidence/C2-CLAIMS-20261221.md) covers
 selection, refusal before a new attempt, competing claimants and retry.
 The Linux tests stop at the claim boundary. The ordinary trigger remains
-disabled. Independent review and C3 ownership
-restoration remain open, including convergence with manual reattachment.
+disabled. C3 ownership restoration remains open, including convergence
+with manual reattachment.
 
 ## RG-OBL-02 projection evidence · 2026-12-21
 
@@ -44,7 +52,7 @@ restoration remain open, including convergence with manual reattachment.
 a successful partial World inbox when one required obligation was missing.
 The corrected ordinary Linux reader refused the incomplete set and again
 showed the full set after restoration. Cold display reconstruction preserved
-review state and pending inputs. Independent review remains open.
+review state and pending inputs.
 This evidence does not close the ledger-wide issue.
 
 ## Current completed-slice gate disposition

@@ -36,7 +36,9 @@ checks eligibility before recording an attempt and rechecks permission
 on retry. [C2.4](evidence/C2-INTEGRATED-20261221.md) exercised interrupted
 delivery, concurrent reads, parked Host continuity and recovery costs.
 It records the extra cost of reading an empty inbox with a pending Task.
-C2.5 owns independent review and acceptance. The ordinary automatic
+[C2.5](evidence/C2-DECISION-20261221.md) accepted the ordinary Linux projections
+after independent review and five corrections. Incomplete review records
+and missing event-referenced obligations now cause refusal. The ordinary automatic
 launch path stays disabled. C3 ownership restoration remains open.
 
 ## B4 and C2 eligibility · 2026-12-21

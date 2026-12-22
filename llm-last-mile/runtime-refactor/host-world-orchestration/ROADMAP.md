@@ -21,10 +21,10 @@ supersede the proposed [one-child guard](evidence/WORKER-FORK-LOCAL-20261219.md#
 [Isolated live qualification](evidence/CAPACITY-20261220.md#isolated-subscription-qualification)
 passed with 14 subscription turns and a scripted Host.
 [B3.2 and B4 are accepted on the reviewed ordinary Linux source](../evidence/b32-b4-present-decision-20261221.md).
-[C2 durable orchestration recovery](C2-RECOVERY.md) starts with the
-[C2.1 inventory](evidence/C2-INVENTORY-20261221.md). C2 covers the inbox
-and eligibility for one claim per session. C3 follows with reattachment
-and ownership recovery.
+[C2 durable orchestration recovery](C2-RECOVERY.md) is
+[accepted for ordinary Linux](evidence/C2-DECISION-20261221.md) through inbox
+reconstruction, parked continuity and eligibility for one claim per session.
+C3 remains open for reattachment and ownership recovery.
 Protected execution stays deferred. Keep the Codex pair at 0.156.1 and retain
 the vendor overrides pending a separate [UAA cutover](../linux-first-codex-release/CODEX-UPGRADES.md#upstream-handoff).
 

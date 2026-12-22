@@ -12,6 +12,13 @@
 
 > **Authority boundary:** This file owns only the extracted C2 Track C row. The `RG-BASE-03` note below projects the canonical evidence disposition and adds no authority here. This file preserves the exact row text, does not reopen C1, and does not dispatch C2.
 
+## Ordinary Linux status · 2026-12-21
+
+The [C2.5 decision](../host-world-orchestration/evidence/C2-DECISION-20261221.md) records acceptance
+through session claim eligibility and the explicit continuity witness.
+The historical allocation below and the extracted row retain their
+original scope. C3 is separate.
+
 ## RG-BASE-03 continuity proof owner projection
 
 **Projection only:** the

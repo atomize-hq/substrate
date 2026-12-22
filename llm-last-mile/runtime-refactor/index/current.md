@@ -33,7 +33,8 @@ passed isolated subscription qualification with a scripted Host. The
 closes B3.2 and B4 on the reviewed ordinary Linux working tree.
 The [C2 product plan](../host-world-orchestration/C2-RECOVERY.md) links the
 inventory, projection changes and [integrated verification](../host-world-orchestration/evidence/C2-INTEGRATED-20261221.md).
-Independent review and C2 acceptance remain open. C3 follows C2.
+[C2.5](../host-world-orchestration/evidence/C2-DECISION-20261221.md) records independent review
+and acceptance of the ordinary Linux projections. C3 remains open.
 The October status table below predates these decisions.
 Hold [UAA publication and registry cutover](../linux-first-codex-release/CODEX-UPGRADES.md#upstream-handoff)
 separately. Keep both Codex binaries pinned at 0.156.1 and retain the vendor overrides.
@@ -44,7 +45,7 @@ and individual acceptance gates still apply.
 | --- | --- |
 | Foundations | Track A, C1, E1 and E2 are complete. Reuse their evidence. |
 | [Worker-requested Fork](../host-world-orchestration/evidence/WORKER-FORK-LOCAL-20261219.md) | Local fixtures cover registration, settlement, inheritance, independent control and cleanup. Spawn history, first Host terminal publication and [World publication](../host-world-orchestration/evidence/WORKER-FORK-LOCAL-20261219.md#world-publication-during-spawn) passed local overlap tests. The [capacity work](../host-world-orchestration/evidence/CAPACITY-20261220.md) replaces the ordinary one-child limit with session-wide retained capacity and independent Task concurrency. |
-| [C2](../slices/c2-inbox-and-auto-attach-projections.md) and [C3](../slices/c3-router-ownership-restoration.md) | Partially implemented. The B4 prerequisite is met. Prove inbox and attachment eligibility can be rebuilt, then prove the router restores a single owner alongside manual reattachment. L5.2 separately governs inference. |
+| [C2](../slices/c2-inbox-and-auto-attach-projections.md) and [C3](../slices/c3-router-ownership-restoration.md) | C2 accepted for ordinary Linux. C3 still needs to prove that router recovery and manual reattachment converge on one owner. L5.2 separately governs inference. |
 | [E3-F](../slices/e3-agent-config-projection-and-gateway-adoption.md) and [Track D](../slices/track-d-uaa-execution-envelope-and-side-effect-mediation.md) | Protected execution remains deferred. D1 execution envelopes, D2 side-effect mediation and D3 integrated enforcement proof remain outstanding. |
 | [E4](../slices/e4-host-visible-write-sync-contract.md) | After E3, establish how World writes become visible to the Host, stay isolated or require explicit reconciliation. |
 | Later work | Broader platform parity, packaging and [long-session performance](../../../docs/BACKLOG.md#deferred--profile-longer-host-and-worker-sessions). Track overlapping Task admission and parked watcher loss in the [review inventory](../06-review-finding-inventory.md). |

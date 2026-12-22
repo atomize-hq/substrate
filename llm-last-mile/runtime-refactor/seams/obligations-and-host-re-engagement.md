@@ -21,7 +21,9 @@
 **Ordinary Linux · 2026-12-21.** The [C2.2 reader and evidence](../host-world-orchestration/evidence/C2-INBOX-20261221.md)
 cover the public list in `obligation_ledger/completion.rs`. It checks the
 complete set against C1 before displaying ledger review states. Compatibility
-ingress remains intact. The historical row below retains its original status.
+ingress remains intact. [C2.5](../host-world-orchestration/evidence/C2-DECISION-20261221.md) also verifies
+the canonical key and mutable review under inspection. The historical
+row below retains its original status.
 
 Table-column projection: the repeated seam-table header below is a projection of the canonical shared column definitions in [`README.md#shared-crosswalk-table-columns`](README.md#shared-crosswalk-table-columns).
 
@@ -34,7 +36,9 @@ Table-column projection: the repeated seam-table header below is a projection of
 **Linux · 2026-12-21.** The [C2.3 claim checks](../host-world-orchestration/evidence/C2-CLAIMS-20261221.md)
 cover session selection in `auto_attach.rs` and checks before writing in
 `obligation_ledger.rs` and `state_store.rs`. Ordinary discovery still refuses
-automatic restoration. The historical row retains its original status.
+automatic restoration. [C2.5](../host-world-orchestration/evidence/C2-DECISION-20261221.md) adds retained
+event coverage and stale denial checks at the write boundary. The
+historical row retains its original status.
 
 Table-column projection: the repeated seam-table header below is a projection of the canonical shared column definitions in [`README.md#shared-crosswalk-table-columns`](README.md#shared-crosswalk-table-columns).
 

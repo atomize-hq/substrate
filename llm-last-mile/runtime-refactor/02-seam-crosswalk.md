@@ -83,7 +83,8 @@ Recorded B3.1 result: canonical content moved to [`b3-1-c1/crosswalk.md#recorded
 
 See the ordinary Linux [InboxProjection](seams/obligations-and-host-re-engagement.md#inboxprojection)
 and [AutoAttachProjection](seams/obligations-and-host-re-engagement.md#autoattachprojection)
-updates for C2.2 completeness, C2.3 claim checks and their verification limits.
+updates and the [C2.5 decision](host-world-orchestration/evidence/C2-DECISION-20261221.md)
+for inbox verification and claim enforcement. Automatic Host restoration remains disabled.
 
 | Seam | Current code artifacts | Current semantic status | Authority boundary correct? | Enforcement point correct? | Proven by smoke/e2e? | Refactor action | Sibling seams that must stay in context |
 |---|---|---|---|---|---|---|---|

@@ -30,6 +30,14 @@ the read-only compatibility boundary at implementation commit
 `627e0febf9e0a5143a8b92ba54f1c9377d3ffae5`; `RG-BASE-01` remains green through A3. The
 historical row wording below remains the permanent behavior contract rather than current status.
 
+## Later ordinary Linux witness
+
+The [C2.5 decision](../host-world-orchestration/evidence/C2-DECISION-20261221.md) records the later
+explicit public Host turn on the original session and UAA thread after
+ordinary shell commands and the required cage denial. The A3 disposition
+below describes its own historical revisions. The C2 decision leaves
+those results and the activated-store guard unchanged.
+
 ## A3-scoped RG-BASE-03 disposition
 
 `RG-BASE-03` remains open, blocking, unwaived, and unchanged as a stable gate. The full later

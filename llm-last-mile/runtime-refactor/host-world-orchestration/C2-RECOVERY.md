@@ -5,7 +5,7 @@
 The [C2 slice](../slices/c2-inbox-and-auto-attach-projections.md) owns scope
 and acceptance. [B3.2 and B4](../evidence/b32-b4-present-decision-20261221.md)
 satisfy the preceding control gates. This plan records expected behavior.
-C2 acceptance remains open.
+[C2.5](evidence/C2-DECISION-20261221.md) records ordinary Linux acceptance through the claim boundary.
 
 ## When you come back
 
@@ -95,7 +95,7 @@ and identity checks. An opt-in category conveys no permission on its own.
 | [C2.2](evidence/C2-INBOX-20261221.md) | Prove inbox reconstruction and review preservation on the production read path. Correct demonstrated projection defects. |
 | [C2.3](evidence/C2-CLAIMS-20261221.md) | Prove deterministic session claims and current identity and policy checks. Correct demonstrated eligibility defects. |
 | [C2.4](evidence/C2-INTEGRATED-20261221.md) | Exercise restart, deletion, denial, wrong identity, parked-session continuity and performance on the combined source. |
-| C2.5 | Independently review the exact tested changes, resolve blocking findings and record a decision for each applicable gate. |
+| [C2.5](evidence/C2-DECISION-20261221.md) | Independently review the exact tested changes, resolve blocking findings and record a decision for each applicable gate. |
 
 Keep existing Worker lifecycle, Spawn, Fork, Continue, Cancel, Inspect,
 Stop, capacity, admission, registry optimizations and authority boundaries.
