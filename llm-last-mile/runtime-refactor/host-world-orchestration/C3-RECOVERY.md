@@ -5,8 +5,9 @@
 reserve one recovery attempt. C3 should use that reservation to restore
 one authorized Host, record the outcome and stop. Automatic attachment
 remains off by default. The [C3.2 verification](evidence/C3-RESTORATION-20261222.md)
-covers the opt-in continuity path. The scenarios below describe the full
-milestone, including concurrency and recovery work still to come.
+covers the opt-in continuity path. [C3.3](evidence/C3-RECONCILIATION-20261222.md)
+covers competing owners and interrupted recovery. End-to-end delivery,
+performance and independent acceptance remain open.
 
 ## What you should experience
 
@@ -79,7 +80,7 @@ action goes through its existing owner and checks.
 | --- | --- |
 | [C3.1](evidence/C3-INVENTORY-20261221.md) | Map the existing trigger, claim, manual path, authority transition, helper and settlement. Separate reusable evidence from missing behavior and missing proof. |
 | [C3.2](evidence/C3-RESTORATION-20261222.md) | Exercise the ordinary Linux path under explicit opt-in. Establish the current session and authorized successor before launch. Prove continuity, permitted fresh attachment and refusal without a prompt or Worker action. |
-| C3.3 | Race two routers and manual reattachment. Interrupt before and after the ownership change, launch and settlement. Prove retries converge and a stale Host cannot take over. |
+| [C3.3](evidence/C3-RECONCILIATION-20261222.md) | Race two routers and manual reattachment. Interrupt before and after the ownership change, launch and settlement. Prove retries converge and a stale Host cannot take over. |
 | C3.4 | Exercise disconnected sessions end to end. Verify the original inbox, policy revocation, manual recovery and an idle router after settlement. Compare enabled, disabled and already satisfied cases with the published C2 source on equivalent histories. |
 | C3.5 | Independently review the exact tested changes, resolve blocking findings and decide each applicable regression gate. Record the production paths and remaining limits. |
 

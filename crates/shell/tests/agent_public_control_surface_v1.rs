@@ -5500,6 +5500,111 @@ fn test_ordinary_router_parked_observer() {
 }
 
 #[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn test_ordinary_router_restart_after_reservation() {
+    exercise_ordinary_router("race:after_reservation");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn test_ordinary_router_restart_after_issue() {
+    exercise_ordinary_router("race:after_issue");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn test_ordinary_router_restart_after_claim() {
+    exercise_ordinary_router("race:after_claim");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn test_ordinary_router_restart_after_apply() {
+    exercise_ordinary_router("race:after_apply");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn test_ordinary_router_restart_before_spawn() {
+    exercise_ordinary_router("race:before_spawn");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn test_ordinary_router_restart_after_spawn() {
+    exercise_ordinary_router("race:after_spawn");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn test_ordinary_router_restart_after_acceptance() {
+    exercise_ordinary_router("race:after_acceptance");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn test_ordinary_router_restart_after_settlement() {
+    exercise_ordinary_router("race:after_settlement");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn test_ordinary_router_two_routers() {
+    exercise_ordinary_router("race:two_routers");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn test_ordinary_router_manual_first() {
+    exercise_ordinary_router("race:manual_first");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn test_ordinary_router_manual_wins() {
+    exercise_ordinary_router("race:manual_wins");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn test_ordinary_router_manual_during_issue() {
+    exercise_ordinary_router("race:manual_during_issue");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn test_ordinary_router_router_wins() {
+    exercise_ordinary_router("race:router_wins");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn test_ordinary_router_pending_revocation() {
+    exercise_ordinary_router("race:pending_revocation");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn test_ordinary_router_partial_settlement() {
+    exercise_ordinary_router("race:partial_settlement");
+}
+
+#[cfg(target_os = "linux")]
 fn exercise_ordinary_router(mode: &str) {
     let build = std::process::Command::new("cargo")
         .current_dir(env!("CARGO_MANIFEST_DIR"))
@@ -5704,7 +5809,27 @@ fn exercise_ordinary_router(mode: &str) {
             .collect::<Vec<_>>()
     };
     let initial = inputs();
-    writeln!(child.stdin.take().unwrap(), "{session}").unwrap();
+    writeln!(child.stdin.as_mut().unwrap(), "{session}").unwrap();
+    if matches!(
+        mode,
+        "race:manual_first" | "race:manual_wins" | "race:manual_during_issue" | "race:router_wins"
+    ) {
+        assert!(lines
+            .by_ref()
+            .any(|line| line.unwrap().contains("ROUTER_MANUAL_READY")));
+        let manual = fixture.run(&["agent", "reattach", "--session", session, "--json"]);
+        if mode == "race:router_wins" {
+            assert!(
+                !manual.status.success(),
+                "manual launch displaced pending router"
+            );
+        } else {
+            assert!(manual.status.success(), "{}", stderr_text(&manual));
+            assert_eq!(parse_json_output(&manual)["state"], "active");
+        }
+        writeln!(child.stdin.as_mut().unwrap(), "{session}").unwrap();
+    }
+    drop(child.stdin.take());
     let output = lines
         .collect::<std::io::Result<Vec<_>>>()
         .unwrap()

@@ -33,8 +33,10 @@ maps 58 existing tests. The [initial refusal](evidence/C3-ATTACH-20261221.md)
 led to a separate HostSessionAuthority check for the router.
 [C3.2](evidence/C3-RESTORATION-20261222.md) covers restoration of the
 saved conversation under explicit opt-in. The manual verifier remains
-strict. A fresh client has no independent grant. C3.3 covers competing
-owners, interruption and retries. C3 acceptance remains open.
+strict. A fresh client has no independent grant.
+[C3.3](evidence/C3-RECONCILIATION-20261222.md) covers manual and router
+competition, interrupted launches and incomplete settlement. C3.4 covers
+disconnected delivery and performance against C2. C3 acceptance remains open.
 
 ## C2 recovery · 2026-12-21
 

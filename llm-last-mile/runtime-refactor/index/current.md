@@ -40,7 +40,9 @@ and acceptance of the ordinary Linux projections. The
 identify the remaining ownership and recovery checks.
 [C3.2](../host-world-orchestration/evidence/C3-RESTORATION-20261222.md)
 covers opt-in router restoration and the separate manual boundary.
-C3.3 covers competition and interruption.
+[C3.3](../host-world-orchestration/evidence/C3-RECONCILIATION-20261222.md)
+covers competition and interrupted recovery. C3.4 covers disconnected
+delivery and performance against C2.
 The October status table below predates these decisions.
 Hold [UAA publication and registry cutover](../linux-first-codex-release/CODEX-UPGRADES.md#upstream-handoff)
 separately. Keep both Codex binaries pinned at 0.156.1 and retain the vendor overrides.

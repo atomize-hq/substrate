@@ -2487,6 +2487,18 @@ fn run_reattach(args: &AgentSessionControlArgs, cli: &Cli) -> Result<()> {
             .map_err(runtime_start_error)?;
     }
 
+    // The public operation has already succeeded. A missed cancellation
+    // remains recoverable by the router from this same accepted owner.
+    if !has_legacy_control_target
+        && crate::execution::agent_runtime::auto_attach::supersede_manual_attach_requests(
+            &store,
+            &applied_selection,
+        )
+        .is_err()
+    {
+        tracing::warn!(session = %args.session, "manual Attach completed with pending router reconciliation");
+    }
+
     render_agent_control_result(
         args.json,
         &AgentControlResultJson {
