@@ -111,21 +111,16 @@ pub(super) async fn stop_on_exit(
     .await??;
     if parked {
         if let Some(selection) = context.and_then(|ctx| ctx.ordinary_selection.as_ref()) {
-            let queue = crate::execution::agent_runtime::host_continuation::Queue::for_selection(
-                selection,
-            )?;
-            if queue.is_pending() {
-                // The parked owner has closed ingress. Start scheduling before
-                // draining streams, so a slow peer cannot hold an urgent message
-                // or extend a routine batching deadline. Retain local custody of
-                // every observer through its own terminal or interruption.
-                use crate::execution::agent_runtime::host_continuation::wake_on_observation;
-                wake_on_observation(selection);
-                if let Err(error) = selection.join_issued_world_observers().await {
-                    tracing::warn!("parked World observation unresolved: {error:#}");
-                }
-                wake_on_observation(selection);
+            // Parking closes ingress, but this runtime still owns the observers
+            // for accepted work, even when no Host continuation is permitted.
+            // The wake checks its own queue. Give urgent work a chance to run
+            // before waiting for slower peers, then recheck after publication.
+            use crate::execution::agent_runtime::host_continuation::wake_on_observation;
+            wake_on_observation(selection);
+            if let Err(error) = selection.join_issued_world_observers().await {
+                tracing::warn!("parked World observation unresolved: {error:#}");
             }
+            wake_on_observation(selection);
         }
     }
     Ok(parked)

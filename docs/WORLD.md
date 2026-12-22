@@ -25,6 +25,11 @@ World are separate events.
   and receipts. Use [reattach](USAGE.md#ordinary-codex-controls-on-linux)
   for control. The [qualification record](../llm-last-mile/runtime-refactor/linux-first-codex-release/L5.3-QUALIFICATION.md)
   distinguishes simulated replacement from live Worker recovery.
+- **Let the REPL finish exiting.** On the current Linux source build, the
+  Host can park before the REPL process exits. The process waits for the
+  results of work it already accepted, even with automatic review disabled.
+  A slow Worker can delay exit. Forcing the process to quit can interrupt
+  delivery to the inbox.
 - **Automatic review is optional.** With [Host continuation](CONFIGURATION.md#automatic-host-continuation-on-linux)
   enabled, an outstanding Task can also keep its World available on exit.
   A retained Worker may remain idle after delivering a checked result.
