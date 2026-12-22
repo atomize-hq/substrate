@@ -2571,6 +2571,8 @@ fn ensure_auto_attach_restored_session(
 mod tests {
     #[cfg(target_os = "linux")]
     mod eligibility;
+    #[cfg(target_os = "linux")]
+    mod ordinary;
 
     use super::*;
     use std::{fs, path::Path, path::PathBuf};
@@ -2629,6 +2631,23 @@ mod tests {
         orchestration_session_id: &str,
         obligations: &[(&str, OrchestrationObligationKind)],
     ) {
+        seed_participant_auto_attach_ledger(
+            store,
+            orchestration_session_id,
+            format!("participant-start-{orchestration_session_id}"),
+            1,
+            obligations,
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn seed_participant_auto_attach_ledger(
+        store: &AgentRuntimeStateStore,
+        orchestration_session_id: &str,
+        participant_id: String,
+        authority_revision_observed: u64,
+        obligations: &[(&str, OrchestrationObligationKind)],
+    ) {
         use crate::execution::agent_runtime::obligation_ledger::{
             obligation_payload_commitment, obligation_snapshot_record_commitment,
             ObligationLedgerRevisionCursorV1, ObligationLedgerSessionStateV1,
@@ -2647,7 +2666,6 @@ mod tests {
                     .authority_store_id
             }
         };
-        let participant_id = format!("participant-start-{orchestration_session_id}");
         let acceptance_record_id = format!("acceptance-{orchestration_session_id}");
         let stream_id = format!("stream-{orchestration_session_id}");
         use crate::execution::agent_runtime::obligation_ledger::MaterializedObligationLedgerEventV1;
@@ -2772,7 +2790,7 @@ mod tests {
             accepted_work_identity,
             stream_id,
             host_transition_correlation: None,
-            authority_revision_observed: 1,
+            authority_revision_observed,
             session_ledger_revision: 1,
             materialized_through_event_sequence: obligations.len() as u64,
             terminal_event_id: None,

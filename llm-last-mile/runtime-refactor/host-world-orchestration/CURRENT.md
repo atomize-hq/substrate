@@ -29,11 +29,12 @@ are recorded separately from the earlier observations below.
 
 The [C3 plan](C3-RECOVERY.md) starts from the published C2 revision
 `1637a4e46`. The [C3.1 inventory](evidence/C3-INVENTORY-20261221.md)
-maps 58 existing tests. The ordinary router refuses before claiming.
-Manual reattach requires a public caller, while automatic settlement
-requires the exact router claim. C3.2 should first prove how the helper
-can authenticate that claim. Fresh attachment and manual races remain
-unproven. No automatic launch has been enabled.
+maps 58 existing tests. [C3.2 verification](evidence/C3-ATTACH-20261221.md)
+reproduced the early refusal on a genuine parked Host with a seeded
+blocker. The internal producer preserved its conversation, but the manual
+helper rejected the router caller. A separate router verifier in
+HostSessionAuthority awaits a scope decision. Automatic launch stays
+disabled. Fresh attachment and manual races remain unproven.
 
 ## C2 recovery · 2026-12-21
 

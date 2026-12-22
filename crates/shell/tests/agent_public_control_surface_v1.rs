@@ -5446,6 +5446,113 @@ fn public_start_omitted_scope_prefers_workspace_defaults_before_global_defaults(
 #[cfg(target_os = "linux")]
 #[test]
 #[serial]
+fn test_ordinary_router_attach_boundary() {
+    let build = std::process::Command::new("cargo")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args([
+            "test",
+            "-p",
+            "shell",
+            "--lib",
+            "--no-run",
+            "--locked",
+            "--offline",
+            "--message-format=json",
+        ])
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{}", stderr_text(&build));
+    let executable = String::from_utf8(build.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find_map(|artifact| {
+            (artifact["reason"] == "compiler-artifact"
+                && artifact["target"]["name"] == "substrate_shell"
+                && artifact["profile"]["test"] == true)
+                .then(|| artifact["executable"].as_str().map(str::to_owned))
+                .flatten()
+        })
+        .expect("same-crate router witness");
+    let mut fixture = AgentControlFixture::new_with_fake_codex(
+        write_fake_codex_script_with_held_stop_transport_turn,
+    );
+    fs::rename(
+        &fixture.substrate_home,
+        fixture.substrate_home.with_file_name("unused"),
+    )
+    .unwrap();
+    let mut child = std::process::Command::new(executable)
+        .args(["execution::agent_runtime::auto_attach::tests::ordinary::test_ordinary_router_claim_witness",
+            "--ignored", "--exact", "--nocapture", "--test-threads=1"])
+        .current_dir(&fixture.workspace_root)
+        .env("HOME", &fixture.home).env("USERPROFILE", &fixture.home)
+        .env("SUBSTRATE_MANAGER_MANIFEST", manager_manifest_path())
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let home = lines
+        .by_ref()
+        .find_map(|line| {
+            line.unwrap()
+                .split_once("ROUTER_HOME=")
+                .map(|(_, path)| PathBuf::from(path))
+        })
+        .expect("witness created a private authority home");
+    assert_eq!(home.canonicalize().unwrap(), home);
+    assert_eq!(home.file_name().unwrap(), "s");
+    assert_eq!(
+        home.parent().unwrap().parent().unwrap(),
+        Path::new(&std::env::var_os("XDG_RUNTIME_DIR").unwrap())
+    );
+    fixture.substrate_home = home;
+    fs::create_dir_all(fixture.substrate_home.join("shims")).unwrap();
+    fs::write(fixture.trace_path(), "").unwrap();
+    fixture.init_workspace();
+    fixture.write_runtime_inventory(false);
+    admit_controlled_gateway_fixture(&fixture, true);
+    let path = fixture.substrate_home.join("policy.yaml");
+    let mut policy: serde_yaml::Value = serde_yaml::from_slice(&fs::read(&path).unwrap()).unwrap();
+    policy["workflow"]["router"]["enabled"] = true.into();
+    policy["agents"]["world_dispatch"]["obligations"]["blocked_allowed"] = true.into();
+    fs::write(path, serde_yaml::to_string(&policy).unwrap()).unwrap();
+    let start = fixture.run(&[
+        "agent",
+        "start",
+        "--backend",
+        "cli:codex-host",
+        "--prompt",
+        "park for router verification",
+        "--json",
+    ]);
+    assert!(start.status.success(), "{}", stderr_text(&start));
+    let records = parse_ndjson_output(&start);
+    let session = find_ndjson_record(&records, "completed")["orchestration_session_id"]
+        .as_str()
+        .unwrap();
+    let parked = fixture.load_hsa_authority(session);
+    assert_eq!(parked["lifecycle_posture"]["kind"], "ParkedResumable");
+    let inputs = || {
+        (
+            fs::read(fixture.fake_codex_args_path(1)).unwrap(),
+            fs::read(fixture.fake_codex_stdin_path(1)).unwrap(),
+        )
+    };
+    let initial = inputs();
+    writeln!(child.stdin.take().unwrap(), "{session}").unwrap();
+    let output = lines
+        .collect::<std::io::Result<Vec<_>>>()
+        .unwrap()
+        .join("\n");
+    assert!(child.wait().unwrap().success(), "{output}");
+    assert!(output.contains("1 passed"), "{output}");
+    assert_eq!(initial, inputs());
+    assert!(!fixture.fake_codex_args_path(2).exists());
+    assert!(!fixture.fake_codex_stdin_path(2).exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
 fn public_reattach_control_only_uses_original_selection_without_provider_submission() {
     let fixture = AgentControlFixture::new_with_fake_codex(
         write_fake_codex_script_with_held_stop_transport_turn,

@@ -25,8 +25,9 @@ passed with 14 subscription turns and a scripted Host.
 [accepted for ordinary Linux](evidence/C2-DECISION-20261221.md) through inbox
 reconstruction, parked continuity and eligibility for one claim per session.
 [C3 Host restoration](C3-RECOVERY.md) begins with the
-[C3.1 inventory](evidence/C3-INVENTORY-20261221.md). Automatic ownership
-restoration remains open.
+[C3.1 inventory](evidence/C3-INVENTORY-20261221.md).
+[C3.2](evidence/C3-ATTACH-20261221.md) confirmed the manual helper rejects
+a genuine router claim. Automatic ownership restoration remains open.
 Protected execution stays deferred. Keep the Codex pair at 0.156.1 and retain
 the vendor overrides pending a separate [UAA cutover](../linux-first-codex-release/CODEX-UPGRADES.md#upstream-handoff).
 
