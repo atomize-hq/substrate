@@ -10,10 +10,12 @@ covers competing owners and interrupted recovery.
 [C3.4](evidence/C3-INTEGRATED-20261222.md) found a gap when the REPL
 exits before a retained Worker delivers its request. The
 [repaired REPL](evidence/C3-DELIVERY-20261222.md) waits for those
-results after parking. The [C3.5 assessment](evidence/C3-REVIEW-20261222.md)
-holds acceptance. A request delivered before parking can miss recovery,
-and unrelated requests can prevent settlement. The repair needs a
-narrow extension to the shared ledger and receipt logic.
+results after parking. The [initial C3.5 assessment](evidence/C3-REVIEW-20261222.md)
+also found missed requests before parking and interrupted settlements.
+The user approved the ledger and receipt extension. The
+[closure assessment](evidence/C3-CLOSURE-20261222.md) accepts ordinary
+Linux source at `717ee8ce8` for both orders of arrival and the
+one-session `agent recover-attach` command.
 
 ## What you should experience
 
@@ -88,7 +90,7 @@ action goes through its existing owner and checks.
 | [C3.2](evidence/C3-RESTORATION-20261222.md) | Exercise the ordinary Linux path under explicit opt-in. Establish the current session and authorized successor before launch. Prove continuity, permitted fresh attachment and refusal without a prompt or Worker action. |
 | [C3.3](evidence/C3-RECONCILIATION-20261222.md) | Race two routers and manual reattachment. Interrupt before and after the ownership change, launch and settlement. Prove retries converge and a stale Host cannot take over. |
 | [C3.4](evidence/C3-INTEGRATED-20261222.md) | Exercise disconnected sessions end to end. Verify the original inbox, policy revocation, manual recovery and an idle router after settlement. Compare enabled, disabled and already satisfied cases with the published C2 source on equivalent histories. |
-| [C3.5](evidence/C3-REVIEW-20261222.md) | Independently review the exact tested changes, resolve blocking findings and decide each applicable regression gate. Record the production paths and remaining limits. |
+| [C3.5](evidence/C3-CLOSURE-20261222.md) | Independently review the exact tested changes, resolve blocking findings and decide each applicable regression gate. Record the production paths and remaining limits. |
 
 The [C3 row](../slices/c3-router-ownership-restoration.md),
 [router design](../../DESIGN-router-daemon-attach-trigger-integration.md)

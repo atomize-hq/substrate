@@ -20,6 +20,16 @@ Ledger-wide RG-CONFIG/UAA/OBS and D2/E3/D3 acceptance stay open. [B2.2 present h
 
 <!-- linux-preview-overlay:A06:end -->
 
+## C3 router decision · 2026-12-22
+
+The [C3.5 decision](../host-world-orchestration/evidence/C3-CLOSURE-20261222.md)
+accepts the ordinary Linux source clauses of `RG-ATTACH-01`,
+`RG-ATTACH-02` and C3's `RG-AUTH-01` on `717ee8ce8`. It supersedes
+the earlier open router status below only for this scope. One opt-in
+restoration preserves the inbox and does not authorize a model turn or
+Worker action. Other authority owners, installed qualification, protected
+execution and ledger-wide gates keep their existing status.
+
 ## C2 projection decision · 2026-12-21
 
 The [C2.5 decision](../host-world-orchestration/evidence/C2-DECISION-20261221.md) accepts

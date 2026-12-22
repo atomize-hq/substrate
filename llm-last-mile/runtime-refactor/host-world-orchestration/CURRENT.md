@@ -27,6 +27,8 @@ are recorded separately from the earlier observations below.
 
 ## C3 Host restoration · 2026-12-22
 
+**Accepted for ordinary Linux source at `717ee8ce8`.**
+
 The [C3 plan](C3-RECOVERY.md) starts from the published C2 revision
 `1637a4e46`. The [C3.1 inventory](evidence/C3-INVENTORY-20261221.md)
 maps 58 existing tests. The [initial refusal](evidence/C3-ATTACH-20261221.md)
@@ -40,11 +42,14 @@ competition, interrupted launches and incomplete settlement.
 results during REPL exit on both builds. The [repair and repeat
 verification](evidence/C3-DELIVERY-20261222.md) preserve observation
 after parking even when automatic review is disabled. Graceful exit
-can wait for accepted work. [C3.5 review](evidence/C3-REVIEW-20261222.md)
-holds acceptance. A request already delivered before parking can remain
-eligible with zero attempts. Earlier and later requests can also block
-settlement. The shared ledger and receipt repair needs a scope extension.
-Helper-loss and control-call evidence remain incomplete.
+can wait for accepted work. The [initial C3.5 review](evidence/C3-REVIEW-20261222.md)
+found gaps in delivery before parking and interrupted settlement. The
+[repair and decision](evidence/C3-CLOSURE-20261222.md) cover one
+post-park check and explicit recovery after interruption. Automatic
+attachment stays off by default. The router restores the selected Host
+without submitting input or taking action on Worker requests.
+[RR-RF-0013](../06-review-finding-inventory.md) tracks the cost of
+checking completed work.
 
 ## C2 recovery · 2026-12-21
 
