@@ -33,9 +33,11 @@ ordinary Linux source at `c7dcfd5eb` and identifies the remaining proof.
 [C2.2](evidence/C2-INBOX-20261221.md) reproduced and corrected a partial
 inbox after loss of a ledger record. [C2.3](evidence/C2-CLAIMS-20261221.md)
 checks eligibility before recording an attempt and rechecks permission
-on retry. The ordinary automatic launch path stays disabled. C2.4 owns
-integrated recovery, continuity and performance. C2 acceptance and C3
-ownership restoration remain open.
+on retry. [C2.4](evidence/C2-INTEGRATED-20261221.md) exercised interrupted
+delivery, concurrent reads, parked Host continuity and recovery costs.
+It records the extra cost of reading an empty inbox with a pending Task.
+C2.5 owns independent review and acceptance. The ordinary automatic
+launch path stays disabled. C3 ownership restoration remains open.
 
 ## B4 and C2 eligibility · 2026-12-21
 

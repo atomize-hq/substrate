@@ -20,12 +20,22 @@ Ledger-wide RG-CONFIG/UAA/OBS and D2/E3/D3 acceptance stay open. [B2.2 present h
 
 <!-- linux-preview-overlay:A06:end -->
 
+## C2 integrated evidence · 2026-12-21
+
+[C2.4](../host-world-orchestration/evidence/C2-INTEGRATED-20261221.md) records
+a refusal during concurrent delivery followed by a complete retry
+(`RG-OBL-02`), one recorded attempt per competing pair (`RG-ATTACH-01`)
+and an explicit Host turn on the original session and UAA thread after
+caged shell commands (`RG-BASE-03`). C2.5 owns independent review of
+these observations and the empty-inbox timing difference. No gate status
+changes here.
+
 ## RG-ATTACH-01 claim evidence · 2026-12-21
 
 [C2.3](../host-world-orchestration/evidence/C2-CLAIMS-20261221.md) covers
 selection, refusal before a new attempt, competing claimants and retry.
 The Linux tests stop at the claim boundary. The ordinary trigger remains
-disabled. Integrated recovery, independent review and C3 ownership
+disabled. Independent review and C3 ownership
 restoration remain open, including convergence with manual reattachment.
 
 ## RG-OBL-02 projection evidence · 2026-12-21
@@ -34,8 +44,8 @@ restoration remain open, including convergence with manual reattachment.
 a successful partial World inbox when one required obligation was missing.
 The corrected ordinary Linux reader refused the incomplete set and again
 showed the full set after restoration. Cold display reconstruction preserved
-review state and pending inputs. Integrated verification and independent
-review remain open. This evidence does not close the ledger-wide issue.
+review state and pending inputs. Independent review remains open.
+This evidence does not close the ledger-wide issue.
 
 ## Current completed-slice gate disposition
 
