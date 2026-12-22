@@ -20,6 +20,14 @@ Ledger-wide RG-CONFIG/UAA/OBS and D2/E3/D3 acceptance stay open. [B2.2 present h
 
 <!-- linux-preview-overlay:A06:end -->
 
+## RG-ATTACH-01 claim evidence · 2026-12-21
+
+[C2.3](../host-world-orchestration/evidence/C2-CLAIMS-20261221.md) covers
+selection, refusal before a new attempt, competing claimants and retry.
+The Linux tests stop at the claim boundary. The ordinary trigger remains
+disabled. Integrated recovery, independent review and C3 ownership
+restoration remain open, including convergence with manual reattachment.
+
 ## RG-OBL-02 projection evidence · 2026-12-21
 
 [C2.2](../host-world-orchestration/evidence/C2-INBOX-20261221.md) reproduced

@@ -81,8 +81,9 @@ Recorded B3.1 result: canonical content moved to [`b3-1-c1/crosswalk.md#recorded
 
 ## C. Obligations and host re-engagement
 
-See the [ordinary Linux InboxProjection update](seams/obligations-and-host-re-engagement.md#inboxprojection)
-for the C2.2 completeness check and its verification limits.
+See the ordinary Linux [InboxProjection](seams/obligations-and-host-re-engagement.md#inboxprojection)
+and [AutoAttachProjection](seams/obligations-and-host-re-engagement.md#autoattachprojection)
+updates for C2.2 completeness, C2.3 claim checks and their verification limits.
 
 | Seam | Current code artifacts | Current semantic status | Authority boundary correct? | Enforcement point correct? | Proven by smoke/e2e? | Refactor action | Sibling seams that must stay in context |
 |---|---|---|---|---|---|---|---|

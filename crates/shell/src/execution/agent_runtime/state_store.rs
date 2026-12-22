@@ -11867,7 +11867,7 @@ impl AgentRuntimeStateStore {
         self.claim_session_auto_attach_matching(
             orchestration_session_id,
             router_identity,
-            |_| true,
+            |_, _| true,
             "no_eligible_obligations",
         )
     }
@@ -11882,12 +11882,12 @@ impl AgentRuntimeStateStore {
         self.claim_session_auto_attach_matching(
             orchestration_session_id,
             router_identity,
-            |obligation| obligation.obligation_id == obligation_id,
+            |_, obligation| obligation.obligation_id == obligation_id,
             "requested_obligation_not_claimable",
         )
     }
 
-    fn claim_session_auto_attach_matching<F>(
+    pub(super) fn claim_session_auto_attach_matching<F>(
         &self,
         orchestration_session_id: &str,
         router_identity: &str,
@@ -11895,7 +11895,7 @@ impl AgentRuntimeStateStore {
         no_candidate_reason: &'static str,
     ) -> Result<SessionAutoAttachClaim>
     where
-        F: Fn(&OrchestrationObligationRecord) -> bool,
+        F: Fn(&OrchestrationSessionRecord, &OrchestrationObligationRecord) -> bool,
     {
         if router_identity.trim().is_empty() {
             anyhow::bail!("router-owned auto-attach claims must include a router_identity");
@@ -11923,7 +11923,7 @@ impl AgentRuntimeStateStore {
             }
             let matching_obligations = obligations
                 .into_iter()
-                .filter(|obligation| matcher(obligation))
+                .filter(|obligation| matcher(&record.session, obligation))
                 .collect::<Vec<_>>();
             let Some(candidate) = select_attach_candidate(&matching_obligations) else {
                 return Ok(SessionAutoAttachClaim::NoCandidate {
@@ -12095,6 +12095,19 @@ impl AgentRuntimeStateStore {
         orchestration_session_id: &str,
         completion_reason: &str,
     ) -> Result<SessionAutoAttachSettleResult> {
+        self.settle_auto_attach_failure_if_current(
+            orchestration_session_id,
+            completion_reason,
+            None,
+        )
+    }
+
+    pub(super) fn settle_auto_attach_failure_if_current(
+        &self,
+        orchestration_session_id: &str,
+        completion_reason: &str,
+        preview: Option<(&OrchestrationObligationRecord, bool)>,
+    ) -> Result<SessionAutoAttachSettleResult> {
         if completion_reason.trim().is_empty() {
             anyhow::bail!(
                 "session auto-attach fail-closed settlement must include an explanation-ready completion reason"
@@ -12103,11 +12116,20 @@ impl AgentRuntimeStateStore {
         self.with_legacy_snapshot_transaction(|transaction| {
             let obligations =
                 self.list_obligations_transaction(transaction, orchestration_session_id)?;
-            let _ = claimed_obligation_id(&obligations)?;
-
+            let claimed = claimed_obligation_id(&obligations)?;
             let mut result = SessionAutoAttachSettleResult::default();
+            // A refusal made before claiming must not settle a concurrent
+            // manual or automatic claim, or a replacement of the preview.
+            if let Some((expected, _)) = preview {
+                if claimed.is_some() || !obligations.contains(expected) {
+                    return Ok(result);
+                }
+            }
             let settled_at = Utc::now();
             for mut obligation in obligations {
+                if matches!(preview, Some((expected, true)) if expected != &obligation) {
+                    continue;
+                }
                 if !obligation.is_pending() {
                     continue;
                 }

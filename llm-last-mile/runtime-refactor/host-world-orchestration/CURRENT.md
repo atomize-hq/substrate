@@ -31,8 +31,10 @@ The [product plan](C2-RECOVERY.md) records the expected behavior after a
 disconnect. [C2.1](evidence/C2-INVENTORY-20261221.md) traces the published
 ordinary Linux source at `c7dcfd5eb` and identifies the remaining proof.
 [C2.2](evidence/C2-INBOX-20261221.md) reproduced and corrected a partial
-inbox after loss of a ledger record. The next step is C2.3, checking
-claim eligibility before any durable attempt. C2 acceptance and C3
+inbox after loss of a ledger record. [C2.3](evidence/C2-CLAIMS-20261221.md)
+checks eligibility before recording an attempt and rechecks permission
+on retry. The ordinary automatic launch path stays disabled. C2.4 owns
+integrated recovery, continuity and performance. C2 acceptance and C3
 ownership restoration remain open.
 
 ## B4 and C2 eligibility · 2026-12-21

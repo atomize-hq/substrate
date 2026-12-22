@@ -248,6 +248,7 @@ pub(crate) struct PostHsaAutoAttachClaimRequestV1 {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum PostHsaAutoAttachClaimOutcomeV1 {
+    Refused(&'static str),
     Claimed(OrchestrationObligationRecord),
     Joined(OrchestrationObligationRecord),
 }
@@ -1631,6 +1632,7 @@ fn ensure_exact_obligation_set(
 pub(crate) fn claim_post_hsa_auto_attach_obligation(
     store: &AgentRuntimeStateStore,
     request: &PostHsaAutoAttachClaimRequestV1,
+    authorize_new_claim: impl FnOnce(&OrchestrationObligationRecord) -> Result<(), &'static str>,
 ) -> Result<PostHsaAutoAttachClaimOutcomeV1> {
     request.expected_ledger.validate()?;
     validate_exact_identity(&request.obligation_id, "obligation_id")?;
@@ -1666,6 +1668,14 @@ pub(crate) fn claim_post_hsa_auto_attach_obligation(
     }
     if !target.is_auto_attach_eligible() {
         anyhow::bail!("exact post-HSA auto-attach obligation is not eligible for claim");
+    }
+    // Recheck eligibility after waiting for the authority and ledger lock.
+    // Exact joins above never create a new attempt.
+    if let Err(reason) = authorize_new_claim(target) {
+        transaction
+            .finish()
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        return Ok(PostHsaAutoAttachClaimOutcomeV1::Refused(reason));
     }
     let mut claimed = target.clone();
     claimed.mark_attach_claimed(&request.claim_owner, request.claimed_at);

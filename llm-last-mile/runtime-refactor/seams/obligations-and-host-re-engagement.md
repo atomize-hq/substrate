@@ -31,6 +31,11 @@ Table-column projection: the repeated seam-table header below is a projection of
 
 ## AutoAttachProjection
 
+**Linux · 2026-12-21.** The [C2.3 claim checks](../host-world-orchestration/evidence/C2-CLAIMS-20261221.md)
+cover session selection in `auto_attach.rs` and checks before writing in
+`obligation_ledger.rs` and `state_store.rs`. Ordinary discovery still refuses
+automatic restoration. The historical row retains its original status.
+
 Table-column projection: the repeated seam-table header below is a projection of the canonical shared column definitions in [`README.md#shared-crosswalk-table-columns`](README.md#shared-crosswalk-table-columns).
 
 | Seam | Current code artifacts | Current semantic status | Authority boundary correct? | Enforcement point correct? | Proven by smoke/e2e? | Refactor action | Sibling seams that must stay in context |

@@ -35,6 +35,7 @@ use super::host_session_authority::schema::{
     AgentExecutionScopeV1, AuthorityObjectKindV1, HostSessionAuthorityPreconditionV1,
     HostSessionPostureV1, HostSessionTransitionCallerKindV1, HostSessionTransitionCallerV1,
     HostSessionTransitionModeV1, RuntimeBackendKindV1, StartContinuationHandleStateV2,
+    WorldBindingV1,
 };
 #[cfg(target_os = "linux")]
 use super::host_session_authority::store::BootstrapClassificationV1;
@@ -115,7 +116,7 @@ pub(crate) enum SessionAutoAttachExecution {
     },
     FailedClosed {
         obligation_id: String,
-        attach_claim_owner: String,
+        attach_claim_owner: Option<String>,
         reason: String,
         settled: SessionAutoAttachSettleResult,
     },
@@ -143,8 +144,8 @@ impl SessionAutoAttachExecution {
             Self::NoCandidate { .. } | Self::AlreadyClaimed { .. } => None,
             Self::FailedClosed {
                 attach_claim_owner, ..
-            }
-            | Self::Attached {
+            } => attach_claim_owner.as_deref(),
+            Self::Attached {
                 attach_claim_owner, ..
             } => Some(attach_claim_owner.as_str()),
         }
@@ -383,28 +384,6 @@ pub(crate) fn execute_session_auto_attach(
     #[cfg(target_os = "linux")]
     let post_hsa_context =
         resolve_post_hsa_auto_attach_authority_context(store, orchestration_session_id)?;
-    #[cfg(target_os = "linux")]
-    if post_hsa_context.is_none() {
-        if let Some(candidate) =
-            preview_router_auto_attach_claim_candidate(store, orchestration_session_id, policy)?
-        {
-            if let Err(err) = ensure_router_auto_attach_targets_local_host(&candidate) {
-                let reason = err.to_string();
-                let settled = mark_exact_obligation_failed_closed(
-                    store,
-                    orchestration_session_id,
-                    &candidate.obligation_id,
-                    &reason,
-                )?;
-                return Ok(SessionAutoAttachExecution::FailedClosed {
-                    obligation_id: candidate.obligation_id,
-                    attach_claim_owner: router_identity.to_string(),
-                    reason,
-                    settled,
-                });
-            }
-        }
-    }
     #[cfg(not(target_os = "linux"))]
     if let Some(candidate) =
         preview_router_auto_attach_claim_candidate(store, orchestration_session_id, policy)?
@@ -419,7 +398,7 @@ pub(crate) fn execute_session_auto_attach(
             )?;
             return Ok(SessionAutoAttachExecution::FailedClosed {
                 obligation_id: candidate.obligation_id,
-                attach_claim_owner: router_identity.to_string(),
+                attach_claim_owner: None,
                 reason,
                 settled,
             });
@@ -432,20 +411,41 @@ pub(crate) fn execute_session_auto_attach(
             store,
             orchestration_session_id,
             router_identity,
-            policy,
+            Some(policy),
             context,
         )?,
-        None => match select_policy_eligible_attach_candidate(
-            &store.list_obligations(orchestration_session_id)?,
-            policy,
-        ) {
-            Some(candidate) => store.claim_exact_session_auto_attach_obligation(
+        None => {
+            let candidate = preview_router_auto_attach_claim_candidate(
+                store,
                 orchestration_session_id,
-                &candidate.obligation_id,
+                policy,
+            )?;
+            if let Some(row) = &candidate {
+                if let Err(err) = ensure_router_auto_attach_targets_local_host(row) {
+                    return refuse_legacy_auto_attach(store, row, true, &err.to_string());
+                }
+                if let Err(err) = ensure_router_auto_attach_allowed(policy, row) {
+                    return refuse_legacy_auto_attach(store, row, false, &err.to_string());
+                }
+            }
+            // A preview can become stale while waiting for the store lock.
+            // Never replace it with an unfiltered claim for a different row.
+            store.claim_session_auto_attach_matching(
+                orchestration_session_id,
                 router_identity,
-            )?,
-            None => store.claim_session_auto_attach(orchestration_session_id, router_identity)?,
-        },
+                |session, row| {
+                    candidate.as_ref() == Some(row)
+                        && check_attach_binding(
+                            row,
+                            session.world_id.as_deref(),
+                            session.world_generation,
+                        )
+                        .is_ok()
+                        && recheck_attach_policy(&session.workspace_root, row).is_ok()
+                },
+                "no_eligible_obligations",
+            )?
+        }
     };
     #[cfg(not(target_os = "linux"))]
     let claim = match select_policy_eligible_attach_candidate(
@@ -468,6 +468,25 @@ pub(crate) fn execute_session_auto_attach(
                 load_claimed_obligation(store, orchestration_session_id, &obligation_id)?;
             match obligation.attach_claim_owner.as_deref() {
                 Some(existing_owner) if existing_owner == router_identity => {
+                    #[cfg(target_os = "linux")]
+                    if post_hsa_context.is_none() {
+                        let Some(session) =
+                            store.load_orchestration_session(orchestration_session_id)?
+                        else {
+                            return Ok(SessionAutoAttachExecution::NoCandidate {
+                                reason: "missing_session",
+                            });
+                        };
+                        if let Err(reason) = check_attach_binding(
+                            &obligation,
+                            session.world_id.as_deref(),
+                            session.world_generation,
+                        )
+                        .and_then(|()| recheck_attach_policy(&session.workspace_root, &obligation))
+                        {
+                            return Ok(SessionAutoAttachExecution::NoCandidate { reason });
+                        }
+                    }
                     (obligation_id, existing_owner.to_string())
                 }
                 _ => {
@@ -493,7 +512,7 @@ pub(crate) fn execute_session_auto_attach(
             )?;
             return Ok(SessionAutoAttachExecution::FailedClosed {
                 obligation_id,
-                attach_claim_owner,
+                attach_claim_owner: Some(attach_claim_owner),
                 reason,
                 settled,
             });
@@ -505,7 +524,7 @@ pub(crate) fn execute_session_auto_attach(
             mark_attach_failed_closed(store, orchestration_session_id, &obligation_id, &reason)?;
         return Ok(SessionAutoAttachExecution::FailedClosed {
             obligation_id,
-            attach_claim_owner,
+            attach_claim_owner: Some(attach_claim_owner),
             reason,
             settled,
         });
@@ -520,7 +539,7 @@ pub(crate) fn execute_session_auto_attach(
         )?;
         return Ok(SessionAutoAttachExecution::FailedClosed {
             obligation_id,
-            attach_claim_owner,
+            attach_claim_owner: Some(attach_claim_owner),
             reason,
             settled,
         });
@@ -531,7 +550,7 @@ pub(crate) fn execute_session_auto_attach(
             mark_attach_failed_closed(store, orchestration_session_id, &obligation_id, &reason)?;
         return Ok(SessionAutoAttachExecution::FailedClosed {
             obligation_id,
-            attach_claim_owner,
+            attach_claim_owner: Some(attach_claim_owner),
             reason,
             settled,
         });
@@ -554,7 +573,7 @@ pub(crate) fn execute_session_auto_attach(
             )?;
             return Ok(SessionAutoAttachExecution::FailedClosed {
                 obligation_id,
-                attach_claim_owner,
+                attach_claim_owner: Some(attach_claim_owner),
                 reason,
                 settled,
             });
@@ -582,7 +601,7 @@ pub(crate) fn execute_session_auto_attach(
             )?;
             return Ok(SessionAutoAttachExecution::FailedClosed {
                 obligation_id,
-                attach_claim_owner,
+                attach_claim_owner: Some(attach_claim_owner),
                 reason,
                 settled,
             });
@@ -601,7 +620,7 @@ pub(crate) fn execute_session_auto_attach(
             )?;
             return Ok(SessionAutoAttachExecution::FailedClosed {
                 obligation_id,
-                attach_claim_owner,
+                attach_claim_owner: Some(attach_claim_owner),
                 reason,
                 settled,
             });
@@ -652,6 +671,31 @@ fn preview_router_auto_attach_claim_candidate(
     )
 }
 
+#[cfg(target_os = "linux")]
+fn refuse_legacy_auto_attach(
+    store: &AgentRuntimeStateStore,
+    row: &OrchestrationObligationRecord,
+    exact_only: bool,
+    reason: &str,
+) -> Result<SessionAutoAttachExecution> {
+    let settled = store.settle_auto_attach_failure_if_current(
+        &row.orchestration_session_id,
+        reason,
+        Some((row, exact_only)),
+    )?;
+    if settled.failed_closed_obligation_ids.is_empty() {
+        return Ok(SessionAutoAttachExecution::NoCandidate {
+            reason: "auto_attach_candidate_changed",
+        });
+    }
+    Ok(SessionAutoAttachExecution::FailedClosed {
+        obligation_id: row.obligation_id.clone(),
+        attach_claim_owner: None,
+        reason: reason.to_string(),
+        settled,
+    })
+}
+
 fn fail_closed_auto_attach_policy_resolution(
     store: &AgentRuntimeStateStore,
     orchestration_session_id: &str,
@@ -662,14 +706,32 @@ fn fail_closed_auto_attach_policy_resolution(
     #[cfg(target_os = "linux")]
     let claim =
         match resolve_post_hsa_auto_attach_authority_context(store, orchestration_session_id)? {
+            // A lookup error may settle a prior exact claim, never issue one.
             Some(context) => claim_post_hsa_session_auto_attach(
                 store,
                 orchestration_session_id,
                 router_identity,
-                fallback_policy,
+                None,
                 &context,
             )?,
-            None => store.claim_session_auto_attach(orchestration_session_id, router_identity)?,
+            None => {
+                let rows = store.list_obligations(orchestration_session_id)?;
+                if let Some(id) = claimed_obligation_id(&rows)? {
+                    SessionAutoAttachClaim::AlreadyClaimed {
+                        obligation_id: id.to_string(),
+                    }
+                } else if let Some(row) = preview_router_auto_attach_claim_candidate(
+                    store,
+                    orchestration_session_id,
+                    fallback_policy,
+                )? {
+                    return refuse_legacy_auto_attach(store, &row, false, reason);
+                } else {
+                    return Ok(SessionAutoAttachExecution::NoCandidate {
+                        reason: "failed to resolve router auto-attach policy",
+                    });
+                }
+            }
         };
     #[cfg(not(target_os = "linux"))]
     let claim = store.claim_session_auto_attach(orchestration_session_id, router_identity)?;
@@ -698,7 +760,7 @@ fn fail_closed_auto_attach_policy_resolution(
         mark_attach_failed_closed(store, orchestration_session_id, &obligation_id, reason)?;
     Ok(SessionAutoAttachExecution::FailedClosed {
         obligation_id,
-        attach_claim_owner,
+        attach_claim_owner: Some(attach_claim_owner),
         reason: reason.to_string(),
         settled,
     })
@@ -921,6 +983,7 @@ struct PostHsaAutoAttachAuthorityContextV1 {
     observation: AuthorityObservationV1,
     active_participant_id: String,
     posture: HostSessionPostureV1,
+    world_binding: Option<WorldBindingV1>,
     workspace_root: String,
 }
 
@@ -957,6 +1020,7 @@ fn resolve_post_hsa_auto_attach_authority_context(
         observation: resolved.observation,
         active_participant_id,
         posture: resolved.authority.lifecycle_posture,
+        world_binding: resolved.authority.world_binding,
         workspace_root: resolved
             .authority
             .workspace_binding
@@ -1080,16 +1144,49 @@ fn list_router_auto_attach_candidate_session_ids(
 }
 
 #[cfg(target_os = "linux")]
+fn check_attach_binding(
+    row: &OrchestrationObligationRecord,
+    world_id: Option<&str>,
+    world_generation: Option<u64>,
+) -> Result<(), &'static str> {
+    ensure_router_auto_attach_targets_local_host(row)
+        .map_err(|_| "wrong_target_host_or_unavailable")?;
+    if row.world_id.as_deref() != world_id || row.world_generation != world_generation {
+        return Err("router_auto_attach_world_mismatch");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn recheck_attach_policy(
+    workspace_root: &str,
+    row: &OrchestrationObligationRecord,
+) -> Result<(), &'static str> {
+    let (current, _) =
+        substrate_broker::resolve_effective_policy_with_explain(Path::new(workspace_root), false)
+            .map_err(|_| "failed to resolve router auto-attach policy at claim time")?;
+    ensure_router_auto_attach_allowed(&current, row).map_err(|_| "router_auto_attach_policy_denied")
+}
+
+#[cfg(target_os = "linux")]
 fn claim_post_hsa_session_auto_attach(
     store: &AgentRuntimeStateStore,
     orchestration_session_id: &str,
     router_identity: &str,
-    policy: &Policy,
+    policy: Option<&Policy>,
     context: &PostHsaAutoAttachAuthorityContextV1,
 ) -> Result<SessionAutoAttachClaim> {
     if context.observation.orchestration_session_id != orchestration_session_id {
         anyhow::bail!("post-HSA auto-attach claim changed orchestration session scope");
     }
+    let check_binding = |row: &OrchestrationObligationRecord| {
+        let world = context.world_binding.as_ref();
+        check_attach_binding(
+            row,
+            world.map(|w| w.world_id.as_str()),
+            world.map(|w| w.world_generation),
+        )
+    };
     let snapshot = capture_post_hsa_auto_attach_ledger_snapshot(store, &context.observation)?;
     if let Some(existing) = claimed_obligation_id(&snapshot.obligations)? {
         let obligation = snapshot
@@ -1098,6 +1195,9 @@ fn claim_post_hsa_session_auto_attach(
             .find(|obligation| obligation.obligation_id == existing)
             .expect("claimed obligation was selected from this snapshot");
         if obligation.attach_claim_owner.as_deref() == Some(router_identity) {
+            if let Err(reason) = check_binding(obligation) {
+                return Ok(SessionAutoAttachClaim::NoCandidate { reason });
+            }
             match context.posture {
                 HostSessionPostureV1::ParkedResumable | HostSessionPostureV1::AwaitingAttention => {
                     if obligation.authoritative_participant_id.as_deref()
@@ -1151,12 +1251,29 @@ fn claim_post_hsa_session_auto_attach(
                     );
                 }
             }
+            // A same-owner join permits the executor to continue. A failed
+            // lookup (None) only reaches the separate failure settlement path.
+            if let Some(policy) = policy {
+                if ensure_router_auto_attach_allowed(policy, obligation).is_err() {
+                    return Ok(SessionAutoAttachClaim::NoCandidate {
+                        reason: "router_auto_attach_policy_denied",
+                    });
+                }
+                if let Err(reason) = recheck_attach_policy(&context.workspace_root, obligation) {
+                    return Ok(SessionAutoAttachClaim::NoCandidate { reason });
+                }
+            }
             return Ok(SessionAutoAttachClaim::AlreadyClaimed {
                 obligation_id: existing.to_string(),
             });
         }
         anyhow::bail!("post-HSA auto-attach obligation is claimed by another owner");
     }
+    let Some(policy) = policy else {
+        return Ok(SessionAutoAttachClaim::NoCandidate {
+            reason: "failed to resolve router auto-attach policy",
+        });
+    };
     if !matches!(
         context.posture,
         HostSessionPostureV1::ParkedResumable | HostSessionPostureV1::AwaitingAttention
@@ -1166,7 +1283,6 @@ fn claim_post_hsa_session_auto_attach(
         });
     }
     let Some(candidate) = select_policy_eligible_attach_candidate(&snapshot.obligations, policy)
-        .or_else(|| select_attach_candidate(&snapshot.obligations))
     else {
         return Ok(SessionAutoAttachClaim::NoCandidate {
             reason: "no_eligible_obligations",
@@ -1188,8 +1304,15 @@ fn claim_post_hsa_session_auto_attach(
             claim_owner: router_identity.to_string(),
             claimed_at: chrono::Utc::now(),
         },
+        |row| {
+            check_binding(row)?;
+            recheck_attach_policy(&context.workspace_root, row)
+        },
     )?;
     match outcome {
+        PostHsaAutoAttachClaimOutcomeV1::Refused(reason) => {
+            Ok(SessionAutoAttachClaim::NoCandidate { reason })
+        }
         PostHsaAutoAttachClaimOutcomeV1::Claimed(obligation) => {
             Ok(SessionAutoAttachClaim::Claimed {
                 obligation_id: obligation.obligation_id,
@@ -2255,7 +2378,7 @@ fn finalize_session_auto_attach_after_launch(
             )?;
             return Ok(SessionAutoAttachExecution::FailedClosed {
                 obligation_id,
-                attach_claim_owner,
+                attach_claim_owner: Some(attach_claim_owner),
                 reason,
                 settled,
             });
@@ -2312,7 +2435,7 @@ fn finalize_session_auto_attach_after_launch(
             mark_attach_failed_closed(store, orchestration_session_id, &obligation_id, &reason)?;
         return Ok(SessionAutoAttachExecution::FailedClosed {
             obligation_id,
-            attach_claim_owner,
+            attach_claim_owner: Some(attach_claim_owner),
             reason,
             settled,
         });
@@ -2437,6 +2560,9 @@ fn ensure_auto_attach_restored_session(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    mod eligibility;
+
     use super::*;
     use std::{fs, path::Path, path::PathBuf};
     use substrate_broker::Policy;
@@ -2502,11 +2628,16 @@ mod tests {
         use crate::execution::agent_runtime::state_store::AcceptedWorldWorkIdentityV1;
         use std::os::unix::fs::PermissionsExt as _;
 
-        let root = auto_attach_authority(store)
-            .expect("open ledger fixture authority")
-            .bootstrap()
-            .expect("bootstrap ledger fixture authority");
-        let authority_store_id = root.authority_store_id;
+        let authority = auto_attach_authority(store).expect("open ledger fixture authority");
+        let authority_store_id = match authority.read_a12b_root() {
+            Ok(root) => root.authority_store_id,
+            Err(_) => {
+                authority
+                    .bootstrap()
+                    .expect("bootstrap ledger fixture authority")
+                    .authority_store_id
+            }
+        };
         let participant_id = format!("participant-start-{orchestration_session_id}");
         let acceptance_record_id = format!("acceptance-{orchestration_session_id}");
         let stream_id = format!("stream-{orchestration_session_id}");
@@ -2642,13 +2773,19 @@ mod tests {
         use crate::execution::agent_runtime::host_session_authority::transition::*;
 
         let authority = auto_attach_authority(store).expect("open auto-attach HSA authority");
-        let root = authority
-            .bootstrap()
-            .expect("bootstrap auto-attach authority");
+        let (bootstrap_home, authority_store_id) = match authority.read_a12b_root() {
+            Ok(root) => (root.bootstrap_home, root.authority_store_id),
+            Err(_) => {
+                let root = authority
+                    .bootstrap()
+                    .expect("bootstrap auto-attach authority");
+                (root.bootstrap_home, root.authority_store_id)
+            }
+        };
         let workspace_binding = WorkspaceBindingV1 {
-            workspace_root: root.bootstrap_home.clone(),
-            authority_store_root: root.bootstrap_home.clone(),
-            authority_store_id: root.authority_store_id,
+            workspace_root: bootstrap_home.clone(),
+            authority_store_root: bootstrap_home,
+            authority_store_id,
         };
         let source_participant_id = format!("participant-start-{orchestration_session_id}");
         let start_intent_id = format!("intent-start-{orchestration_session_id}");
@@ -2762,10 +2899,12 @@ mod tests {
         else {
             panic!("seed Start must remain applied");
         };
-        let root = authority.read_a12a_root().expect("read applied Start root");
+        let root = authority
+            .read_preserved_start_root_v2()
+            .expect("read applied Start root");
         let registration = EstablishStartContinuationRequestV1 {
             start_transaction_id: start_transaction_id.clone(),
-            request_key_sha256: "b".repeat(64),
+            request_key_sha256: format!("{:x}", Sha256::digest(start_transaction_id.as_bytes())),
             authority_store_id: root.authority_store_id.clone(),
             orchestration_session_id: orchestration_session_id.to_string(),
             intent_id: start_intent_id.clone(),
@@ -3267,6 +3406,11 @@ mod tests {
                 .load_obligation("sess_auto_attach_policy_disabled", "obl_approval")
                 .expect("reload failed-closed obligation")
                 .expect("obligation exists after failed-close");
+            #[cfg(target_os = "linux")]
+            {
+                assert_eq!(obligation.attach_attempt_count, 0);
+                assert_eq!(obligation.attach_claim_owner, None);
+            }
             assert_eq!(
                 obligation.attach_state,
                 OrchestrationObligationAttachState::FailedClosed
@@ -3526,7 +3670,10 @@ mod tests {
                 panic!("detached candidate should fail closed under disabled router policy");
             };
             assert_eq!(obligation_id, "obl_batch");
-            assert_eq!(attach_claim_owner, "router::packet_two");
+            #[cfg(target_os = "linux")]
+            assert_eq!(*attach_claim_owner, None);
+            #[cfg(not(target_os = "linux"))]
+            assert_eq!(attach_claim_owner.as_deref(), Some("router::packet_two"));
             assert!(
                 reason.contains("workflow.router.enabled must be true"),
                 "policy-disabled batch execution should record the router gate failure: {reason}"
@@ -3697,7 +3844,10 @@ agents:
                 panic!("invalid workspace should fail closed without aborting batch");
             };
             assert_eq!(obligation_id, "obl_invalid_workspace");
-            assert_eq!(attach_claim_owner, "router::packet_two");
+            #[cfg(target_os = "linux")]
+            assert_eq!(*attach_claim_owner, None);
+            #[cfg(not(target_os = "linux"))]
+            assert_eq!(attach_claim_owner.as_deref(), Some("router::packet_two"));
             assert!(
                 reason.contains("failed to resolve router auto-attach policy"),
                 "policy-resolution failure should be recorded on the affected session: {reason}"
@@ -3719,7 +3869,10 @@ agents:
                 panic!("healthy sibling session should still execute in the same batch");
             };
             assert_eq!(obligation_id, "obl_denied_workspace");
-            assert_eq!(attach_claim_owner, "router::packet_two");
+            #[cfg(target_os = "linux")]
+            assert_eq!(*attach_claim_owner, None);
+            #[cfg(not(target_os = "linux"))]
+            assert_eq!(attach_claim_owner.as_deref(), Some("router::packet_two"));
             assert!(
                 reason.contains("workflow.router.enabled must be true"),
                 "sibling session should still reach ordinary policy gating: {reason}"
@@ -3736,6 +3889,11 @@ agents:
                     .load_obligation(session_id, obligation_id)
                     .expect("reload obligation after fail-close")
                     .expect("obligation exists after fail-close");
+                #[cfg(target_os = "linux")]
+                {
+                    assert_eq!(obligation.attach_attempt_count, 0);
+                    assert_eq!(obligation.attach_claim_owner, None);
+                }
                 assert_eq!(
                     obligation.attach_state,
                     OrchestrationObligationAttachState::FailedClosed
@@ -4064,11 +4222,17 @@ agents:
             )
             .expect("resolve completion claim authority")
             .expect("completion authority is post-HSA");
+            write_workspace_policy(
+                Path::new(&context.workspace_root),
+                "workflow: {router: {enabled: true}}\nagents: {world_dispatch: {obligations: {blocked_allowed: true}}}",
+            );
             let claim = claim_post_hsa_session_auto_attach(
                 store,
                 "sess_auto_attach_completion",
                 "router::completion",
-                &Policy::default(),
+                Some(&router_auto_attach_policy(
+                    OrchestrationObligationKind::Blocked,
+                )),
                 &context,
             )
             .expect("claim completion obligation");
@@ -4226,7 +4390,7 @@ agents:
                 claimed_at: chrono::Utc::now(),
             };
             let PostHsaAutoAttachClaimOutcomeV1::Claimed(claimed) =
-                claim_post_hsa_auto_attach_obligation(store, &request)
+                claim_post_hsa_auto_attach_obligation(store, &request, |_| Ok(()))
                     .expect("claim exact post-HSA obligation")
             else {
                 panic!("first post-HSA claim must mutate the exact obligation");
@@ -4245,6 +4409,7 @@ agents:
                         claim_owner: owner.to_string(),
                         claimed_at: chrono::Utc::now(),
                     },
+                    |_| Ok(()),
                 )
                 .expect("exact duplicate claim joins")
             else {
@@ -4260,6 +4425,7 @@ agents:
                     claim_owner: "router::conflict".to_string(),
                     claimed_at: chrono::Utc::now(),
                 },
+                |_| Ok(()),
             )
             .is_err());
             assert!(claim_post_hsa_auto_attach_obligation(
@@ -4270,6 +4436,7 @@ agents:
                     claim_owner: owner.to_string(),
                     claimed_at: chrono::Utc::now(),
                 },
+                |_| Ok(()),
             )
             .is_err());
             let mut stale_snapshot = joined_snapshot.clone();
@@ -4282,6 +4449,7 @@ agents:
                     claim_owner: owner.to_string(),
                     claimed_at: chrono::Utc::now(),
                 },
+                |_| Ok(()),
             )
             .is_err());
             let mut mismatched_observation = joined_snapshot;
@@ -4296,6 +4464,7 @@ agents:
                     claim_owner: owner.to_string(),
                     claimed_at: chrono::Utc::now(),
                 },
+                |_| Ok(()),
             )
             .is_err());
 
@@ -4377,12 +4546,18 @@ agents:
             let context = resolve_post_hsa_auto_attach_authority_context(store, session_id)
                 .expect("resolve success claim authority")
                 .expect("success claim authority exists");
+            write_workspace_policy(
+                Path::new(&context.workspace_root),
+                "workflow: {router: {enabled: true}}\nagents: {world_dispatch: {obligations: {approval_allowed: true}}}",
+            );
             assert!(matches!(
                 claim_post_hsa_session_auto_attach(
                     store,
                     session_id,
                     owner,
-                    &Policy::default(),
+                    Some(&router_auto_attach_policy(
+                        OrchestrationObligationKind::ApprovalRequired
+                    )),
                     &context,
                 )
                 .expect("claim success target"),
@@ -4689,7 +4864,9 @@ agents:
                     store,
                     session_id,
                     owner,
-                    &router_auto_attach_policy(OrchestrationObligationKind::Blocked),
+                    Some(&router_auto_attach_policy(
+                        OrchestrationObligationKind::Blocked
+                    )),
                     &claim_context,
                 )
                 .expect("claim execute obligation"),

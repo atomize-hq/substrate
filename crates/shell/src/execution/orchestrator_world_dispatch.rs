@@ -30983,10 +30983,9 @@ config:
                 .is_some_and(|reason| reason.contains("workflow.router.enabled must be true")),
             "policy-disabled router auto-attach must record the router gate failure"
         );
-        assert_eq!(
-            obligation.attach_claim_owner.as_deref(),
-            Some(CONTINUE_WORLD_WORKER_ROUTER_IDENTITY)
-        );
+        assert_eq!(obligation.attach_claim_owner, None);
+        assert_eq!(obligation.attach_attempt_count, 0);
+        assert_eq!(obligation.attach_last_attempt_at, None);
     }
 
     #[cfg(target_os = "linux")]
@@ -31094,10 +31093,9 @@ config:
                 .is_some_and(|reason| reason.contains("workflow.router.enabled must be true")),
             "batch discovery should record the router gate failure on unrelated detached candidates"
         );
-        assert_eq!(
-            unrelated.attach_claim_owner.as_deref(),
-            Some(CONTINUE_WORLD_WORKER_ROUTER_IDENTITY)
-        );
+        assert_eq!(unrelated.attach_claim_owner, None);
+        assert_eq!(unrelated.attach_attempt_count, 0);
+        assert_eq!(unrelated.attach_last_attempt_at, None);
 
         let target = store
             .load_obligation(
@@ -31117,10 +31115,9 @@ config:
                 .is_some_and(|reason| reason.contains("workflow.router.enabled must be true")),
             "batch discovery should still evaluate the triggering session candidate"
         );
-        assert_eq!(
-            target.attach_claim_owner.as_deref(),
-            Some(CONTINUE_WORLD_WORKER_ROUTER_IDENTITY)
-        );
+        assert_eq!(target.attach_claim_owner, None);
+        assert_eq!(target.attach_attempt_count, 0);
+        assert_eq!(target.attach_last_attempt_at, None);
     }
 
     #[cfg(target_os = "linux")]
@@ -31170,10 +31167,9 @@ config:
             OrchestrationObligationAttachState::FailedClosed,
             "router discovery should still evaluate canonical obligations when host inbox discovery is unavailable"
         );
-        assert_eq!(
-            obligation.attach_claim_owner.as_deref(),
-            Some(CONTINUE_WORLD_WORKER_ROUTER_IDENTITY)
-        );
+        assert_eq!(obligation.attach_claim_owner, None);
+        assert_eq!(obligation.attach_attempt_count, 0);
+        assert_eq!(obligation.attach_last_attempt_at, None);
     }
 
     #[cfg(target_os = "linux")]
@@ -31237,10 +31233,7 @@ config:
             outcome.obligation_kind,
             Some(OrchestrationObligationKind::ApprovalRequired)
         );
-        assert_eq!(
-            outcome.attach_claim_owner.as_deref(),
-            Some(CONTINUE_WORLD_WORKER_ROUTER_IDENTITY)
-        );
+        assert_eq!(outcome.attach_claim_owner, None);
         assert_eq!(outcome.backend_id.as_deref(), Some("cli:codex-world"));
         assert_eq!(outcome.world_id.as_deref(), Some("world-17"));
         assert_eq!(outcome.world_generation, Some(2));
