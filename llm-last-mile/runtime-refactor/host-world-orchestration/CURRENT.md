@@ -1,5 +1,14 @@
 # Current state · Host–World v3.1 · 2026-12-22
 
+## Next milestone
+
+[C3.6](C3.6-QUALIFICATION.md) is planned. Begin with release and harness
+inventory against the [previous live workload](evidence/HOST-LIVE-20261221.md).
+Installed C3 recovery and live timings remain unverified. The
+[agreed sequence](ROADMAP.md#stage-4--multi-world-foundations) then covers
+multi-World foundations and implementation, including the E3 dependency
+review and a distinct E4 synchronization decision.
+
 ## Canonical checkout
 
 Use `/home/spenser/__Active_code/substrate` on `feat/internal-host-orchestrator-world-dispatch-bootstrap`.

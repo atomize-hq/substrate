@@ -104,6 +104,13 @@ storage let a write change the underlying file for other consumers.
 
 ## Sequence and evidence
 
+The [December 22 sequence](../../llm-last-mile/runtime-refactor/host-world-orchestration/ROADMAP.md#stage-4--multi-world-foundations)
+places this work after [C3.6](../../llm-last-mile/runtime-refactor/host-world-orchestration/C3.6-QUALIFICATION.md).
+B3.2 through C3 below now have ordinary Linux source decisions. Stage 4
+reviews the E3 dependency and plans Host synchronization alongside private
+promotion. Stage 5.4 retains the separate E4 proof. Earlier research labels
+below describe inputs to this work.
+
 The [architecture decisions](../../SUBSTRATE_CORE_ARCHITECTURE_SESSION_DECISIONS_2026-09-20.md)
 and [research brief](world-state-environment-research.md) remain the starting
 point. In the [private archive under R](../../llm-last-mile/runtime-refactor/host-world-orchestration/README.md#locations),

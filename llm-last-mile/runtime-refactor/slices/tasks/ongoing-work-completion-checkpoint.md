@@ -37,6 +37,16 @@ original scope.
 
 The handoff (`archive/.codex/handoffs/2026-10-28-182420-runtime-refactor-meta-task20-review.md`) retains owner IDs, source/proof/resource pointers. The archived directory `S=archive/.codex/orchestration/e3f-retained-next-20261022` holds the frozen TASK20 v2 serial roadmap (`archive/.codex/orchestration/e3f-retained-next-20261022/evidence/task20/v2/serial-completion-roadmap.md`) and final planning acceptance (`archive/.codex/orchestration/e3f-retained-next-20261022/evidence/task20/v2/meta-final-planning-acceptance.md`): subordinate historical reviewed proposal, not an already revised executable plan. Preserve its bytes. Decisions below supersede pending proposals only on their subjects; prepare bounded successor revisions of affected rows/source/proof fences before dependent implementation; never rewrite frozen artifacts. No blanket re-review or repeated human decisions follows.
 
+## Ordinary Linux work alongside the charter · 2026-12-22
+
+The [current index](../../index/current.md) records present B3.2/B4 and
+C2/C3 source acceptance under separate assignments. Next is
+[C3.6 installed qualification](../../host-world-orchestration/C3.6-QUALIFICATION.md),
+then [multi-World planning and implementation](../../host-world-orchestration/ROADMAP.md#stage-4--multi-world-foundations).
+Stage 4 reconciles E3 → E4 before dependent Stage 5 work. This sequence leaves
+the nine obligations, exclusions and historical evidence below intact. It
+grants no execution authority through this charter.
+
 ## Latest human planning decisions — 2026-10-28
 
 These decisions were directly supplied by the human and attributed through META for this charter; they authorize planning direction, not release of the hold.
