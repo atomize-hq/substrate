@@ -40,9 +40,11 @@ The handoff (`archive/.codex/handoffs/2026-10-28-182420-runtime-refactor-meta-ta
 ## Ordinary Linux work alongside the charter · 2026-12-22
 
 The [current index](../../index/current.md) records present B3.2/B4 and
-C2/C3 source acceptance under separate assignments. Next is
-[C3.6 installed qualification](../../host-world-orchestration/C3.6-QUALIFICATION.md),
-then [multi-World planning and implementation](../../host-world-orchestration/ROADMAP.md#stage-4--multi-world-foundations).
+C2/C3 source acceptance under separate assignments. The
+[C3.6 installed decision](../../host-world-orchestration/evidence/C3.6-DECISION-20261222.md)
+holds at the public return after recovered Attach, pending a separately
+authorized guarded current-run correction and installed qualification,
+before [multi-World planning and implementation](../../host-world-orchestration/ROADMAP.md#stage-4--multi-world-foundations).
 Stage 4 reconciles E3 → E4 before dependent Stage 5 work. This sequence leaves
 the nine obligations, exclusions and historical evidence below intact. It
 grants no execution authority through this charter.

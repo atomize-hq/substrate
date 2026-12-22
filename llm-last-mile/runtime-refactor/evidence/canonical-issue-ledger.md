@@ -20,6 +20,20 @@ Ledger-wide RG-CONFIG/UAA/OBS and D2/E3/D3 acceptance stay open. [B2.2 present h
 
 <!-- linux-preview-overlay:A06:end -->
 
+## C3.6 installed return gate · 2026-12-22
+
+The [installed qualification HOLD](../host-world-orchestration/evidence/C3.6-DECISION-20261222.md)
+records passing matched Host-only and mixed orchestration workloads at
+the C3 source identity. Manual Attach restores one accepted owner with
+the original parked settlement and preserves outstanding review. The
+explicit public return command failed before observed native submission;
+local C2 and C3 controls reproduce the pre-effect authority refusal. The
+ordinary installed post-recovery `RG-BASE-03` continuity and return proof
+is still open. A separate guarded current-run submission correction and
+reviewed installed requalification are required. The input-free C3 source
+decision below remains within its original scope; the refusal guard
+remains required.
+
 ## C3 router decision · 2026-12-22
 
 The [C3.5 decision](../host-world-orchestration/evidence/C3-CLOSURE-20261222.md)

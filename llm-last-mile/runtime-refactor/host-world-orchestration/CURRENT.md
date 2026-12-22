@@ -2,12 +2,16 @@
 
 ## Next milestone
 
-[C3.6](C3.6-QUALIFICATION.md) is planned. Begin with release and harness
-inventory against the [previous live workload](evidence/HOST-LIVE-20261221.md).
-Installed C3 recovery and live timings remain unverified. The
-[agreed sequence](ROADMAP.md#stage-4--multi-world-foundations) then covers
-multi-World foundations and implementation, including the E3 dependency
-review and a distinct E4 synchronization decision.
+[C3.6 installed qualification is held](evidence/C3.6-DECISION-20261222.md).
+The [matched Host turns](evidence/C3.6-HOST-20261222.md) and [mixed
+workloads](evidence/C3.6-ORCHESTRATION-20261222.md) passed. A recovered
+manual Host could not complete the explicit public return turn; the
+[C2 and C3 controls](evidence/C3.6-RECOVERY-20261222.md) reproduce the
+guarded-submission refusal. The next bounded product assignment is the
+separately authorized current-run public prompt correction and installed
+recovery requalification. [Performance observations](evidence/C3.6-ASSESSMENT-20261222.md)
+remain usable where endpoints match. The [agreed multi-World sequence](ROADMAP.md#stage-4--multi-world-foundations),
+including E3 → E4 review, follows closure of the installed gate.
 
 ## Canonical checkout
 
