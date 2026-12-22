@@ -40,9 +40,11 @@ competition, interrupted launches and incomplete settlement.
 results during REPL exit on both builds. The [repair and repeat
 verification](evidence/C3-DELIVERY-20261222.md) preserve observation
 after parking even when automatic review is disabled. Graceful exit
-can wait for accepted work. C3.5 independent review and acceptance
-remain open, including exit latency and the cost of checking settled
-requests.
+can wait for accepted work. [C3.5 review](evidence/C3-REVIEW-20261222.md)
+holds acceptance. A request already delivered before parking can remain
+eligible with zero attempts. Earlier and later requests can also block
+settlement. The shared ledger and receipt repair needs a scope extension.
+Helper-loss and control-call evidence remain incomplete.
 
 ## C2 recovery · 2026-12-21
 

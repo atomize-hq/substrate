@@ -32,8 +32,9 @@ the original conversation through a separately verified router claim.
 launches and manual recovery.
 [C3.4](evidence/C3-INTEGRATED-20261222.md) compares recovery against C2.
 The [shutdown repair](evidence/C3-DELIVERY-20261222.md) keeps the
-observer alive for late results. C3.5 independent review and acceptance
-remain open.
+observer alive for late results. [C3.5](evidence/C3-REVIEW-20261222.md)
+holds acceptance for discovery, settlement, diagnostic and proof gaps.
+The shared ledger repair requires a scope extension before closure review.
 Protected execution stays deferred. Keep the Codex pair at 0.156.1 and retain
 the vendor overrides pending a separate [UAA cutover](../linux-first-codex-release/CODEX-UPGRADES.md#upstream-handoff).
 

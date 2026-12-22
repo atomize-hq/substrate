@@ -45,8 +45,10 @@ covers competition and interrupted recovery.
 [C3.4](../host-world-orchestration/evidence/C3-INTEGRATED-20261222.md)
 found missing late Worker results on both builds. The
 [repair and repeat verification](../host-world-orchestration/evidence/C3-DELIVERY-20261222.md)
-cover observation through graceful exit. Independent review and
-formal acceptance remain pending in C3.5.
+cover observation through graceful exit. [C3.5 review](../host-world-orchestration/evidence/C3-REVIEW-20261222.md)
+holds acceptance. Recovery can miss requests delivered before parking
+and settlement can stall as the ledger changes. The shared ledger and
+receipt changes need a narrow scope extension.
 The October status table below predates these decisions.
 Hold [UAA publication and registry cutover](../linux-first-codex-release/CODEX-UPGRADES.md#upstream-handoff)
 separately. Keep both Codex binaries pinned at 0.156.1 and retain the vendor overrides.
