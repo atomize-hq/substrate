@@ -25,6 +25,16 @@ one authorized Host review and both Worlds retired. The default remains
 inbox-only. The [branch push and next milestone](../linux-first-codex-release/ROADMAP.md#current-status-and-sequence)
 are recorded separately from the earlier observations below.
 
+## C3 Host restoration · 2026-12-21
+
+The [C3 plan](C3-RECOVERY.md) starts from the published C2 revision
+`1637a4e46`. The [C3.1 inventory](evidence/C3-INVENTORY-20261221.md)
+maps 58 existing tests. The ordinary router refuses before claiming.
+Manual reattach requires a public caller, while automatic settlement
+requires the exact router claim. C3.2 should first prove how the helper
+can authenticate that claim. Fresh attachment and manual races remain
+unproven. No automatic launch has been enabled.
+
 ## C2 recovery · 2026-12-21
 
 The [product plan](C2-RECOVERY.md) records the expected behavior after a

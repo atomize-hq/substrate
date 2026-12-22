@@ -34,7 +34,10 @@ closes B3.2 and B4 on the reviewed ordinary Linux working tree.
 The [C2 product plan](../host-world-orchestration/C2-RECOVERY.md) links the
 inventory, projection changes and [integrated verification](../host-world-orchestration/evidence/C2-INTEGRATED-20261221.md).
 [C2.5](../host-world-orchestration/evidence/C2-DECISION-20261221.md) records independent review
-and acceptance of the ordinary Linux projections. C3 remains open.
+and acceptance of the ordinary Linux projections. The
+[C3 plan](../host-world-orchestration/C3-RECOVERY.md) and
+[source inventory](../host-world-orchestration/evidence/C3-INVENTORY-20261221.md)
+identify the remaining ownership and recovery checks.
 The October status table below predates these decisions.
 Hold [UAA publication and registry cutover](../linux-first-codex-release/CODEX-UPGRADES.md#upstream-handoff)
 separately. Keep both Codex binaries pinned at 0.156.1 and retain the vendor overrides.
