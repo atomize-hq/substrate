@@ -18,8 +18,12 @@ are complete with their recorded limits; RR-RF-0013 remains open.
 The user-authorized [Stage 4.1 requirements reconciliation](STAGE4.1-REQUIREMENTS.md)
 is complete after [independent review](evidence/STAGE4.1-REVIEW-20261223.md). It maps
 the multi-World walkthrough and fixed outcomes to current source, existing research
-and missing proof. Stage 4.2 E3 → E4 reconciliation is the next separate design
-step. Stages 4.3–4.5 retain contract, comparison and selection gates before product
+and missing proof. The user-authorized [Stage 4.2 E3 → E4 reconciliation](STAGE4.2-E3-E4.md)
+is complete after [targeted independent Astra review](evidence/STAGE4.2-REVIEW-20261223.md).
+E3 → E4 remains in force; current source/evidence establishes no complete ordinary
+alternative. Protected E3-F stays deferred, whole E3 stays open, and dependent E4
+implementation/acceptance remains gated. Stage 4.3 ownership-contract design is the
+next separate assignment. Stages 4.3–4.5 retain contract, comparison and selection gates before product
 implementation. No storage mechanism or further live-call allowance is selected.
 
 ## Canonical checkout

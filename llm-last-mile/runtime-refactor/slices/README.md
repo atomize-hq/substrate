@@ -26,7 +26,10 @@ Earlier E3-F/Workspace-opening/August/October priority and component-HOLD paragr
 source acceptance. [C3.6 installed qualification is held](../host-world-orchestration/evidence/C3.6-DECISION-20261222.md)
 at the public return after recovered Attach. A separate correction and
 installed qualification precede [multi-World foundations](../host-world-orchestration/ROADMAP.md#stage-4--multi-world-foundations).
-The extracted prerequisites below remain in force. Stage 4.2 reviews E3 → E4.
+The extracted prerequisites below remain in force. [Stage 4.2 reconciliation](../host-world-orchestration/STAGE4.2-E3-E4.md)
+is complete after targeted independent review; it preserves E3 → E4 and protected
+E3-F deferral. No complete ordinary exception is established. No dependent E4 implementation or acceptance
+follows from this navigation.
 
 ## B3.2 and B4 present acceptance · 2026-12-21
 

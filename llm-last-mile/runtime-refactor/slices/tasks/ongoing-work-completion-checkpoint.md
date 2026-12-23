@@ -59,6 +59,15 @@ Stages 4.2–4.5 retain E3 → E4 reconciliation, ownership-contract,
 mechanism comparison and selection gates before implementation. This documentation
 does not resume protected E3-F, private prototypes or any older owner assignment.
 
+**Stage 4.2 · 2026-12-23.** The user separately authorized
+[E3 → E4 dependency reconciliation](../../host-world-orchestration/STAGE4.2-E3-E4.md),
+complete after [targeted independent Astra review](../../host-world-orchestration/evidence/STAGE4.2-REVIEW-20261223.md).
+E3 → E4, valid E3-A–E evidence and protected E3-F deferral are preserved; whole E3
+and E4 remain open. Missing current-source/production proof blocks dependent E4
+work while Stage 4.3 semantic design retains its own gates and separate assignment.
+No protected resumption or implementation
+is authorized through this charter.
+
 ## Latest human planning decisions — 2026-10-28
 
 These decisions were directly supplied by the human and attributed through META for this charter; they authorize planning direction, not release of the hold.
