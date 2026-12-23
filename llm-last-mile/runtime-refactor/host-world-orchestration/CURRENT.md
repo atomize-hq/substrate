@@ -2,16 +2,19 @@
 
 ## Next milestone
 
-[C3.6 installed qualification is held](evidence/C3.6-DECISION-20261222.md).
-The [matched Host turns](evidence/C3.6-HOST-20261222.md) and [mixed
-workloads](evidence/C3.6-ORCHESTRATION-20261222.md) passed. A recovered
-manual Host could not complete the explicit public return turn; the
-[C2 and C3 controls](evidence/C3.6-RECOVERY-20261222.md) reproduce the
-guarded-submission refusal. The next bounded product assignment is the
-separately authorized current-run public prompt correction and installed
-recovery requalification. [Performance observations](evidence/C3.6-ASSESSMENT-20261222.md)
-remain usable where endpoints match. The [agreed multi-World sequence](ROADMAP.md#stage-4--multi-world-foundations),
-including E3 → E4 review, follows closure of the installed gate.
+[C3.6 installed qualification remains held](evidence/C3.6-REASSESSMENT-20261222.md).
+The [public Host-return and Stop repair](evidence/C3.6-PUBLIC-RETURN-REPAIR-20261222.md)
+is reviewed, committed and pushed at `51bd264b8`. Its 27 base controls and
+nine affected coordinator controls passed. Four fresh live recovery journeys
+passed; the corrected manual/router race still needs one fresh four-turn
+journey. All 82 authorized reservations are consumed, with four more requested.
+The original [Host turns](evidence/C3.6-HOST-20261222.md) and [mixed
+workloads](evidence/C3.6-ORCHESTRATION-20261222.md) retain their evidence.
+[Workspace verification](evidence/C3.6-WORKSPACE-VERIFICATION-20261222.md)
+and the [fresh performance comparisons](evidence/C3.6-PERFORMANCE-REASSESSMENT-20261222.md)
+are complete with their recorded limits; RR-RF-0013 remains open.
+The [agreed multi-World sequence](ROADMAP.md#stage-4--multi-world-foundations),
+including E3 → E4 review, remains held behind the installed decision.
 
 ## Canonical checkout
 

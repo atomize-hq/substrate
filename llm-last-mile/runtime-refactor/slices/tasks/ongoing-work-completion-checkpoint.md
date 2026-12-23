@@ -41,9 +41,10 @@ The handoff (`archive/.codex/handoffs/2026-10-28-182420-runtime-refactor-meta-ta
 
 The [current index](../../index/current.md) records present B3.2/B4 and
 C2/C3 source acceptance under separate assignments. The
-[C3.6 installed decision](../../host-world-orchestration/evidence/C3.6-DECISION-20261222.md)
-holds at the public return after recovered Attach, pending a separately
-authorized guarded current-run correction and installed qualification,
+[C3.6 reassessment](../../host-world-orchestration/evidence/C3.6-REASSESSMENT-20261222.md)
+records the reviewed public-return/Stop correction pushed at `51bd264b8`.
+Four fresh live recovery journeys passed; installed qualification remains
+held for a fresh manual/router race beyond the exhausted 82-turn allowance,
 before [multi-World planning and implementation](../../host-world-orchestration/ROADMAP.md#stage-4--multi-world-foundations).
 Stage 4 reconciles E3 → E4 before dependent Stage 5 work. This sequence leaves
 the nine obligations, exclusions and historical evidence below intact. It
