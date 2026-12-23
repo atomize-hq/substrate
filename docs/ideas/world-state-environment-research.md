@@ -5,6 +5,11 @@
 **Discovery entry:** [Backlog](../BACKLOG.md#required-research--multi-world-state-and-environment).
 **Consumers:** [B03 binding](../contracts/draft/lane-world-binding.md) and [B01–B05 handoff](../contracts/draft/collider-b01-b05-handoff.md).
 
+**Stage 4.1 reconciliation · 2026-12-23:** [Product requirements and current-source gap map](../../llm-last-mile/runtime-refactor/host-world-orchestration/STAGE4.1-REQUIREMENTS.md)
+is complete after independent review. It reuses the October research and November
+private integration evidence with their original limits. Mechanism comparison,
+experiments, contract changes and selection retain their later design gates.
+
 ## Objective and exit
 
 Determine how to realize the confirmed multi-World Lane model without adopting old plans wholesale or treating existing mechanisms as already sufficient. Produce a comparison of alternatives, reproducible bounded experiments, and an evidence-backed recommendation, followed by a separately reviewed implementation plan.

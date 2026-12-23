@@ -51,6 +51,14 @@ Stage 4 reconciles E3 → E4 before dependent Stage 5 work. This sequence leaves
 the nine obligations, exclusions and historical evidence below intact. It
 grants no execution authority through this charter.
 
+**Stage 4.1 · 2026-12-23.** The user separately authorized
+[multi-World requirements reconciliation](../../host-world-orchestration/STAGE4.1-REQUIREMENTS.md)
+in this canonical checkout. The requirements/source/research map is complete after
+[independent review](../../host-world-orchestration/evidence/STAGE4.1-REVIEW-20261223.md).
+Stages 4.2–4.5 retain E3 → E4 reconciliation, ownership-contract,
+mechanism comparison and selection gates before implementation. This documentation
+does not resume protected E3-F, private prototypes or any older owner assignment.
+
 ## Latest human planning decisions — 2026-10-28
 
 These decisions were directly supplied by the human and attributed through META for this charter; they authorize planning direction, not release of the hold.

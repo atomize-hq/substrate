@@ -15,9 +15,12 @@ workloads](evidence/C3.6-ORCHESTRATION-20261222.md) retain their evidence.
 [Workspace verification](evidence/C3.6-WORKSPACE-VERIFICATION-20261222.md)
 and the [fresh performance comparisons](evidence/C3.6-PERFORMANCE-REASSESSMENT-20261222.md)
 are complete with their recorded limits; RR-RF-0013 remains open.
-The [agreed multi-World sequence](ROADMAP.md#stage-4--multi-world-foundations),
-including E3 → E4 review, is the next separately bounded work. No Stage 4
-implementation or storage selection occurred during qualification.
+The user-authorized [Stage 4.1 requirements reconciliation](STAGE4.1-REQUIREMENTS.md)
+is complete after [independent review](evidence/STAGE4.1-REVIEW-20261223.md). It maps
+the multi-World walkthrough and fixed outcomes to current source, existing research
+and missing proof. Stage 4.2 E3 → E4 reconciliation is the next separate design
+step. Stages 4.3–4.5 retain contract, comparison and selection gates before product
+implementation. No storage mechanism or further live-call allowance is selected.
 
 ## Canonical checkout
 

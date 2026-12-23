@@ -4,6 +4,11 @@
 prototype. Qualify sharing separately, once private writes are isolated.
 No backend, storage format, policy default or runtime guarantee is selected.
 
+The [Stage 4.1 requirements reconciliation](../../llm-last-mile/runtime-refactor/host-world-orchestration/STAGE4.1-REQUIREMENTS.md)
+maps this proposal to product outcomes, current source and missing proof. Its
+independent review precedes the later contract, mechanism and selection gates;
+it does not select or implement reuse.
+
 ## What a user should experience
 
 Two Lanes in one Workspace each start four Worlds from compatible inputs.

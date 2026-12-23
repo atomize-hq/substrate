@@ -47,9 +47,10 @@ public-return and Stop correction at `51bd264b8`, all five planned live recovery
 journeys and completed local performance comparisons. The final corrected-fixture
 race passed after independent fixture review, and final installed acceptance
 was independently confirmed. All 90 reservations are consumed. Failed attempts,
-original build provenance and coverage limits remain recorded. Stage 4 has not
-started; its architecture, E3 → E4 reconciliation and implementation assignments
-remain separate from this qualification.
+original build provenance and coverage limits remain recorded. The user has now
+authorized Stage 4.1 requirements reconciliation, now complete after independent
+review. Architecture, E3 → E4 reconciliation and implementation assignments remain
+separate from qualification.
 The following numbers organize planning. Stage 4 will finalize implementation
 boundaries. No storage backend or dependency change has been selected.
 
@@ -57,7 +58,7 @@ boundaries. No storage backend or dependency change has been selected.
 
 | Step | Deliverable |
 | --- | --- |
-| 4.1 Product requirements | Walk through one Workspace with multiple Lanes, independent Worlds and Workers sharing a World. Reconcile [research](../../../docs/ideas/world-state-environment-research.md), current source and outstanding proof against user-visible outcomes. |
+| 4.1 Product requirements | **Complete, independently reviewed.** [Requirements reconciliation](STAGE4.1-REQUIREMENTS.md) covers one Workspace, two Lanes, independent Worlds and Workers sharing a World; fixed outcomes, current source, research limits and outstanding proof. [Review and corrections](evidence/STAGE4.1-REVIEW-20261223.md). |
 | 4.2 Configuration and sync | Map each [E4](../slices/e4-host-visible-write-sync-contract.md) requirement to the [E3](../slices/e3-agent-config-projection-and-gateway-adoption.md) guarantees it consumes. E3-A–E stand. Protected E3-F remains deferred and whole E3 remains open. Preserve E3 → E4 unless an explicit reviewed revision establishes an ordinary Linux path. Record missing prerequisites and block dependent work if unresolved. |
 | 4.3 Ownership contracts | Review scoped changes for [Lane binding](../../../docs/contracts/draft/lane-world-binding.md), admission, [environment ownership](../../../docs/contracts/draft/collider-b01-b05-handoff.md), project state, visibility, refresh, promotion and conflict recovery. Define distinct Worker visibility, read and write rights. |
 | 4.4 Mechanism comparison | Compare private copies, immutable layers and copy-on-write using the [storage plan](../../../docs/ideas/multi-world-workspace-cache.md). Specify the private prototype, physical storage accounting, fallback copies, concurrent reservations and failure tests. |
