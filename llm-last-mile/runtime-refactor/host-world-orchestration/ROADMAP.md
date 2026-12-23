@@ -41,14 +41,15 @@ the vendor overrides pending a separate [UAA cutover](../linux-first-codex-relea
 
 ## Agreed sequence after C3 · 2026-12-22
 
-**[C3.6 installed qualification](C3.6-QUALIFICATION.md) is held.**
+**[C3.6 ordinary Linux installed qualification](C3.6-QUALIFICATION.md) passed.**
 The [reassessment](evidence/C3.6-REASSESSMENT-20261222.md) records the reviewed
-public-return and Stop correction at `51bd264b8`, four passing fresh live
-recovery journeys and completed local performance comparisons. The failed
-manual/router retry failed before verified recovery, exhausting 86 reservations.
-Its fixture contract mismatch is corrected and independently reviewed; a fresh
-four-turn journey requires separate allocation to 90. The original Host, mixed
-and timing evidence retains its recorded limits. Stage 4 remains held.
+public-return and Stop correction at `51bd264b8`, all five planned live recovery
+journeys and completed local performance comparisons. The final corrected-fixture
+race passed after independent fixture review, and final installed acceptance
+was independently confirmed. All 90 reservations are consumed. Failed attempts,
+original build provenance and coverage limits remain recorded. Stage 4 has not
+started; its architecture, E3 → E4 reconciliation and implementation assignments
+remain separate from this qualification.
 The following numbers organize planning. Stage 4 will finalize implementation
 boundaries. No storage backend or dependency change has been selected.
 

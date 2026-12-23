@@ -1,22 +1,23 @@
-# Current state · Host–World v3.1 · 2026-12-22
+# Current state · Host–World v3.1 · 2026-12-23
 
 ## Next milestone
 
-[C3.6 installed qualification remains held](evidence/C3.6-REASSESSMENT-20261222.md).
+[C3.6 passed ordinary Linux installed qualification](evidence/C3.6-REASSESSMENT-20261222.md).
 The [public Host-return and Stop repair](evidence/C3.6-PUBLIC-RETURN-REPAIR-20261222.md)
 is reviewed, committed and pushed at `51bd264b8`. Its 27 base controls and
-nine affected coordinator controls passed. Four fresh live recovery journeys
-passed. The newly authorized race retry failed before verified recovery;
-all 86 reservations are consumed. A fixture-only correction for the established
-race-history contract passed regressions, an existing deterministic control and
-independent reviews. A fresh four-turn race would require a ceiling of 90.
+nine affected coordinator controls passed. All five planned live recovery
+journeys have passing evidence. The final corrected-fixture race verified one
+accepted current owner, original recall, preserved reviews and retirement.
+Independent acceptance retains the earlier failures and build provenance.
+All 90 authorized reservations are consumed; no further live calls are released.
 The original [Host turns](evidence/C3.6-HOST-20261222.md) and [mixed
 workloads](evidence/C3.6-ORCHESTRATION-20261222.md) retain their evidence.
 [Workspace verification](evidence/C3.6-WORKSPACE-VERIFICATION-20261222.md)
 and the [fresh performance comparisons](evidence/C3.6-PERFORMANCE-REASSESSMENT-20261222.md)
 are complete with their recorded limits; RR-RF-0013 remains open.
 The [agreed multi-World sequence](ROADMAP.md#stage-4--multi-world-foundations),
-including E3 → E4 review, remains held behind the installed decision.
+including E3 → E4 review, is the next separately bounded work. No Stage 4
+implementation or storage selection occurred during qualification.
 
 ## Canonical checkout
 
