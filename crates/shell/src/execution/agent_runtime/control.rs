@@ -45,6 +45,8 @@ use uuid::Uuid;
 #[cfg(unix)]
 use crate::execution::agent_events::format_event_line;
 use crate::execution::agent_runtime::dispatch_contract::WorkerCancelPayloadV1;
+#[cfg(target_os = "linux")]
+use crate::execution::agent_runtime::host_session_authority::schema::HostSessionTransitionModeV1;
 use crate::execution::agent_runtime::host_session_authority::schema::{
     HostSessionPostureV1, HostSessionTransitionCallerKindV1, HostSessionTransitionCallerV1,
     TimestampV1,
@@ -3370,6 +3372,7 @@ pub(crate) struct PrivateCancelTransport {
 pub(crate) struct PrivatePromptRequest {
     pub action: PublicPromptAction,
     pub prompt: String,
+    pub public_input_request_id: Option<String>,
     pub envelope_tx: mpsc::UnboundedSender<PublicPromptEnvelope>,
 }
 
@@ -3815,6 +3818,7 @@ fn durable_private_stop_episode(
     let authority = HostSessionAuthority::from_trusted_root(
         TrustedAuthorityRoot::open(&home).map_err(|error| anyhow::anyhow!(error.to_string()))?,
     )?;
+    let exact_root = authority.read_existing_v3_root_v1()?;
     authority.with_guarded_current_sources(
         orchestration_session_id,
         None,
@@ -3858,12 +3862,44 @@ fn durable_private_stop_episode(
                 // Passive registrations advance delivery authority, not its address.
                 address.authority_revision = *authority_revision_after;
             }
+            if let Some(root) = exact_root.as_ref() {
+                pin_attach_endpoint_address(root, &mut address)?;
+            }
             let uid = unsafe { libc::geteuid() };
             let path =
                 private_episode_transport_path_for_binding(&home, uid, &address, "stop", "stop");
             Ok((episode, binding, path))
         },
     )?
+}
+
+#[cfg(target_os = "linux")]
+fn pin_attach_endpoint_address(
+    root: &super::host_session_authority::store_schema::StateRootV3,
+    address: &mut HostExecutionEpisodeBindingV1,
+) -> Result<()> {
+    let mut found = false;
+    for intent in root
+        .successor_transition_intent_map
+        .values()
+        .filter(|intent| {
+            intent.mode == HostSessionTransitionModeV1::Attach
+                && intent.orchestration_session_id == address.orchestration_session_id
+                && intent.target_authoritative_participant_id == address.participant_id
+        })
+    {
+        let HostSessionTransitionIntentStateV3::Applied {
+            authority_revision_after,
+            ..
+        } = &intent.state
+        else {
+            anyhow::bail!("Attach endpoint has no applied owner");
+        };
+        anyhow::ensure!(!found, "Attach endpoint owner is ambiguous");
+        found = true;
+        address.authority_revision = *authority_revision_after;
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -6358,10 +6394,12 @@ fn resolve_current_hsa_private_prompt_transport(
         PrivateTransportAvailabilityV1::Missing,
     )?;
     let expected_uid = unsafe { libc::geteuid() };
+    let mut address = binding.clone();
+    pin_attach_endpoint_address(&root, &mut address)?;
     let path = private_episode_transport_path_for_binding(
         &substrate_home,
         expected_uid,
-        &binding,
+        &address,
         "prompt",
         "prompt",
     );
@@ -6383,6 +6421,43 @@ fn run_public_prompt_transport(
     request: &PublicPromptCommandRequest,
     transport_path: &Path,
     #[cfg(target_os = "linux")] exact_transport: Option<&ExactPrivatePromptTransportV1>,
+) -> Result<()> {
+    run_public_prompt_transport_with_input(
+        request,
+        transport_path,
+        #[cfg(target_os = "linux")]
+        exact_transport,
+        None,
+    )
+}
+
+/// Deliver only an input already issued through the authenticated public path.
+#[cfg(target_os = "linux")]
+pub(crate) fn run_public_attached_prompt_command(
+    request: PublicPromptCommandRequest,
+    request_id: &str,
+) -> Result<()> {
+    anyhow::ensure!(
+        request.action == PublicPromptAction::Turn,
+        "public Attach input must be a Turn"
+    );
+    let (session, backend) = validate_public_prompt_command_request(&request)?;
+    let transport = resolve_current_hsa_private_prompt_transport(session, backend)?
+        .context("public Attach input has no exact current transport")?;
+    run_public_prompt_transport_with_input(
+        &request,
+        &transport.path,
+        Some(&transport),
+        Some(request_id),
+    )
+}
+
+#[cfg(unix)]
+fn run_public_prompt_transport_with_input(
+    request: &PublicPromptCommandRequest,
+    transport_path: &Path,
+    #[cfg(target_os = "linux")] exact_transport: Option<&ExactPrivatePromptTransportV1>,
+    public_input_request_id: Option<&str>,
 ) -> Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -6409,6 +6484,7 @@ fn run_public_prompt_transport(
             transport_path,
             request.action,
             &request.prompt.prompt_text,
+            public_input_request_id,
             |envelope| {
                 stream_started = true;
                 if matches!(
@@ -6618,14 +6694,28 @@ fn recover_authority_managed_stop_episode(
     let root = authority
         .read_a12b_root()
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    if root.start_transaction_map.values().any(|start| {
-        start.orchestration_session_id == delivery.orchestration_session_id
-            && start.authoritative_participant_id == delivery.authoritative_participant_id
-            && root
-                .transition_intent_map
-                .get(&start.start_intent_id)
-                .is_some_and(|intent| intent.caller.kind == HostSessionTransitionCallerKindV1::Repl)
-    }) {
+    if (root.is_retained_repl_session(&delivery.orchestration_session_id)
+        && root.successor_transition_intent_map.values().any(|intent| {
+            intent.mode == HostSessionTransitionModeV1::Attach
+                && intent.orchestration_session_id == delivery.orchestration_session_id
+                && intent.target_authoritative_participant_id
+                    == delivery.authoritative_participant_id
+                && matches!(
+                    intent.state,
+                    HostSessionTransitionIntentStateV3::Applied { .. }
+                )
+        }))
+        || root.start_transaction_map.values().any(|start| {
+            start.orchestration_session_id == delivery.orchestration_session_id
+                && start.authoritative_participant_id == delivery.authoritative_participant_id
+                && root
+                    .transition_intent_map
+                    .get(&start.start_intent_id)
+                    .is_some_and(|intent| {
+                        intent.caller.kind == HostSessionTransitionCallerKindV1::Repl
+                    })
+        })
+    {
         anyhow::bail!("REPL Stop requires its live, exact native owner endpoint");
     }
     let (episode, binding) = host_execution_episode_for_authority(
@@ -6996,10 +7086,22 @@ pub(crate) async fn register_durable_start_private_prompt_transport(
     #[cfg(target_os = "linux")]
     let expected_uid = unsafe { libc::geteuid() };
     #[cfg(target_os = "linux")]
+    let address = {
+        let authority = HostSessionAuthority::from_trusted_root(TrustedAuthorityRoot::open(
+            &substrate_paths::substrate_home()?,
+        )?)?;
+        let root = authority.read_existing_v3_root_v1()?;
+        let mut address = binding.clone();
+        if let Some(root) = root.as_ref() {
+            pin_attach_endpoint_address(root, &mut address)?;
+        }
+        address
+    };
+    #[cfg(target_os = "linux")]
     let path = private_episode_transport_path_for_binding(
         &substrate_paths::substrate_home()?,
         expected_uid,
-        &binding,
+        &address,
         "prompt",
         "prompt",
     );
@@ -7341,6 +7443,8 @@ struct PrivatePromptRequestV1 {
     version: u8,
     action: PublicPromptAction,
     prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    public_input_request_id: Option<String>,
 }
 
 #[cfg(unix)]
@@ -7348,6 +7452,7 @@ async fn request_private_prompt_stream<F>(
     path: &Path,
     action: PublicPromptAction,
     prompt: &str,
+    public_input_request_id: Option<&str>,
     mut on_envelope: F,
 ) -> Result<i32>
 where
@@ -7363,6 +7468,7 @@ where
         version: 1,
         action,
         prompt: prompt.to_string(),
+        public_input_request_id: public_input_request_id.map(str::to_owned),
     };
     stream
         .write_all(serde_json::to_string(&request)?.as_bytes())
@@ -7439,6 +7545,7 @@ async fn handle_private_prompt_connection(
         .send(PrivatePromptRequest {
             action: request.action,
             prompt: request.prompt,
+            public_input_request_id: request.public_input_request_id,
             envelope_tx,
         })
         .is_err()
@@ -7963,7 +8070,7 @@ fn extract_session_handle_id(data: Option<&serde_json::Value>) -> Option<&str> {
         .filter(|id| !id.trim().is_empty())
 }
 
-fn translate_prompt_wrapper_event(
+pub(crate) fn translate_prompt_wrapper_event(
     manifest: &AgentRuntimeSessionManifest,
     orchestration_session: &OrchestrationSessionRecord,
     run_id: &str,

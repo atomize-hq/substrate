@@ -4176,6 +4176,9 @@ impl StoreLayout<'_> {
         archive.fork_successor_allocation_map.clear();
         archive.stop_transaction_map.clear();
         archive.attached_repl_turns.clear();
+        // Each public input ledger joins a parked REPL ledger, which already
+        // keeps the session's Start and Attach in the active history.
+        archive.attach_public_inputs.clear();
         archive.repl_bootstrap_worlds.clear();
         archive.repl_terminal_world_inputs.clear();
         archive.repl_world_replacements.clear();

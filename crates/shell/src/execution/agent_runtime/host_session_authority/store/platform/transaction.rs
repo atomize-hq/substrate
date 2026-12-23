@@ -4579,6 +4579,22 @@ impl VersionedSemanticTransaction<'_, '_> {
                 "versioned publication candidate identity or revision is invalid",
             ));
         }
+        match (&current, candidate) {
+            (VersionedStateRoot::V3(before), VersionedStateRoot::V3(after)) => {
+                super::super::super::repl_attached_turn::validate_attach_public_ledger_progression(
+                    before, after,
+                )
+                .map_err(|_| BootstrapError("public Attach input history changed"))?;
+            }
+            (VersionedStateRoot::V2(_), VersionedStateRoot::V3(after))
+                if !after.attach_public_inputs.is_empty() =>
+            {
+                return Err(BootstrapError(
+                    "V3 upgrade cannot introduce public Attach inputs",
+                ));
+            }
+            _ => {}
+        }
         validate_versioned_candidate(self.layout, candidate)?;
         self.legacy
             .revalidate(self.layout.bootstrap)

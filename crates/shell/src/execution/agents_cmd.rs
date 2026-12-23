@@ -2013,6 +2013,60 @@ fn run_coordinated_turn(
                     resolve_public_world_turn_target(args, &ordinary_source)
                 }
             },
+            |prior| {
+                if !explicit_ordinary_host || automatic.is_some() {
+                    return Ok(false);
+                }
+                if prior.orchestration_session_id != args.session {
+                    return Ok(false);
+                }
+                let authority = ordinary_source.held_authority();
+                let current = ordinary_source.revalidate_current()?;
+                let root = authority
+                    .read_a12b_root()
+                    .map_err(|error| anyhow::anyhow!("{error}"))?;
+                let mut candidates =
+                    root.successor_transition_intent_map
+                        .values()
+                        .filter(|intent| {
+                            intent.mode == HostSessionTransitionModeV1::Attach
+                                && intent.orchestration_session_id == args.session
+                                && intent.target_authoritative_participant_id
+                                    == current.caller.participant_id
+                        });
+                let Some(intent) = candidates.next() else {
+                    return Ok(false);
+                };
+                anyhow::ensure!(
+                    candidates.next().is_none(),
+                    "ambiguous completed Attach input owner"
+                );
+                let run = authority.observe_public_attached_host_run(
+                    &ordinary_source,
+                    &args.session,
+                    &current.caller.participant_id,
+                    &args.backend,
+                    &intent.run_id,
+                )?;
+                match prior.mode {
+                    HostSessionTransitionModeV1::ResumeOneTurn => Ok(run
+                        .completed_request_ids()?
+                        .contains(&prior.issuer_request_id)),
+                    HostSessionTransitionModeV1::Attach
+                        if canonical_manual_attach_observer(prior, &args.session) =>
+                    {
+                        run.unissued_manual_observer(
+                            &prior.intent_id,
+                            &prior.issuer_request_id,
+                            &prior.target_participant_id,
+                            &prior.run_id,
+                            &prior.claim_id,
+                            &prior.claimant_attempt_id,
+                        )
+                    }
+                    _ => Ok(false),
+                }
+            },
         )
         .map_err(runtime_start_error)?;
         if let Some(target) = guard.state.world_turn_target.clone() {
@@ -2148,6 +2202,10 @@ fn run_coordinated_turn(
                     }
                 }
                 if resume_required {
+                    anyhow::ensure!(
+                        !root.has_public_attach_request(&public_successor_guard.state.issuer_request_id),
+                        "submission_outcome_unknown: public Attach input cannot become a successor input"
+                    );
                     if let Some(turn) = automatic {
                         turn.permit_submission(&ordinary_source)?;
                     }
@@ -2252,6 +2310,83 @@ fn run_coordinated_turn(
 
     #[cfg(target_os = "linux")]
     if let Some((_participant_id, backend_id)) = hsa_active_identity.as_ref() {
+        if explicit_ordinary_host && automatic.is_none() {
+            let authority = ordinary_source.held_authority();
+            let current = ordinary_source.revalidate_current()?;
+            let root = authority
+                .read_a12b_root()
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            let mut attached = root
+                .successor_transition_intent_map
+                .values()
+                .filter(|intent| {
+                    intent.mode == HostSessionTransitionModeV1::Attach
+                        && intent.orchestration_session_id == args.session
+                        && intent.target_authoritative_participant_id
+                            == current.caller.participant_id
+                });
+            if let Some(intent) = attached.next() {
+                anyhow::ensure!(
+                    attached.next().is_none(),
+                    "ambiguous current Attach input owner"
+                );
+                let run = authority.observe_public_attached_host_run(
+                    &ordinary_source,
+                    &args.session,
+                    &current.caller.participant_id,
+                    backend_id,
+                    &intent.run_id,
+                )?;
+                let checked_completion = run.issue_input(
+                    &public_successor_guard.state.issuer_request_id,
+                    &prompt.prompt_text,
+                )?;
+                if let Some(exit) = checked_completion {
+                    crate::execution::agent_runtime::control::render_public_world_turn_envelope(
+                        args.json,
+                        &crate::execution::agent_runtime::control::PublicPromptEnvelope::Completed {
+                            version: 1,
+                            action: PublicPromptAction::Turn,
+                            orchestration_session_id: args.session.clone(),
+                            backend_id: backend_id.clone(),
+                            participant_id: Some(current.caller.participant_id.clone()),
+                            turn_outcome: match exit {
+                                0 => "success",
+                                130 => "cancelled",
+                                _ => "nonzero_exit",
+                            }
+                            .into(),
+                            session_posture: PublicSessionPosture::Active,
+                            state: "active".into(),
+                            warnings: Vec::new(),
+                        },
+                    )?;
+                    acknowledge_public_successor_request(&public_successor_guard)
+                        .map_err(runtime_start_error)?;
+                    complete_manual()?;
+                    return if exit == 0 {
+                        Ok(())
+                    } else {
+                        Err(public_prompt_rendered_exit(exit))
+                    };
+                }
+                crate::execution::agent_runtime::control::run_public_attached_prompt_command(
+                    PublicPromptCommandRequest {
+                        action: PublicPromptAction::Turn,
+                        orchestration_session_id: Some(args.session.clone()),
+                        backend_id: backend_id.clone(),
+                        prompt: prompt.clone(),
+                        json: args.json,
+                    },
+                    &public_successor_guard.state.issuer_request_id,
+                )
+                .map_err(normalize_public_prompt_error)?;
+                acknowledge_public_successor_request(&public_successor_guard)
+                    .map_err(runtime_start_error)?;
+                complete_manual()?;
+                return Ok(());
+            }
+        }
         if let Some(turn) = automatic {
             turn.permit_submission(&ordinary_source)?;
         }
@@ -2439,7 +2574,7 @@ fn run_reattach(args: &AgentSessionControlArgs, cli: &Cli) -> Result<()> {
         &ordinary_source,
     )?;
     let store = AgentRuntimeStateStore::new()?;
-    let public_successor_guard = acquire_public_successor_request_guard(
+    let public_successor_guard = acquire_public_successor_request_guard_with_target(
         &substrate_paths::substrate_home()?,
         &args.session,
         HostSessionTransitionModeV1::Attach,
@@ -2447,6 +2582,18 @@ fn run_reattach(args: &AgentSessionControlArgs, cli: &Cli) -> Result<()> {
             "substrate.public-successor-request.v1",
             &[args.session.as_bytes(), b"reattach"],
         ),
+        || {
+            let selected = Arc::new(ordinary_source.refresh_original_selection()?);
+            crate::execution::agent_runtime::control::revalidate_ordinary_public_reattach_permission(&selected)?;
+            let current = selected.held_authority().resolve_current_exact(&args.session, None)?;
+            if current.authority.lifecycle_posture == HostSessionPostureV1::ActiveAttached {
+                anyhow::bail!(config_model::user_error(
+                    "session_already_owned: an authoritative Host is already attached"
+                ));
+            }
+            Ok(None)
+        },
+        |_| Ok(false),
     )
     .map_err(runtime_start_error)?;
     // A competing Attach can finish while this caller waits for the lock.
@@ -4264,7 +4411,7 @@ struct PublicSuccessorRequestGuardV1 {
     state: PublicSuccessorRequestStateV1,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", test))]
 fn acquire_public_successor_request_guard(
     substrate_home: &Path,
     orchestration_session_id: &str,
@@ -4277,6 +4424,7 @@ fn acquire_public_successor_request_guard(
         mode,
         request_commitment,
         || Ok(None),
+        |_| Ok(false),
     )
 }
 
@@ -4287,6 +4435,7 @@ fn acquire_public_successor_request_guard_with_target(
     mode: HostSessionTransitionModeV1,
     request_commitment: &str,
     select_world_target: impl FnOnce() -> Result<Option<String>>,
+    completed_host_request: impl FnOnce(&PublicSuccessorRequestStateV1) -> Result<bool>,
 ) -> Result<PublicSuccessorRequestGuardV1> {
     match mode {
         HostSessionTransitionModeV1::Attach | HostSessionTransitionModeV1::ResumeOneTurn => {}
@@ -4332,7 +4481,7 @@ fn acquire_public_successor_request_guard_with_target(
         }
     }
 
-    let existing = if state_path.exists() {
+    let mut existing = if state_path.exists() {
         let bytes = fs::read(&state_path)
             .with_context(|| format!("failed to read {}", state_path.display()))?;
         Some(
@@ -4362,6 +4511,19 @@ fn acquire_public_successor_request_guard_with_target(
         anyhow::bail!(
             "durable public successor request identity is malformed for {orchestration_session_id}"
         );
+    }
+    if let Some(state) = existing.as_mut().filter(|state| {
+        !state.acknowledged
+            && state.world_turn_target.is_none()
+            && matches!(
+                state.mode,
+                HostSessionTransitionModeV1::Attach | HostSessionTransitionModeV1::ResumeOneTurn
+            )
+    }) {
+        if completed_host_request(state)? {
+            state.acknowledged = true;
+            persist_public_successor_request_state(&root, &state_path, state)?;
+        }
     }
     let existing_is_exact = existing_identity_is_well_formed
         && existing.as_ref().is_some_and(|state| {
@@ -4408,6 +4570,34 @@ fn acquire_public_successor_request_guard_with_target(
         joined: existing_is_exact,
         state,
     })
+}
+
+#[cfg(target_os = "linux")]
+fn canonical_manual_attach_observer(state: &PublicSuccessorRequestStateV1, session: &str) -> bool {
+    let uuid = |value: &str| {
+        Uuid::parse_str(value)
+            .ok()
+            .is_some_and(|id| id.get_version_num() == 7 && id.to_string() == value)
+    };
+    let prefixed = |value: &str, prefix: &str| value.strip_prefix(prefix).is_some_and(uuid);
+    state.schema_version == 1
+        && state.mode == HostSessionTransitionModeV1::Attach
+        && state.orchestration_session_id == session
+        && !state.acknowledged
+        && state.world_turn_target.is_none()
+        && !state.world_turn_terminal
+        && state.request_commitment
+            == public_start_digest(
+                "substrate.public-successor-request.v1",
+                &[session.as_bytes(), b"reattach"],
+            )
+        && prefixed(&state.intent_id, "intent_")
+        && prefixed(&state.issuer_request_id, "request_")
+        && prefixed(&state.target_participant_id, "ash_")
+        && prefixed(&state.claim_id, "claim_")
+        && prefixed(&state.claimant_attempt_id, "attempt_")
+        && uuid(&state.participant_lease_token)
+        && uuid(&state.run_id)
 }
 
 // Terminal settlement allows a different request to proceed. The original
@@ -7948,6 +8138,45 @@ pub(crate) use tests::ordinary_component_public_start_keys_for_test;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "private controlled cut after public coordination and before HSA issuance"]
+    fn test_public_unissued_attach_observer_fixture() {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            env::current_exe().unwrap(),
+            Path::new("/bin-fixture/bin/substrate_shell")
+        );
+        let home = fs::read_link("/proc/self/fd/0").expect("explicit private directory descriptor");
+        assert!(home.is_absolute() && home.is_dir());
+        assert_eq!(fs::metadata(&home).unwrap().uid(), unsafe {
+            libc::geteuid()
+        });
+        let session = env::var("C36_COORDINATOR_SESSION").expect("private fixture session");
+        let directory = home.join("runtime-control/durable-start/public-successor-requests");
+        if directory.exists() {
+            assert!(fs::read_dir(&directory).unwrap().flatten().all(|entry| {
+                entry
+                    .path()
+                    .extension()
+                    .is_none_or(|extension| extension != "json")
+            }));
+        }
+        let guard = acquire_public_successor_request_guard(
+            &home,
+            &session,
+            HostSessionTransitionModeV1::Attach,
+            &public_start_digest(
+                "substrate.public-successor-request.v1",
+                &[session.as_bytes(), b"reattach"],
+            ),
+        )
+        .unwrap();
+        assert!(canonical_manual_attach_observer(&guard.state, &session));
+        drop(guard);
+        eprintln!("C35 staged_unissued_manual_observer=true");
+    }
     use crate::execution::agent_inventory::{
         AgentCapabilitiesV1, AgentCliConfigV1, AgentCliRuntimeFamily, AgentConfigKind,
         AgentConfigV1, AgentExecutionConfigV1, AgentFileV1, AgentInventoryEntryV1,

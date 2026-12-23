@@ -175,6 +175,7 @@ pub(super) async fn stop_on_exit(
 
 pub(super) struct NativeStopOwner {
     state: Mutex<NativeStopState>,
+    recovered_prompt_drained: Option<tokio::sync::watch::Receiver<bool>>,
     // Keep the checked native identifiers in owner memory until the Start
     // is settled. The durable attached ledger stores only their commitments.
     pub(super) inaugural: std::sync::OnceLock<(
@@ -192,11 +193,20 @@ impl NativeStopOwner {
     pub(super) fn new(current: NativeAttemptCustody) -> Self {
         Self {
             inaugural: std::sync::OnceLock::new(),
+            recovered_prompt_drained: None,
             state: Mutex::new(NativeStopState {
                 current,
                 accepted: None,
             }),
         }
+    }
+
+    pub(super) fn new_recovered_attach(prompt_drained: tokio::sync::watch::Receiver<bool>) -> Self {
+        // Attach itself starts no process or gateway acquisition. The empty
+        // custody can be sealed and settled by Stop even before the first Turn.
+        let mut owner = Self::new(NativeAttemptCustody::codex());
+        owner.recovered_prompt_drained = Some(prompt_drained);
+        owner
     }
 
     /// Publish the new native custody together with input admission. Stop can
@@ -275,7 +285,9 @@ impl NativeStopOwner {
                             manifest.transition_state(AgentRuntimeSessionState::Stopping);
                             manifest.touch_heartbeat();
                         }
-                        shutdown_requested.store(true, Ordering::SeqCst);
+                        if self.recovered_prompt_drained.is_none() {
+                            shutdown_requested.store(true, Ordering::SeqCst);
+                        }
                     }
                     Ok::<_, anyhow::Error>((accepted, state.current.clone()))
                 })();
@@ -296,12 +308,16 @@ impl NativeStopOwner {
                     }
                 };
                 attempt.request_termination();
+                if self.recovered_prompt_drained.is_some() {
+                    shutdown_requested.store(true, Ordering::SeqCst);
+                }
                 let _ = request.response_tx.send(PrivateStopOutcome::Accepted);
                 if settlement.as_ref().is_none_or(|task| task.is_finished()) {
                     let session = Arc::clone(&session);
                     let manifest = Arc::clone(&manifest);
+                    let prompt_drained = self.recovered_prompt_drained.clone();
                     settlement = Some(tokio::spawn(async move {
-                        match finish_stop(&closeout, &attempt).await {
+                        match finish_stop(&closeout, &attempt, prompt_drained).await {
                             Ok(()) => apply_runtime_stop_closeout(
                                 &mut session.lock().expect("REPL session poisoned"),
                                 &mut manifest.lock().expect("REPL runtime poisoned"),
@@ -323,10 +339,22 @@ impl NativeStopOwner {
 async fn finish_stop(
     closeout: &crate::execution::agent_runtime::control::AuthorityManagedStopCloseoutV1,
     attempt: &NativeAttemptCustody,
+    recovered_prompt_drained: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<()> {
     tokio::time::timeout(LOCAL_RETAINED_STOP_COMPLETION_TIMEOUT, attempt.settlement())
         .await
         .context("REPL native settlement timed out")??;
+    if let Some(mut drained) = recovered_prompt_drained {
+        // The accepted input owner may still be publishing its checked result
+        // after process/gateway settlement. Keep authority until it has drained.
+        tokio::time::timeout(
+            LOCAL_RETAINED_STOP_COMPLETION_TIMEOUT,
+            drained.wait_for(|drained| *drained),
+        )
+        .await
+        .context("attached Host prompt owner drain timed out")?
+        .context("attached Host prompt owner did not drain")?;
+    }
     for retry in 0..8 {
         match complete_authority_managed_stop(closeout) {
             Err(error)

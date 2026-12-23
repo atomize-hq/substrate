@@ -23,7 +23,9 @@ use super::{
     RuntimeOrchestrationContext, TurnLifecyclePhaseV1,
 };
 
-fn terminal_evidence(event: &AuthoritativeStartTerminalEvidenceV1) -> ReplAttachedNativeTerminalV1 {
+pub(super) fn terminal_evidence(
+    event: &AuthoritativeStartTerminalEvidenceV1,
+) -> ReplAttachedNativeTerminalV1 {
     ReplAttachedNativeTerminalV1 {
         thread_id: event.thread_id.clone(),
         turn_id: event.turn_id.clone(),
@@ -52,7 +54,7 @@ pub(super) async fn record_inaugural_terminal(
         .await
 }
 
-fn advance_resumed_turn(
+pub(super) fn advance_resumed_turn(
     event: &agent_api::AgentWrapperEvent,
     backend: AgentRuntimeBackendKind,
     session_id: &str,

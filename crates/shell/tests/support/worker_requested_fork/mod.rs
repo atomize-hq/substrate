@@ -86,7 +86,7 @@ fn prepare(project: &Path, prefix: &Path, mode: &str) -> (Provider, PathBuf) {
     .unwrap();
     let (host, count) =
         write_fake_codex_script_with_prompt_memory_and_clean_park(project.parent().unwrap());
-    let script = fs::read_to_string(&host)
+    let mut script = fs::read_to_string(&host)
         .unwrap()
         .replacen(
             "#!/bin/sh\n",
@@ -96,6 +96,23 @@ printf '%s\n' "$SUBSTRATE_AGENT_TOOLBOX_ENDPOINT" > "${0%/*}/fake-claude-toolbox
             1,
         )
         .replace("thread-test", "thread-other");
+    if mode.starts_with("disconnect_public_") {
+        // Gate a resumed native attempt after it has consumed its input and
+        // emitted turn.started. Only these isolated public-return tests use it.
+        let after = r#"printf '{"type":"turn.started","thread_id":"thread-other","turn_id":"turn-%s"}\r\n' "$count""#;
+        let gate = r#"
+if [ -f "$SCRIPT_DIR/c36-public-hold" ]; then
+    printf '%s\n' "$$" > "$SCRIPT_DIR/c36-public-entered"
+    attempts=0
+    while [ ! -f "$SCRIPT_DIR/c36-public-release" ]; do
+        attempts=$((attempts + 1))
+        if [ "$attempts" -ge 600 ]; then exit 97; fi
+        sleep 0.1
+    done
+fi"#;
+        assert_eq!(script.matches(after).count(), 1);
+        script = script.replacen(after, &format!("{after}{gate}"), 1);
+    }
     fs::write(&host, script).unwrap();
     write_codex_host_and_world_member_runtime_world_config(prefix, &host, &member, "auto_restart");
     writeln!(

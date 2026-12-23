@@ -27,6 +27,9 @@ mod attached_host_turn;
 #[path = "authority_stop.rs"]
 mod authority_stop;
 #[cfg(target_os = "linux")]
+#[path = "public_attach_turn.rs"]
+mod public_attach_turn;
+#[cfg(target_os = "linux")]
 #[path = "terminal_world_turn.rs"]
 mod terminal_world_turn;
 #[cfg(target_os = "linux")]
@@ -6149,12 +6152,13 @@ async fn wait_for_hidden_owner_helper_completion(
             }
         }
         RetainedRunControl::Synthetic(retained_control) => {
-            wait_for_hidden_owner_helper_synthetic_runtime(
+            if let Err(error) = wait_for_hidden_owner_helper_synthetic_runtime(
                 HiddenOwnerHelperSyntheticRuntimeContext {
                     store: &store,
                     orchestration_session: &orchestration_session,
                     manifest: &manifest,
                     host_toolbox_surface_authoritative: &host_toolbox_surface_authoritative,
+                    shutdown_requested: &shutdown_requested,
                     private_stop_rx: &mut private_stop_rx,
                     startup_context,
                     toolbox_request_rx: &mut toolbox_request_rx,
@@ -6170,7 +6174,10 @@ async fn wait_for_hidden_owner_helper_completion(
                 agent_printer,
                 telemetry,
             )
-            .await;
+            .await
+            {
+                local_failure = Some(error);
+            }
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         RetainedRunControl::Remote(retained_control) => {
@@ -6385,6 +6392,7 @@ struct HiddenOwnerHelperSyntheticRuntimeContext<'a> {
     orchestration_session: &'a Arc<Mutex<OrchestrationSessionRecord>>,
     manifest: &'a Arc<Mutex<AgentRuntimeSessionManifest>>,
     host_toolbox_surface_authoritative: &'a Arc<AtomicBool>,
+    shutdown_requested: &'a AtomicBool,
     private_stop_rx: &'a mut Option<PrivateStopRequestReceiver>,
     startup_context: Option<&'a RuntimeOrchestrationContext>,
     toolbox_request_rx: &'a mut Option<InternalToolboxDispatchRequestReceiver>,
@@ -6806,12 +6814,13 @@ async fn wait_for_hidden_owner_helper_synthetic_runtime(
     _retained_control: &mut SyntheticRetainedRunControl,
     agent_printer: &ReplPrinter,
     telemetry: &mut ReplSessionTelemetry,
-) {
+) -> Result<()> {
     let HiddenOwnerHelperSyntheticRuntimeContext {
         store,
         orchestration_session,
         manifest,
         host_toolbox_surface_authoritative,
+        shutdown_requested,
         private_stop_rx,
         startup_context,
         toolbox_request_rx,
@@ -6824,8 +6833,37 @@ async fn wait_for_hidden_owner_helper_synthetic_runtime(
         heartbeat_task,
     } = context;
 
+    let native_stop_owned = private_stop_rx.is_none();
+    let mut shutdown_poll = tokio::time::interval(Duration::from_millis(100));
+    shutdown_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    #[cfg(target_os = "linux")]
+    let mut prompt_shutdown_task = None;
+
     loop {
         tokio::select! {
+            _ = shutdown_poll.tick(), if native_stop_owned => {
+                if !shutdown_requested.load(Ordering::SeqCst) {
+                    continue;
+                }
+                // Native Stop has sealed the accepted attempt. Close prompt
+                // ingress while the owner drains, keeping Toolbox responsive.
+                if let Some(mut transport) = prompt_transport.take() {
+                    #[cfg(target_os = "linux")]
+                    {
+                        prompt_shutdown_task = Some(tokio::spawn(async move {
+                            transport.close_owned(LOCAL_RETAINED_STOP_COMPLETION_TIMEOUT).await
+                        }));
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    transport.close().await;
+                }
+                // The shared Stop task only publishes terminal state after
+                // checked native settlement and prompt-owner drain. Keep its
+                // exact endpoint available while that settlement is pending.
+                if runtime_is_terminal(manifest) {
+                    break;
+                }
+            }
             maybe_request = async {
                 match private_stop_rx.as_mut() {
                     Some(stop_rx) => stop_rx.recv().await,
@@ -6947,6 +6985,19 @@ async fn wait_for_hidden_owner_helper_synthetic_runtime(
             }
         }
     }
+
+    if native_stop_owned {
+        if let Some(mut owned_toolbox_transport) = toolbox_transport.take() {
+            host_toolbox_surface_authoritative.store(false, Ordering::SeqCst);
+            owned_toolbox_transport.close().await;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(task) = prompt_shutdown_task {
+            task.await
+                .context("attached Host prompt transport cleanup failed")??;
+        }
+    }
+    Ok(())
 }
 
 async fn completed_hidden_owner_helper_should_auto_park(
@@ -8579,6 +8630,20 @@ async fn start_host_orchestrator_runtime_with_prepared_prompt_and_toolbox_reques
     if control_only_attach {
         #[cfg(target_os = "linux")]
         if let Some(successor) = authority_successor.as_ref() {
+            use crate::execution::agent_runtime::control::PromptSubmitAuthorityV1;
+
+            let ordinary_bound = match (&prompt_authority, &startup_context.authority) {
+                (PromptSubmitAuthorityV1::Ordinary(_), RuntimeAuthorityContext::Bound(bound)) => {
+                    Some(Arc::clone(bound))
+                }
+                (PromptSubmitAuthorityV1::Ordinary(_), _) => {
+                    return Err(RuntimeBootstrapFailure {
+                        exit_code: 1,
+                        message: "ordinary Attach is missing its bound Host authority".into(),
+                    });
+                }
+                (PromptSubmitAuthorityV1::Existing, _) => None,
+            };
             let Some(uaa_session_handle_id) = manifest
                 .lock()
                 .expect("runtime manifest mutex poisoned")
@@ -8667,25 +8732,39 @@ async fn start_host_orchestrator_runtime_with_prepared_prompt_and_toolbox_reques
                     });
                 }
             };
-            let prompt_owner_task = spawn_local_private_prompt_owner(
-                {
-                    let mut prompt_runtime = prompt_runtime_from_parts(
-                        descriptor.clone(),
-                        Arc::clone(&startup_context.orchestration_session),
-                        Arc::clone(&manifest),
-                        startup_context.store.clone(),
-                        uaa_session_handle_id.clone(),
-                        None,
-                        Arc::clone(&host_toolbox_surface_authoritative),
-                    );
-                    #[cfg(target_os = "linux")]
-                    {
-                        prompt_runtime.authority = prompt_authority.clone();
-                    }
-                    prompt_runtime
-                },
-                prompt_rx,
+            let mut prompt_runtime = prompt_runtime_from_parts(
+                descriptor.clone(),
+                Arc::clone(&startup_context.orchestration_session),
+                Arc::clone(&manifest),
+                startup_context.store.clone(),
+                uaa_session_handle_id.clone(),
+                None,
+                Arc::clone(&host_toolbox_surface_authoritative),
             );
+            prompt_runtime.authority = prompt_authority.clone();
+            let (prompt_owner_task, attach_stop_owner) = if let Some(bound) = ordinary_bound {
+                let (drained_tx, drained_rx) = tokio::sync::watch::channel(false);
+                let owner = Arc::new(authority_stop::NativeStopOwner::new_recovered_attach(
+                    drained_rx,
+                ));
+                let task = public_attach_turn::spawn(prompt_runtime, Arc::clone(&owner), prompt_rx);
+                let prompt_owner_task = tokio::spawn(async move {
+                    match task.await {
+                        Ok(()) => {
+                            let _ = drained_tx.send(true);
+                        }
+                        Err(_) => {
+                            tracing::warn!("attached Host prompt owner did not finish normally");
+                        }
+                    }
+                });
+                (prompt_owner_task, Some((bound, owner)))
+            } else {
+                (
+                    spawn_local_private_prompt_owner(prompt_runtime, prompt_rx),
+                    None,
+                )
+            };
 
             let (orchestration_snapshot, manifest_snapshot) = {
                 let mut orchestration_guard = startup_context
@@ -8708,6 +8787,20 @@ async fn start_host_orchestrator_runtime_with_prepared_prompt_and_toolbox_reques
                 }
                 return Err(failure);
             }
+            let (private_stop_rx, stop_owner_task) = if let Some((bound, owner)) = attach_stop_owner
+            {
+                let task = owner.spawn(
+                    bound,
+                    stop_transport.path().to_path_buf(),
+                    Arc::clone(&shutdown_requested),
+                    Arc::clone(&startup_context.orchestration_session),
+                    Arc::clone(&manifest),
+                    stop_rx,
+                );
+                (None, Some(task))
+            } else {
+                (Some(stop_rx), None)
+            };
             emit_runtime_event(
                 build_runtime_message_event(
                     &manifest_snapshot,
@@ -8735,11 +8828,11 @@ async fn start_host_orchestrator_runtime_with_prepared_prompt_and_toolbox_reques
                 auto_park_rx: None,
                 #[cfg(target_os = "linux")]
                 direct_host_closeout: None,
-                private_stop_rx: Some(stop_rx),
+                private_stop_rx,
                 cancel_transport: None,
                 cancel_owner_task: None,
                 stop_transport: Some(stop_transport),
-                stop_owner_task: None,
+                stop_owner_task,
                 prompt_transport: Some(prompt_transport),
                 prompt_owner_task: Some(prompt_owner_task),
                 toolbox_transport: startup_toolbox_transport,

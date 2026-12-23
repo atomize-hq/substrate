@@ -387,6 +387,82 @@ impl HostSessionAuthority {
     }
 }
 
+/// Rejoin the exact accepted Attach application and its settled native selector.
+/// This read does not admit an input.
+#[cfg(target_os = "linux")]
+impl AuthenticatedCurrentHostRunV1<'_> {
+    pub(super) fn read_accepted_attach_native_session_v1(
+        &self,
+    ) -> Result<(StateRootV3, String, AuthorityObjectRefV1)> {
+        self.workspace.revalidate()?;
+        let read = store::with_existing_current_host_run_snapshot_classified_opened(
+            self.authority.trusted_root(),
+            |snapshot| {
+                Ok((|| {
+                    let (fresh, workspace) = authenticate_current_host_run(
+                        self.authority,
+                        snapshot,
+                        self.orchestration_session_id(),
+                        self.participant_id(),
+                        self.backend_id(),
+                        self.run_id(),
+                        self.observation(),
+                    )?;
+                    let result = (|| {
+                        ensure!(
+                            fresh == self.facts
+                                && fresh.mode == HostSessionTransitionModeV1::Attach,
+                            "public input requires the exact current Attach run"
+                        );
+                        let VersionedStateRoot::V3(root) = snapshot.captured_root() else {
+                            bail!("public Attach input requires existing V3 authority");
+                        };
+                        let intent = root
+                            .successor_transition_intent_map
+                            .get(&fresh.intent_id)
+                            .ok_or_else(|| anyhow!("public Attach intent absent"))?;
+                        let HostSessionTransitionIntentStateV3::Applied {
+                            startup_ownership, ..
+                        } = &intent.state
+                        else {
+                            bail!("public Attach application absent");
+                        };
+                        let HostSessionStartupOwnershipApplicationV1::Accepted {
+                            result_ref, ..
+                        } = startup_ownership.as_ref()
+                        else {
+                            bail!("public Attach requires accepted startup ownership");
+                        };
+                        ensure!(
+                            intent.mode == HostSessionTransitionModeV1::Attach
+                                && matches!(
+                                    intent.caller.kind,
+                                    HostSessionTransitionCallerKindV1::PublicCli
+                                        | HostSessionTransitionCallerKindV1::RouterAutoAttach
+                                )
+                                && matches!(
+                                    intent.input_handoff,
+                                    HostSessionTransitionInputHandoffV1::NotApplicable
+                                )
+                                && intent.resume_handle_ref.is_none()
+                                && intent.transition_input_ref.is_none()
+                                && intent.post_turn_disposition.is_none(),
+                            "public input requires an input-free Attach application"
+                        );
+                        let native = helper_selected_attach_native_session(snapshot, intent)?;
+                        Ok((root.as_ref().clone(), native, result_ref.clone()))
+                    })();
+                    workspace.revalidate()?;
+                    result
+                })())
+            },
+        );
+        self.workspace.revalidate()?;
+        self.authority.trusted_root().revalidate()?;
+        read.map_err(|error| anyhow!("public Attach snapshot refused: {error:?}"))??
+    }
+}
+
 fn compare_helper_launch_snapshot(
     snapshot: &CurrentHostRunReadViewV1<'_, '_>,
     facts: &CurrentHostRunFactsV1,

@@ -130,6 +130,9 @@ pub(crate) struct StateRootV3 {
     pub(super) attached_repl_turns:
         BTreeMap<String, super::repl_attached_turn::AttachedReplTurnLedgerV1>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) attach_public_inputs:
+        BTreeMap<String, super::repl_attached_turn::AttachPublicInputLedgerV1>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) repl_bootstrap_worlds:
         BTreeMap<String, super::repl_bootstrap_world::ReplBootstrapWorldV1>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1883,6 +1886,7 @@ impl StateRootV3 {
             successor_application_journal: BTreeMap::new(),
             start_transaction_map: BTreeMap::new(),
             attached_repl_turns: BTreeMap::new(),
+            attach_public_inputs: BTreeMap::new(),
             repl_bootstrap_worlds: BTreeMap::new(),
             repl_terminal_world_inputs: BTreeMap::new(),
             repl_world_replacements: BTreeMap::new(),
@@ -1907,6 +1911,7 @@ impl StateRootV3 {
             || !self.successor_application_journal.is_empty()
             || !self.start_transaction_map.is_empty()
             || !self.attached_repl_turns.is_empty()
+            || !self.attach_public_inputs.is_empty()
             || !self.repl_bootstrap_worlds.is_empty()
             || !self.repl_terminal_world_inputs.is_empty()
             || !self.repl_world_replacements.is_empty()
@@ -2130,6 +2135,8 @@ impl StateRootV3 {
         preserved.validate()?;
         super::repl_attached_turn::validate_ledgers(self)
             .map_err(|_| StoreSchemaError("invalid attached REPL turn ledger"))?;
+        super::repl_attached_turn::validate_attach_public_ledgers(self)
+            .map_err(|_| StoreSchemaError("invalid public Attach input ledger"))?;
         super::repl_bootstrap_world::validate_records(self)
             .map_err(|_| StoreSchemaError("invalid REPL bootstrap World ledger"))?;
         super::terminal_world_input::validate_records(self)
@@ -5756,6 +5763,119 @@ mod tests {
             application_journal: BTreeMap::new(),
             object_index: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn public_attach_input_journal_defaults_empty_and_rejects_orphaned_history() {
+        use serde_json::json;
+
+        let v2 = StateRootV2::try_from_greenfield_v1(&root()).unwrap();
+        let empty = StateRootV3::try_from_v2(&v2).unwrap();
+        let mut wire = serde_json::to_value(&empty).unwrap();
+        assert!(wire.get("attach_public_inputs").is_none());
+        assert_eq!(
+            serde_json::from_value::<StateRootV3>(wire.clone()).unwrap(),
+            empty
+        );
+
+        let reference = |kind| AuthorityObjectRefV1 {
+            schema_version: 1,
+            ref_id: "unbound-reference".into(),
+            object_kind: kind,
+            commitment: AuthorityObjectCommitmentV1::CanonicalSha256 {
+                digest_hex: "0".repeat(64),
+            },
+        };
+        let request_id = format!("request_{}", uuid::Uuid::now_v7());
+        wire["attach_public_inputs"] = json!({
+            "unbound-attach": {
+                "session_id": "unbound-session",
+                "participant_id": "unbound-owner",
+                "run_id": "unbound-run",
+                "application_ref": reference(AuthorityObjectKindV1::ApplicationResult),
+                "startup_result_ref": reference(AuthorityObjectKindV1::StartupOwnershipResult),
+                "original_start_intent_id": "unbound-start",
+                "backend_kind": {"kind": "Codex"},
+                "native_session_sha256": "1".repeat(64),
+                "selection_sha256": "2".repeat(64),
+                "inputs": {
+                    (request_id.clone()): {
+                        "prompt_sha256": "3".repeat(64),
+                        "state": {"kind": "Issued"}
+                    }
+                }
+            }
+        });
+        let unbound: StateRootV3 = serde_json::from_value(wire).unwrap();
+        assert!(unbound.validate().is_err());
+        assert!(unbound.validate_greenfield().is_err());
+
+        // The publication progression check is independent of the full
+        // structural validation above. Exercise it with deliberately unbound
+        // fixtures to show that it cannot erase or rewind an input record.
+        use super::super::repl_attached_turn::validate_attach_public_ledger_progression;
+        assert!(validate_attach_public_ledger_progression(&empty, &unbound).is_err());
+        let historical_terminal = json!({
+            "turn_id_sha256": "7".repeat(64),
+            "provider_event_kind": "turn.completed",
+            "raw_event_sha256": "8".repeat(64),
+            "exit_code": 0
+        });
+        let historical_input = uuid::Uuid::now_v7().to_string();
+        let parked = json!({
+            "parked_selection_sha256": "2".repeat(64),
+            "source": {
+                "transaction_id": "unbound-transaction",
+                "participant_id": "unbound-original-owner",
+                "backend_id": "cli:codex-host",
+                "backend_kind": {"kind": "Codex"},
+                "run_id": "unbound-original-run",
+                "application_ref": reference(AuthorityObjectKindV1::ApplicationResult),
+                "registration_ref": reference(AuthorityObjectKindV1::ResumeHandle),
+                "registration_revision": 2,
+                "native_session_sha256": "1".repeat(64)
+            },
+            "inaugural_terminal": historical_terminal.clone(),
+            "inputs": {(historical_input): {
+                "prompt_sha256": "9".repeat(64),
+                "state": {"kind": "Completed", "value": historical_terminal}
+            }}
+        });
+        let mut empty_wire = serde_json::to_value(empty).unwrap();
+        empty_wire["attached_repl_turns"] = json!({"unbound-session": parked.clone()});
+        let mut unbound_wire = serde_json::to_value(unbound).unwrap();
+        unbound_wire["attached_repl_turns"] = json!({"unbound-session": parked});
+        let empty: StateRootV3 = serde_json::from_value(empty_wire).unwrap();
+        let unbound: StateRootV3 = serde_json::from_value(unbound_wire.clone()).unwrap();
+        assert!(validate_attach_public_ledger_progression(&empty, &unbound).is_ok());
+        assert!(validate_attach_public_ledger_progression(&unbound, &empty).is_err());
+        unbound_wire["attached_repl_turns"]["unbound-session"]["inputs"] = json!({});
+        let rewritten: StateRootV3 = serde_json::from_value(unbound_wire).unwrap();
+        assert!(validate_attach_public_ledger_progression(&empty, &rewritten).is_err());
+        let mut accepted_wire = serde_json::to_value(&unbound).unwrap();
+        accepted_wire["attach_public_inputs"]["unbound-attach"]["inputs"][&request_id]["state"] =
+            json!({"kind": "NoReplay"});
+        let accepted: StateRootV3 = serde_json::from_value(accepted_wire.clone()).unwrap();
+        assert!(validate_attach_public_ledger_progression(&empty, &accepted).is_err());
+        assert!(validate_attach_public_ledger_progression(&unbound, &accepted).is_ok());
+        assert!(validate_attach_public_ledger_progression(&accepted, &unbound).is_err());
+        assert!(validate_attach_public_ledger_progression(&accepted, &accepted).is_ok());
+        let mut terminal_wire = accepted_wire.clone();
+        terminal_wire["attach_public_inputs"]["unbound-attach"]["inputs"][&request_id]["state"] = json!({"kind": "Completed", "value": {
+            "turn_id_sha256": "5".repeat(64),
+            "provider_event_kind": "turn.completed",
+            "raw_event_sha256": "6".repeat(64),
+            "exit_code": 0
+        }});
+        let terminal: StateRootV3 = serde_json::from_value(terminal_wire).unwrap();
+        assert!(validate_attach_public_ledger_progression(&unbound, &terminal).is_err());
+        assert!(validate_attach_public_ledger_progression(&accepted, &terminal).is_ok());
+        assert!(validate_attach_public_ledger_progression(&terminal, &accepted).is_err());
+        assert!(validate_attach_public_ledger_progression(&terminal, &empty).is_err());
+        accepted_wire["attach_public_inputs"]["unbound-attach"]["inputs"][&request_id]
+            ["prompt_sha256"] = json!("4".repeat(64));
+        let modified: StateRootV3 = serde_json::from_value(accepted_wire).unwrap();
+        assert!(validate_attach_public_ledger_progression(&accepted, &modified).is_err());
     }
 
     #[cfg(target_os = "linux")]
