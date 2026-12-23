@@ -6,8 +6,10 @@
 The [public Host-return and Stop repair](evidence/C3.6-PUBLIC-RETURN-REPAIR-20261222.md)
 is reviewed, committed and pushed at `51bd264b8`. Its 27 base controls and
 nine affected coordinator controls passed. Four fresh live recovery journeys
-passed; the corrected manual/router race still needs one fresh four-turn
-journey. All 82 authorized reservations are consumed, with four more requested.
+passed. The newly authorized race retry failed before verified recovery;
+all 86 reservations are consumed. A fixture-only correction for the established
+race-history contract passed regressions, an existing deterministic control and
+independent reviews. A fresh four-turn race would require a ceiling of 90.
 The original [Host turns](evidence/C3.6-HOST-20261222.md) and [mixed
 workloads](evidence/C3.6-ORCHESTRATION-20261222.md) retain their evidence.
 [Workspace verification](evidence/C3.6-WORKSPACE-VERIFICATION-20261222.md)

@@ -45,9 +45,10 @@ the vendor overrides pending a separate [UAA cutover](../linux-first-codex-relea
 The [reassessment](evidence/C3.6-REASSESSMENT-20261222.md) records the reviewed
 public-return and Stop correction at `51bd264b8`, four passing fresh live
 recovery journeys and completed local performance comparisons. The failed
-manual/router race requires a fresh live journey after four additional turns
-are authorized; all 82 current reservations are consumed. The original Host,
-mixed and timing evidence retains its recorded limits. Stage 4 remains held.
+manual/router retry failed before verified recovery, exhausting 86 reservations.
+Its fixture contract mismatch is corrected and independently reviewed; a fresh
+four-turn journey requires separate allocation to 90. The original Host, mixed
+and timing evidence retains its recorded limits. Stage 4 remains held.
 The following numbers organize planning. Stage 4 will finalize implementation
 boundaries. No storage backend or dependency change has been selected.
 

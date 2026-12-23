@@ -43,8 +43,9 @@ The [current index](../../index/current.md) records present B3.2/B4 and
 C2/C3 source acceptance under separate assignments. The
 [C3.6 reassessment](../../host-world-orchestration/evidence/C3.6-REASSESSMENT-20261222.md)
 records the reviewed public-return/Stop correction pushed at `51bd264b8`.
-Four fresh live recovery journeys passed; installed qualification remains
-held for a fresh manual/router race beyond the exhausted 82-turn allowance,
+Four fresh live recovery journeys passed; the next race retry failed before
+verified recovery. Its fixture contract correction is reviewed; qualification
+remains held for a fresh race beyond the exhausted 86-turn allowance,
 before [multi-World planning and implementation](../../host-world-orchestration/ROADMAP.md#stage-4--multi-world-foundations).
 Stage 4 reconciles E3 → E4 before dependent Stage 5 work. This sequence leaves
 the nine obligations, exclusions and historical evidence below intact. It

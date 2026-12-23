@@ -96,3 +96,7 @@ recovery-race-capture,integration-v5,driver-live-capture,failed,4,recovery_expli
 recovery-race-capture,integration-v5,driver-live-capture,failed,4,recovery_repeat_check_us,2,56226,us,live-repaired-attempts/recovery-race-capture/evidence.log
 recovery-race-capture,integration-v5,driver-live-capture,failed,4,recovery_explicit_router_outcomes,3,1,count,live-repaired-attempts/recovery-race-capture/evidence.log
 recovery-race-capture,integration-v5,driver-live-capture,failed,4,recovery_repeat_check_us,3,80309,us,live-repaired-attempts/recovery-race-capture/evidence.log
+recovery-race-guard-retry,integration-race,driver-live-capture,failed,4,recovery_park_us,0,85050,us,live-repaired-attempts/recovery-race-guard-retry/evidence.log
+recovery-race-guard-retry,integration-race,driver-live-capture,failed,4,recovery_natural_router_outcomes,0,2,count,live-repaired-attempts/recovery-race-guard-retry/evidence.log
+recovery-race-guard-retry,integration-race,driver-live-capture,failed,4,recovery_release_to_exit_us,0,3899264,us,live-repaired-attempts/recovery-race-guard-retry/evidence.log
+recovery-race-guard-retry,integration-race,driver-live-capture,failed,4,recovery_release_to_worker_terminal_us,0,3905267,us,live-repaired-attempts/recovery-race-guard-retry/evidence.log

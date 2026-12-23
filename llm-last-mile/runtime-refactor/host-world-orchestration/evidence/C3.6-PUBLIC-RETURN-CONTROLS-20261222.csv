@@ -36,3 +36,4 @@ coordinator-revoked-issued,repl,worker_requested_fork::disconnected::test_discon
 coordinator-revoked-preflight,repl,worker_requested_fork::disconnected::test_disconnected_public_host_turn_permission_revoked,integration-race,race-final,passed,retired,controlled/race-guard-revoked-preflight
 coordinator-stop-active,repl,worker_requested_fork::disconnected::test_disconnected_public_host_stop_during_native_turn,integration-race,race-final,passed,retired,controlled/race-guard-stop-active
 coordinator-stop-issued,repl,worker_requested_fork::disconnected::test_disconnected_public_host_stop_before_effect,integration-race,race-final,passed,retired,controlled/race-guard-stop-issued
+coordinator-manual-during-issue,public,test_ordinary_router_manual_during_issue,integration-race,race-final,passed,not_applicable,controlled/race-guard-manual-during-issue
