@@ -68,6 +68,14 @@ work while Stage 4.3 semantic design retains its own gates and separate assignme
 No protected resumption or implementation
 is authorized through this charter.
 
+**Stage 4.3 · 2026-12-24 UTC.** The user separately authorized
+[ownership-contract design](../../host-world-orchestration/STAGE4.3-OWNERSHIP-CONTRACTS.md),
+complete as a [targeted independently reviewed design](../../host-world-orchestration/evidence/STAGE4.3-REVIEW-20261224.md).
+It carries reviewed Stage 4.1/4.2 requirements/dependencies, proposed existing-owner
+extensions and concrete H-01–06 holds. E3 → E4, protected E3-F deferral and Stage 4.4–4.5 comparison/selection
+gates remain. No old owner resumes and no implementation authority comes from
+this charter or reviewed design.
+
 ## Latest human planning decisions — 2026-10-28
 
 These decisions were directly supplied by the human and attributed through META for this charter; they authorize planning direction, not release of the hold.

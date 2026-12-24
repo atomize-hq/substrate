@@ -379,6 +379,13 @@ If another authorized mutation follows an ACK-lost success, the latest value may
 
 ### Full-architecture compatibility, without expanding the proof
 
+The [reviewed Stage 4.3 ownership design](../../../llm-last-mile/runtime-refactor/host-world-orchestration/STAGE4.3-OWNERSHIP-CONTRACTS.md#6-lane-baselines-world-overrides-and-actual-environments)
+separates configuration-owned Lane/World declarations from backend-owned applied
+environments and adds proposed typed composition/current-permission/original-result
+boundaries. It preserves this Workspace-only B05 proof and all-writer requirements;
+it is not an exposed World-override editor or provisioning operation. Targeted
+review passed; H-01–06 and the remaining design/selection gates precede implementation.
+
 SCA-10 requires shared Lane baselines and explicit per-World overrides in V1. The eventual owner contract must distinguish inherited baseline, explicit overrides, effective desired configuration, and applied World state. Dependency/configuration merge rules must not masquerade as policy widening. Destination-baseline reconciliation on reassociation remains explicit; stable files do not excuse ignoring security revocation.
 
 The current proof edits only Workspace declarations. It neither exposes Lane/World override editing nor certifies their V1 implementation. A declaration edit does not install/provision, refresh a World, merge code, or silently mutate active working state. Existing docs separately prohibit runtime system-package mutation and host-native provisioning of those packages; do not promise arbitrary OS dependency variants from an override alone. Unsupported environment realizations must be reported, not satisfied by granting host mutation or silently adding a deferred remote/container backend.

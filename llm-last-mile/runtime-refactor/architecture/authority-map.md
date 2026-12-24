@@ -21,6 +21,15 @@ Current preview priority follows [preview decision](../linux-first-codex-release
 
 ## Proposed B01/B03 consumer admission responsibility amendment — 2026-10-21
 
+**Stage 4.3 successor design · 2026-12-24 UTC.** The
+[reviewed ownership-contract design](../host-world-orchestration/STAGE4.3-OWNERSHIP-CONTRACTS.md)
+extends the proposed responsibility map to durable Workspace Lanes, backend-owned
+private project/environment custody, separately authorized Host/World destination
+effects and retained logical-Worker continuity. Current HSA/B1/Supervisor/policy/
+backend ownership and the joint admission amendment below remain. This design
+does not approve callable interfaces, retained-cap changes, E4 prerequisites or
+implementation; held owner details and Stage 4.4–4.5 selection remain explicit.
+
 The authorized joint [B01 contract design](../../../docs/contracts/draft/collider-b01-b05-handoff.md#32-immutable-request-identity-and-the-admission-boundary) and [B03 effect/recovery protocol](../../../docs/contracts/draft/lane-world-binding.md#47-associationadmission-consistency-and-recovery) select the following **target extensions**, not current exports, runtime implementation authority, component-owner signoff or seam promotion. The historical owner rows and their evidence states below remain unchanged.
 
 | Boundary | Proposed additional responsibility | Preserved boundary |

@@ -1,4 +1,4 @@
-# Current state · Host–World v3.1 · 2026-12-23
+# Current state · Host–World v3.1 · 2026-12-24 UTC
 
 ## Next milestone
 
@@ -22,8 +22,12 @@ and missing proof. The user-authorized [Stage 4.2 E3 → E4 reconciliation](STAG
 is complete after [targeted independent Astra review](evidence/STAGE4.2-REVIEW-20261223.md).
 E3 → E4 remains in force; current source/evidence establishes no complete ordinary
 alternative. Protected E3-F stays deferred, whole E3 stays open, and dependent E4
-implementation/acceptance remains gated. Stage 4.3 ownership-contract design is the
-next separate assignment. Stages 4.3–4.5 retain contract, comparison and selection gates before product
+implementation/acceptance remains gated. The user-authorized
+[Stage 4.3 ownership design](STAGE4.3-OWNERSHIP-CONTRACTS.md) is complete after
+[targeted independent review](evidence/STAGE4.3-REVIEW-20261224.md), carrying
+DEP-01–05 and concrete H-01–06 owner holds before dependent implementation.
+Stage 4.4 mechanism comparison is the next separate assignment. Stage 4.5 retains
+selection and exact owner-amendment gates before product
 implementation. No storage mechanism or further live-call allowance is selected.
 
 ## Canonical checkout

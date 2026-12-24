@@ -18,6 +18,16 @@ Association/full-send/reservation/history interfaces remain proposed and later w
 
 ## 1. Scope and authority
 
+**Reviewed Stage 4.3 design · 2026-12-24 UTC.** The separately authorized
+[ownership-contract design](../../../llm-last-mile/runtime-refactor/host-world-orchestration/STAGE4.3-OWNERSHIP-CONTRACTS.md)
+specifies proposed general-product Lane/project/environment responsibilities,
+selected effect custody, same-World rights and retained logical-continuity
+boundaries. It preserves §§4.7–4.9 and the bounded consumer proof below.
+[Targeted review passed](../../../llm-last-mile/runtime-refactor/host-world-orchestration/evidence/STAGE4.3-REVIEW-20261224.md);
+concrete H-01–06 owner holds and Stage 4.4–4.5 mechanism/selection gates remain.
+No new API, source change, general dispatch or E4 dependency exception
+follows. Existing accepted native readers remain distinct from these extensions.
+
 The narrow consumer needs Lane/World selection by an authenticated caller, authorization for the requested operation, a validated association, immutable execution provenance, and an authorized read of that provenance. It does not need a merge engine, automatic routing, remote backing, or an always-running lane orchestrator.
 
 **Initial same-host opening:** Collider opens the Substrate Workspace through the proposed
