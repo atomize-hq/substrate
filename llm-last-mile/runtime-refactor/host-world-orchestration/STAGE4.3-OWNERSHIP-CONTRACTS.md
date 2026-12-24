@@ -23,10 +23,11 @@ consumer-driven create/move/replace/promote and a World-override editor.
 ### Stage 5.1 native metadata amendment · bounded source acceptance
 
 The user authorized Stage 5.1 after the bounded D1 prototype. Targeted independent
-owner review permits independently executable durable Lane metadata; it found no
-supported current-source profile for live World reassociation. The latter acceptance
-remains open, with its scope clarification pending. No synthetic association proof
-or stopped session can replace actual custody/admission/state evidence.
+owner review permits independently executable durable Lane metadata; at that cut it
+found no supported current-source profile for live World reassociation. The separately
+approved live-World amendment below supplies the required production custody and
+fencing. No synthetic association proof or stopped session can replace actual
+custody/admission/state evidence.
 
 The first metadata surface uses the **existing trusted installed native account**,
 not human attestation or a new managed-agent role. Same-UID code that can reach this
@@ -67,7 +68,56 @@ read/list/history never repair or initialize. Incomplete/corrupt/uncertain state
 retained and refuses unsupported recovery. Size/history exhaustion refuses new work
 without pruning original results. The public schema/native CLI and bounded source
 increment now pass [affected verification and independent review](evidence/STAGE5.1-NATIVE-LANES-20261224.md).
-This accepts metadata only; full Stage 5.1/live-association acceptance remains open.
+This accepts metadata only; the separately authorized live-association amendment
+and acceptance follow below.
+
+### Stage 5.1 native live-World amendment · source acceptance
+
+After `90120cca0`, the user expressly approved the producer/admission fencing needed
+for live binding/reassociation. Targeted independent Sol Extra High design review
+under the existing Astra-unavailable fallback permits this bounded ordinary Linux
+profile. Its [controlled qualification and final independent acceptance](evidence/STAGE5.1-LIVE-BINDING-20261224.md)
+now complete Stage 5.1 within that native source profile.
+
+The existing Workspace association owner remains the sole mutable membership,
+association-revision, original-result and possible-launch owner. The backend supplies
+immutable physical birth evidence and a per-World kernel exclusion lease. Its Worlds
+are disjoint from generic cache/root selection from birth, with an explicitly reserved
+ID namespace retained by generic GC and shell purge even after a process dies.
+No existing generic/REPL/shared World is adopted or silently migrated.
+
+Native create seals the original key and backend-issued identity before allocating
+resources. Bind/move compares exact Workspace/Lane/incarnation, backend physical
+World/generation and per-World association revision. The same World/cgroup/backing
+survives a move; A → B → A does not restore an old selector. Sibling membership or
+Lane name changes do not alone stale another World's selected association.
+
+A production service method mints the opaque single-use producer lease from genuine
+peer identity, current explicit native read/execute/retention grants, exact current
+membership and physical custody. Initial execution is one fixed trusted read-only
+probe/environment through the existing primary bind helper, with tracing and no
+stderr-driven retry. It accepts no caller command, project executable, environment,
+agent, Worker or PTY producer. The profile refuses unsupported current filesystem,
+network or approval requirements rather than weakening them. General B01/B03 Task
+admission and dispatch consumer adoption stay in Stage 5.2.
+
+The Workspace owner seals possible launch before fork. The backend's same locked
+open-file description survives fork until the child writes itself to the preopened,
+identity-checked kernel cgroup descriptor in pre_exec, before its first exec. No
+explicit unlock can release that inherited exclusion. Recovery reacquires that exact
+lease before checking the original cgroup's whole descendant population. A dead parent
+and an empty cgroup alone are insufficient. Missing terminal evidence remains an
+unknown original outcome; drain and explicit read-only state/mount disposition do
+not fabricate success, replay input or erase history. Current global/Workspace control
+locks are released before process/network I/O; the local per-World exclusion remains.
+
+The supported topology uses a dedicated OS process for the traced producer. D1's
+same-process concurrent tracing limitation is retained. Native quiescent reassociation
+and exercised production fencing pass controlled acceptance, with actual concurrent
+siblings, delayed pre-placement child/parent death, remaining descendants, revocation,
+lost ACK and cold recovery. General dispatch, writable materialization, deployment
+readiness and protected coexistence remain outside this increment. E3 → E4 and
+protected E3-F deferral are unchanged.
 
 ## 1. Fixed boundaries and proposed owners
 

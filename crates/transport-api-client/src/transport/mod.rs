@@ -360,7 +360,10 @@ pub(crate) async fn workspace_owner_on_authenticated_uds_v1(
     anyhow::ensure!(
         matches!(
             route,
-            "/v1/workspace/current" | "/v1/workspace/preflight" | "/v1/workspace/association"
+            "/v1/workspace/current"
+                | "/v1/workspace/preflight"
+                | "/v1/workspace/association"
+                | "/v1/workspace/lane-worlds"
         ),
         "Unsupported"
     );
@@ -396,7 +399,12 @@ pub(crate) async fn workspace_owner_on_authenticated_uds_v1(
         if !response.status().is_success() {
             anyhow::bail!("Refused");
         }
-        let bytes = http_body_util::Limited::new(response.into_body(), 32768)
+        let limit = if route == "/v1/workspace/lane-worlds" {
+            1024 * 1024
+        } else {
+            32768
+        };
+        let bytes = http_body_util::Limited::new(response.into_body(), limit)
             .collect()
             .await
             .map_err(|error| anyhow::Error::msg(error.to_string()))?

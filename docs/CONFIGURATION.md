@@ -51,6 +51,76 @@ filesystem ABA are not qualified. The existing Workspace-open components remain
 legacy association observations; they do not disclose this separately authorized
 metadata catalog or establish World membership.
 
+## Native Lane World binding on ordinary Linux
+
+The bounded Linux 64-bit native surface is `substrate workspace lane-worlds
+--request FILE`. It uses the same private request-file rules as Lane metadata,
+with a `NativeLaneWorldRequestV1` body. Operations are `create`, `bind`, `move`,
+`get`, `list`, `inspect`, `original`, `history`, `recover` and `retire`. `inspect`
+runs one fixed trusted read-only metadata probe; it accepts no command, environment,
+Task, Worker, PTY or protected execution request. General Task dispatch remains a
+later milestone. Responses use `NativeLaneWorldResponseV1`.
+
+The exact global `native_lanes` grant needs both `read: allow` and
+`world_read: allow`. Existing metadata grants do not grant World access.
+Mutations additionally require their `world_create`, `world_bind`, `world_move`,
+`world_execute`, `world_recover` or `world_retire` decision. Inspection also needs
+`world_retain` for a possible interrupted read-only view. Every decision defaults
+to denial. Creation admits a persistent unbound reservation. Action revocation
+prevents new admission; already completed originals remain readable while current
+read permission survives. A prepared probe rechecks current execution permission
+before consuming its admission. Native-account identity is not human attestation.
+
+This opt-in service topology requires explicit separate sockets:
+
+- Server: `SUBSTRATE_NATIVE_LANE_SERVICE_SOCKET=/absolute/owned/instance.sock`.
+- Client: `SUBSTRATE_NATIVE_LANE_SOCKET=/absolute/owned/instance.sock`.
+
+Start the existing `world-service` binary with its existing capability posture.
+The parent directory must already be canonical, owned by the service account and
+not writable by group/others. The socket is root-owned, group `substrate`, mode
+0660. Startup refuses an existing socket or inherited listener. There is no
+fallback to the ordinary socket, TCP, generic execution, automatic provisioning
+or startup cleanup. The installer/default service configuration is unchanged.
+
+The supported deployment is an isolated ordinary service with no protected
+execution. Each process permits one traced probe at a time and preserves the
+existing unclassified-child startup refusal. Independently started instances in
+the same mount namespace and backend root can run sibling Worlds concurrently.
+This does not establish cross-process protected execution exclusion or resume
+protected E3-F.
+
+The initial probe profile requires World enabled, `world.caged: false`,
+`world.net.filter: false`, host-visible workspace isolation, unrestricted project
+read/discovery, permitted `stat`, no approval requirement and no unenforced
+resource limits. Stronger unsupported enforcement is refused. The view is kernel
+read-only; there is no FUSE fallback. This is not writable materialization,
+full filesystem caging, synchronization, promotion or E4 acceptance.
+
+A World is born in a separate backend namespace with immutable native Workspace,
+physical project, kernel cgroup and mount-namespace evidence. It is never adopted
+from a generic/legacy World. Workspace owner state holds membership and original
+results; a selected association includes its own revision. A→B→A changes that
+revision, while sibling changes do not invalidate it. Reads describe durable
+membership and never grant later use or repair physical resources.
+
+Before a producer starts, its possible-launch hold is durable. The physical lease
+survives a delayed child until its first exec; the child must enter the verified
+cgroup before that exec. Move/retire require that lease, a drained descendant tree
+and verified view disposition. Explicit recovery never repeats an uncertain probe.
+An interrupted missing terminal result stays unknown, even after safe cleanup.
+Recovery of an association publication rechecks its original grant and physical
+custody. Earlier committed originals remain readable during later interruptions.
+
+The owner bounds this profile to 16 Worlds per Workspace, 512 original operations
+and 1 MiB per World record, without pruning results. The backend also bounds
+reservations to 16 per native account. Completion capacity is reserved before a
+probe or retirement. The fixed probe retains the shared redacted process telemetry
+schema (32-event capture limit, explicit truncation, 128 KiB serialized bound).
+No caller credentials are supplied to it. Cold recovery requires the original
+boot, cgroup birth, directory custody and mount namespace; a missing original
+birth is retained as uncertain rather than recreated under the old identity.
+
 ## Automatic Host continuation on Linux
 
 Ordinary Codex sessions default to `inbox_only`. To let the Host request

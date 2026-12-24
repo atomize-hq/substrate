@@ -1608,6 +1608,22 @@ pub struct NativeLaneGrantV1 {
     pub create: Option<WorkspaceAuthorityDecisionV1>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update: Option<WorkspaceAuthorityDecisionV1>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub world_read: Option<WorkspaceAuthorityDecisionV1>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub world_create: Option<WorkspaceAuthorityDecisionV1>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub world_bind: Option<WorkspaceAuthorityDecisionV1>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub world_move: Option<WorkspaceAuthorityDecisionV1>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub world_execute: Option<WorkspaceAuthorityDecisionV1>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub world_retain: Option<WorkspaceAuthorityDecisionV1>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub world_recover: Option<WorkspaceAuthorityDecisionV1>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub world_retire: Option<WorkspaceAuthorityDecisionV1>,
 }
 
 /// Bounded native metadata declarations. Missing actions deny; wildcard/duplicate scopes refuse.

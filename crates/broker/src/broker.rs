@@ -38,6 +38,20 @@ fn mode_from_u8(raw: u8) -> PolicyMode {
 }
 
 impl Broker {
+    /// Evaluate an already resolved, held policy without loading another policy source.
+    /// This local broker always enforces and has no inherited approval decisions.
+    /// ```
+    /// let broker=substrate_broker::Broker::for_effective_policy(substrate_broker::Policy::default());
+    /// assert!(broker.quick_check(&["/usr/bin/stat".into()], "/").is_ok());
+    /// ```
+    pub fn for_effective_policy(policy: Policy) -> Self {
+        Self {
+            policy: Arc::new(RwLock::new(policy)),
+            approvals: Arc::new(RwLock::new(ApprovalCache::new())),
+            policy_mode: AtomicU8::new(MODE_ENFORCE),
+        }
+    }
+
     pub fn new() -> Self {
         let default_policy = Policy::default();
         Self {

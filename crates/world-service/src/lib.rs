@@ -16,6 +16,8 @@ pub mod internal_exec;
 mod member_runtime;
 #[cfg(target_os = "linux")]
 mod member_turn_join;
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+mod native_lanes;
 #[cfg(target_os = "linux")]
 mod prompt_fulfillment;
 pub mod pty;
@@ -69,6 +71,15 @@ pub async fn run_world_service() -> Result<()> {
 
     #[cfg(target_os = "linux")]
     lock_e3_service_secret_memory_v1()?;
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    if let Some(socket) = std::env::var_os(native_lanes::SOCKET_ENV) {
+        return native_lanes::run(PathBuf::from(socket)).await;
+    }
+    #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+    if std::env::var_os("SUBSTRATE_NATIVE_LANE_SERVICE_SOCKET").is_some() {
+        anyhow::bail!("native Lane service requires Linux 64-bit");
+    }
 
     let _ = set_global_broker(BrokerHandle::new());
 

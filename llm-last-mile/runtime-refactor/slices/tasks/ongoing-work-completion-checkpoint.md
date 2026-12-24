@@ -108,9 +108,13 @@ E3 → E4 and protected E3-F deferral are unchanged.
 this canonical checkout. The [native metadata source increment](../../host-world-orchestration/evidence/STAGE5.1-NATIVE-LANES-20261224.md)
 is accepted as a bounded source increment after controlled tests, affected verification
 and targeted independent source review. It extends the existing Workspace owner
-and resolves H-01 only for explicit exact native metadata grants. Live World binding,
-all-producer fencing, legacy exclusion and reassociation acceptance remain open, with
-the bounded scope choice pending. Other H-01–06 scopes, E3 → E4 and protected E3-F
+and resolves H-01 only for explicit exact native grants. The separately approved
+[live binding/fencing increment](../../host-world-orchestration/evidence/STAGE5.1-LIVE-BINDING-20261224.md)
+now completes Stage 5.1 for its bounded ordinary Linux native source profile after
+actual public CLI/service concurrency, kernel/affected verification and independent
+owner/backend acceptance. Its fixed read-only producer establishes physical custody,
+reassociation and no-replay recovery, not general dispatch or installed readiness.
+Other H-01–06 scopes, E3 → E4 and protected E3-F
 deferral are preserved. This charter resumes no old owner, later Stage 5 step,
 installation or live account allowance.
 

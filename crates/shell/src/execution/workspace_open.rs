@@ -10,6 +10,10 @@
 
 pub(crate) mod native_lanes;
 pub(crate) use native_lanes::run_native_workspace_lanes_request_v1;
+#[cfg(target_pointer_width = "64")]
+pub use native_lanes::worlds::{
+    NativeLaneWorldCoordinatorV1, NativeLaneWorldPreparationV1, NativeLaneWorldProbeV1,
+};
 
 use super::agent_runtime::host_session_authority::{
     schema::DirectoryPhysicalIdentityV1, trusted_fs::TrustedAuthorityRoot,
@@ -1520,6 +1524,41 @@ mod tests {
         .unwrap()
     }
 
+    #[cfg(target_pointer_width = "64")]
+    pub(super) fn lane_world_store_fixture() -> (
+        tempfile::TempDir,
+        WorkspaceNativeSettingsContextV1,
+        transport_api_types::NativeLaneWorldRequestV1,
+    ) {
+        let f = settings_fixture();
+        let (_, published) = WorkspaceOpenAdapter::publish_existing_owner(
+            &f.root,
+            &f.context,
+            &CliConfigOverrides::default(),
+        );
+        let WorkspaceOwnerPublicationV1::Published(identity, _) = published else {
+            panic!("{published:?}")
+        };
+        let request = transport_api_types::NativeLaneWorldRequestV1 {
+            schema_version: 1,
+            resource: transport_api_types::WorkspaceLaneResourceV1 {
+                workspace_path: f.root.to_str().unwrap().into(),
+                workspace_ref: identity.workspace_ref,
+                workspace_incarnation: identity.store_incarnation,
+            },
+            operation: transport_api_types::NativeLaneWorldOperationV1::Create {
+                operation_key: "birth".into(),
+            },
+        };
+        let policy=format!("llm: {{fail_closed: {{routing: false}}}}\nnative_lanes:\n- workspace_ref: {}\n  workspace_incarnation: {}\n  read: allow\n  world_read: allow\n  world_create: allow\n  world_recover: allow\n",request.resource.workspace_ref,request.resource.workspace_incarnation);
+        crate::execution::workspace_read_cut::write_settings(
+            &f.home.join("policy.yaml"),
+            Some(policy.as_bytes()),
+        )
+        .unwrap();
+        (f.temp, f.context, request)
+    }
+
     fn settings_fixture() -> SettingsFixture {
         let temp = tempfile::tempdir_in(
             std::env::var_os("XDG_RUNTIME_DIR").expect("supported private fixture parent"),
@@ -2859,6 +2898,26 @@ mod tests {
                     assert_eq!(run(&f, &r, r.operation.clone()), R::Original { result });
                 }
             }
+        }
+        #[test]
+        #[serial_test::serial]
+        #[cfg(target_pointer_width = "64")]
+        fn test_native_lane_world_actions_do_not_inherit_metadata_grants() {
+            let (f, r) = setup();
+            let context = WorkspaceNativeSettingsContextV1::from_native_invocation(
+                &settings_carrier(&f.home),
+            )
+            .unwrap();
+            let request = transport_api_types::NativeLaneWorldRequestV1 {
+                schema_version: 1,
+                resource: r.resource,
+                operation: transport_api_types::NativeLaneWorldOperationV1::Create {
+                    operation_key: "create-world".into(),
+                },
+            };
+            let before = snapshot(f.temp.path());
+            assert!(matches!(crate::execution::workspace_open::native_lanes::worlds::NativeLaneWorldCoordinatorV1::from_native_context(context,request),Err(transport_api_types::WorkspaceLanesRefusalV1::Denied)));
+            assert_eq!(snapshot(f.temp.path()), before);
         }
         fn setup() -> (SettingsFixture, Request) {
             let f = settings_fixture();

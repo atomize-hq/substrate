@@ -83,9 +83,56 @@ pub(crate) struct CommandCapture<'a> {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     span_id: Option<&'a str>,
     process_capture: Option<&'a ProcessCaptureSpec>,
+    #[cfg(target_os = "linux")]
+    preexec_cgroup: Option<&'a std::fs::File>,
+    #[cfg(target_os = "linux")]
+    native_lane_probe: bool,
 }
 
 impl<'a> CommandCapture<'a> {
+    // Native Lane admission will supply an already checked kernel cgroup descriptor.
+    #[cfg(all(target_os = "linux", test))]
+    pub(crate) fn with_mandatory_cgroup(mut self, file: &'a std::fs::File) -> Self {
+        self.preexec_cgroup = Some(file);
+        self
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn for_native_lane_probe(mut self, file: &'a std::fs::File) -> Self {
+        self.preexec_cgroup = Some(file);
+        self.native_lane_probe = true;
+        self
+    }
+
+    #[cfg(target_os = "linux")]
+    fn configure_preexec(self, command: &mut Command) {
+        use std::os::{fd::AsRawFd, unix::process::CommandExt};
+        let Some(file) = self.preexec_cgroup else {
+            return;
+        };
+        let fd = file.as_raw_fd();
+        // The Lane lease holds this verified kernel descriptor through spawn and wait.
+        // Place the child before its first exec, including unshare's first instruction.
+        unsafe {
+            command.pre_exec(move || {
+                let bytes = b"0\n";
+                loop {
+                    let count = libc::write(fd, bytes.as_ptr().cast(), bytes.len());
+                    if count == bytes.len() as isize {
+                        return Ok(());
+                    }
+                    if count < 0 {
+                        let error = std::io::Error::last_os_error();
+                        if error.raw_os_error() == Some(libc::EINTR) {
+                            continue;
+                        }
+                        return Err(error);
+                    }
+                    return Err(std::io::Error::from_raw_os_error(libc::EIO));
+                }
+            });
+        }
+    }
     pub(crate) const fn new(
         span_id: Option<&'a str>,
         process_capture: Option<&'a ProcessCaptureSpec>,
@@ -93,6 +140,10 @@ impl<'a> CommandCapture<'a> {
         Self {
             span_id,
             process_capture,
+            #[cfg(target_os = "linux")]
+            preexec_cgroup: None,
+            #[cfg(target_os = "linux")]
+            native_lane_probe: false,
         }
     }
 }
@@ -898,7 +949,9 @@ pub(crate) fn execute_shell_command_with_capture(
         ProcessTelemetry::default()
     };
 
-    let mut child = build_command(cmd, cwd, env, login_shell, tracing_permitted)
+    let mut command = build_command(cmd, cwd, env, login_shell, tracing_permitted);
+    capture.configure_preexec(&mut command);
+    let mut child = command
         .spawn()
         .map_err(|error| shell_command_io_error(error, ShellCommandOperation::Spawn))
         .with_context(|| format!("Failed to spawn command: {cmd}"))?;
@@ -1029,6 +1082,14 @@ impl<'a> CgroupAttachPolicy<'a> {
 
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn apply_env(self, env_map: &mut HashMap<String, String>) {
+        // Placement metadata is owned by this helper policy, including absence.
+        for key in [
+            "SUBSTRATE_CGROUP_ATTACH_REQUIRED",
+            "SUBSTRATE_CGROUP_ATTACH_HELPER_LABEL",
+            "SUBSTRATE_CGROUP_PROCS_PATH",
+        ] {
+            env_map.remove(key);
+        }
         if !self.required {
             return;
         }
@@ -1483,7 +1544,18 @@ pub(crate) fn execute_shell_command_with_project_bind_mount_capture(
         //
         // We avoid setting the child's cwd via Command::current_dir() because holding an inode
         // reference into the host project dir would bypass the bind mount (absolute-path escape).
-        let script = PROJECT_BIND_MOUNT_ENFORCEMENT_SCRIPT;
+        let script = if capture.native_lane_probe {
+            // No World-deps, host HOME, predictable staging, shell startup or caller command.
+            r#"set -eu
+/usr/bin/mount --make-rprivate /
+/usr/bin/mount --bind "$SUBSTRATE_MOUNT_MERGED_DIR" "$SUBSTRATE_MOUNT_PROJECT_DIR"
+/usr/bin/mount -o remount,bind,ro "$SUBSTRATE_MOUNT_PROJECT_DIR"
+cd "$SUBSTRATE_MOUNT_PROJECT_DIR"
+exec /usr/bin/stat -c '%d:%i' .
+"#
+        } else {
+            PROJECT_BIND_MOUNT_ENFORCEMENT_SCRIPT
+        };
 
         let env_map = project_bind_mount_env_map(cmd, &mount, env, login_shell, _attach_policy);
         let isolation = env_map
@@ -1526,6 +1598,7 @@ pub(crate) fn execute_shell_command_with_project_bind_mount_capture(
             configure_child_process_group(&mut command);
         }
 
+        capture.configure_preexec(&mut command);
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(err) => {
@@ -1787,6 +1860,7 @@ pub(crate) fn execute_shell_command_with_world_deps_bind_mount_capture(
             configure_child_process_group(&mut command);
         }
 
+        capture.configure_preexec(&mut command);
         let mut child = command
             .spawn()
             .with_context(|| format!("Failed to spawn command: {cmd}"))?;
@@ -2761,5 +2835,62 @@ mod tests {
                 "expected deterministic fallback helper attach failure, got stderr={stderr}"
             );
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod lane_preexec_tests {
+    use super::*;
+    #[test]
+    fn test_internal_placement_metadata_is_always_owner_derived() {
+        let mut env = HashMap::from([
+            (
+                "SUBSTRATE_CGROUP_ATTACH_REQUIRED".into(),
+                "untrusted".into(),
+            ),
+            (
+                "SUBSTRATE_CGROUP_ATTACH_HELPER_LABEL".into(),
+                "untrusted".into(),
+            ),
+            ("SUBSTRATE_CGROUP_PROCS_PATH".into(), "untrusted".into()),
+            ("CALLER_VALUE".into(), "preserved".into()),
+        ]);
+        CgroupAttachPolicy::optional("owner").apply_env(&mut env);
+        assert!(!env.contains_key("SUBSTRATE_CGROUP_ATTACH_REQUIRED"));
+        assert!(!env.contains_key("SUBSTRATE_CGROUP_ATTACH_HELPER_LABEL"));
+        assert!(!env.contains_key("SUBSTRATE_CGROUP_PROCS_PATH"));
+        assert_eq!(
+            env.get("CALLER_VALUE").map(String::as_str),
+            Some("preserved")
+        );
+        CgroupAttachPolicy::required("owner", Path::new("/owner")).apply_env(&mut env);
+        assert_eq!(
+            env.get("SUBSTRATE_CGROUP_PROCS_PATH").map(String::as_str),
+            Some("/owner/cgroup.procs")
+        );
+        assert_eq!(
+            env.get("SUBSTRATE_CGROUP_ATTACH_HELPER_LABEL")
+                .map(String::as_str),
+            Some("owner")
+        );
+    }
+    #[test]
+    fn test_lane_preexec_attachment_failure_prevents_first_exec() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("attach-target");
+        std::fs::write(&target, b"").unwrap();
+        let readonly = std::fs::File::open(&target).unwrap();
+        let result = execute_shell_command_with_capture(
+            "touch launched",
+            temp.path(),
+            &HashMap::from([("PATH".into(), "/usr/bin:/bin".into())]),
+            false,
+            CommandCapture::new(None, None).with_mandatory_cgroup(&readonly),
+        );
+        assert!(
+            result.is_err(),
+            "an unplaced child must not reach its first exec"
+        );
+        assert!(!temp.path().join("launched").exists());
     }
 }

@@ -33,6 +33,7 @@ const DEFAULT_POLICY_PATCH_YAML: &str = r#"# Substrate policy patch (sparse over
 pub(crate) fn handle_workspace_command(cmd: &WorkspaceCmd, cli: &Cli) -> i32 {
     let result: Result<i32> = match &cmd.action {
         WorkspaceAction::Lanes(_)
+        | WorkspaceAction::LaneWorlds(_)
         | WorkspaceAction::Open(_)
         | WorkspaceAction::InitializeApproved(_)
         | WorkspaceAction::Preflight(_)
@@ -65,7 +66,7 @@ pub(crate) fn handle_workspace_command(cmd: &WorkspaceCmd, cli: &Cli) -> i32 {
 }
 
 pub(crate) fn is_workspace_owner_action(cli: &Cli) -> bool {
-    matches!(&cli.sub, Some(crate::execution::cli::SubCommands::Workspace(cmd)) if matches!(&cmd.action, WorkspaceAction::Lanes(_) | WorkspaceAction::Status(_) | WorkspaceAction::CurrentActor(_) | WorkspaceAction::PublishAssociation(_) | WorkspaceAction::Open(_) | WorkspaceAction::InitializeApproved(_) | WorkspaceAction::Preflight(_) | WorkspaceAction::PublishWorldAssociation(_)) || matches!(&cmd.action, WorkspaceAction::Init(args) if args.publish_owner))
+    matches!(&cli.sub, Some(crate::execution::cli::SubCommands::Workspace(cmd)) if matches!(&cmd.action, WorkspaceAction::Lanes(_) | WorkspaceAction::LaneWorlds(_) | WorkspaceAction::Status(_) | WorkspaceAction::CurrentActor(_) | WorkspaceAction::PublishAssociation(_) | WorkspaceAction::Open(_) | WorkspaceAction::InitializeApproved(_) | WorkspaceAction::Preflight(_) | WorkspaceAction::PublishWorldAssociation(_)) || matches!(&cmd.action, WorkspaceAction::Init(args) if args.publish_owner))
 }
 
 /// Only these explicit actions bypass startup scaffolding; native binding precedes disclosure.
@@ -91,6 +92,7 @@ pub(crate) fn try_handle_workspace_owner_command(
     if matches!(
         &cmd.action,
         WorkspaceAction::Lanes(_)
+            | WorkspaceAction::LaneWorlds(_)
             | WorkspaceAction::Open(_)
             | WorkspaceAction::InitializeApproved(_)
             | WorkspaceAction::Preflight(_)
@@ -2562,6 +2564,7 @@ fn run_workspace_native_adapter_v1(
             ));
         }
         let (WorkspaceAction::Lanes(args)
+        | WorkspaceAction::LaneWorlds(args)
         | WorkspaceAction::InitializeApproved(args)
         | WorkspaceAction::Preflight(args)
         | WorkspaceAction::PublishWorldAssociation(args)) = action
@@ -2585,6 +2588,36 @@ fn run_workspace_native_adapter_v1(
         (&mut file).take(32769).read_to_end(&mut bytes)?;
         if bytes.len() > 32768 {
             return Err(anyhow!("Denied"));
+        }
+        if matches!(action, WorkspaceAction::LaneWorlds(_)) {
+            let request: transport_api_types::NativeLaneWorldRequestV1 =
+                serde_json::from_slice(&bytes)?;
+            let socket = std::env::var_os("SUBSTRATE_NATIVE_LANE_SOCKET")
+                .map(PathBuf::from)
+                .ok_or_else(|| anyhow!("explicit native Lane socket required"))?;
+            let client = transport_api_client::AgentClient::unix_socket(socket)?;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let uncertain = request.operation.changes_owner().then(|| {
+                transport_api_types::NativeLaneWorldResponseV1::Uncertain {
+                    operation_key: request.operation.operation_key().unwrap_or_default().into(),
+                    world: None,
+                }
+            });
+            let response = runtime
+                .block_on(client.native_lane_worlds_v1(
+                    &transport_api_types::NativeLaneWorldEnvelopeV1 {
+                        native_context: carrier.clone(),
+                        request,
+                    },
+                ))
+                .unwrap_or_else(|_| {
+                    uncertain.unwrap_or(transport_api_types::NativeLaneWorldResponseV1::Refused {
+                        reason: transport_api_types::WorkspaceLanesRefusalV1::Unavailable,
+                    })
+                });
+            return Ok(serde_json::to_value(response)?);
         }
         if matches!(action, WorkspaceAction::Lanes(_)) {
             let request: transport_api_types::WorkspaceLanesRequestV1 =
@@ -2639,7 +2672,10 @@ fn run_workspace_native_adapter_v1(
         Ok(serde_json::to_value(response)?)
     })();
     let value = result.unwrap_or_else(|_| {
-        if matches!(action, WorkspaceAction::Lanes(_)) {
+        if matches!(
+            action,
+            WorkspaceAction::Lanes(_) | WorkspaceAction::LaneWorlds(_)
+        ) {
             serde_json::to_value(transport_api_types::WorkspaceLanesResponseV1::Refused {
                 reason: transport_api_types::WorkspaceLanesRefusalV1::Denied,
             })

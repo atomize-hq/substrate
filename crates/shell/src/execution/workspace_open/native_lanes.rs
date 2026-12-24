@@ -1,5 +1,8 @@
-//! Native-account Lane metadata boundary; no World selection, launch or association effect.
+//! Native-account Lane metadata authority; live-World coordination is a separate surface.
 use super::*;
+
+#[cfg(target_pointer_width = "64")]
+pub(crate) mod worlds;
 use crate::execution::workspace_read_cut as cut;
 use std::os::unix::fs::MetadataExt;
 use substrate_broker::{NativeLaneGrantV1, WorkspaceAuthorityDecisionV1::Allow};
@@ -25,6 +28,21 @@ impl NativeLaneAuthorizationV1 {
         context: &WorkspaceNativeSettingsContextV1,
         request: &WorkspaceLanesRequestV1,
     ) -> Result<Self, F> {
+        Self::hold_resource(
+            context,
+            &request.resource,
+            matches!(
+                request.operation,
+                O::Create { .. } | O::Update { .. } | O::Recover { .. }
+            ),
+        )
+    }
+
+    fn hold_resource(
+        context: &WorkspaceNativeSettingsContextV1,
+        resource: &WorkspaceLaneResourceV1,
+        write: bool,
+    ) -> Result<Self, F> {
         let native = context.owner_binding().map_err(|_| F::Denied)?;
         let parent = cut::directory(Path::new(&native.home.physical_path), native.owner.uid)
             .map_err(|_| F::Denied)?;
@@ -32,14 +50,9 @@ impl NativeLaneAuthorizationV1 {
         if (meta.dev(), meta.ino()) != (native.home.device_id, native.home.inode) {
             return Err(F::Denied);
         }
-        let write = matches!(
-            request.operation,
-            O::Create { .. } | O::Update { .. } | O::Recover { .. }
-        );
-        let aliases_control = std::fs::symlink_metadata(
-            Path::new(&request.resource.workspace_path).join(".substrate"),
-        )
-        .is_ok_and(|m| m.is_dir() && (m.dev(), m.ino()) == (meta.dev(), meta.ino()));
+        let aliases_control =
+            std::fs::symlink_metadata(Path::new(&resource.workspace_path).join(".substrate"))
+                .is_ok_and(|m| m.is_dir() && (m.dev(), m.ino()) == (meta.dev(), meta.ino()));
         let exclusive = write && aliases_control;
         if unsafe {
             libc::flock(
@@ -66,10 +79,7 @@ impl NativeLaneAuthorizationV1 {
         .map_err(|_| F::Denied)?;
         let grant = declarations
             .native_lanes
-            .for_workspace(
-                &request.resource.workspace_ref,
-                &request.resource.workspace_incarnation,
-            )
+            .for_workspace(&resource.workspace_ref, &resource.workspace_incarnation)
             .cloned()
             .ok_or(F::Denied)?;
         // Result lookup/disclosure is independent from permission to publish a new mutation.
@@ -78,14 +88,14 @@ impl NativeLaneAuthorizationV1 {
         }
         let guard = Self {
             native,
-            resource: request.resource.clone(),
+            resource: resource.clone(),
             parent,
             revision,
             source,
             grant,
             exclusive,
         };
-        guard.revalidate(context, &request.resource)?;
+        guard.revalidate(context, resource)?;
         Ok(guard)
     }
 

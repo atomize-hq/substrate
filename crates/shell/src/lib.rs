@@ -51,6 +51,11 @@ pub use execution::workspace_open::{
     WorkspaceNativePeerV1,
 };
 
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+pub use execution::workspace_open::{
+    NativeLaneWorldCoordinatorV1, NativeLaneWorldPreparationV1, NativeLaneWorldProbeV1,
+};
+
 #[cfg(target_os = "linux")]
 pub use execution::agent_runtime::retained_worker_runtime::{
     OrdinaryRetainedStopAdmissionV1, OrdinaryRetainedStopControlReaderV1,

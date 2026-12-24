@@ -1222,6 +1222,27 @@ impl AgentClient {
 
 #[cfg(target_os = "linux")]
 impl AgentClient {
+    /// Operate on a native Lane World over a root-authenticated Unix socket.
+    /// No TCP fallback or caller execution command is supported.
+    pub async fn native_lane_worlds_v1(
+        &self,
+        envelope: &transport_api_types::NativeLaneWorldEnvelopeV1,
+    ) -> Result<transport_api_types::NativeLaneWorldResponseV1> {
+        envelope.request.validate().map_err(anyhow::Error::msg)?;
+        let Transport::UnixSocket { path } = &self.transport else {
+            return Err(anyhow!("Unsupported"));
+        };
+        let bytes = serde_json::to_vec(envelope)?;
+        anyhow::ensure!(bytes.len() <= 32768, "Malformed");
+        let response = transport::workspace_owner_on_authenticated_uds_v1(
+            path,
+            bytes,
+            "/v1/workspace/lane-worlds",
+        )
+        .await?;
+        Ok(serde_json::from_slice(&response)?)
+    }
+
     /// Perform exactly one native-owner operation on its authenticated request connection.
     /// This never uses generic retries, TCP, readiness or execute fallback.
     ///

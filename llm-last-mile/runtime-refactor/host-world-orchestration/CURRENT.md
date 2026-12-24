@@ -44,18 +44,26 @@ tracing run is preserved and that concurrency topology remains unqualified.
 One integration target changed; no production symbol, Stage 5 implementation or live
 model call followed. Unrelated holds remain with their dependent product milestones.
 
-**Stage 5.1 is now separately authorized and in progress.** The
+**Stage 5.1 is accepted for the bounded ordinary Linux native source profile.** The
 [durable native Lane metadata increment](evidence/STAGE5.1-NATIVE-LANES-20261224.md)
 implements create/read/list/update, immutable original results/history and explicit
 recovery in the existing Workspace owner. Controlled tests and targeted independent
 source review pass, with formatting, affected all-target Clippy and 109 doctests.
 The bounded native metadata source increment is accepted; its evidence retains the
 exact baseline ACL fixture failure and uninstalled diagnostic limits.
-This resolves only the applicable native metadata grant boundary. **Full Stage 5.1
-remains open:** actual World generation, all-producer fencing, legacy-association
-exclusion and interrupted live reassociation still need their bounded amendment/proof.
-The live-association scope choice remains pending. E3 → E4 and protected E3-F deferral
-are unchanged; no live call allowance, installation or Stage 5.2 continuation follows.
+The separately approved [live binding/fencing increment](evidence/STAGE5.1-LIVE-BINDING-20261224.md)
+now passes controlled qualification and independent owner/backend review: backend-issued
+physical birth, durable association revisions, A → B → A stale rejection, actual
+concurrent sibling producers, active-move refusal, revocation, interrupted unknown
+recovery without replay, cold continuity and retirement. The actual public CLI and
+default-feature service run passed, as did two kernel cases, affected controls,
+145 doctests, formatting and affected all-target Clippy. The exact baseline ACL fixture
+failure and uninstalled diagnostic limits remain documented. The supported producer
+is one fixed trusted read-only probe per isolated service process, with shared physical
+custody across sibling processes; this establishes no general Task/Worker/PTY dispatch,
+writable materialization or installed readiness. E3 → E4 and protected E3-F deferral
+are unchanged; Stage 5.2 is the next separate assignment, with no continuation,
+installation or live call allowance released here.
 
 ## Canonical checkout
 

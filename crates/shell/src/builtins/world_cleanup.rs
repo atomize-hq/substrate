@@ -304,7 +304,10 @@ mod linux {
         let mut names = Vec::new();
         for entry in parsed.nftables {
             if let Some(table) = entry.table {
-                if table.family == "inet" && table.name.starts_with("substrate_") {
+                if table.family == "inet"
+                    && table.name.starts_with("substrate_")
+                    && !table.name.starts_with("substrate_wld_lane_")
+                {
                     names.push(table.name);
                 }
             }
@@ -365,6 +368,13 @@ mod linux {
     }
 
     fn print_manual_instructions(world: &WorldResidue) {
+        if world
+            .world_id
+            .starts_with(world::session::NATIVE_LANE_WORLD_ID_PREFIX_V1)
+        {
+            println!("  - Native Lane World: use its owner's explicit recovery or retirement.");
+            return;
+        }
         println!("  - Manual cleanup commands:");
         if let Some(ns) = &world.netns {
             println!(
@@ -390,6 +400,12 @@ mod linux {
     }
 
     fn purge_world(world: &WorldResidue) -> Result<()> {
+        if world
+            .world_id
+            .starts_with(world::session::NATIVE_LANE_WORLD_ID_PREFIX_V1)
+        {
+            anyhow::bail!("native Lane World requires its owner's explicit retirement");
+        }
         if !world.is_idle() {
             println!("  - Skipping purge; namespace/cgroup still have processes");
             return Ok(());

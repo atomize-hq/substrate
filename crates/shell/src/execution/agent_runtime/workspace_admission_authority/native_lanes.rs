@@ -1,6 +1,8 @@
 //! Descriptor-bound Lane metadata in the existing native Workspace owner.
 //! No execution, World association, migration, pruning or read-side recovery.
 use super::*;
+#[cfg(target_pointer_width = "64")]
+pub(crate) mod worlds;
 use crate::execution::workspace_open::native_lanes::NativeLaneAuthorizationV1;
 use crate::execution::workspace_read_cut as cut;
 use sha2::{Digest, Sha256};

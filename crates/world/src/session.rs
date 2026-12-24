@@ -17,6 +17,11 @@ use world_api::{
     WorldFsMode, WorldSpec,
 };
 
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+pub mod lane_worlds;
+#[cfg(target_os = "linux")]
+pub const NATIVE_LANE_WORLD_ID_PREFIX_V1: &str = "wld_lane_";
+
 const SESSION_METADATA_FILE_NAME: &str = "session.json";
 const REPL_REPLACEMENT_MARKER_PREFIX: &str = "repl replacement ";
 const EXACT_BOUND_WORLD_ADOPTION_TEMP_FILE_NAME: &str =
@@ -468,6 +473,7 @@ impl SessionWorld {
             Ok(()) => {}
             Err(err)
                 if current_uid() != 0
+                    && !self.id.starts_with("wld_lane_")
                     && matches!(
                         err.kind(),
                         std::io::ErrorKind::PermissionDenied

@@ -278,6 +278,12 @@ pub(crate) async fn sweep(
             }
         };
 
+        #[cfg(target_os = "linux")]
+        if world_id.starts_with(world::session::NATIVE_LANE_WORLD_ID_PREFIX_V1) {
+            // This namespace is retained by its explicit owner, including incomplete births.
+            continue;
+        }
+
         if let Some(ttl_duration) = ttl {
             match run_blocking({
                 let ns = ns.clone();

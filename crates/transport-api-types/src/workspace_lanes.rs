@@ -1,6 +1,9 @@
 //! Native Lane metadata API. Selectors are never authentication or execution grants.
 use serde::{Deserialize, Serialize};
 
+mod worlds;
+pub use worlds::*;
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceLaneResourceV1 {

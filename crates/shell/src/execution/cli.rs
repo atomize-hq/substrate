@@ -710,6 +710,8 @@ pub struct AgentCatalogOutputArgs {
 pub enum WorkspaceAction {
     /// Read or explicitly mutate durable native Lane metadata, without World effects
     Lanes(WorkspaceCurrentArgs),
+    /// Create, bind, inspect or recover a native read-only Lane World
+    LaneWorlds(WorkspaceCurrentArgs),
     /// Initialize a workspace at PATH (defaults to .)
     Init(WorkspaceInitArgs),
     /// Open a genuine configured Workspace, or offer exact absent-only initialization
