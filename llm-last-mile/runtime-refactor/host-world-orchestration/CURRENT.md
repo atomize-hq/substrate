@@ -34,9 +34,12 @@ concurrent reservations. H-01–06 remain held; no new experiment or mechanism s
 occurred. The user-authorized [Stage 4.5 selection assessment](STAGE4.5-SELECTION.md)
 is [independently reviewed](evidence/STAGE4.5-REVIEW-20261224.md). D1 is recommended
 for the next private prototype/reference only; complete production acceptance is
-**HOLD** on current evidence. H-01–06 and E3 → E4 remain. The next separate assignment
-is a fresh, bounded D1 prototype/source admission packet; no adaptation, execution,
-Stage 5 implementation or further live allowance is released by the review.
+**HOLD** on current evidence. H-01–06 and E3 → E4 remain. The user-authorized
+[first D1 admission packet](STAGE4.5-SELECTION.md#first-d1-implementation-packet--proposed-for-approval)
+is prepared for approval: two real ordinary backend Worlds over copied sealed fixtures,
+using the existing Cargo/service infrastructure. Only bounded implementation/run approval
+and actual disposable-profile/resource readiness precede this experiment; unrelated
+Stage 5 holds do not. No prototype, Stage 5 implementation or further live call has begun.
 
 ## Canonical checkout
 

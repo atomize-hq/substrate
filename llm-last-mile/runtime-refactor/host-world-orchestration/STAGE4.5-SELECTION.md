@@ -160,6 +160,90 @@ route/error evidence cannot be changed into success by fixture assumptions. No n
 build, private adapter, prototype, volume/mount, service, network/package or account
 action was performed while writing this record.
 
+### First D1 implementation packet — proposed for approval
+
+Prepared after the reviewed selection at `b8ed80d963a151c318cc2619cb857d18dcc11d87`,
+in the same canonical checkout. The user authorized this admission-plan preparation,
+not implementation or execution. The earlier review applies to the selection;
+this added packet claims no new independent acceptance.
+
+**Outcome:** two actual ordinary Linux backend Worlds, each executing against its own
+ordinary-copy project materialization from one sealed synthetic fixture. After capture,
+Host-source edits and World A edits leave World B unchanged. Existing policy checks
+remain on the execution path. This adds P-02 backend evidence beyond the already
+successful P-01 directory protocol; it does not repeat the alternatives matrix.
+
+**Implementation fence:** one Linux-only, explicitly invoked Cargo integration target,
+`crates/world-service/tests/d1_private_materialization.rs`, with local copy/publication
+helpers. Reuse the existing [full-isolation service test][fulltest] request/profile and
+`world` test-support root override, plus the retained fixture/manifests, timing and
+interruption conventions. Do not import the archived runner wholesale: its root,
+approval receipt, surrogate Workers and auto-cleanup are unsuitable. No new framework,
+daemon, production API or dependency is needed for this packet. If a production change
+is genuinely necessary, report the exact failing requirement and affected source before
+expanding this fence; never weaken a guard to keep the prototype running.
+
+**Capture and authority:** the fixture owner exclusively constructs and seals the
+input before copying; no live developer Workspace is captured. Reject escaping links,
+special files or unsupported metadata before publication. Use the original small and
+representative regular-file/binary/mode profile; record its manifest and exclusions.
+This is a coherent owner-controlled cut, not arbitrary-writer snapshot qualification.
+Each private root is the actual policy/project root of its own backend allocation;
+record backend-issued identities and exact custody. Research labels convey no Lane,
+Workspace-association or Worker authority. Logical-Workspace/physical-backing adoption
+remains later product work, not a fabricated grant or a changed `project_dir` contract.
+
+| Required prototype exit | Actual observation / unresolved criterion addressed |
+| --- | --- |
+| Capture and publication | Complete manifests/modes match before Ready; a changed/unsealed source, existing target, escaping path or partial copy cannot publish Ready. F-01 is covered only for this controlled capture profile. |
+| Actual private execution | Two distinct backend Worlds perform allowed relative and absolute project edits through `WorldService::execute`; Host edit/create/delete and A's mutations leave B's original cut intact. Baseline, Host and sibling content remain correct. Record actual execution/strategy evidence; a directory-only or direct-exec fallback cannot pass P-02. |
+| Current isolation profile | Real service commands attempting forbidden Host/sibling fixture access are denied by the existing supported full-isolation policy. A same-UID wrapper, chmod or a test's early-return skip is not enforcement evidence. Unsupported profile is Unsupported/NotRun, never PASS. This is bounded F-02 evidence, not per-Worker scope/revocation acceptance. |
+| Interrupted private preparation | Interrupt before copy completion and after verified publication/before acknowledgment. Recover the original operation/result and exact staging/World identities; no partial Ready, duplicate allocation, discarded unknown state or accepted-input replay. Retain uncertain artifacts. This addresses private publication portions of F-07/08, not arbitrary external apply or power-loss durability. |
+| Space refusal and cleanup | Refuse a deliberately insufficient preparation allowance before publication; retain original data after copy failure. Release only positively identified owned allocations after processes/mounts close; retained/unknown state stays charged. F-06 preparation admission only: no hard live-growth quota or exact device-space claim. |
+| Measurements | For each retained fixture, run three bounded observations at one and two Worlds. Record capture, verified-copy/Ready, first allowed command and cleanup intervals separately; logical/per-file allocated/peak/staging bytes, file counts and headroom. Identify unmeasured filesystem metadata/device attribution. Report samples and spread; no CoW savings, throughput ranking or production slowdown acceptance follows. |
+
+**Resources and commands proposed for this packet:** a new, nonexisting root under
+`W/.codex/d1-private-materialization/` holds source/build identity, fixtures, isolated
+service/World state and retained results. Never touch archive runs, the developer
+installation, user configuration/homes or shared services. Use no credentials, model,
+network/package download, host package operation or account turn. Existing service
+isolation may perform its normal disposable mounts; no host provisioning, new volume
+or expanded privilege is included. Cleanup verifies marker, canonical path, inode and
+actual backend/process ownership; it must not delete mounted or unknown state.
+
+Use offline locked inputs, `CARGO_BUILD_JOBS=1`, a separately identified target root
+or verified compatible existing target, and the existing bounded-build conventions.
+Proposed build stop limits: 30 minutes, 8 GiB memory and 16 GiB additional target data;
+retain at least 10 GiB disk headroom. For the disposable run: 600 seconds total,
+60 seconds per command, 180 completed-process CPU seconds, at most two command children,
+256 MiB/5,000 files of live fixture state, 16 MiB per file and 32 MiB retained evidence.
+These are bounded experiment limits, not a claimed aggregate live-World storage quota.
+Check actual capacity, limit enforcement and isolated service/root/profile support
+before running; a missing required limit or privilege stops the affected run.
+
+Build the proposed target with `cargo test --locked --offline -p world-service
+--test d1_private_materialization --no-run`; execute only its named ignored entry
+`test_d1_private_materialization` with `--ignored --exact --nocapture --test-threads=1`
+inside the existing isolated test environment. Pin the implemented test, fixtures,
+source/lockfile, binaries, filesystem/kernel/options and commands in that run's manifest.
+Run affected formatting/lint/tests and a targeted independent review of the new
+implementation; reuse unchanged Stage 4/C3.6 acceptance and baseline-failure evidence.
+Do not add another review of settled selection, a full repeated matrix or a live call.
+
+**Only remaining entry requirements:** approval of this implementation/effect/resource
+scope; then an ordinary capability/resource preflight demonstrating the existing
+disposable full-isolation route and limits. Source hashes and exact command arguments
+are implementation bookkeeping, not another planning milestone. If this host cannot
+support that route, report the exact missing capability and smallest disposable-profile
+decision needed; do not substitute a surrogate or resume protected E3-F.
+
+H-01's general management schema, H-02 succession, H-03 environments, H-04 arbitrary
+live capture/same-World Worker rights/refresh/total-growth accounting, H-05 dispatch/E4
+and H-06 hierarchy are not predecessors to this owned-fixture backend experiment.
+They remain mandatory for their dependent product claims. E3 → E4 and protected
+E3-F deferral stand. Completion accepts only this prototype's measured scope; Stage 5
+product implementation and full multi-World acceptance remain separately gated.
+
 ## 6. Acceptance gates and decision status
 
 | Gate | Required evidence / present outcome |
@@ -217,3 +301,4 @@ packet in §5; no adaptation, execution or Stage 5 step is started by this hando
 [configcmd]: ../../../crates/shell/src/execution/config_cmd.rs
 [readcut]: ../../../crates/shell/src/execution/workspace_read_cut.rs
 [deps]: ../../../crates/shell/src/builtins/world_deps/surfaces.rs
+[fulltest]: ../../../crates/world-service/tests/full_isolation_nonpty.rs
