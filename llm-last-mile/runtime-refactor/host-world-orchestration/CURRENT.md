@@ -31,9 +31,12 @@ complete after [targeted independent Sol Extra High review](evidence/STAGE4.4-RE
 using the authorized fallback after Astra's usage limit. It specifies alternatives,
 retained/primary evidence, private prototype, physical/fallback accounting and
 concurrent reservations. H-01–06 remain held; no new experiment or mechanism selection
-occurred. Stage 4.5 review/selection is the next separate assignment and retains
-selection and exact owner-amendment gates before product
-implementation. No storage mechanism or further live-call allowance is selected.
+occurred. The user-authorized [Stage 4.5 selection assessment](STAGE4.5-SELECTION.md)
+is [independently reviewed](evidence/STAGE4.5-REVIEW-20261224.md). D1 is recommended
+for the next private prototype/reference only; complete production acceptance is
+**HOLD** on current evidence. H-01–06 and E3 → E4 remain. The next separate assignment
+is a fresh, bounded D1 prototype/source admission packet; no adaptation, execution,
+Stage 5 implementation or further live allowance is released by the review.
 
 ## Canonical checkout
 

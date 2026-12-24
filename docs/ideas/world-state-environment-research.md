@@ -16,6 +16,11 @@ It preserves the provisional D1 research direction,
 failed/unproved guarantees and primary-source limits, with physical/fallback/storage
 reservation and failure criteria. It runs no experiment and makes no mechanism selection.
 
+**Reviewed Stage 4.5 recommendation · 2026-12-24 UTC:** [Selection and acceptance gate](../../llm-last-mile/runtime-refactor/host-world-orchestration/STAGE4.5-SELECTION.md)
+recommends D1 for the next private prototype/reference only, carrying the retained
+evidence and six holds. Complete production acceptance is HOLD; no old research
+allowance or implementation is released by the independent document review.
+
 ## Objective and exit
 
 Determine how to realize the confirmed multi-World Lane model without adopting old plans wholesale or treating existing mechanisms as already sufficient. Produce a comparison of alternatives, reproducible bounded experiments, and an evidence-backed recommendation, followed by a separately reviewed implementation plan.

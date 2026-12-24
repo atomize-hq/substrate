@@ -62,9 +62,13 @@ boundaries. No storage backend or dependency change has been selected.
 | 4.2 Configuration and sync | **Complete, independently reviewed.** [E3 → E4 reconciliation](STAGE4.2-E3-E4.md) maps the full E4 matrix to accepted guarantees/current source/missing proof. E3 → E4 is preserved; no complete ordinary alternative is established. E3-A–E stand; protected E3-F stays deferred and whole E3 open. Dependent E4 work remains blocked; Stages 4.3–4.5 design gates remain. [Targeted review](evidence/STAGE4.2-REVIEW-20261223.md). |
 | 4.3 Ownership contracts | **Complete as independently reviewed design.** [Ownership contracts](STAGE4.3-OWNERSHIP-CONTRACTS.md) cover Lane/admission, backend project/environment custody, Host/World destination effects, Worker rights/conflicts/continuity, control/first-delivery and recovery. [Targeted review](evidence/STAGE4.3-REVIEW-20261224.md) passed; DEP-01–05 and H-01–06 remain before dependent implementation. No mechanism selection or runtime qualification. |
 | 4.4 Mechanism comparison | **Complete as independently reviewed comparison/specification.** [Mechanisms](STAGE4.4-MECHANISMS.md) compare D1 private copies, D2 protected Git and D3 immutable layers/conditional CoW; retained/primary evidence, physical/peak/fallback accounting, reservations and prototype/failure criteria. [Sol Extra High review](evidence/STAGE4.4-REVIEW-20261224.md) passed after Astra usage-limit fallback. H-01–06 and E3 → E4 remain; no selection, new experiment or implementation. |
-| 4.5 Review and selection | Deliver an evidence-backed recommendation or rejection, reviewed contract changes, bounded implementation steps and acceptance tests. Review and select mechanisms before implementation. |
+| 4.5 Review and selection | **Reviewed limited recommendation; implementation HOLD.** [Decision and acceptance plan](STAGE4.5-SELECTION.md) recommends D1 for the next private prototype/reference only; D2 is not the first materialization choice and D3/CoW/sharing remain deferred. [Independent review](evidence/STAGE4.5-REVIEW-20261224.md) passed the assessment, not production acceptance or source admission. H-01–06/E3 → E4 stand; no blanket Stage 4 exit or Stage 5 release. |
 
 ## Stage 5 — Multi-World implementation and scaling
+
+No Stage 5 step is currently admitted. The Stage 4.5 recommendation does not
+release source/prototype or product implementation gates; relevant holds and
+actual acceptance apply to each later bounded assignment.
 
 | Step | Product result and proof |
 | --- | --- |

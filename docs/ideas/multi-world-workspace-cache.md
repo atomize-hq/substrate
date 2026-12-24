@@ -14,6 +14,11 @@ is complete after targeted independent review. It specifies private prototype,
 physical/peak/fallback accounting, concurrent reservations and actual-versus-surrogate
 proof gaps. All six owner holds and E3 → E4 remain; Stage 4.5 retains selection.
 
+The [independently reviewed Stage 4.5 recommendation](../../llm-last-mile/runtime-refactor/host-world-orchestration/STAGE4.5-SELECTION.md)
+recommends D1 private-only materialization for the next prototype/reference and
+holds production implementation acceptance. It does not adopt shared storage,
+CoW or a metadata engine, discharge the six holds or resume old experiments.
+
 ## What a user should experience
 
 Two Lanes in one Workspace each start four Worlds from compatible inputs.
