@@ -2,6 +2,13 @@
 
 ## Next milestone
 
+**Stage 5.2 remains open.** The user approved [direct Workspace Host
+dispatch](STAGE5.2-HOST-DISPATCH.md) into durable Lanes, with initial Lane
+creation when needed and explicit existing-Lane selection. Start with 5.2A
+in a fresh implementation session when directed. Preserve the paused native
+experiment. A fixed metadata action does not qualify Host Tasks or Workers.
+Dedicated Lane coordinators can follow later. Stage 5.3 remains on hold.
+
 [C3.6 passed ordinary Linux installed qualification](evidence/C3.6-REASSESSMENT-20261222.md).
 The [public Host-return and Stop repair](evidence/C3.6-PUBLIC-RETURN-REPAIR-20261222.md)
 is reviewed, committed and pushed at `51bd264b8`. Its 27 base controls and

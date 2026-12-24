@@ -118,6 +118,16 @@ Other H-01–06 scopes, E3 → E4 and protected E3-F
 deferral are preserved. This charter resumes no old owner, later Stage 5 step,
 installation or live account allowance.
 
+**Stage 5.2 · December 24, 2026.** The user paused implementation expansion
+and acceptance after the native-account experiment diverged from the Host
+workflow. [Reconciliation](../../host-world-orchestration/STAGE5.2-HOST-DISPATCH.md)
+records approved direct Workspace Host dispatch, durable Workspace ownership,
+automatic initial Lane creation when needed and explicit existing selection.
+Preserve the uncommitted experiment and evidence. The next separate assignment
+starts at 5.2A. Acceptance requires real Host Tasks and Workers through existing
+controls. A fixed native producer cannot close it. No Stage 5.3, installation,
+live call, UAA cutover or protected E3-F work is released here. E3 → E4 stands.
+
 ## Latest human planning decisions — 2026-10-28
 
 These decisions were directly supplied by the human and attributed through META for this charter; they authorize planning direction, not release of the hold.

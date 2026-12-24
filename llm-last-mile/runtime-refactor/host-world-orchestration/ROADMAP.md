@@ -66,9 +66,12 @@ boundaries. No storage backend or dependency change has been selected.
 
 ## Stage 5 — Multi-World implementation and scaling
 
-No Stage 5 step is currently admitted. The Stage 4.5 recommendation does not
-release source/prototype or product implementation gates; relevant holds and
-actual acceptance apply to each later bounded assignment.
+[Stage 5.1](evidence/STAGE5.1-LIVE-BINDING-20261224.md) passed its bounded
+ordinary Linux source gate. **5.2 is open and paused.** The user approved
+[direct Workspace Host dispatch and the Lane default](STAGE5.2-HOST-DISPATCH.md).
+The linked plan maps the paused implementation and research to each remaining
+exit. Its first demonstration is an existing Host dispatching a real Task to a
+selected World. Stages 5.3–5.7 retain their own prerequisites and acceptance.
 
 The separately user-approved [first D1 private packet](STAGE4.5-SELECTION.md#first-d1-implementation-packet)
 now [passes its bounded qualification](evidence/D1-PRIVATE-PROTOTYPE-20261224.md),
@@ -80,12 +83,19 @@ This prototype selects no production service topology or blanket Stage 5 release
 | Step | Product result and proof |
 | --- | --- |
 | 5.1 Durable Lanes | **Accepted for the bounded ordinary Linux native source profile.** [Metadata](evidence/STAGE5.1-NATIVE-LANES-20261224.md) plus [live binding/fencing](evidence/STAGE5.1-LIVE-BINDING-20261224.md) establish durable Lane identity, backend-issued World birth, association revisions, immutable originals/history, stale A → B → A rejection, legacy exclusion and explicit interrupted recovery. Controlled actual CLI/service concurrency, kernel fencing and independent owner/backend reviews pass. The fixed read-only producer is not general dispatch, writable materialization or installed readiness; those scopes remain with their milestones. |
-| 5.2 Admission | Join B03 association checks to B01 reservations and accepted-work custody before general dispatch. Prove independent sibling progress and reject wrong-Workspace execution. |
+| [5.2 Host dispatch](STAGE5.2-HOST-DISPATCH.md) | Use existing Task, Spawn, Fork and control paths. Join B01/B03 and required B04 context to genuine Host authority, exact execution custody and original acceptance. Prove sibling progress, current permissions, lost replies, no replay and recovery. |
 | 5.3 Private state | Capture independent project baselines. Verify isolation from Host and sibling edits. Measure private storage and copy costs from the first prototype. |
 | 5.4 Refresh, promotion and Host sync | Resolve selected changes against the exact base, current destination and effective policy. Preserve conflicts and partial outcomes without replay. Assess E4 separately within this step once its prerequisite is met. |
 | 5.5 Environments | Separate Lane declarations, World overrides and actual installations. Prove two real Worlds with different pinned configurations, explicit mutation, revocation and honest readiness after partial work. |
 | 5.6 Safe reuse | Prove two isolated consumers cannot modify shared content. Compare verified immutable dependencies with private copies. Keep credentials, homes, incremental builds and writable caches private. Evaluate compiled results separately if justified. |
 | 5.7 Scale | Compare 1, 2, 4 and 8 Worlds across one and two Lanes with same-World controls. Test contention, permissions, eviction, restart, corruption and low space. Compare throughput, storage and latency to private controls and C3.6 where workloads match. |
+
+**Retention and sustained operation in 5.7.** The paused native experiment
+distinguishes 128 retained keys from 1–16 concurrent slots. Neither limit
+defines agent capacity. Verify quota diagnosis and recovery after saturation,
+including durable historical lookup across authorized reclamation. Keep
+unresolved work charged and preserve immutable identity, versioned bytes,
+original results and no-replay behavior. Avoid routine Host history scans.
 
 **E4 acceptance within 5.4** requires evidence for immediate Host visibility,
 full isolation, narrowed allowlists, retained turns, denied writes and explicit
