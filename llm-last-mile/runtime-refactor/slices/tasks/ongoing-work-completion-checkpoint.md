@@ -76,6 +76,16 @@ extensions and concrete H-01–06 holds. E3 → E4, protected E3-F deferral and 
 gates remain. No old owner resumes and no implementation authority comes from
 this charter or reviewed design.
 
+**Stage 4.4 · 2026-12-24 UTC.** The user separately authorized
+[mechanism comparison](../../host-world-orchestration/STAGE4.4-MECHANISMS.md),
+complete as an [independently reviewed comparison/specification](../../host-world-orchestration/evidence/STAGE4.4-REVIEW-20261224.md).
+Sol Extra High supplied targeted review under the user's Astra-unavailable fallback;
+the failed usage-limited Astra attempt is not acceptance. Retained research is reused
+without resuming the old experiment allowance. The design specifies private prototype, storage,
+fallback, reservation and failure criteria. H-01–06, E3 → E4 and protected E3-F
+deferral remain. Stage 4.5 retains selection and implementation gates; no product
+source, prototype execution, privileged or account effect follows from this charter.
+
 ## Latest human planning decisions — 2026-10-28
 
 These decisions were directly supplied by the human and attributed through META for this charter; they authorize planning direction, not release of the hold.

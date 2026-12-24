@@ -10,6 +10,12 @@ is complete after independent review. It reuses the October research and Novembe
 private integration evidence with their original limits. Mechanism comparison,
 experiments, contract changes and selection retain their later design gates.
 
+**Stage 4.4 comparison · 2026-12-24 UTC:** [Mechanisms and prototype specification](../../llm-last-mile/runtime-refactor/host-world-orchestration/STAGE4.4-MECHANISMS.md)
+is complete after [targeted independent review](../../llm-last-mile/runtime-refactor/host-world-orchestration/evidence/STAGE4.4-REVIEW-20261224.md).
+It preserves the provisional D1 research direction,
+failed/unproved guarantees and primary-source limits, with physical/fallback/storage
+reservation and failure criteria. It runs no experiment and makes no mechanism selection.
+
 ## Objective and exit
 
 Determine how to realize the confirmed multi-World Lane model without adopting old plans wholesale or treating existing mechanisms as already sufficient. Produce a comparison of alternatives, reproducible bounded experiments, and an evidence-backed recommendation, followed by a separately reviewed implementation plan.

@@ -26,7 +26,12 @@ implementation/acceptance remains gated. The user-authorized
 [Stage 4.3 ownership design](STAGE4.3-OWNERSHIP-CONTRACTS.md) is complete after
 [targeted independent review](evidence/STAGE4.3-REVIEW-20261224.md), carrying
 DEP-01–05 and concrete H-01–06 owner holds before dependent implementation.
-Stage 4.4 mechanism comparison is the next separate assignment. Stage 4.5 retains
+The user-authorized [Stage 4.4 mechanism comparison](STAGE4.4-MECHANISMS.md) is
+complete after [targeted independent Sol Extra High review](evidence/STAGE4.4-REVIEW-20261224.md),
+using the authorized fallback after Astra's usage limit. It specifies alternatives,
+retained/primary evidence, private prototype, physical/fallback accounting and
+concurrent reservations. H-01–06 remain held; no new experiment or mechanism selection
+occurred. Stage 4.5 review/selection is the next separate assignment and retains
 selection and exact owner-amendment gates before product
 implementation. No storage mechanism or further live-call allowance is selected.
 
