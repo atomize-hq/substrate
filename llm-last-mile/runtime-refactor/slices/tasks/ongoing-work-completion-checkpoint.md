@@ -104,6 +104,16 @@ tracing run remains preserved/unqualified; no production source repair or Stage 
 product step was admitted. Unrelated holds remain with their dependent milestones;
 E3 → E4 and protected E3-F deferral are unchanged.
 
+**Stage 5.1 · 2026-12-24 UTC.** The user separately authorized durable Lanes in
+this canonical checkout. The [native metadata source increment](../../host-world-orchestration/evidence/STAGE5.1-NATIVE-LANES-20261224.md)
+is accepted as a bounded source increment after controlled tests, affected verification
+and targeted independent source review. It extends the existing Workspace owner
+and resolves H-01 only for explicit exact native metadata grants. Live World binding,
+all-producer fencing, legacy exclusion and reassociation acceptance remain open, with
+the bounded scope choice pending. Other H-01–06 scopes, E3 → E4 and protected E3-F
+deferral are preserved. This charter resumes no old owner, later Stage 5 step,
+installation or live account allowance.
+
 ## Latest human planning decisions — 2026-10-28
 
 These decisions were directly supplied by the human and attributed through META for this charter; they authorize planning direction, not release of the hold.

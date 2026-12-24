@@ -152,88 +152,12 @@ fn run_global_show(args: &PolicyShowArgs) -> Result<()> {
 
 fn run_global_set(args: &PolicySetArgs) -> Result<()> {
     let path = policy_model::global_policy_path()?;
-    let old_raw = fs::read_to_string(&path).ok();
-    let (mut patch, existed) = policy_model::read_global_policy_patch_or_empty()
-        .with_context(|| format!("failed to load global policy patch at {}", path.display()))?;
-
-    let updates = config_model::parse_updates(&args.updates)?;
-    let changed = policy_model::apply_updates_to_policy_patch(&mut patch, &updates)?;
-
-    if changed || !existed {
-        let header = if existed {
-            Some(read_comment_header_prefix(&path)?)
-        } else {
-            None
-        };
-        if let Err(err) = write_atomic_patch_yaml(
-            &path,
-            DEFAULT_GLOBAL_POLICY_PATCH_HEADER,
-            header.as_deref(),
-            &patch,
-        )
-        .with_context(|| format!("failed to write {}", path.display()))
-        {
-            rollback_policy_file(&path, old_raw.as_deref());
-            crate::execution::policy_snapshot::invalidate_policy_snapshot_cache();
-            return Err(err);
-        }
-        crate::execution::policy_snapshot::invalidate_policy_snapshot_cache();
-    }
-
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let (effective, _) = match substrate_broker::resolve_effective_policy_with_explain(&cwd, false)
-    {
-        Ok(v) => v,
-        Err(err) => {
-            rollback_policy_file(&path, old_raw.as_deref());
-            crate::execution::policy_snapshot::invalidate_policy_snapshot_cache();
-            return Err(config_model::user_error(err.to_string()));
-        }
-    };
-    print_policy(&effective, args.json)?;
-    Ok(())
+    run_policy_patch_edit(&path, false, PolicyEdit::Set(args), args.json)
 }
 
 fn run_global_reset(args: &ConfigResetArgs) -> Result<()> {
     let path = policy_model::global_policy_path()?;
-    let old_raw = fs::read_to_string(&path).ok();
-    let (mut patch, existed) = policy_model::read_global_policy_patch_or_empty()
-        .with_context(|| format!("failed to load global policy patch at {}", path.display()))?;
-    let changed = policy_model::reset_policy_patch_keys(&mut patch, &args.keys)?;
-
-    if changed || !existed {
-        let header = if existed {
-            Some(read_comment_header_prefix(&path)?)
-        } else {
-            None
-        };
-        if let Err(err) = write_atomic_patch_yaml(
-            &path,
-            DEFAULT_GLOBAL_POLICY_PATCH_HEADER,
-            header.as_deref(),
-            &patch,
-        )
-        .with_context(|| format!("failed to write {}", path.display()))
-        {
-            rollback_policy_file(&path, old_raw.as_deref());
-            crate::execution::policy_snapshot::invalidate_policy_snapshot_cache();
-            return Err(err);
-        }
-        crate::execution::policy_snapshot::invalidate_policy_snapshot_cache();
-    }
-
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let (effective, _) = match substrate_broker::resolve_effective_policy_with_explain(&cwd, false)
-    {
-        Ok(v) => v,
-        Err(err) => {
-            rollback_policy_file(&path, old_raw.as_deref());
-            crate::execution::policy_snapshot::invalidate_policy_snapshot_cache();
-            return Err(config_model::user_error(err.to_string()));
-        }
-    };
-    print_policy(&effective, false)?;
-    Ok(())
+    run_policy_patch_edit(&path, false, PolicyEdit::Reset(args), false)
 }
 
 fn run_workspace_init(args: &PolicyInitArgs) -> Result<()> {
@@ -338,84 +262,145 @@ fn run_current_show(
 }
 
 fn run_workspace_set(args: &PolicySetArgs) -> Result<()> {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let workspace_root = require_workspace(&cwd)?;
-    let path = policy_model::workspace_policy_path(&workspace_root);
-
-    let raw = fs::read_to_string(&path).with_context(|| {
-        format!(
-            "failed to read {}; run `substrate workspace init --force` to repair the workspace",
-            path.display()
-        )
-    })?;
-    let header = read_comment_header_prefix_from_raw(&raw);
-    let old_raw = raw.clone();
-    let mut patch = policy_model::parse_policy_patch_yaml(&path, &raw)?;
-
-    let updates = config_model::parse_updates(&args.updates)?;
-    let changed = policy_model::apply_updates_to_policy_patch(&mut patch, &updates)?;
-    if changed {
-        if let Err(err) = write_atomic_patch_yaml(&path, "", Some(&header), &patch)
-            .with_context(|| format!("failed to write {}", path.display()))
-        {
-            rollback_policy_file(&path, Some(&old_raw));
-            crate::execution::policy_snapshot::invalidate_policy_snapshot_cache();
-            return Err(err);
-        }
-        crate::execution::policy_snapshot::invalidate_policy_snapshot_cache();
-    }
-
-    let (effective, _) = match substrate_broker::resolve_effective_policy_with_explain(&cwd, false)
-    {
-        Ok(v) => v,
-        Err(err) => {
-            rollback_policy_file(&path, Some(&old_raw));
-            crate::execution::policy_snapshot::invalidate_policy_snapshot_cache();
-            return Err(config_model::user_error(err.to_string()));
-        }
-    };
-    print_policy(&effective, args.json)?;
-    Ok(())
+    let cwd = std::env::current_dir()?;
+    let root = require_workspace(&cwd)?;
+    run_policy_patch_edit(
+        &policy_model::workspace_policy_path(&root),
+        true,
+        PolicyEdit::Set(args),
+        args.json,
+    )
 }
 
 fn run_workspace_reset(args: &ConfigResetArgs) -> Result<()> {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let workspace_root = require_workspace(&cwd)?;
-    let path = policy_model::workspace_policy_path(&workspace_root);
+    let cwd = std::env::current_dir()?;
+    let root = require_workspace(&cwd)?;
+    run_policy_patch_edit(
+        &policy_model::workspace_policy_path(&root),
+        true,
+        PolicyEdit::Reset(args),
+        false,
+    )
+}
 
-    let raw = fs::read_to_string(&path).with_context(|| {
-        format!(
-            "failed to read {}; run `substrate workspace init --force` to repair the workspace",
-            path.display()
-        )
-    })?;
-    let header = read_comment_header_prefix_from_raw(&raw);
-    let old_raw = raw.clone();
-    let mut patch = policy_model::parse_policy_patch_yaml(&path, &raw)?;
+enum PolicyEdit<'a> {
+    Set(&'a PolicySetArgs),
+    Reset(&'a ConfigResetArgs),
+}
 
-    let changed = policy_model::reset_policy_patch_keys(&mut patch, &args.keys)?;
-    if changed {
-        if let Err(err) = write_atomic_patch_yaml(&path, "", Some(&header), &patch)
-            .with_context(|| format!("failed to write {}", path.display()))
-        {
-            rollback_policy_file(&path, Some(&old_raw));
-            crate::execution::policy_snapshot::invalidate_policy_snapshot_cache();
-            return Err(err);
-        }
-        crate::execution::policy_snapshot::invalidate_policy_snapshot_cache();
-    }
-
-    let (effective, _) = match substrate_broker::resolve_effective_policy_with_explain(&cwd, false)
-    {
-        Ok(v) => v,
-        Err(err) => {
-            rollback_policy_file(&path, Some(&old_raw));
-            crate::execution::policy_snapshot::invalidate_policy_snapshot_cache();
-            return Err(config_model::user_error(err.to_string()));
+fn run_policy_patch_edit(
+    path: &Path,
+    workspace_scope: bool,
+    edit: PolicyEdit<'_>,
+    json: bool,
+) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("source parent absent"))?;
+    fs::create_dir_all(parent)?;
+    #[cfg(target_os = "linux")]
+    let preimage = crate::execution::workspace_read_cut::settings_preimage(path)?;
+    let legacy_read = || -> Result<Option<String>> {
+        match fs::read_to_string(path) {
+            Ok(raw) => Ok(Some(raw)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
         }
     };
-    print_policy(&effective, false)?;
-    Ok(())
+    #[cfg(target_os = "linux")]
+    let old_raw = match &preimage {
+        Some(p) => p
+            .bytes
+            .as_ref()
+            .map(|b| String::from_utf8(b.clone()))
+            .transpose()?,
+        None => legacy_read()?,
+    };
+    #[cfg(not(target_os = "linux"))]
+    let old_raw = legacy_read()?;
+    if workspace_scope && old_raw.is_none() {
+        return Err(actionable(
+            "Workspace policy is absent; initialize it explicitly",
+        ));
+    }
+    let mut patch = match &old_raw {
+        Some(raw) => policy_model::parse_policy_patch_yaml(path, raw)?,
+        None => PolicyPatch::default(),
+    };
+    let reserved = |key: &str| key == "native_lanes" || key.starts_with("native_lanes.");
+    let changed = match edit {
+        PolicyEdit::Set(args) => {
+            let updates = config_model::parse_updates(&args.updates)?;
+            if workspace_scope && updates.iter().any(|u| reserved(&u.key)) {
+                return Err(actionable(
+                    "native_lanes requires an installed-home policy edit",
+                ));
+            }
+            policy_model::apply_updates_to_policy_patch(&mut patch, &updates)?
+        }
+        PolicyEdit::Reset(args) => {
+            if workspace_scope && args.keys.iter().any(|k| reserved(k)) {
+                return Err(actionable(
+                    "native_lanes requires an installed-home policy edit",
+                ));
+            }
+            policy_model::reset_policy_patch_keys(&mut patch, &args.keys)?
+        }
+    };
+    let published = changed || old_raw.is_none();
+    #[cfg(target_os = "linux")]
+    let mut receipt = None;
+    if published {
+        let header = old_raw
+            .as_ref()
+            .map(|raw| read_comment_header_prefix_from_raw(raw));
+        let default_header = if workspace_scope {
+            DEFAULT_WORKSPACE_POLICY_PATCH_HEADER
+        } else {
+            DEFAULT_GLOBAL_POLICY_PATCH_HEADER
+        };
+        #[cfg(target_os = "linux")]
+        if let Some(preimage) = &preimage {
+            let bytes = render_policy_patch(default_header, header.as_deref(), &patch)?;
+            receipt = Some(
+                crate::execution::workspace_read_cut::publish_settings_preimage(
+                    path,
+                    preimage,
+                    Some(bytes.as_bytes()),
+                )?,
+            );
+        } else {
+            write_atomic_patch_yaml(path, default_header, header.as_deref(), &patch)?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        write_atomic_patch_yaml(path, default_header, header.as_deref(), &patch)?;
+        crate::execution::policy_snapshot::invalidate_policy_snapshot_cache();
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let (effective, _) = match substrate_broker::resolve_effective_policy_with_explain(&cwd, false)
+    {
+        Ok(value) => value,
+        Err(error) => {
+            if published {
+                #[cfg(target_os = "linux")]
+                if let Some(receipt) = &receipt {
+                    // A concurrent revision or uncertain protected write is retained, never overwritten.
+                    let _ = crate::execution::workspace_read_cut::publish_settings_preimage(
+                        path,
+                        receipt,
+                        old_raw.as_deref().map(str::as_bytes),
+                    );
+                } else {
+                    rollback_policy_file(path, old_raw.as_deref());
+                }
+                #[cfg(not(target_os = "linux"))]
+                rollback_policy_file(path, old_raw.as_deref());
+                crate::execution::policy_snapshot::invalidate_policy_snapshot_cache();
+            }
+            return Err(config_model::user_error(error.to_string()));
+        }
+    };
+    print_policy(&effective, json)
 }
 
 fn require_workspace(cwd: &Path) -> Result<PathBuf> {
@@ -803,15 +788,13 @@ fn read_comment_header_prefix_from_raw(raw: &str) -> String {
     out
 }
 
-fn write_atomic_patch_yaml<T: serde::Serialize>(
-    path: &Path,
+fn render_policy_patch<T: serde::Serialize>(
     default_header: &str,
     existing_header: Option<&str>,
     patch: &T,
-) -> Result<()> {
+) -> Result<String> {
     let header = existing_header.unwrap_or(default_header);
-    let mut body = serde_yaml::to_string(patch)
-        .with_context(|| format!("failed to serialize {}", path.display()))?;
+    let mut body = serde_yaml::to_string(patch)?;
     if let Some(rest) = body.strip_prefix("---\n") {
         body = rest.to_string();
     }
@@ -825,6 +808,17 @@ fn write_atomic_patch_yaml<T: serde::Serialize>(
     if !out.ends_with('\n') {
         out.push('\n');
     }
+
+    Ok(out)
+}
+
+fn write_atomic_patch_yaml<T: serde::Serialize>(
+    path: &Path,
+    default_header: &str,
+    existing_header: Option<&str>,
+    patch: &T,
+) -> Result<()> {
+    let out = render_policy_patch(default_header, existing_header, patch)?;
 
     #[cfg(target_os = "linux")]
     {
@@ -951,5 +945,45 @@ mod legacy_custody_remediation_tests {
         .unwrap();
         rollback_policy_file(&path, Some("must not replay\n"));
         assert_eq!(fs::read(&path).unwrap(), b"original\n");
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod stage51_grant_writer_tests {
+    use super::*;
+    use crate::execution::workspace_read_cut as cut;
+    fn fixture() -> (tempfile::TempDir, PathBuf) {
+        let temp = tempfile::tempdir_in(std::env::var_os("XDG_RUNTIME_DIR").unwrap()).unwrap();
+        let path = temp.path().join("policy.yaml");
+        let bytes=format!("native_lanes:\n- workspace_ref: ws_{}\n  workspace_incarnation: wsi_{}\n  read: allow\n  create: allow\n", "a".repeat(64),"b".repeat(64));
+        cut::write_settings(&path, Some(bytes.as_bytes())).unwrap();
+        (temp, path)
+    }
+    #[test]
+    fn test_stage51_policy_stale_edit_and_rollback_cannot_revive_revocation() {
+        let (_temp, path) = fixture();
+        let old = cut::settings_preimage(&path).unwrap().unwrap();
+        let revoked = cut::publish_settings_preimage(&path, &old, Some(b"{}\n")).unwrap();
+        assert!(cut::publish_settings_preimage(&path, &old, old.bytes.as_deref()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"{}\n");
+        // Even byte-identical intervening publications fence a stale rollback receipt.
+        let newer = cut::publish_settings_preimage(&path, &revoked, Some(b"{}\n")).unwrap();
+        assert!(cut::publish_settings_preimage(&path, &revoked, old.bytes.as_deref()).is_err());
+        assert_eq!(cut::settings_preimage(&path).unwrap(), Some(newer));
+    }
+    #[test]
+    fn test_stage51_policy_workspace_scope_cannot_mutate_native_grants_even_on_alias() {
+        let (_temp, path) = fixture();
+        let before = cut::settings_preimage(&path).unwrap();
+        let set = PolicySetArgs {
+            json: false,
+            updates: vec!["native_lanes=[]".into()],
+        };
+        assert!(run_policy_patch_edit(&path, true, PolicyEdit::Set(&set), false).is_err());
+        let reset = ConfigResetArgs {
+            keys: vec!["native_lanes".into()],
+        };
+        assert!(run_policy_patch_edit(&path, true, PolicyEdit::Reset(&reset), false).is_err());
+        assert_eq!(cut::settings_preimage(&path).unwrap(), before);
     }
 }

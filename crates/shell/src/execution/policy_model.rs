@@ -16,6 +16,8 @@ use substrate_broker::{
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct PolicyPatch {
+    #[serde(skip_serializing_if = "substrate_broker::NativeLaneGrantsV1::is_empty")]
+    pub native_lanes: substrate_broker::NativeLaneGrantsV1,
     #[serde(skip_serializing_if = "substrate_broker::WorkspaceAuthorityPolicyV1::is_empty")]
     pub workspace_authority: substrate_broker::WorkspaceAuthorityPolicyV1,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -50,7 +52,8 @@ pub(crate) struct PolicyPatch {
 
 impl PolicyPatch {
     pub(crate) fn is_empty(&self) -> bool {
-        self.workspace_authority.is_empty()
+        self.native_lanes.is_empty()
+            && self.workspace_authority.is_empty()
             && self.id.is_none()
             && self.name.is_none()
             && self.world_fs.is_empty()
@@ -1545,6 +1548,11 @@ fn apply_policy_patch_over(target: &mut Policy, patch: &PolicyPatch) {
 
 fn reset_policy_patch_key(patch: &mut PolicyPatch, key: &str) -> Result<bool> {
     match key {
+        "native_lanes" => {
+            let changed = !patch.native_lanes.is_empty();
+            patch.native_lanes = Default::default();
+            Ok(changed)
+        }
         "workspace_authority.workspace_load" => {
             Ok(patch.workspace_authority.workspace_load.take().is_some())
         }
@@ -1768,6 +1776,18 @@ fn reset_policy_patch_key(patch: &mut PolicyPatch, key: &str) -> Result<bool> {
 
 fn apply_update_to_patch(patch: &mut PolicyPatch, update: &ConfigUpdate) -> Result<bool> {
     match update.key.as_str() {
+        "native_lanes" => {
+            if update.op != UpdateOp::Set {
+                return Err(config_model::user_error(
+                    "native_lanes requires = with the complete declaration list",
+                ));
+            }
+            let next = serde_yaml::from_str(&update.value)
+                .map_err(|_| config_model::user_error("invalid native_lanes declaration list"))?;
+            let changed = patch.native_lanes != next;
+            patch.native_lanes = next;
+            Ok(changed)
+        }
         "workspace_authority.workspace_load" => apply_workspace_authority_decision_v1(
             &mut patch.workspace_authority.workspace_load,
             update,

@@ -20,6 +20,55 @@ This general-product design does not expand B01–B05's bounded consumer operati
 set: its selected ephemeral/no-send and Workspace-declaration proofs still exclude
 consumer-driven create/move/replace/promote and a World-override editor.
 
+### Stage 5.1 native metadata amendment · bounded source acceptance
+
+The user authorized Stage 5.1 after the bounded D1 prototype. Targeted independent
+owner review permits independently executable durable Lane metadata; it found no
+supported current-source profile for live World reassociation. The latter acceptance
+remains open, with its scope clarification pending. No synthetic association proof
+or stopped session can replace actual custody/admission/state evidence.
+
+The first metadata surface uses the **existing trusted installed native account**,
+not human attestation or a new managed-agent role. Same-UID code that can reach this
+native surface shares that identity. Explicit `native_lanes` declarations in covered
+installed-home policy select exact Workspace reference/incarnation and separate
+read/create/update decisions. Absence/denial refuses. Workspace policy, assigned
+Agent Profile, environment and request fields cannot widen these native grants;
+no Host execution, file/policy-edit permission, task dispatch or enrollment is granted.
+This is a partial H-01 resolution for native metadata only; broader management holds stand.
+
+The native adapter holds the authoritative covered-policy revision and parent lock
+through local publication/disclosure, before acquiring the existing Workspace owner
+control lock. Aliased policy/control directories must use the same physical lock
+without a self-deadlocking second acquisition. Existing policy precedence and execution snapshots remain unchanged; new declarations
+validate themselves. Supported policy set/reset compares one parsed preimage under
+the existing revision writer lock and rollback is limited to its own exact publication.
+Workspace-scoped set/reset rejects native grant edits, including physical home/control
+aliases; whole-policy force/reset can revoke but does not install grants. Raw
+hostile same-UID writes/universal filesystem ABA are not newly claimed safe.
+
+A separately versioned Lane catalog belongs to the existing Workspace association
+authority. It binds native/home/Workspace/control identities and its own incarnation;
+it neither rewrites frozen V1 owner/association records nor migrates legacy ephemeral
+Lanes. Lane identities outlive session/context objects. Explicit create allocates
+no World. Name/purpose CAS uses per-Lane metadata revisions; coherent list pages use
+a distinct catalog cut. No World generation or association revision is inferred.
+
+Original-key/equal-input results are immutable and read under current authorization
+before freshness checks; changed-input reuse conflicts. Covered-source permissions
+and expected revisions gate new effects. Publication uses the existing owned descriptor,
+pending-file, sync and atomic-rename patterns. An inert draft is sealed by a synced
+canonical intent before candidate creation; the logical result is independent of
+the candidate inode. A visible candidate's last key stays uncertain until explicit
+recovery confirms directory durability and removes its intent. Earlier committed
+originals require the validated journal/base relation. Explicit original-operation recovery
+may complete a verified pending candidate under current write permission; ordinary
+read/list/history never repair or initialize. Incomplete/corrupt/uncertain state is
+retained and refuses unsupported recovery. Size/history exhaustion refuses new work
+without pruning original results. The public schema/native CLI and bounded source
+increment now pass [affected verification and independent review](evidence/STAGE5.1-NATIVE-LANES-20261224.md).
+This accepts metadata only; full Stage 5.1/live-association acceptance remains open.
+
 ## 1. Fixed boundaries and proposed owners
 
 Retain Workspace-owned durable Lanes, multiple Worlds per Lane, one current Lane

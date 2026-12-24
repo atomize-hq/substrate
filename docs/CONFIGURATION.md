@@ -2,6 +2,55 @@
 
 Environment variables and advanced configuration options for Substrate.
 
+## Native durable Lane metadata on Linux
+
+`substrate workspace lanes --request FILE` explicitly reads or changes Lane
+names/purposes in an existing, genuinely initialized Workspace. It creates no
+World and grants no execution, dispatch or filesystem access. Live World binding
+and reassociation are not yet supported by this surface.
+
+The request is a private, single-link regular JSON file owned by the invoking
+native account (maximum 32 KiB). Its typed `WorkspaceLanesRequestV1` contains
+`schema_version: 1`, the exact issued Workspace path/reference/incarnation, and
+one operation: `create`, `update`, `get`, `list`, `original`, `history` or `recover`.
+Request fields cannot supply an actor or permission. Responses use the typed
+snake_case `WorkspaceLanesResponseV1`; success exits 0, refusals/uncertainty exit 2.
+
+The accepted installed home's **covered** `policy.yaml` must explicitly contain
+an exact `native_lanes` entry with `workspace_ref`, `workspace_incarnation` and
+separate `read`, `create` and `update` decisions (`allow`/`deny`). Absence is denial.
+Use the existing global policy editor for that installed home; a raw file edit
+invalidates existing revision coverage. Workspace-scoped set/reset rejects this
+field, including when the Workspace control directory aliases the installed
+home. Whole-policy initialization/reset may remove grants. Covered set/reset
+compares the parsed preimage under the owner lock, and rollback only restores its
+own unchanged publication; a stale edit must be retried explicitly.
+
+This is the existing trusted native-account identity, not human attestation.
+Same-UID code that reaches the native ingress shares that identity. Workspace
+policy, Profiles, environment selections and request bodies are not alternative
+grant sources. A mutation requires current read permission plus its create/update
+permission because it returns original/current metadata. Write revocation does
+not hide an already committed original result while current read remains allowed.
+
+Create binds the expected catalog incarnation (null only for genuine absence).
+Update compares the selected Lane's metadata revision; sibling edits do not
+invalidate it. List pagination binds a separate catalog incarnation/revision cut.
+Operation keys are bounded and immutable: identical retries return the original
+result, changed-input reuse conflicts. Catalogs refuse capacity exhaustion at
+256 Lanes, 512 original mutations or 1 MiB; results are never silently pruned.
+
+Only explicit `recover` can complete a sealed interrupted operation, under current
+permission for its original action. An unconfirmed candidate remains uncertain,
+even when its file is visible. Ordinary reads never initialize or repair. An
+unpublished intent draft has no operation authority and does not block committed
+reads; a new authorized mutation may replace it. Corrupt/unsafe files are retained
+and refused. Crash recovery under unusual umasks before initial descriptor
+permissions are established, arbitrary same-UID filesystem changes and universal
+filesystem ABA are not qualified. The existing Workspace-open components remain
+legacy association observations; they do not disclose this separately authorized
+metadata catalog or establish World membership.
+
 ## Automatic Host continuation on Linux
 
 Ordinary Codex sessions default to `inbox_only`. To let the Host request

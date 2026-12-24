@@ -788,6 +788,8 @@ struct RawPolicyV2 {
     workflow: RawWorkflowPolicyV1,
     #[serde(default, rename = "workspace_authority")]
     _workspace_authority: WorkspaceAuthorityPolicyV1,
+    #[serde(default, rename = "native_lanes")]
+    _native_lanes: NativeLaneGrantsV1,
 
     net_allowed: Vec<String>,
 
@@ -1589,5 +1591,75 @@ impl WorkspaceAuthorityPolicyV1 {
             && self.current_actor_read.is_none()
             && self.association_publish.is_none()
             && self.initialize.is_none()
+    }
+}
+
+/// Exact-Workspace Lane metadata permissions for the trusted installed native account.
+/// These declarations never enter an execution snapshot. Reachable same-UID code
+/// shares native-account identity; human attestation and managed-role grants are not supplied.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NativeLaneGrantV1 {
+    pub workspace_ref: String,
+    pub workspace_incarnation: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read: Option<WorkspaceAuthorityDecisionV1>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub create: Option<WorkspaceAuthorityDecisionV1>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update: Option<WorkspaceAuthorityDecisionV1>,
+}
+
+/// Bounded native metadata declarations. Missing actions deny; wildcard/duplicate scopes refuse.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct NativeLaneGrantsV1(Vec<NativeLaneGrantV1>);
+
+impl<'de> Deserialize<'de> for NativeLaneGrantsV1 {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let values = Vec::<NativeLaneGrantV1>::deserialize(deserializer)?;
+        let valid = |value: &str, prefix: &str| {
+            value.strip_prefix(prefix).is_some_and(|suffix| {
+                suffix.len() == 64
+                    && suffix
+                        .bytes()
+                        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            })
+        };
+        let mut seen = std::collections::HashSet::new();
+        if values.len() > 256
+            || values.iter().any(|grant| {
+                !valid(&grant.workspace_ref, "ws_")
+                    || !valid(&grant.workspace_incarnation, "wsi_")
+                    || !seen.insert((&grant.workspace_ref, &grant.workspace_incarnation))
+            })
+        {
+            return Err(serde::de::Error::custom(
+                "native_lanes requires unique exact Workspace identities, at most 256 grants",
+            ));
+        }
+        Ok(Self(values))
+    }
+}
+
+impl NativeLaneGrantsV1 {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Select an exact declaration only. The caller still authenticates native identity,
+    /// reads covered installed-home policy and holds current source authority through use.
+    /// ```
+    /// let grants = substrate_broker::NativeLaneGrantsV1::default();
+    /// assert!(grants.for_workspace("workspace", "incarnation").is_none());
+    /// ```
+    pub fn for_workspace(
+        &self,
+        workspace_ref: &str,
+        incarnation: &str,
+    ) -> Option<&NativeLaneGrantV1> {
+        self.0.iter().find(|grant| {
+            grant.workspace_ref == workspace_ref && grant.workspace_incarnation == incarnation
+        })
     }
 }

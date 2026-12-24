@@ -32,7 +32,8 @@ const DEFAULT_POLICY_PATCH_YAML: &str = r#"# Substrate policy patch (sparse over
 
 pub(crate) fn handle_workspace_command(cmd: &WorkspaceCmd, cli: &Cli) -> i32 {
     let result: Result<i32> = match &cmd.action {
-        WorkspaceAction::Open(_)
+        WorkspaceAction::Lanes(_)
+        | WorkspaceAction::Open(_)
         | WorkspaceAction::InitializeApproved(_)
         | WorkspaceAction::Preflight(_)
         | WorkspaceAction::PublishWorldAssociation(_) => {
@@ -64,7 +65,7 @@ pub(crate) fn handle_workspace_command(cmd: &WorkspaceCmd, cli: &Cli) -> i32 {
 }
 
 pub(crate) fn is_workspace_owner_action(cli: &Cli) -> bool {
-    matches!(&cli.sub, Some(crate::execution::cli::SubCommands::Workspace(cmd)) if matches!(&cmd.action, WorkspaceAction::Status(_) | WorkspaceAction::CurrentActor(_) | WorkspaceAction::PublishAssociation(_) | WorkspaceAction::Open(_) | WorkspaceAction::InitializeApproved(_) | WorkspaceAction::Preflight(_) | WorkspaceAction::PublishWorldAssociation(_)) || matches!(&cmd.action, WorkspaceAction::Init(args) if args.publish_owner))
+    matches!(&cli.sub, Some(crate::execution::cli::SubCommands::Workspace(cmd)) if matches!(&cmd.action, WorkspaceAction::Lanes(_) | WorkspaceAction::Status(_) | WorkspaceAction::CurrentActor(_) | WorkspaceAction::PublishAssociation(_) | WorkspaceAction::Open(_) | WorkspaceAction::InitializeApproved(_) | WorkspaceAction::Preflight(_) | WorkspaceAction::PublishWorldAssociation(_)) || matches!(&cmd.action, WorkspaceAction::Init(args) if args.publish_owner))
 }
 
 /// Only these explicit actions bypass startup scaffolding; native binding precedes disclosure.
@@ -89,7 +90,8 @@ pub(crate) fn try_handle_workspace_owner_command(
     };
     if matches!(
         &cmd.action,
-        WorkspaceAction::Open(_)
+        WorkspaceAction::Lanes(_)
+            | WorkspaceAction::Open(_)
             | WorkspaceAction::InitializeApproved(_)
             | WorkspaceAction::Preflight(_)
             | WorkspaceAction::PublishWorldAssociation(_)
@@ -2559,7 +2561,8 @@ fn run_workspace_native_adapter_v1(
                 carrier, &selected,
             ));
         }
-        let (WorkspaceAction::InitializeApproved(args)
+        let (WorkspaceAction::Lanes(args)
+        | WorkspaceAction::InitializeApproved(args)
         | WorkspaceAction::Preflight(args)
         | WorkspaceAction::PublishWorldAssociation(args)) = action
         else {
@@ -2582,6 +2585,15 @@ fn run_workspace_native_adapter_v1(
         (&mut file).take(32769).read_to_end(&mut bytes)?;
         if bytes.len() > 32768 {
             return Err(anyhow!("Denied"));
+        }
+        if matches!(action, WorkspaceAction::Lanes(_)) {
+            let request: transport_api_types::WorkspaceLanesRequestV1 =
+                serde_json::from_slice(&bytes)?;
+            return Ok(serde_json::to_value(
+                crate::execution::workspace_open::run_native_workspace_lanes_request_v1(
+                    carrier, &request,
+                ),
+            )?);
         }
         if matches!(action, WorkspaceAction::InitializeApproved(_)) {
             let decision: transport_api_types::WorkspaceInitializationDecisionV1 =
@@ -2626,11 +2638,26 @@ fn run_workspace_native_adapter_v1(
             );
         Ok(serde_json::to_value(response)?)
     })();
-    let value = result.unwrap_or_else(|_| serde_json::json!({"state":"Refused","reason":"Denied"}));
+    let value = result.unwrap_or_else(|_| {
+        if matches!(action, WorkspaceAction::Lanes(_)) {
+            serde_json::to_value(transport_api_types::WorkspaceLanesResponseV1::Refused {
+                reason: transport_api_types::WorkspaceLanesRefusalV1::Denied,
+            })
+            .expect("typed refusal")
+        } else {
+            serde_json::json!({"state":"Refused","reason":"Denied"})
+        }
+    });
     let success = matches!(
         value["state"].as_str(),
         Some(
-            "Loaded"
+            "applied"
+                | "original"
+                | "current"
+                | "listed"
+                | "history"
+                | "uninitialized"
+                | "Loaded"
                 | "InitializationOffered"
                 | "Initialized"
                 | "NotInitialized"

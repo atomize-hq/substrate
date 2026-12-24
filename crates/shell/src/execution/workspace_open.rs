@@ -8,6 +8,9 @@
     reason = "P1-A discovery precedes native owner-backed load adoption"
 )]
 
+pub(crate) mod native_lanes;
+pub(crate) use native_lanes::run_native_workspace_lanes_request_v1;
+
 use super::agent_runtime::host_session_authority::{
     schema::DirectoryPhysicalIdentityV1, trusted_fs::TrustedAuthorityRoot,
 };
@@ -2617,6 +2620,748 @@ mod tests {
                 ));
             }
         }
+    }
+    mod stage51_lanes {
+        use super::*;
+        use transport_api_types::{
+            WorkspaceLaneResourceV1, WorkspaceLanesOperationV1 as O, WorkspaceLanesRefusalV1 as F,
+            WorkspaceLanesRequestV1 as Request, WorkspaceLanesResponseV1 as R,
+        };
+        #[test]
+        fn test_stage51_lane_cold_process_reader() {
+            let Ok(encoded) = std::env::var("STAGE51_FIXTURE_READ_REQUEST") else {
+                return;
+            };
+            let request: Request = serde_json::from_str(&encoded).unwrap();
+            let home = std::env::var_os("STAGE51_FIXTURE_NATIVE_HOME").unwrap();
+            let response = run_native_workspace_lanes_request_v1(
+                &settings_carrier(Path::new(&home)),
+                &request,
+            );
+            assert!(matches!(response, R::Current { .. }), "{response:?}");
+        }
+        #[test]
+        #[serial_test::serial]
+        fn test_stage51_lane_survives_creator_context_and_process() {
+            let (f, mut request) = setup();
+            let first = applied(run(&f, &request, request.operation.clone()));
+            request.operation = O::Get {
+                lane: first.lane.reference,
+            };
+            let before = snapshot(f.temp.path());
+            let output=std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact","execution::workspace_open::tests::stage51_lanes::test_stage51_lane_cold_process_reader","--nocapture"])
+                .env("STAGE51_FIXTURE_READ_REQUEST",serde_json::to_string(&request).unwrap())
+                .env("STAGE51_FIXTURE_NATIVE_HOME",&f.home).output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            assert_eq!(snapshot(f.temp.path()), before);
+        }
+        #[test]
+        #[serial_test::serial]
+        fn test_stage51_lane_unsealed_intent_draft_is_inert_and_retryable() {
+            for phase in ["LaneIntentDraftPartial", "LaneIntentDraftSynced"] {
+                let (f, r) = setup();
+                owner::set_publication_hook(Some(Box::new(move |current| {
+                    if current == phase {
+                        Err(WorkspaceOwnerBlockerV1::Unavailable)
+                    } else {
+                        Ok(())
+                    }
+                })));
+                assert!(matches!(
+                    run(&f, &r, r.operation.clone()),
+                    R::Uncertain { .. }
+                ));
+                owner::set_publication_hook(None);
+                let before = snapshot(f.temp.path());
+                assert_eq!(
+                    run(
+                        &f,
+                        &r,
+                        O::List {
+                            cut: None,
+                            after: None,
+                            limit: 10
+                        }
+                    ),
+                    R::Uninitialized
+                );
+                assert_eq!(
+                    run(
+                        &f,
+                        &r,
+                        O::Recover {
+                            operation_key: "first".into()
+                        }
+                    ),
+                    R::Refused {
+                        reason: F::NotFound
+                    }
+                );
+                assert_eq!(snapshot(f.temp.path()), before);
+                applied(run(&f, &r, r.operation.clone()));
+                assert!(!f
+                    .root
+                    .join(".substrate/.workspace-lanes.v1.intent-draft")
+                    .exists());
+            }
+        }
+        #[test]
+        fn test_stage51_lane_native_cli_child() {
+            use clap::Parser;
+            let Some(file) = std::env::var_os("STAGE51_FIXTURE_CLI_REQUEST") else {
+                return;
+            };
+            let home = std::env::var_os("STAGE51_FIXTURE_NATIVE_HOME").unwrap();
+            let cli = crate::execution::cli::Cli::try_parse_from([
+                std::ffi::OsString::from("substrate"),
+                "workspace".into(),
+                "lanes".into(),
+                "--request".into(),
+                file,
+            ])
+            .unwrap();
+            if std::env::var_os("STAGE51_FIXTURE_RESTRICTIVE_UMASK").is_some() {
+                unsafe { libc::umask(0o777) };
+            }
+            if let Ok(phase) = std::env::var("STAGE51_FIXTURE_KILL_PHASE") {
+                owner::set_publication_hook(Some(Box::new(move |current| {
+                    if current == phase {
+                        unsafe {
+                            libc::kill(libc::getpid(), libc::SIGKILL);
+                            libc::_exit(99)
+                        }
+                    }
+                    Ok(())
+                })));
+            }
+            let status = crate::execution::workspace_cmd::try_handle_workspace_owner_command(
+                &cli,
+                &settings_carrier(Path::new(&home)),
+            );
+            assert_eq!(
+                status,
+                Some(
+                    std::env::var("STAGE51_FIXTURE_EXPECTED_STATUS")
+                        .unwrap()
+                        .parse()
+                        .unwrap()
+                )
+            );
+        }
+        #[test]
+        #[serial_test::serial]
+        fn test_stage51_lane_native_cli_has_typed_success_and_refusals() {
+            let (f, r) = setup();
+            let path = f.temp.path().join("lane-request.json");
+            for case in ["valid-restrictive-umask", "malformed", "unsafe-mode"] {
+                private_file(
+                    &path,
+                    if case == "malformed" {
+                        b"{".to_vec()
+                    } else {
+                        serde_json::to_vec(&r).unwrap()
+                    }
+                    .as_slice(),
+                );
+                if case == "unsafe-mode" {
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+                }
+                let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+                command.args(["--exact","execution::workspace_open::tests::stage51_lanes::test_stage51_lane_native_cli_child","--nocapture"])
+                    .env("STAGE51_FIXTURE_CLI_REQUEST",&path).env("STAGE51_FIXTURE_NATIVE_HOME",&f.home)
+                    .env("STAGE51_FIXTURE_EXPECTED_STATUS",if case=="valid-restrictive-umask" {"0"}else{"2"});
+                if case == "valid-restrictive-umask" {
+                    command.env("STAGE51_FIXTURE_RESTRICTIVE_UMASK", "1");
+                }
+                let output = command.output().unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success(),
+                    "{case}: {stdout} {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let response = stdout
+                    .lines()
+                    .find_map(|line| {
+                        line.find('{')
+                            .and_then(|start| serde_json::from_str::<R>(&line[start..]).ok())
+                    })
+                    .expect("typed CLI response");
+                if case == "valid-restrictive-umask" {
+                    assert!(matches!(response, R::Applied { .. }));
+                } else {
+                    assert_eq!(response, R::Refused { reason: F::Denied });
+                }
+            }
+        }
+        #[test]
+        #[serial_test::serial]
+        fn test_stage51_lane_actual_process_death_preserves_original_recovery() {
+            use std::os::unix::process::ExitStatusExt;
+            for phase in [
+                "LaneIntentDraftPartial",
+                "LaneIntentSynced",
+                "LaneStagingPartial",
+                "LanePublished",
+            ] {
+                let (f, r) = setup();
+                let path = f.temp.path().join("kill-request.json");
+                private_file(&path, &serde_json::to_vec(&r).unwrap());
+                let output=std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact","execution::workspace_open::tests::stage51_lanes::test_stage51_lane_native_cli_child","--nocapture"])
+                    .env("STAGE51_FIXTURE_CLI_REQUEST",&path).env("STAGE51_FIXTURE_NATIVE_HOME",&f.home)
+                    .env("STAGE51_FIXTURE_KILL_PHASE",phase).env("STAGE51_FIXTURE_EXPECTED_STATUS","0").output().unwrap();
+                assert_eq!(
+                    output.status.signal(),
+                    Some(libc::SIGKILL),
+                    "{phase}: {:?} {}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stdout)
+                );
+                let before = snapshot(f.temp.path());
+                let original = run(
+                    &f,
+                    &r,
+                    O::Original {
+                        operation_key: "first".into(),
+                    },
+                );
+                assert!(
+                    !matches!(original, R::Original { .. }),
+                    "{phase}: unconfirmed original"
+                );
+                assert_eq!(snapshot(f.temp.path()), before);
+                let recovered = run(
+                    &f,
+                    &r,
+                    O::Recover {
+                        operation_key: "first".into(),
+                    },
+                );
+                if phase == "LaneIntentDraftPartial" {
+                    assert_eq!(
+                        recovered,
+                        R::Refused {
+                            reason: F::NotFound
+                        }
+                    );
+                    applied(run(&f, &r, r.operation.clone()));
+                } else {
+                    let result = match recovered {
+                        R::Original { result } | R::Applied { result } => result,
+                        other => panic!("{phase}: {other:?}"),
+                    };
+                    assert_eq!(run(&f, &r, r.operation.clone()), R::Original { result });
+                }
+            }
+        }
+        fn setup() -> (SettingsFixture, Request) {
+            let f = settings_fixture();
+            let (_, publication) = WorkspaceOpenAdapter::publish_existing_owner(
+                &f.root,
+                &f.context,
+                &CliConfigOverrides::default(),
+            );
+            let WorkspaceOwnerPublicationV1::Published(identity, _) = publication else {
+                panic!("{publication:?}")
+            };
+            let request = Request {
+                schema_version: 1,
+                resource: WorkspaceLaneResourceV1 {
+                    workspace_path: f.root.to_str().unwrap().into(),
+                    workspace_ref: identity.workspace_ref,
+                    workspace_incarnation: identity.store_incarnation,
+                },
+                operation: O::Create {
+                    operation_key: "first".into(),
+                    expected_catalog: None,
+                    display_name: "First".into(),
+                    purpose: "Objective".into(),
+                },
+            };
+            grant(&f, &request, "allow", "allow", "allow");
+            (f, request)
+        }
+        fn grant(f: &SettingsFixture, r: &Request, read: &str, create: &str, update: &str) {
+            let bytes=format!("llm: {{fail_closed: {{routing: false}}}}\nnative_lanes:\n- workspace_ref: {}\n  workspace_incarnation: {}\n  read: {}\n  create: {}\n  update: {}\n",r.resource.workspace_ref,r.resource.workspace_incarnation,read,create,update);
+            crate::execution::workspace_read_cut::write_settings(
+                &f.home.join("policy.yaml"),
+                Some(bytes.as_bytes()),
+            )
+            .unwrap();
+        }
+        fn run(f: &SettingsFixture, r: &Request, operation: O) -> R {
+            let mut r = r.clone();
+            r.operation = operation;
+            run_native_workspace_lanes_request_v1(&settings_carrier(&f.home), &r)
+        }
+        fn applied(response: R) -> transport_api_types::WorkspaceLaneMutationResultV1 {
+            let R::Applied { result } = response else {
+                panic!("{response:?}")
+            };
+            result
+        }
+        #[test]
+        #[serial_test::serial]
+        fn test_stage51_lane_durable_history_original_results_and_revocation() {
+            let (f, r) = setup();
+            let first = applied(run(&f, &r, r.operation.clone()));
+            let update = O::Update {
+                operation_key: "rename".into(),
+                lane: first.lane.reference.clone(),
+                expected_metadata_revision: 1,
+                display_name: "Renamed".into(),
+                purpose: "Updated".into(),
+            };
+            let second = applied(run(&f, &r, update.clone()));
+            assert_eq!(second.lane.metadata_revision, 2);
+            // Fresh native context on every call; no session or process-local registry owns the Lane.
+            assert_eq!(
+                run(
+                    &f,
+                    &r,
+                    O::Get {
+                        lane: first.lane.reference.clone()
+                    }
+                ),
+                R::Current {
+                    lane: second.lane.clone()
+                }
+            );
+            assert_eq!(
+                run(&f, &r, r.operation.clone()),
+                R::Original {
+                    result: first.clone()
+                }
+            );
+            assert_eq!(
+                run(
+                    &f,
+                    &r,
+                    O::History {
+                        lane: first.lane.reference.clone(),
+                        after_revision: 0,
+                        limit: 10
+                    }
+                ),
+                R::History {
+                    entries: vec![first.clone(), second.clone()],
+                    next_after_revision: None
+                }
+            );
+            let mut altered = r.operation.clone();
+            if let O::Create { display_name, .. } = &mut altered {
+                *display_name = "Different".into()
+            }
+            assert_eq!(
+                run(&f, &r, altered),
+                R::Refused {
+                    reason: F::Conflict
+                }
+            );
+            grant(&f, &r, "allow", "deny", "deny");
+            assert_eq!(run(&f, &r, update), R::Original { result: second });
+            let mut fresh = r.operation.clone();
+            if let O::Create { operation_key, .. } = &mut fresh {
+                *operation_key = "fresh".into()
+            }
+            assert_eq!(run(&f, &r, fresh), R::Refused { reason: F::Denied });
+            grant(&f, &r, "deny", "allow", "allow");
+            let before = snapshot(f.temp.path());
+            assert_eq!(
+                run(
+                    &f,
+                    &r,
+                    O::Original {
+                        operation_key: "first".into()
+                    }
+                ),
+                R::Refused { reason: F::Denied }
+            );
+            assert_eq!(snapshot(f.temp.path()), before);
+        }
+        #[test]
+        #[serial_test::serial]
+        fn test_stage51_lane_default_deny_exact_scope_and_workspace_cannot_widen() {
+            let (f, r) = setup();
+            crate::execution::workspace_read_cut::write_settings(
+                &f.home.join("policy.yaml"),
+                Some(b"llm: {fail_closed: {routing: false}}\n"),
+            )
+            .unwrap();
+            let local=format!("native_lanes:\n- workspace_ref: {}\n  workspace_incarnation: {}\n  read: allow\n  create: allow\n  update: allow\n",r.resource.workspace_ref,r.resource.workspace_incarnation);
+            crate::execution::workspace_read_cut::write_settings(
+                &f.root.join(".substrate/policy.yaml"),
+                Some(local.as_bytes()),
+            )
+            .unwrap();
+            let before = snapshot(f.temp.path());
+            assert_eq!(
+                run(&f, &r, r.operation.clone()),
+                R::Refused { reason: F::Denied }
+            );
+            assert_eq!(snapshot(f.temp.path()), before);
+            grant(&f, &r, "allow", "allow", "allow");
+            let mut forged = r.clone();
+            forged.resource.workspace_incarnation = format!("wsi_{}", "f".repeat(64));
+            let before = snapshot(f.temp.path());
+            assert_eq!(
+                run(&f, &forged, forged.operation.clone()),
+                R::Refused { reason: F::Denied }
+            );
+            assert_eq!(snapshot(f.temp.path()), before);
+        }
+        #[test]
+        #[serial_test::serial]
+        fn test_stage51_lane_independent_siblings_and_stale_list_cut() {
+            let (f, r) = setup();
+            let first = applied(run(&f, &r, r.operation.clone()));
+            let second = applied(run(
+                &f,
+                &r,
+                O::Create {
+                    operation_key: "second".into(),
+                    expected_catalog: Some(first.lane.reference.catalog_incarnation.clone()),
+                    display_name: "Second".into(),
+                    purpose: "Other".into(),
+                },
+            ));
+            let R::Listed { cut, .. } = run(
+                &f,
+                &r,
+                O::List {
+                    cut: None,
+                    after: None,
+                    limit: 1,
+                },
+            ) else {
+                panic!("list")
+            };
+            let update =
+                |key: &str, lane: transport_api_types::WorkspaceLaneMetadataRefV1| O::Update {
+                    operation_key: key.into(),
+                    lane,
+                    expected_metadata_revision: 1,
+                    display_name: "Changed".into(),
+                    purpose: "".into(),
+                };
+            applied(run(
+                &f,
+                &r,
+                update("first-update", first.lane.reference.clone()),
+            ));
+            applied(run(
+                &f,
+                &r,
+                update("second-update", second.lane.reference.clone()),
+            ));
+            assert_eq!(
+                run(&f, &r, update("stale", first.lane.reference)),
+                R::Refused { reason: F::Changed }
+            );
+            assert_eq!(
+                run(
+                    &f,
+                    &r,
+                    O::List {
+                        cut: Some(cut),
+                        after: None,
+                        limit: 1
+                    }
+                ),
+                R::Refused { reason: F::Changed }
+            );
+        }
+        #[test]
+        #[serial_test::serial]
+        fn test_stage51_lane_interrupted_publication_requires_explicit_original_recovery() {
+            for phase in [
+                "LaneIntentSynced",
+                "LaneStagingPartial",
+                "LaneStagingSynced",
+                "LaneBeforeRename",
+                "LanePublished",
+            ] {
+                let (f, r) = setup();
+                owner::set_publication_hook(Some(Box::new(move |current| {
+                    if current == phase {
+                        Err(WorkspaceOwnerBlockerV1::Unavailable)
+                    } else {
+                        Ok(())
+                    }
+                })));
+                assert_eq!(
+                    run(&f, &r, r.operation.clone()),
+                    R::Uncertain {
+                        operation_key: "first".into()
+                    }
+                );
+                owner::set_publication_hook(None);
+                let before = snapshot(f.temp.path());
+                assert_eq!(
+                    run(
+                        &f,
+                        &r,
+                        O::List {
+                            cut: None,
+                            after: None,
+                            limit: 10
+                        }
+                    ),
+                    R::Refused {
+                        reason: F::PendingPublication
+                    }
+                );
+                assert_eq!(snapshot(f.temp.path()), before);
+                let recovered = run(
+                    &f,
+                    &r,
+                    O::Recover {
+                        operation_key: "first".into(),
+                    },
+                );
+                let result = match recovered {
+                    R::Applied { result } | R::Original { result } => result,
+                    other => panic!("{phase}: {other:?}"),
+                };
+                assert_eq!(
+                    run(&f, &r, r.operation.clone()),
+                    R::Original {
+                        result: result.clone()
+                    }
+                );
+                assert_eq!(
+                    run(
+                        &f,
+                        &r,
+                        O::Recover {
+                            operation_key: "first".into()
+                        }
+                    ),
+                    R::Original {
+                        result: result.clone()
+                    }
+                );
+                let R::Listed { lanes, .. } = run(
+                    &f,
+                    &r,
+                    O::List {
+                        cut: None,
+                        after: None,
+                        limit: 10,
+                    },
+                ) else {
+                    panic!("list")
+                };
+                assert_eq!(lanes, vec![result.lane]);
+                assert!(!f
+                    .root
+                    .join(".substrate/.workspace-lanes.v1.pending")
+                    .exists());
+                assert!(!f
+                    .root
+                    .join(".substrate/.workspace-lanes.v1.intent")
+                    .exists());
+            }
+        }
+        #[test]
+        #[serial_test::serial]
+        fn test_stage51_lane_visible_candidate_is_not_a_durable_original() {
+            let (f, r) = setup();
+            owner::set_publication_hook(Some(Box::new(|phase| {
+                if phase == "LanePublished" {
+                    Err(WorkspaceOwnerBlockerV1::Unavailable)
+                } else {
+                    Ok(())
+                }
+            })));
+            assert!(matches!(
+                run(&f, &r, r.operation.clone()),
+                R::Uncertain { .. }
+            ));
+            owner::set_publication_hook(None);
+            let before = snapshot(f.temp.path());
+            assert_eq!(
+                run(&f, &r, r.operation.clone()),
+                R::Uncertain {
+                    operation_key: "first".into()
+                }
+            );
+            assert_eq!(
+                run(
+                    &f,
+                    &r,
+                    O::Original {
+                        operation_key: "first".into()
+                    }
+                ),
+                R::Uncertain {
+                    operation_key: "first".into()
+                }
+            );
+            assert_eq!(before, snapshot(f.temp.path()));
+        }
+        #[test]
+        #[serial_test::serial]
+        fn test_stage51_lane_owner_visible_initialization_pending_is_zero_effect() {
+            let (f, r) = setup();
+            private_file(
+                &f.root.join(".substrate/.workspace-init.v1.pending"),
+                b"incomplete",
+            );
+            let before = snapshot(f.temp.path());
+            assert_eq!(
+                run(&f, &r, r.operation.clone()),
+                R::Refused {
+                    reason: F::PendingPublication
+                }
+            );
+            assert_eq!(before, snapshot(f.temp.path()));
+        }
+        #[test]
+        #[serial_test::serial]
+        fn test_stage51_lane_uncertain_recovery_does_not_bypass_revocation() {
+            let (f, r) = setup();
+            owner::set_publication_hook(Some(Box::new(|phase| {
+                if phase == "LaneIntentSynced" {
+                    Err(WorkspaceOwnerBlockerV1::Unavailable)
+                } else {
+                    Ok(())
+                }
+            })));
+            assert!(matches!(
+                run(&f, &r, r.operation.clone()),
+                R::Uncertain { .. }
+            ));
+            owner::set_publication_hook(None);
+            grant(&f, &r, "allow", "deny", "deny");
+            let before = snapshot(f.temp.path());
+            assert_eq!(
+                run(
+                    &f,
+                    &r,
+                    O::Recover {
+                        operation_key: "first".into()
+                    }
+                ),
+                R::Refused { reason: F::Denied }
+            );
+            assert_eq!(before, snapshot(f.temp.path()));
+            grant(&f, &r, "allow", "allow", "allow");
+            applied(run(
+                &f,
+                &r,
+                O::Recover {
+                    operation_key: "first".into(),
+                },
+            ));
+        }
+        #[test]
+        #[serial_test::serial]
+        fn test_stage51_lane_concurrent_creation_has_one_initial_owner() {
+            let (f, r) = setup();
+            let carrier = settings_carrier(&f.home);
+            let mut other = r.clone();
+            if let O::Create { operation_key, .. } = &mut other.operation {
+                *operation_key = "concurrent".into()
+            }
+            let request = r.clone();
+            let first_carrier = carrier.clone();
+            let a = std::thread::spawn(move || {
+                run_native_workspace_lanes_request_v1(&first_carrier, &request)
+            });
+            let b =
+                std::thread::spawn(move || run_native_workspace_lanes_request_v1(&carrier, &other));
+            let results = [a.join().unwrap(), b.join().unwrap()];
+            assert_eq!(
+                results
+                    .iter()
+                    .filter(|r| matches!(r, R::Applied { .. }))
+                    .count(),
+                1,
+                "{results:?}"
+            );
+            assert_eq!(
+                results
+                    .iter()
+                    .filter(|r| matches!(r, R::Refused { reason: F::Changed }))
+                    .count(),
+                1,
+                "{results:?}"
+            );
+        }
+        #[test]
+        #[serial_test::serial]
+        fn test_stage51_lane_replaced_catalog_is_not_adopted_or_repaired() {
+            let (f, r) = setup();
+            applied(run(&f, &r, r.operation.clone()));
+            let path = f.root.join(".substrate/workspace-lanes.v1.json");
+            let bytes = fs::read(&path).unwrap();
+            let replacement = f.root.join(".substrate/replacement");
+            private_file(&replacement, &bytes);
+            fs::rename(&replacement, &path).unwrap();
+            let before = snapshot(f.temp.path());
+            assert_eq!(
+                run(
+                    &f,
+                    &r,
+                    O::Original {
+                        operation_key: "first".into()
+                    }
+                ),
+                R::Refused { reason: F::Corrupt }
+            );
+            assert_eq!(before, snapshot(f.temp.path()));
+        }
+    }
+
+    #[test]
+    fn test_stage51_lane_metadata_uses_genuine_owner_and_creates_no_world() {
+        use transport_api_types::{
+            WorkspaceLaneResourceV1, WorkspaceLanesOperationV1 as O, WorkspaceLanesRequestV1,
+            WorkspaceLanesResponseV1 as R,
+        };
+        let f = settings_fixture();
+        let (_, publication) = WorkspaceOpenAdapter::publish_existing_owner(
+            &f.root,
+            &f.context,
+            &CliConfigOverrides::default(),
+        );
+        let WorkspaceOwnerPublicationV1::Published(identity, _) = publication else {
+            panic!("{publication:?}");
+        };
+        let policy = format!("llm: {{fail_closed: {{routing: false}}}}\nnative_lanes:\n  - workspace_ref: {}\n    workspace_incarnation: {}\n    read: allow\n    create: allow\n    update: allow\n", identity.workspace_ref, identity.store_incarnation);
+        super::super::workspace_read_cut::write_settings(
+            &f.home.join("policy.yaml"),
+            Some(policy.as_bytes()),
+        )
+        .unwrap();
+        let request = WorkspaceLanesRequestV1 {
+            schema_version: 1,
+            resource: WorkspaceLaneResourceV1 {
+                workspace_path: f.root.to_str().unwrap().into(),
+                workspace_ref: identity.workspace_ref,
+                workspace_incarnation: identity.store_incarnation,
+            },
+            operation: O::Create {
+                operation_key: "create-first".into(),
+                expected_catalog: None,
+                display_name: "Implementation".into(),
+                purpose: "Independent objective".into(),
+            },
+        };
+        let response =
+            super::run_native_workspace_lanes_request_v1(&settings_carrier(&f.home), &request);
+        assert!(matches!(response, R::Applied { .. }), "{response:?}");
+        assert!(!f
+            .root
+            .join(".substrate/workspace-association.v1.json")
+            .exists());
     }
 }
 

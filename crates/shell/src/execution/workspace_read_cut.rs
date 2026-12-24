@@ -662,3 +662,121 @@ mod legacy_custody_remediation_tests {
         assert!(!path.exists());
     }
 }
+
+/// A single parsed policy preimage, including source identity and covered revision.
+/// A stale unrelated edit or rollback must not republish revoked native grants.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct SettingsPreimageV1 {
+    directory: (u64, u64),
+    pub(crate) bytes: Option<Vec<u8>>,
+    identity: Option<SourceIdentityV1>,
+    revision: Option<SettingsRevisionV1>,
+}
+fn preimage_held(parent: &File, source: &str, uid: u32) -> Result<SettingsPreimageV1> {
+    for name in [".workspace-init.v1.pending", ".workspace-state.v1.pending"] {
+        ensure!(
+            read(parent, name, uid)?.is_none(),
+            "Incomplete protected publication"
+        );
+    }
+    let held = read(parent, source, uid)?;
+    let identity = held
+        .as_ref()
+        .map(|(file, bytes)| self::identity(file, bytes))
+        .transpose()?;
+    let (record, pending) = names(source)?;
+    for name in [
+        pending,
+        format!(".{source}.owner-write.v1.pending"),
+        format!(".{source}.owner-revision.v1.written"),
+    ] {
+        ensure!(
+            read(parent, &name, uid)?.is_none(),
+            "Incomplete protected publication"
+        );
+    }
+    let revision = if read(parent, &record, uid)?.is_some() {
+        Some(read_revision(parent, source, uid)?)
+    } else {
+        None
+    };
+    if let Some(revision) = &revision {
+        ensure!(revision.identity == identity, "Changed policy preimage");
+    }
+    let directory = parent.metadata()?;
+    Ok(SettingsPreimageV1 {
+        directory: (directory.dev(), directory.ino()),
+        bytes: held.map(|(_, bytes)| bytes),
+        identity,
+        revision,
+    })
+}
+
+/// Unsupported legacy custody remains explicit; no protected grant can use that fallback.
+pub(crate) fn settings_preimage(path: &Path) -> Result<Option<SettingsPreimageV1>> {
+    let uid = unsafe { libc::geteuid() };
+    let parent = match directory(path.parent().ok_or_else(|| anyhow!("parent absent"))?, uid) {
+        Ok(parent) => parent,
+        Err(error) if error.is::<UnsupportedSettingsCustodyV1>() => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    ensure!(
+        unsafe { libc::flock(parent.as_raw_fd(), libc::LOCK_SH) } == 0,
+        "owner lock unavailable"
+    );
+    let source = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| anyhow!("Unsafe source"))?;
+    Ok(Some(preimage_held(&parent, source, uid)?))
+}
+
+/// Compare and publish under the existing revision writer's same open-file lock.
+/// The returned receipt supports rollback of only this exact publication.
+pub(crate) fn publish_settings_preimage(
+    path: &Path,
+    expected: &SettingsPreimageV1,
+    bytes: Option<&[u8]>,
+) -> Result<SettingsPreimageV1> {
+    let uid = unsafe { libc::geteuid() };
+    let parent_path = path.parent().ok_or_else(|| anyhow!("parent absent"))?;
+    let parent = directory(parent_path, uid)?;
+    let source = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| anyhow!("Unsafe source"))?;
+    ensure!(
+        unsafe { libc::flock(parent.as_raw_fd(), libc::LOCK_EX) } == 0,
+        "owner lock unavailable"
+    );
+    ensure!(
+        preimage_held(&parent, source, uid)? == *expected,
+        "Changed policy preimage; retry the explicit edit"
+    );
+    ensure!(
+        std::fs::read_link(format!("/proc/self/fd/{}", parent.as_raw_fd()))? == parent_path,
+        "Changed owner directory"
+    );
+    // try_clone retains this open-file description and its lock throughout publication/receipt.
+    write_settings_held(parent.try_clone()?, source, uid, bytes, false)?;
+    let receipt = preimage_held(&parent, source, uid)?;
+    ensure!(
+        std::fs::read_link(format!("/proc/self/fd/{}", parent.as_raw_fd()))? == parent_path,
+        "Changed owner directory"
+    );
+    Ok(receipt)
+}
+
+/// Bytes and their source identity from the same validated descriptor.
+pub(crate) fn source_bytes(
+    parent: &File,
+    source: &str,
+    uid: u32,
+) -> Result<Option<(Vec<u8>, SourceIdentityV1)>> {
+    read(parent, source, uid)?
+        .map(|(file, bytes)| {
+            let source_identity = identity(&file, &bytes)?;
+            Ok((bytes, source_identity))
+        })
+        .transpose()
+}

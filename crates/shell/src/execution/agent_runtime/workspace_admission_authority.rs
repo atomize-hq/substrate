@@ -13,6 +13,8 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
+pub(crate) mod native_lanes;
+
 pub(crate) const OWNER_FILE: &str = "workspace-state.v1.json";
 pub(crate) const PENDING_FILE: &str = ".workspace-state.v1.pending";
 const MAX_RECORD_BYTES: u64 = 16 * 1024;
@@ -394,13 +396,17 @@ impl HeldWorkspaceOwnerBoundaryV1 {
     }
 
     fn validate_file(&self, file: &File, s: StatV1) -> OwnerResult<()> {
+        self.validate_file_with_limit(file, s, MAX_RECORD_BYTES)
+    }
+
+    fn validate_file_with_limit(&self, file: &File, s: StatV1, limit: u64) -> OwnerResult<()> {
         if s.mode & libc::S_IFMT != libc::S_IFREG
             || s.uid != self.native.owner.uid
             || s.mode & 0o7777 != 0o600
             || s.links != 1
             || s.device != self.control_binding.device_id
             || s.size < 0
-            || s.size as u64 > MAX_RECORD_BYTES
+            || s.size as u64 > limit
         {
             return Err(Blocker::UnsafeOwnerState);
         }

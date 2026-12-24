@@ -44,6 +44,19 @@ tracing run is preserved and that concurrency topology remains unqualified.
 One integration target changed; no production symbol, Stage 5 implementation or live
 model call followed. Unrelated holds remain with their dependent product milestones.
 
+**Stage 5.1 is now separately authorized and in progress.** The
+[durable native Lane metadata increment](evidence/STAGE5.1-NATIVE-LANES-20261224.md)
+implements create/read/list/update, immutable original results/history and explicit
+recovery in the existing Workspace owner. Controlled tests and targeted independent
+source review pass, with formatting, affected all-target Clippy and 109 doctests.
+The bounded native metadata source increment is accepted; its evidence retains the
+exact baseline ACL fixture failure and uninstalled diagnostic limits.
+This resolves only the applicable native metadata grant boundary. **Full Stage 5.1
+remains open:** actual World generation, all-producer fencing, legacy-association
+exclusion and interrupted live reassociation still need their bounded amendment/proof.
+The live-association scope choice remains pending. E3 → E4 and protected E3-F deferral
+are unchanged; no live call allowance, installation or Stage 5.2 continuation follows.
+
 ## Canonical checkout
 
 Use `/home/spenser/__Active_code/substrate` on `feat/internal-host-orchestrator-world-dispatch-bootstrap`.

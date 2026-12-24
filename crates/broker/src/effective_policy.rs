@@ -20,6 +20,8 @@ const WORKSPACE_POLICY_FILENAME: &str = "policy.yaml";
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct PolicyPatch {
+    #[serde(skip_serializing_if = "crate::policy::NativeLaneGrantsV1::is_empty")]
+    pub native_lanes: crate::policy::NativeLaneGrantsV1,
     #[serde(skip_serializing_if = "crate::policy::WorkspaceAuthorityPolicyV1::is_empty")]
     pub workspace_authority: crate::policy::WorkspaceAuthorityPolicyV1,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -55,7 +57,8 @@ pub struct PolicyPatch {
 impl PolicyPatch {
     #[allow(dead_code)]
     pub(crate) fn is_empty(&self) -> bool {
-        self.workspace_authority.is_empty()
+        self.native_lanes.is_empty()
+            && self.workspace_authority.is_empty()
             && self.id.is_none()
             && self.name.is_none()
             && self.world_fs.is_empty()
@@ -4529,5 +4532,45 @@ mod workspace_initialize_authority_tests {
                 .initialize,
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod stage51_native_lane_policy_tests {
+    use super::*;
+
+    #[test]
+    fn test_stage51_native_lane_grant_is_strict_and_separate_from_execution() {
+        let path = Path::new("/private/policy.yaml");
+        let source = format!("native_lanes:\n  - workspace_ref: ws_{}\n    workspace_incarnation: wsi_{}\n    read: allow\n    create: allow\n    update: deny\n", "a".repeat(64), "b".repeat(64));
+        let parsed = parse_policy_patch_yaml(path, &source)
+            .expect("explicit native Lane grants must have their own strict policy schema");
+        assert_eq!(
+            serde_json::to_value(parsed).unwrap()["native_lanes"][0]["read"],
+            "allow"
+        );
+        let baseline = resolve_effective_policy_with_explain_from_sources(path, None, None, false)
+            .unwrap()
+            .0;
+        let with_native_grant = resolve_effective_policy_with_explain_from_sources(
+            path,
+            Some(source.as_bytes()),
+            None,
+            false,
+        )
+        .unwrap()
+        .0;
+        assert_eq!(
+            serde_json::to_vec(&baseline).unwrap(),
+            serde_json::to_vec(&with_native_grant).unwrap()
+        );
+        assert!(
+            parse_policy_patch_yaml(path, &source.replace("read: allow", "read: true")).is_err()
+        );
+        assert!(parse_policy_patch_yaml(
+            path,
+            &source.replace("read: allow", "read: allow\n    unknown: allow")
+        )
+        .is_err());
     }
 }

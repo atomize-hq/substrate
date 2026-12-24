@@ -1,5 +1,8 @@
 //! Shared request/response models and error types for the Agent API.
 
+mod workspace_lanes;
+pub use workspace_lanes::*;
+
 mod ordinary_initial_control;
 mod ordinary_retained_parked;
 pub use ordinary_initial_control::{
