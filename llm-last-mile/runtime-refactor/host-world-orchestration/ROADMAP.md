@@ -70,6 +70,13 @@ No Stage 5 step is currently admitted. The Stage 4.5 recommendation does not
 release source/prototype or product implementation gates; relevant holds and
 actual acceptance apply to each later bounded assignment.
 
+The separately user-approved [first D1 private packet](STAGE4.5-SELECTION.md#first-d1-implementation-packet)
+now [passes its bounded qualification](evidence/D1-PRIVATE-PROTOTYPE-20261224.md),
+including actual two-process World overlap and measured copy/storage costs. Reuse
+this evidence in dependent work. The retained same-process tracing stall remains
+unqualified; resolve a supported route before relying on that topology for scale.
+This prototype selects no production service topology or blanket Stage 5 release.
+
 | Step | Product result and proof |
 | --- | --- |
 | 5.1 Durable Lanes | Workspace-owned Lanes outlive sessions. Bind each World to its exact generation and association revision. Reject stale moves including A → B → A and preserve accepted history. |

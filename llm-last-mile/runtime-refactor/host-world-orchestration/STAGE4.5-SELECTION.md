@@ -7,7 +7,8 @@ Canonical checkout `/home/spenser/__Active_code/substrate`, branch
 with all six holds, E3 → E4 and protected E3-F deferral preserved, and implementation
 gated until acceptance. This record makes a limited materialization recommendation,
 rejects unsupported production acceptance, and defines the next acceptance inputs.
-It is not an implementation assignment, prototype execution or allowance renewal.
+The selection alone grants no implementation or allowance renewal. The separately
+approved bounded prototype below now has its own execution/acceptance record.
 
 ## 1. Reviewed decision
 
@@ -160,12 +161,14 @@ route/error evidence cannot be changed into success by fixture assumptions. No n
 build, private adapter, prototype, volume/mount, service, network/package or account
 action was performed while writing this record.
 
-### First D1 implementation packet — proposed for approval
+### First D1 implementation packet
 
 Prepared after the reviewed selection at `b8ed80d963a151c318cc2619cb857d18dcc11d87`,
-in the same canonical checkout. The user authorized this admission-plan preparation,
-not implementation or execution. The earlier review applies to the selection;
-this added packet claims no new independent acceptance.
+in the same canonical checkout and published at `244a6dea5`. The user subsequently
+approved implementation/execution with actual two-World overlap, aggregate accounting
+and minimal reusable helpers. [Bounded prototype qualification](evidence/D1-PRIVATE-PROTOTYPE-20261224.md)
+passed after affected verification and targeted independent Sol Extra High review.
+The scope below remains the boundary; complete production acceptance stays HOLD.
 
 **Outcome:** two actual ordinary Linux backend Worlds, each executing against its own
 ordinary-copy project materialization from one sealed synthetic fixture. After capture,
@@ -230,12 +233,12 @@ Run affected formatting/lint/tests and a targeted independent review of the new
 implementation; reuse unchanged Stage 4/C3.6 acceptance and baseline-failure evidence.
 Do not add another review of settled selection, a full repeated matrix or a live call.
 
-**Only remaining entry requirements:** approval of this implementation/effect/resource
-scope; then an ordinary capability/resource preflight demonstrating the existing
-disposable full-isolation route and limits. Source hashes and exact command arguments
-are implementation bookkeeping, not another planning milestone. If this host cannot
-support that route, report the exact missing capability and smallest disposable-profile
-decision needed; do not substitute a surrogate or resume protected E3-F.
+**Entry requirements met for this packet:** separate user approval, positive disposable
+ordinary full-isolation preflight and bounded execution. The source/binary/command,
+resource, failed-attempt and cleanup records are bound in the qualification above.
+The successful two-World fixture uses one existing service instance per owned OS
+child; the preserved same-process tracing stall is not qualified or repaired.
+This admits no general product topology, surrogate acceptance or protected E3-F work.
 
 H-01's general management schema, H-02 succession, H-03 environments, H-04 arbitrary
 live capture/same-World Worker rights/refresh/total-growth accounting, H-05 dispatch/E4
@@ -249,7 +252,7 @@ product implementation and full multi-World acceptance remain separately gated.
 | Gate | Required evidence / present outcome |
 | --- | --- |
 | Review of this selection record | [Targeted independent Sol Extra High review](evidence/STAGE4.5-REVIEW-20261224.md) **PASS** for the bounded D1 recommendation/rejection assessment, six holds and source/proof plan. The correct HOLD decision is reviewed; the held product is not accepted. |
-| Prototype/source admission | Actual accepted bounded plan with concrete owner/source/profile/resources/commands and relevant held inputs resolved; no old allowance or success-by-assertion. **Not accepted; no implementation/prototype starts here.** |
+| Prototype/source admission | **Separately approved and qualified for the first D1 private packet only.** [Execution and independent confirmation](evidence/D1-PRIVATE-PROTOTYPE-20261224.md) retain the failed first run, actual concurrency, storage/resource observations and precise limits. No broader source or Stage 5 admission. |
 | Per-packet product acceptance | Implemented supported behavior plus required meaningful positive/negative/race/interruption/recovery and resource proof on its actual production path, independent review and explicit scope. **Not established by this record.** |
 | Complete multi-World/Stage 5 acceptance | All fixed product outcomes and applicable gates, including actual supported private state/rights/environment/control, E4 prerequisites/proof and storage/performance criteria. **HOLD; no current candidate accepted as the complete stack.** |
 
@@ -281,8 +284,8 @@ with no blocking findings. The fixed V1 override requirement was made explicit i
 H-03 as suggested. Consequential unproved production decisions remain held, not
 approved at a lower standard. Stage 4.5 is recorded as a reviewed limited
 recommendation/rejection assessment, not a passed blanket Stage 4 exit or source
-release. The next separate assignment is preparation/admission of the finite D1
-packet in §5; no adaptation, execution or Stage 5 step is started by this handoff.
+release. The later separately authorized D1 packet in §5 has its own bounded
+qualification; it does not release any Stage 5 product step or remaining dependent hold.
 
 [comparison]: STAGE4.4-MECHANISMS.md
 [contracts]: STAGE4.3-OWNERSHIP-CONTRACTS.md

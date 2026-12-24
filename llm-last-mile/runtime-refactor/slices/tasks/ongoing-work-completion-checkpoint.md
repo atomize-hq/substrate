@@ -94,12 +94,15 @@ complete production acceptance on current evidence. The implementation gate rema
 HOLD. H-01–06 and E3 → E4/protected F deferral remain; no old experiment
 allowance, source/prototype admission or implementation gate is released.
 
-**D1 prototype admission preparation.** The user separately authorized the concise
-[first implementation packet](../../host-world-orchestration/STAGE4.5-SELECTION.md#first-d1-implementation-packet--proposed-for-approval),
-now proposed for approval in the canonical checkout. It scopes a sealed-fixture,
-two-real-World private copy experiment through existing ordinary service policy,
-without making unrelated Stage 5 holds predecessors. Implementation/execution are
-not started; E3 → E4 and protected E3-F deferral remain unchanged.
+**D1 private prototype.** After admission preparation at `244a6dea5`, the user separately
+approved [bounded implementation/execution](../../host-world-orchestration/STAGE4.5-SELECTION.md#first-d1-implementation-packet),
+including genuine overlap, aggregate storage and minimal helpers. The
+[private qualification](../../host-world-orchestration/evidence/D1-PRIVATE-PROTOTYPE-20261224.md)
+passed after affected verification and targeted independent review: 12 samples,
+six concurrent two-World cases and two killed-copy cuts. The failed same-process
+tracing run remains preserved/unqualified; no production source repair or Stage 5
+product step was admitted. Unrelated holds remain with their dependent milestones;
+E3 → E4 and protected E3-F deferral are unchanged.
 
 ## Latest human planning decisions — 2026-10-28
 

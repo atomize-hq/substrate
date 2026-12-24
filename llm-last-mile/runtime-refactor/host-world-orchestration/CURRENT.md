@@ -35,11 +35,14 @@ occurred. The user-authorized [Stage 4.5 selection assessment](STAGE4.5-SELECTIO
 is [independently reviewed](evidence/STAGE4.5-REVIEW-20261224.md). D1 is recommended
 for the next private prototype/reference only; complete production acceptance is
 **HOLD** on current evidence. H-01–06 and E3 → E4 remain. The user-authorized
-[first D1 admission packet](STAGE4.5-SELECTION.md#first-d1-implementation-packet--proposed-for-approval)
-is prepared for approval: two real ordinary backend Worlds over copied sealed fixtures,
-using the existing Cargo/service infrastructure. Only bounded implementation/run approval
-and actual disposable-profile/resource readiness precede this experiment; unrelated
-Stage 5 holds do not. No prototype, Stage 5 implementation or further live call has begun.
+[first D1 packet](STAGE4.5-SELECTION.md#first-d1-implementation-packet)
+now [passes bounded private qualification](evidence/D1-PRIVATE-PROTOTYPE-20261224.md):
+12 samples, six genuinely concurrent two-World cases, two killed-copy cuts and aggregate
+storage/cost observations, independently confirmed after remediation. The successful
+fixture uses one service instance per owned child process. The failed same-process
+tracing run is preserved and that concurrency topology remains unqualified.
+One integration target changed; no production symbol, Stage 5 implementation or live
+model call followed. Unrelated holds remain with their dependent product milestones.
 
 ## Canonical checkout
 
